@@ -658,18 +658,20 @@ impl LanguageServer for NostosLanguageServer {
 
         // Store workspace root for lazy initialization - do NOT block here
         // Heavy init will happen on first file open or in initialized() notification
-        if let Some(root_uri) = params.root_uri {
-            if let Some(path) = root_uri.to_file_path().map(|p| p.into_owned()) {
-                trace!("Workspace root: {:?}", path);
-                *self.root_path.lock().unwrap() = Some(path);
-            }
-        } else if let Some(folders) = params.workspace_folders {
-            if let Some(folder) = folders.first() {
-                if let Some(path) = folder.uri.to_file_path().map(|p| p.into_owned()) {
-                    trace!("Workspace folder: {:?}", path);
-                    *self.root_path.lock().unwrap() = Some(path);
-                }
-            }
+        // Prefer workspaceFolders. Fall back to the deprecated rootUri for older clients.
+        let workspace_root = params
+            .workspace_folders
+            .as_ref()
+            .and_then(|folders| folders.first())
+            .map(|folder| folder.uri.clone())
+            .or_else(|| {
+                #[allow(deprecated)]
+                let root_uri = params.root_uri.clone();
+                root_uri
+            });
+        if let Some(path) = workspace_root.and_then(|uri| uri.to_file_path().map(|p| p.into_owned())) {
+            trace!("Workspace root: {:?}", path);
+            *self.root_path.lock().unwrap() = Some(path);
         }
 
         info!("initialize() returning response (engine will init lazily)");
