@@ -25,8 +25,7 @@ use std::future::poll_fn;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
 use tokio_postgres::{AsyncMessage, Client as PgClient, NoTls, Statement};
-use postgres_native_tls::MakeTlsConnector;
-use native_tls::TlsConnector;
+use tokio_postgres_rustls::MakeRustlsConnect;
 use deadpool_postgres::{Manager as PgPoolManager, Pool as PgPool, Runtime as DeadpoolRuntime, ManagerConfig, RecyclingMethod};
 use futures::{SinkExt, StreamExt};
 use thirtyfour::prelude::*;
@@ -130,13 +129,56 @@ struct PgListenerConnection {
     notification_rx: TokioMutex<mpsc::UnboundedReceiver<(String, String)>>,
 }
 
-/// Create a TLS connector for PostgreSQL
-fn create_tls_connector() -> Result<MakeTlsConnector, native_tls::Error> {
-    let tls_connector = TlsConnector::builder()
-        .danger_accept_invalid_certs(true) // For self-signed certs
-        .min_protocol_version(Some(native_tls::Protocol::Tlsv10)) // Allow older TLS
-        .build()?;
-    Ok(MakeTlsConnector::new(tls_connector))
+/// Certificate verifier for PostgreSQL that accepts any server certificate
+/// (self-signed, expired, wrong host name). The handshake signature is still
+/// checked, so the server must hold the private key of the certificate it presents.
+#[derive(Debug)]
+struct AcceptAnyServerCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Create a TLS connector for PostgreSQL (TLS 1.2 and 1.3)
+fn create_tls_connector() -> Result<MakeRustlsConnect, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider))) // For self-signed certs
+        .with_no_client_auth();
+    Ok(MakeRustlsConnect::new(config))
 }
 
 /// Check if a connection string requires TLS

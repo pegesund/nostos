@@ -31,7 +31,8 @@ target-lexicon = "0.12"
 
 # Async IO
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "net", "macros", "process"] }
-reqwest = { version = "0.12", features = ["json", "cookies"] }
+# TLS is rustls everywhere (no system OpenSSL). "native-roots" keeps using the OS trust store.
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "charset", "http2", "rustls-tls-native-roots"] }
 
 # String encoding
 encoding_rs = "0.8"
@@ -58,8 +59,8 @@ bcrypt = "0.16"
 # Database
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 deadpool-postgres = { version = "0.14", features = ["serde"] }
-postgres-native-tls = "0.5"
-native-tls = "0.2"
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 bincode = "1.3"
