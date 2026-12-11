@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# Calling a function-typed record field directly (obj.f(arg)) must type-check
+# the argument against the field's declared function type at compile time.
+type Ops = { f: (Int) -> Int }
+
+mkOps() = Ops(f: (x) => x * 2)
+
+main() = println(show(mkOps().f("s")))

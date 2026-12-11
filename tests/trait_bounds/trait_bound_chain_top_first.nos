@@ -1,0 +1,13 @@
+# expect_error: type mismatch
+# Bounds/types must propagate through a 3-level wrapper chain even when the
+# wrappers are defined BEFORE their callees (top-first order): lvl3 forces
+# numeric, so calling the chain with a String is a compile-time error.
+mkS() = "s"
+
+lvl1(x) = lvl2(x)
+
+lvl2(x) = lvl3(x)
+
+lvl3(x) = x * 2
+
+main() = println(show(lvl1(mkS())))

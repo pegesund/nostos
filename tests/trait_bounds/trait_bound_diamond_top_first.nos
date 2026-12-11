@@ -1,0 +1,15 @@
+# expect_error: type mismatch
+# Diamond call graph defined top-first: top's signature is inferred before
+# midA/midB/bot resolve to Int -> Int, so it must be re-inferred afterwards;
+# calling the chain with a String is a compile-time error.
+mkS() = "s"
+
+top(x) = midA(x) + midB(x)
+
+midA(x) = bot(x)
+
+midB(x) = bot(x)
+
+bot(x) = x * 2
+
+main() = println(show(top(mkS())))

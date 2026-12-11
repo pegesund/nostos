@@ -5455,6 +5455,43 @@ impl<'a> InferCtx<'a> {
                         }
                     }
 
+                    // Function-typed record field called as a method: obj.f(args)
+                    // where the receiver's record type declares field f holding a
+                    // function. Type-check the call against the field's function type
+                    // (only when it is fully concrete; generic fields still need the
+                    // receiver's type arguments linked and are left to the compiler).
+                    if let Type::Named { name, .. } = &resolved_receiver {
+                        let resolved_name = self.env.resolve_type_name(name);
+                        let field_fn = self.env.types.get(&resolved_name).and_then(|td| {
+                            if let TypeDef::Record { fields, .. } = td {
+                                fields.iter().find(|(fname, _, _)| fname == &call.method_name)
+                                    .and_then(|(_, fty, _)| {
+                                        if let Type::Function(ft) = fty { Some(ft.clone()) } else { None }
+                                    })
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(ft) = field_fn {
+                            let fully_concrete = ft.params.iter().all(|p| !p.has_any_type_var() && !p.has_type_params())
+                                && !ft.ret.has_any_type_var() && !ft.ret.has_type_params();
+                            // arg_types[0] is the receiver; the call's real args follow.
+                            if fully_concrete && call.arg_types.len() == ft.params.len() + 1 {
+                                for (arg_ty, param_ty) in call.arg_types[1..].iter().zip(ft.params.iter()) {
+                                    let resolved_arg = self.env.apply_subst(arg_ty);
+                                    if let Err(_) = self.unify_types(&resolved_arg, param_ty) {
+                                        self.mark_error_span(call.span);
+                                        return Err(TypeError::Mismatch {
+                                            expected: param_ty.display(),
+                                            found: resolved_arg.display(),
+                                        });
+                                    }
+                                }
+                                let _ = self.unify_types(&call.ret_ty, &ft.ret);
+                            }
+                        }
+                    }
+
                     // For other methods, don't report - might be trait implementations
                 }
             } else {

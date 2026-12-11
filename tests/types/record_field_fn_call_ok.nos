@@ -1,0 +1,8 @@
+# expect: 42
+# Calling a function-typed record field directly with a correct argument.
+type Ops = { f: (Int) -> Int }
+
+main() = {
+  ops = Ops(f: (x) => x * 2)
+  println(show(ops.f(21)))
+}

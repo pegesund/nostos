@@ -2260,14 +2260,30 @@ impl Compiler {
                 if let Some(sig) = sig_to_check {
                     // Check if signature has unresolved compiler-generated type variables
                     // (?N format, e.g., ?1, ?23). Only these indicate genuinely unresolved types.
-                    // DO NOT match standalone lowercase letters (a, b, c) — these are TypeParam
-                    // letters from the enrichment phase and represent intentional polymorphism.
-                    // Re-inferring polymorphic functions is wasteful and causes massive slowdowns
-                    // on large projects (80+ functions × 5 iterations = hundreds of unnecessary
-                    // try_hm_inference calls, each creating a full inference context).
+                    // DO NOT match CONSTRAINED lowercase letters (e.g. "Num a => a -> a") —
+                    // these are intentional polymorphism, already enriched with their bounds.
+                    // Re-inferring constrained polymorphic functions is wasteful and causes
+                    // massive slowdowns on large projects (80+ functions × 5 iterations).
                     let has_type_var = sig.contains('?');
 
-                    if has_type_var {
+                    // Letter signatures may still gain bounds or concrete types once their
+                    // callees' signatures are enriched: lvl1(x) = lvl2(x); lvl2(x) = lvl3(x);
+                    // lvl3(x) = x * 2 defined top-first leaves lvl1 at "a -> b" after the
+                    // first pass even though lvl2/lvl3 resolve to "Int -> Int".
+                    //
+                    // UNCONSTRAINED letter signatures ("a -> b", no "=>") are re-inferred
+                    // from the first iteration. CONSTRAINED ones ("Num b => a -> b") are
+                    // only re-inferred in LATER iterations, i.e. after some signature
+                    // actually changed — they may be stale when they were inferred before
+                    // their callees (diamond: top(x) = midA(x) + midB(x) gets "Num b => a -> b"
+                    // in iteration 0, then midA/midB resolve to "Int -> Int"), but in a
+                    // stable project nothing changes in iteration 0 and the expensive
+                    // re-inference of every constrained generic is skipped entirely.
+                    let has_letter_param = sig
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|tok| tok.len() == 1 && tok.chars().next().unwrap().is_ascii_lowercase());
+
+                    if has_type_var || has_letter_param {
                         // Set module_path from function name for correct type resolution
                         let module_path: Vec<String> = fn_name.split('.')
                             .take(fn_name.matches('.').count())
@@ -2498,7 +2514,9 @@ impl Compiler {
                     nostos_types::TypeError::MissingTraitImpl { ty, trait_name, .. } =>
                         format!("Type error: {} does not implement {}",
                             clean_type_vars(ty), clean_type_vars(trait_name)),
-                    other => format!("{:?}", other),
+                    // TypeError implements Display (thiserror); never show Debug
+                    // output like "ArityMismatch { expected: 2, found: 1 }" to users.
+                    other => other.to_string(),
                 };
                 let fn_key = self.fn_sources.keys()
                     .find(|k| k.starts_with(&fn_name) || k.split('/').next() == Some(&fn_name))

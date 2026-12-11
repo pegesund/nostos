@@ -1,0 +1,8 @@
+# expect_error: Wrong number of arguments
+# A two-argument lambda passed through wrappers into map must give a readable
+# arity error (not Debug output like "ArityMismatch { expected: 2, found: 1 }").
+w1(xs, f) = w2(xs, f)
+
+w2(xs, f) = xs.map(f)
+
+main() = println(show(w1([1, 2], (a, b) => a + b)))
