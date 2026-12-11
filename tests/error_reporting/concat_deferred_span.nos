@@ -1,0 +1,9 @@
+# expect_error: expected String, found List[Char]
+# Issue #47: the deferred concat check must point at the ++ expression,
+# not at an earlier comparison.
+main() = {
+    n = 1
+    if n < 2 then println("small")
+    xs = "abc".chars()
+    println("x: " ++ xs)
+}

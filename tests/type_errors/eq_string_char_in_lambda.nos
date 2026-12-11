@@ -1,0 +1,7 @@
+# expect_error: type mismatch
+# Issue #49: String == Char inside a lambda must be rejected, not silently false.
+main() = {
+    ["?a"].each(bc => {
+        println(show(bc[0] == '?'))
+    })
+}
