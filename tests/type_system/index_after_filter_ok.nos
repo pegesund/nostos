@@ -1,0 +1,12 @@
+# expect: (7, ("a", 2))
+# Indexing lists returned by filter keeps the correct element types.
+
+addOne(c: Int) = c + 1
+second(t: (String, Set[String])) = t[1].size()
+
+main() = {
+    xs = [6, 9].filter(x => x < 8)
+    m = %{"a": #{"b", "c"}}
+    corners = Map.toList(m).filter(t => true)
+    (addOne(xs[0]), (corners[0][0], second(corners[0])))
+}

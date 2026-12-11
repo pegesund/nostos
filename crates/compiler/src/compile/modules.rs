@@ -1119,7 +1119,7 @@ impl Compiler {
                             let bounds: Vec<String> = ctx.get_trait_bounds(root_id)
                                 .into_iter()
                                 .cloned()
-                                .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField("))
+                                .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField(") && !b.starts_with("HasIndex("))
                                 .collect();
 
                             let mut unique_bounds: Vec<String> = Vec::new();
@@ -1488,7 +1488,7 @@ impl Compiler {
                                     let bounds: Vec<String> = ctx.get_trait_bounds(*var_id)
                                         .into_iter()
                                         .cloned()
-                                        .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField("))
+                                        .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField(") && !b.starts_with("HasIndex("))
                                         .collect();
                                     let mut unique_bounds: Vec<String> = Vec::new();
                                     for b in bounds {
@@ -1533,7 +1533,7 @@ impl Compiler {
                                         let bounds: Vec<String> = ctx.get_trait_bounds(*var_id)
                                             .into_iter()
                                             .cloned()
-                                            .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField("))
+                                            .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField(") && !b.starts_with("HasIndex("))
                                             .collect();
                                         let mut unique_bounds: Vec<String> = Vec::new();
                                         for b in bounds {
@@ -2210,6 +2210,10 @@ impl Compiler {
         // Validate parameter type annotations for functions compiled in THIS pass
         // This catches undefined types like `greet(p: Person)` where Person doesn't exist
         // Skip stdlib files - they're tested separately and have complex inter-dependencies
+        // Annotation errors are collected separately and placed first, because an invalid
+        // annotation (e.g. `c: Set[String, Int]`) is the root cause of the type errors it
+        // produces at call sites in functions compiled earlier.
+        let mut annotation_errors = Vec::new();
         for (fn_name, fn_def, imports, source_name, source) in pending_fn_info {
             // Skip validation for stdlib files
             if source_name.contains("stdlib/") || source_name.starts_with("stdlib") {
@@ -2236,14 +2240,14 @@ impl Compiler {
                 for param in &clause.params {
                     if let Some(ty_expr) = &param.ty {
                         if let Some(err) = self.validate_type_expr_with_type_params(ty_expr, &fn_name, &fn_type_param_names) {
-                            errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
+                            annotation_errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
                         }
                     }
                 }
                 // Also check return type annotation
                 if let Some(ret_ty) = &clause.return_type {
                     if let Some(err) = self.validate_type_expr_with_type_params(ret_ty, &fn_name, &fn_type_param_names) {
-                        errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
+                        annotation_errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
                     }
                 }
             }
@@ -2251,6 +2255,7 @@ impl Compiler {
             self.imports = saved_imports;
             self.module_path = saved_path;
         }
+        errors.splice(0..0, annotation_errors);
 
         // Second pass: re-run HM inference for functions with type variables in their signatures
         // This handles cases like bar23() = bar() + 1 where bar was compiled after bar23's first inference
@@ -2294,7 +2299,19 @@ impl Compiler {
                         .split(|c: char| !c.is_ascii_alphanumeric())
                         .any(|tok| tok.len() == 1 && tok.chars().next().unwrap().is_ascii_lowercase());
 
-                    if has_type_var || has_letter_param {
+                    // Also re-infer generic functions compiled in this pass. A generic wrapper
+                    // like g(x) = f(x) that was inferred before f was compiled only saw f's
+                    // provisional signature, without bounds like "HasIndex(0,b) a, Concat b".
+                    // Re-inferring lets those bounds reach g's signature and g's callers.
+                    // Limited to this pass's functions, and repeated only while signatures change.
+                    let base_name = fn_name.split('/').next().unwrap_or(fn_name);
+                    let is_generic_this_pass = (pending_fn_names.contains(base_name) || pending_fn_names.contains(fn_name.as_str()))
+                        && !fn_name.starts_with("__repl_")
+                        && self.parse_signature_string(&sig)
+                            .map(|ft| ft.params.iter().any(|p| p.has_any_type_var()))
+                            .unwrap_or(false);
+
+                    if has_type_var || has_letter_param || is_generic_this_pass {
                         // Set module_path from function name for correct type resolution
                         let module_path: Vec<String> = fn_name.split('.')
                             .take(fn_name.matches('.').count())

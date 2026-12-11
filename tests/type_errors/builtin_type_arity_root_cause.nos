@@ -1,0 +1,5 @@
+# expect_error: wrong number of type arguments for `Set`: expected 1, got 2
+# The invalid annotation must be reported, not the call-site mismatch it causes.
+
+f(graph, c: Set[String, Set[String]]) = typeOf(c)
+main() = { m = %{"a": #{"b"}}; cs = Map.toList(m).filter(t => true); f(m, cs[0]) }

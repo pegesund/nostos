@@ -1,0 +1,8 @@
+# expect: (ok)
+# A generic wrapper defined before its callee still works for valid arguments.
+
+h(y) = g(y)
+g(x) = f(x)
+f(a) = "(" ++ a[0] ++ ")"
+
+main() = h(["ok"])

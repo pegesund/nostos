@@ -1,0 +1,7 @@
+# expect_error: Int does not implement Concat
+# Same as for literal indexing, but with tuple field access.
+
+g(x) = f(x)
+f(a) = "(" ++ a.0 ++ ")"
+
+main() = g((5, 1))

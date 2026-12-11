@@ -1,0 +1,16 @@
+# expect: (1, z, true, false, 8)
+# Indexing Maps and Sets through generic parameters, where the container
+# type is only known at runtime.
+
+at(c, k) = c[k]
+first(c) = c[0]
+hasX(s) = s["x"]
+hasY(s) = s["y"]
+
+main() = (
+    at(%{"a": 1}, "a"),
+    first(%{0: "z"}),
+    hasX(#{"x"}),
+    hasY(#{"x"}),
+    at([7, 8], 1)
+)

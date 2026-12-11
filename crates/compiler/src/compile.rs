@@ -7201,6 +7201,24 @@ impl Compiler {
         )
     }
 
+    /// Number of type arguments a builtin type takes in an annotation, e.g. 1 for `Set`
+    /// and 2 for `Map`. Returns None for user-defined types (including user types that
+    /// shadow a builtin name), whose arity is checked during unification.
+    fn type_param_count_for_annotation(&self, name: &str) -> Option<usize> {
+        let qualified = self.qualify_name(name);
+        if self.types.contains_key(&qualified) || self.types.contains_key(name)
+            || self.type_alias_targets.contains_key(&qualified) || self.type_alias_targets.contains_key(name)
+            || self.imports.contains_key(name) {
+            return None;
+        }
+        match name {
+            "List" | "Array" | "Set" | "IO" => Some(1),
+            "Map" => Some(2),
+            _ if self.is_builtin_type_name(name) => Some(0),
+            _ => None,
+        }
+    }
+
     /// Validate a type expression and return an error if the type is unknown.
     /// Returns None if the type is valid, Some(error) if not.
     fn validate_type_expr(&self, ty: &nostos_syntax::TypeExpr, _fn_name: &str) -> Option<CompileError> {
@@ -7286,6 +7304,18 @@ impl Compiler {
                 // Check the base type
                 if let Some(err) = self.validate_type_expr_with_type_params(&TypeExpr::Name(base.clone()), _fn_name, fn_type_params) {
                     return Some(err);
+                }
+                // Check the number of type arguments (e.g. `Set[String, Int]` is an error)
+                if let Some(expected) = self.type_param_count_for_annotation(&base.node) {
+                    if params.len() != expected {
+                        return Some(CompileError::TypeError {
+                            message: format!(
+                                "wrong number of type arguments for `{}`: expected {}, got {}",
+                                base.node, expected, params.len()
+                            ),
+                            span: base.span,
+                        });
+                    }
                 }
                 // Check all type parameters
                 for param in params {
@@ -29665,7 +29695,7 @@ scope_depth: self.block_depth,
                         // Only add if this var has relevant trait bounds (Num, Ord, Eq, etc.)
                         let bounds = ctx.get_trait_bounds(var_id);
                         let has_relevant_bound = bounds.iter().any(|b|
-                            !b.starts_with("HasField(") && !b.starts_with("HasMethod(")
+                            !b.starts_with("HasField(") && !b.starts_with("HasMethod(") && !b.starts_with("HasIndex(")
                         );
                         if has_relevant_bound {
                             loop {
@@ -29686,7 +29716,7 @@ scope_depth: self.block_depth,
                     if var_map.contains_key(&var_id) { continue; }
                     let bounds = ctx.get_trait_bounds(var_id);
                     let has_relevant_bound = bounds.iter().any(|b|
-                        !b.starts_with("HasField(") && !b.starts_with("HasMethod(")
+                        !b.starts_with("HasField(") && !b.starts_with("HasMethod(") && !b.starts_with("HasIndex(")
                     );
                     if has_relevant_bound {
                         loop {
@@ -29713,7 +29743,7 @@ scope_depth: self.block_depth,
         for (&var_id, &var_name) in &var_map {
             let trait_names = ctx.get_trait_bounds(var_id);
             for trait_name in trait_names {
-                if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") {
+                if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") || trait_name.starts_with("HasIndex(") {
                     continue;
                 }
                 bounds.push(format!("{} {}", trait_name, var_name));
@@ -29738,7 +29768,7 @@ scope_depth: self.block_depth,
                 if let Some(var_id) = var_id_opt {
                     let trait_names = ctx.get_trait_bounds(var_id);
                     for trait_name in trait_names {
-                        if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") {
+                        if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") || trait_name.starts_with("HasIndex(") {
                             continue;
                         }
                         bounds.push(format!("{} {}", trait_name, tp_char));
@@ -29753,7 +29783,7 @@ scope_depth: self.block_depth,
         // as (TypeParam("T"), "Eq") rather than in trait_bounds (which is keyed by Var ID).
         let deferred_traits = ctx.get_deferred_has_trait().to_vec();
         for (ty, trait_name, _span) in &deferred_traits {
-            if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") {
+            if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") || trait_name.starts_with("HasIndex(") {
                 continue;
             }
             let resolved = ctx.env.apply_subst(ty);
@@ -29769,7 +29799,7 @@ scope_depth: self.block_depth,
         // appear in var_map or type_param_map. We need to find these bounds and include them.
         let named_bounds = ctx.get_trait_bounds_for_named_type_params();
         for (named_param, trait_name) in &named_bounds {
-            if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") {
+            if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") || trait_name.starts_with("HasIndex(") {
                 continue;
             }
             // The Named type param letter is its own name (e.g., "a" maps to letter 'a')
@@ -29869,6 +29899,38 @@ scope_depth: self.block_depth,
                     // Field type is concrete - no need for result param
                     bounds.push(format!("HasField({}) {}", field_name, var_letter));
                 }
+            }
+        }
+        // Collect literal-index accesses on still-generic containers, e.g. `a[0]` where `a`
+        // may be a List or a Tuple. Encoded as "HasIndex(0,b) a" so callers check the
+        // element type: f(a) = "(" ++ a[0] called with [1] must fail (Int has no Concat).
+        // Processed in recording order, so for a[0][0] the outer access is encoded first
+        // and its result var is already in var_map when the inner access is reached.
+        let literal_index_accesses = ctx.get_deferred_literal_index_on_var().to_vec();
+        let mut seen_has_index: HashSet<(u32, i64)> = HashSet::new();
+        for (container_ty, index, elem_ty) in &literal_index_accesses {
+            let resolved = ctx.env.apply_subst(container_ty);
+            let nostos_types::Type::Var(var_id) = &resolved else { continue };
+            let Some(&var_letter) = var_map.get(var_id) else { continue };
+            if !seen_has_index.insert((*var_id, *index)) {
+                continue;
+            }
+            let resolved_elem = ctx.env.apply_subst(elem_ty);
+            if let nostos_types::Type::Var(elem_var_id) = &resolved_elem {
+                let elem_letter = if let Some(&existing) = var_map.get(elem_var_id) {
+                    existing
+                } else {
+                    let letter = (b'a' + (next_var_letter as u8 % 26)) as char;
+                    var_map.insert(*elem_var_id, letter);
+                    next_var_letter += 1;
+                    letter
+                };
+                bounds.push(format!("HasIndex({},{}) {}", index, elem_letter, var_letter));
+            } else {
+                // Concrete element type: encode it so callers check it, e.g.
+                // f(a) = a[0] + 1 → "HasIndex(0|Int) a", and f(["s"]) must fail.
+                let elem_str = self.format_type_normalized_both(&resolved_elem, &var_map, &type_param_map);
+                bounds.push(format!("HasIndex({}|{}) {}", index, elem_str, var_letter));
             }
         }
         // Collect trait bounds for vars added during HasMethod/HasField processing.

@@ -398,6 +398,12 @@ pub struct InferCtx<'a> {
     /// Map[K,V] indexing where m["key"] should return V, not assume List indexing.
     /// The optional literal_index stores the compile-time integer index for tuple access.
     deferred_index_checks: Vec<(Type, Type, Type, Span, Option<i64>)>,
+    /// Literal-index accesses whose container is still an unresolved Var after solve():
+    /// (container_type, literal_index, elem_type). Such a container can be a List or a
+    /// Tuple, so it cannot be resolved inside the function. The compiler encodes these
+    /// in the function signature as `HasIndex(n,b) a` so that callers check the element
+    /// type once the argument type is known (e.g. `f(a) = "x" ++ a[0]` called with [1]).
+    deferred_literal_index_on_var: Vec<(Type, i64, Type)>,
     /// Known implicit conversion function names (e.g., "tensorFromList").
     /// Populated by the compiler from functions matching the naming convention.
     known_implicit_fns: HashSet<String>,
@@ -504,6 +510,7 @@ impl<'a> InferCtx<'a> {
             deferred_typed_binding_checks: Vec::new(),
             deferred_branch_type_checks: Vec::new(),
             deferred_index_checks: Vec::new(),
+            deferred_literal_index_on_var: Vec::new(),
             deferred_overload_calls: Vec::new(),
             known_implicit_fns: HashSet::new(),
             implicit_conversions: Vec::new(),
@@ -650,6 +657,11 @@ impl<'a> InferCtx<'a> {
     /// Used to propagate field requirements from generic function bodies to call sites.
     pub fn get_deferred_has_field(&self) -> &[(Type, String, Type, Option<Span>)] {
         &self.deferred_has_field
+    }
+
+    /// Get literal-index accesses on still-generic containers (see `deferred_literal_index_on_var`).
+    pub fn get_deferred_literal_index_on_var(&self) -> &[(Type, i64, Type)] {
+        &self.deferred_literal_index_on_var
     }
 
     /// Get deferred method-on-var calls (method calls on still-generic type vars).
@@ -1154,6 +1166,46 @@ impl<'a> InferCtx<'a> {
     /// Instantiate a polymorphic function type.
     /// Replaces type parameters AND existing Var types with fresh type variables.
     /// This ensures each call site gets its own type variables for proper unification.
+    /// Handle a `HasIndex(n)`, `HasIndex(n,b)` or `HasIndex(n|T)` bound from a callee
+    /// signature: the container must support literal index `n`. With a result param `b`
+    /// the element type is linked to it, and with `|T` it must be the concrete type T. Checked after solve() via deferred_index_checks,
+    /// when the caller's argument type is known.
+    fn push_has_index_bound(
+        &mut self,
+        container: Type,
+        inner: &str,
+        param_subst: &HashMap<String, Type>,
+        var_subst: &HashMap<u32, Type>,
+    ) {
+        // `HasIndex(n|T)` carries a concrete element type T.
+        if let Some((index_str, elem_str)) = inner.split_once('|') {
+            let Ok(index) = index_str.trim().parse::<i64>() else { return };
+            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+            let elem_ty = Self::parse_simple_type(elem_str.trim(), param_subst, var_subst, &mut self.env.next_var, &mut qvar_map);
+            self.deferred_index_checks.push((container, Type::Int, elem_ty, Span::default(), Some(index)));
+            return;
+        }
+        let (index_str, result_param) = match inner.find(',') {
+            Some(pos) => (&inner[..pos], Some(inner[pos + 1..].trim())),
+            None => (inner, None),
+        };
+        let Ok(index) = index_str.trim().parse::<i64>() else { return };
+        let elem_ty = result_param
+            .and_then(|rp| {
+                param_subst.get(rp).cloned().or_else(|| {
+                    let mut chars = rp.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) if ch.is_ascii_lowercase() => {
+                            var_subst.get(&((ch as u32) - ('a' as u32) + 1)).cloned()
+                        }
+                        _ => None,
+                    }
+                })
+            })
+            .unwrap_or_else(|| self.fresh());
+        self.deferred_index_checks.push((container, Type::Int, elem_ty, Span::default(), Some(index)));
+    }
+
     pub fn instantiate_function(&mut self, func_ty: &FunctionType) -> Type {
         // Collect all existing Var IDs in the function type
         let mut var_ids: Vec<u32> = Vec::new();
@@ -1334,6 +1386,9 @@ impl<'a> InferCtx<'a> {
                     // Handle HasField constraints: "HasField(fieldname)" or "HasField(fieldname,resultparam)"
                     // The resultparam variant links the field result to a type param in the return type,
                     // enabling proper type flow through generic field access (e.g., swap(p) = (p.1, p.0)).
+                    } else if let Some(inner) = constraint.strip_prefix("HasIndex(").and_then(|s| s.strip_suffix(')')) {
+                        self.push_has_index_bound(fresh_var.clone(), inner, &param_subst, &var_subst);
+                        self.add_trait_bound(*var_id, constraint.clone());
                     } else if let Some(inner) = constraint.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
                         let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
                             let fname = &inner[..comma_pos];
@@ -1475,6 +1530,8 @@ impl<'a> InferCtx<'a> {
                                             None,
                                         ));
                                     }
+                                } else if let Some(inner) = bound.strip_prefix("HasIndex(").and_then(|s| s.strip_suffix(')')) {
+                                    self.push_has_index_bound(var_subst_var.clone(), inner, &param_subst, &var_subst);
                                 } else if let Some(inner) = bound.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
                                     let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
                                         let fname = &inner[..comma_pos];
@@ -2470,6 +2527,100 @@ impl<'a> InferCtx<'a> {
         }).collect()
     }
 
+    /// Resolve one deferred index access `container[index]` after solve().
+    /// See `deferred_index_checks` for the tuple layout.
+    fn process_deferred_index_check(
+        &mut self,
+        (container_ty, index_ty, elem_ty, span, literal_index): (Type, Type, Type, Span, Option<i64>),
+    ) -> Result<(), TypeError> {
+        let resolved = self.env.apply_subst(&container_ty);
+        // Report mismatches at the index expression. Without this, a use like
+        // `f(xs[0])` where `xs = ["a"].filter(...)` and `f` takes Int would
+        // compile, because the element type was only linked to the list here.
+        if span != Span::default() {
+            self.last_error_span = Some(span);
+        }
+        match &resolved {
+            Type::Map(key_ty, val_ty) => {
+                // Map[K,V] indexing: index must be K, result is V
+                self.unify_types(&self.env.apply_subst(&index_ty), key_ty)?;
+                self.unify_types(&self.env.apply_subst(&elem_ty), val_ty)?;
+            }
+            Type::Set(set_elem_ty) => {
+                // Set[T] indexing: index must be T, result is Bool
+                self.unify_types(&self.env.apply_subst(&index_ty), set_elem_ty)?;
+                self.unify_types(&self.env.apply_subst(&elem_ty), &Type::Bool)?;
+            }
+            Type::List(list_elem_ty) => {
+                // List[T] indexing: index must be Int, result is T
+                self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+                self.unify_types(&self.env.apply_subst(&elem_ty), list_elem_ty)?;
+            }
+            Type::Tuple(elems) => {
+                // Tuple indexing: index must be Int
+                self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+                // If literal index available, resolve to specific element type
+                if let Some(n) = literal_index {
+                    let idx = n as usize;
+                    if idx < elems.len() {
+                        self.unify_types(&self.env.apply_subst(&elem_ty), &elems[idx])?;
+                    }
+                }
+            }
+            Type::String => {
+                // String indexing: index must be Int, result is String
+                self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+                self.unify_types(&self.env.apply_subst(&elem_ty), &Type::String)?;
+            }
+            Type::Array(arr_elem_ty) => {
+                // Typed array indexing: index must be Int, result is element type
+                self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+                self.unify_types(&self.env.apply_subst(&elem_ty), arr_elem_ty)?;
+            }
+            Type::Named { .. } => {
+                // Custom type indexing: index must be Int
+                self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+            }
+            Type::Var(_) => {
+                // Container type is still unresolved. Check if the index type
+                // is Int (suggesting List access like xs[0]) vs a type variable
+                // (suggesting Map access like m[k]).
+                let resolved_idx = self.env.apply_subst(&index_ty);
+                if matches!(&resolved_idx, Type::Int) && literal_index.is_none() {
+                    // Index is Int from a variable expression (not a literal) -
+                    // assume List. Use unify_types directly (not constraint push)
+                    // because the main constraint loop has already exited. This
+                    // ensures the container var gets unified with List[elem],
+                    // linking element type to trait bounds (e.g., Num from `xs[i] + 1`).
+                    //
+                    // When literal_index is Some, we DON'T assume List because the
+                    // container could be a Tuple (e.g., kv[0], kv[1] on a (String, Int)).
+                    // Tuples support literal integer indexing just like Lists. In batch
+                    // inference, the container may remain Var because instantiate_function
+                    // creates independent vars that aren't linked to the function body's
+                    // HasMethod constraints. Forcing List here would wrongly unify
+                    // heterogeneous tuple elements to a single type.
+                    let list_ty = Type::List(Box::new(elem_ty.clone()));
+                    let _ = self.unify_types(&container_ty, &list_ty);
+                }
+                // If index is non-Int (e.g., a type variable), leave unresolved -
+                // could be Map[K,V] indexing where we can't assume List.
+                if let Some(n) = literal_index {
+                    self.deferred_literal_index_on_var.push((container_ty.clone(), n, elem_ty.clone()));
+                }
+            }
+            _ => {
+                // Default: assume List-like (String, Array, etc.)
+                // Use unify_types directly (not constraint push) because the main
+                // constraint loop has already exited.
+                let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
+                let list_ty = Type::List(Box::new(elem_ty.clone()));
+                let _ = self.unify_types(&container_ty, &list_ty);
+            }
+        }
+        Ok(())
+    }
+
     pub fn solve(&mut self) -> Result<(), TypeError> {
         const MAX_ITERATIONS: usize = 1000;
         let mut iteration = 0;
@@ -3457,83 +3608,23 @@ impl<'a> InferCtx<'a> {
         // Process deferred index access checks.
         // When Index expressions had unresolved container types (Var), we deferred them.
         // Now that solve() has run, resolve the container and add proper constraints.
-        for (container_ty, index_ty, elem_ty, _span, literal_index) in std::mem::take(&mut self.deferred_index_checks) {
-            let resolved = self.env.apply_subst(&container_ty);
-            match &resolved {
-                Type::Map(key_ty, val_ty) => {
-                    // Map[K,V] indexing: index must be K, result is V
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), key_ty);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), val_ty);
-                }
-                Type::Set(set_elem_ty) => {
-                    // Set[T] indexing: index must be T, result is Bool
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), set_elem_ty);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), &Type::Bool);
-                }
-                Type::List(list_elem_ty) => {
-                    // List[T] indexing: index must be Int, result is T
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), list_elem_ty);
-                }
-                Type::Tuple(elems) => {
-                    // Tuple indexing: index must be Int
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    // If literal index available, resolve to specific element type
-                    if let Some(n) = literal_index {
-                        let idx = n as usize;
-                        if idx < elems.len() {
-                            let _ = self.unify_types(&self.env.apply_subst(&elem_ty), &elems[idx]);
-                        }
-                    }
-                }
-                Type::String => {
-                    // String indexing: index must be Int, result is String
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), &Type::String);
-                }
-                Type::Array(arr_elem_ty) => {
-                    // Typed array indexing: index must be Int, result is element type
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), arr_elem_ty);
-                }
-                Type::Named { .. } => {
-                    // Custom type indexing: index must be Int
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                }
-                Type::Var(_) => {
-                    // Container type is still unresolved. Check if the index type
-                    // is Int (suggesting List access like xs[0]) vs a type variable
-                    // (suggesting Map access like m[k]).
-                    let resolved_idx = self.env.apply_subst(&index_ty);
-                    if matches!(&resolved_idx, Type::Int) && literal_index.is_none() {
-                        // Index is Int from a variable expression (not a literal) -
-                        // assume List. Use unify_types directly (not constraint push)
-                        // because the main constraint loop has already exited. This
-                        // ensures the container var gets unified with List[elem],
-                        // linking element type to trait bounds (e.g., Num from `xs[i] + 1`).
-                        //
-                        // When literal_index is Some, we DON'T assume List because the
-                        // container could be a Tuple (e.g., kv[0], kv[1] on a (String, Int)).
-                        // Tuples support literal integer indexing just like Lists. In batch
-                        // inference, the container may remain Var because instantiate_function
-                        // creates independent vars that aren't linked to the function body's
-                        // HasMethod constraints. Forcing List here would wrongly unify
-                        // heterogeneous tuple elements to a single type.
-                        let list_ty = Type::List(Box::new(elem_ty.clone()));
-                        let _ = self.unify_types(&container_ty, &list_ty);
-                    }
-                    // If index is non-Int (e.g., a type variable), leave unresolved -
-                    // could be Map[K,V] indexing where we can't assume List.
-                }
-                _ => {
-                    // Default: assume List-like (String, Array, etc.)
-                    // Use unify_types directly (not constraint push) because the main
-                    // constraint loop has already exited.
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    let list_ty = Type::List(Box::new(elem_ty.clone()));
-                    let _ = self.unify_types(&container_ty, &list_ty);
-                }
+        // Entries whose container is still a Var are retried after the others, because
+        // resolving an outer access can resolve the container of an inner one, e.g. in
+        // a[0][0] the inner container is the element type of the outer access.
+        let mut pending = std::mem::take(&mut self.deferred_index_checks);
+        loop {
+            let (waiting, ready): (Vec<_>, Vec<_>) = pending.into_iter()
+                .partition(|(container_ty, ..)| matches!(self.env.apply_subst(container_ty), Type::Var(_)));
+            pending = waiting;
+            if ready.is_empty() {
+                break;
             }
+            for entry in ready {
+                self.process_deferred_index_check(entry)?;
+            }
+        }
+        for entry in pending {
+            self.process_deferred_index_check(entry)?;
         }
 
         // Post-method-call: check length/len calls require types that VM supports
@@ -3781,7 +3872,7 @@ impl<'a> InferCtx<'a> {
                     // Container and tuple types never implement Num, Ord, Concat
                     for bound in bounds {
                         // Skip HasField/HasMethod - handled by dedicated constraint handlers
-                        if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") {
+                        if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") || bound.starts_with("HasIndex(") {
                             continue;
                         }
                         if !self.env.implements(&resolved, bound) {
@@ -3800,7 +3891,7 @@ impl<'a> InferCtx<'a> {
                     let short = name.rsplit('.').next().unwrap_or(name);
                     if ["Option", "Result"].contains(&short) {
                         for bound in bounds {
-                            if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") {
+                            if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") || bound.starts_with("HasIndex(") {
                                 continue;
                             }
                             if !self.env.implements(&resolved, bound) {
@@ -3818,7 +3909,7 @@ impl<'a> InferCtx<'a> {
                     // This catches user-defined generic functions with trait bounds
                     // e.g., equals[T: Eq](a: T, b: T) = a == b called with function arguments
                     for bound in bounds {
-                        if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") {
+                        if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") || bound.starts_with("HasIndex(") {
                             continue;
                         }
                         if !self.env.implements(&resolved, bound) {
@@ -3837,7 +3928,7 @@ impl<'a> InferCtx<'a> {
                     // Only check Num/Ord (not Eq/Show which are auto-derived and cause
                     // false positives from merged trait_bounds during variable unification).
                     for bound in bounds {
-                        if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") {
+                        if bound.starts_with("HasField(") || bound.starts_with("HasMethod(") || bound.starts_with("HasIndex(") {
                             continue;
                         }
                         if matches!(bound.as_str(), "Num" | "Ord") && !self.env.implements(&resolved, bound) {
@@ -3849,7 +3940,23 @@ impl<'a> InferCtx<'a> {
                         }
                     }
                 }
-                _ => {} // Numeric primitives (Int, Float, etc.) implement Num
+                Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+                | Type::Float | Type::Float32 | Type::Float64 | Type::BigInt | Type::Decimal => {
+                    // Numeric primitives implement Num, but never Concat. This catches a
+                    // generic `f(a) = "(" ++ a[0]` called with [1], where the element var
+                    // only becomes Int in the deferred index checks above.
+                    for bound in bounds {
+                        if bound == "Concat" && !self.env.implements(&resolved, bound) {
+                            return Err(TypeError::MissingTraitImpl {
+                                ty: resolved.display(),
+                                trait_name: bound.clone(),
+                                resolved_type: Some(resolved.clone()),
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -10832,7 +10939,7 @@ impl<'a> InferCtx<'a> {
                         let root = uf_find2(&mut parent, var_id);
                         if let Some(bounds) = root_bounds.get(&root) {
                             for bound in bounds {
-                                if bound.starts_with("HasMethod(") || bound.starts_with("HasField(") {
+                                if bound.starts_with("HasMethod(") || bound.starts_with("HasField(") || bound.starts_with("HasIndex(") {
                                     continue;
                                 }
                                 // Only push if this exact constraint isn't already queued
@@ -10862,7 +10969,7 @@ impl<'a> InferCtx<'a> {
             for &var_id in &pre_reg_var_ids {
                 if let Some(bounds) = self.trait_bounds.get(&var_id) {
                     for bound in bounds {
-                        if !bound.starts_with("HasMethod(") && !bound.starts_with("HasField(") {
+                        if !bound.starts_with("HasMethod(") && !bound.starts_with("HasField(") && !bound.starts_with("HasIndex(") {
                             discovered_bounds.push((var_id, bound.clone()));
                         }
                     }
@@ -10870,7 +10977,7 @@ impl<'a> InferCtx<'a> {
                 // Also check constraints pushed by the union-find propagation above
                 for constraint in &self.constraints {
                     if let Constraint::HasTrait(Type::Var(vid), tn, _) = constraint {
-                        if *vid == var_id && !tn.starts_with("HasMethod(") && !tn.starts_with("HasField(")
+                        if *vid == var_id && !tn.starts_with("HasMethod(") && !tn.starts_with("HasField(") && !tn.starts_with("HasIndex(")
                             && !discovered_bounds.iter().any(|(id, b)| *id == var_id && b == tn)
                         {
                             discovered_bounds.push((var_id, tn.clone()));

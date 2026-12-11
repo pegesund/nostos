@@ -1,0 +1,6 @@
+# expect_error: wrong number of type arguments for `Map`: expected 2, got 1
+# Map takes exactly two type arguments, also in return type annotations.
+
+f(xs: List[Int]) -> Map[String] = %{}
+
+main() = f([1])
