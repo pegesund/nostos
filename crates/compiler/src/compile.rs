@@ -9761,21 +9761,49 @@ impl Compiler {
     /// Methods that don't have an unqualified version (like `insert`, `remove`)
     /// are NOT included because the UFCS fallback would fail and the existing
     /// error handler already triggers monomorphization for those.
-    fn is_ambiguous_builtin_method(method: &str) -> bool {
-        matches!(method,
-            // List.get: [a] -> Int -> a vs Map.get: Map k v -> k -> v
-            "get" |
-            // List.set: [a] -> Int -> a -> [a] vs typed array set
-            "set" |
-            // stdlib.list.contains: List[T] -> T -> Bool vs Map/Set/String.contains
-            "contains" |
-            // List.reverse vs String.reverse
-            "reverse" |
-            // List.take vs String.take
-            "take" |
-            // List.drop vs String.drop
-            "drop"
-        )
+    fn is_ambiguous_builtin_method(&self, method: &str) -> bool {
+        // Derived from the actual dispatch candidates instead of a hardcoded
+        // name list (issue #55: `remove` exists on Map, Set AND as
+        // stdlib.list.remove via the stdlib's unqualified exports, so an
+        // unresolved receiver silently dispatched to the List version and
+        // panicked at runtime on a Map). A method is ambiguous when candidates
+        // exist for two or more distinct receiver kinds — unless a GENERIC
+        // builtin with the bare name exists (first parameter is a type
+        // variable, e.g. `length: a -> Int`): those dispatch dynamically at
+        // runtime and are correct for every receiver.
+        let has_generic_builtin = self.cached_builtin_signatures.iter().any(|&(name, _, ref ft)| {
+            name == method
+                && matches!(ft.params.first(), Some(nostos_types::Type::Var(_)))
+        });
+        if has_generic_builtin {
+            return false;
+        }
+        let mut kinds: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for ((base, m), _) in BUILTIN_METHODS.iter() {
+            if *m == method {
+                // Numeric/scalar receivers share one kind: conversions like
+                // toChar exist on every scalar but dispatch identically.
+                // Typed arrays likewise count as one kind.
+                let kind = match *base {
+                    "Int" | "Float" | "Char" | "Bool" | "BigInt"
+                    | "Int8" | "Int16" | "Int32" | "Int64"
+                    | "UInt8" | "UInt16" | "UInt32" | "UInt64"
+                    | "Float32" | "Float64" => "Scalar",
+                    b if b.ends_with("Array") => "Array",
+                    b => b,
+                };
+                kinds.insert(kind);
+            }
+        }
+        // List and String counterparts live as stdlib functions
+        // (stdlib.list.take, stdlib.string.…), not in BUILTIN_METHODS.
+        if self.find_all_function_arities(&format!("stdlib.list.{}", method)).is_some() {
+            kinds.insert("List");
+        }
+        if self.find_all_function_arities(&format!("stdlib.string.{}", method)).is_some() {
+            kinds.insert("String");
+        }
+        kinds.len() >= 2
     }
 
     /// Map a binary operator to its trait and method name.
@@ -15421,7 +15449,7 @@ impl Compiler {
                                || type_name.contains("(polymorphic)") || type_name.contains("(type parameter)")
                                || type_name.contains("[polymorphic]") || type_name.contains("[type parameter]"))
                                && self.is_known_trait_method(&method.node)
-                               && !Self::is_ambiguous_builtin_method(&method.node)
+                               && !self.is_ambiguous_builtin_method(&method.node)
                                && !Self::is_generic_builtin_method(&method.node) {
                         // Type is a type variable (from HM inference), a type parameter,
                         // or an unresolved polymorphic/type-parameter type from expr_type_name.
@@ -15621,7 +15649,7 @@ impl Compiler {
                     // monomorphization. Ambiguous builtins (contains, get, etc.) fall through
                     // to UFCS where they can be resolved via stdlib.
                     if self.is_known_trait_method(&method.node)
-                        && !Self::is_ambiguous_builtin_method(&method.node)
+                        && !self.is_ambiguous_builtin_method(&method.node)
                         && !Self::is_generic_builtin_method(&method.node) {
                         // Before giving up: check if exactly ONE type implements this method.
                         // If so, we can dispatch unambiguously even without knowing the receiver
@@ -15822,7 +15850,7 @@ impl Compiler {
                 // Only qualify for types with NATIVE builtins (String, Map, Set) — NOT List,
                 // because List methods are stdlib functions (stdlib.list.X) resolved via UFCS,
                 // not native builtins registered as "List.X".
-                let func_expr = if Self::is_ambiguous_builtin_method(&method.node) {
+                let func_expr = if self.is_ambiguous_builtin_method(&method.node) {
                     if let Some(hm_ty) = self.inferred_expr_types.get(&obj.span()) {
                         let hm_type_name = match hm_ty {
                             nostos_types::Type::String => Some("String"),
@@ -15983,7 +16011,7 @@ impl Compiler {
                         // UFCS resolved to a stdlib function (e.g., stdlib.list.reverse), but if the
                         // receiver type is unresolved (polymorphic or type parameter), the dispatch
                         // may be wrong (e.g., String.reverse vs List.reverse). Defer to monomorphization.
-                        if Self::is_ambiguous_builtin_method(&method.node)
+                        if self.is_ambiguous_builtin_method(&method.node)
                             && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
                         {
                             // Check if receiver has an unresolved HM type

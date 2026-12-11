@@ -1,0 +1,13 @@
+# expect: 4
+# Issue #55: method call on an unannotated parameter must dispatch by the
+# caller's receiver type (Map/Set/List), not statically to List.remove.
+f(m) = m.remove("a")
+
+g(xs) = xs.remove(1)
+
+main() = {
+    m = f(%{"a": 1, "b": 2})
+    s = f(#{"a", "b"})
+    l = g([1, 2, 3])
+    println(show(m.size() + s.size() + l.length()))
+}
