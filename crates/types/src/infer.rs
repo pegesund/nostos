@@ -5801,6 +5801,7 @@ impl<'a> InferCtx<'a> {
                     let method_suffix = format!(".{}", call.method_name);
                     let mut candidate_type: Option<String> = None;
                     let mut multiple = false;
+                    let mut rival_stdlib_kind: Option<String> = None;
                     for (fn_name, fn_type) in self.env.functions.iter() {
                         let base = if let Some(slash_pos) = fn_name.find('/') {
                             &fn_name[..slash_pos]
@@ -5808,6 +5809,40 @@ impl<'a> InferCtx<'a> {
                             fn_name.as_str()
                         };
                         if let Some(prefix) = base.strip_suffix(&method_suffix) {
+                            // Stdlib container modules hold the List/String/Map/Set
+                            // counterparts of builtin methods (stdlib.list.indexOf).
+                            // They MUST count as rival kinds: skipping them made
+                            // String.indexOf look like the unique candidate and forced
+                            // a Var receiver to String, so xs.indexOf(x) on a list
+                            // panicked at runtime in String.indexOf. They only VETO
+                            // uniqueness, never become the unique candidate themselves
+                            // (xs.map must stay deferred for Option/Result receivers).
+                            let stdlib_kind = match prefix {
+                                "stdlib.list" => Some("List"),
+                                "stdlib.string" => Some("String"),
+                                "stdlib.map" => Some("Map"),
+                                "stdlib.set" => Some("Set"),
+                                _ => None,
+                            };
+                            if let Some(kind) = stdlib_kind {
+                                let is_receiver_fn = fn_type.params.first().is_some_and(|p| matches!(
+                                    (kind, p),
+                                    ("List", Type::List(_)) | ("String", Type::String)
+                                        | ("Map", Type::Map(_, _)) | ("Set", Type::Set(_))
+                                ));
+                                if is_receiver_fn
+                                    && candidate_type.as_deref() != Some(kind)
+                                    && candidate_type.is_some()
+                                {
+                                    multiple = true;
+                                    break;
+                                }
+                                if is_receiver_fn && candidate_type.is_none() {
+                                    // Remember the rival kind without committing to it.
+                                    rival_stdlib_kind = Some(kind.to_string());
+                                }
+                                continue;
+                            }
                             if !prefix.contains('.') && !prefix.is_empty()
                                 && prefix.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
                             {
@@ -5841,6 +5876,14 @@ impl<'a> InferCtx<'a> {
                                     candidate_type = Some(prefix.to_string());
                                 }
                             }
+                        }
+                    }
+                    // A stdlib container counterpart with a different receiver kind
+                    // vetoes uniqueness (iteration order is arbitrary, so the rival
+                    // may have been seen before the candidate was committed).
+                    if let (Some(cand), Some(rival)) = (&candidate_type, &rival_stdlib_kind) {
+                        if cand != rival {
+                            multiple = true;
                         }
                     }
                     // Before committing to the unique candidate, check if there's a
@@ -5878,17 +5921,31 @@ impl<'a> InferCtx<'a> {
                     }
                     if !multiple {
                         if let Some(type_name) = candidate_type {
-                            // Found unique type - unify receiver with it
-                            let param_count = self.env.types.get(&type_name)
-                                .map(|td| match td {
-                                    crate::TypeDef::Record { params, .. } |
-                                    crate::TypeDef::Variant { params, .. } => params.len(),
-                                    crate::TypeDef::Alias { .. } => 0,
-                                })
-                                .unwrap_or(0);
-                            let type_args: Vec<Type> = (0..param_count).map(|_| self.fresh()).collect();
-                            let named_ty = Type::Named { name: type_name.clone(), args: type_args };
-                            let _ = self.unify_types(&resolved, &named_ty);
+                            // Found unique type - unify receiver with it.
+                            // Builtin container kinds get their STRUCTURAL types, not
+                            // Named placeholders, so later unifications stay sound.
+                            let candidate_ty = match type_name.as_str() {
+                                "List" => Type::List(Box::new(self.fresh())),
+                                "Map" => {
+                                    let k = self.fresh();
+                                    let v = self.fresh();
+                                    Type::Map(Box::new(k), Box::new(v))
+                                }
+                                "Set" => Type::Set(Box::new(self.fresh())),
+                                "String" => Type::String,
+                                _ => {
+                                    let param_count = self.env.types.get(&type_name)
+                                        .map(|td| match td {
+                                            crate::TypeDef::Record { params, .. } |
+                                            crate::TypeDef::Variant { params, .. } => params.len(),
+                                            crate::TypeDef::Alias { .. } => 0,
+                                        })
+                                        .unwrap_or(0);
+                                    let type_args: Vec<Type> = (0..param_count).map(|_| self.fresh()).collect();
+                                    Type::Named { name: type_name.clone(), args: type_args }
+                                }
+                            };
+                            let _ = self.unify_types(&resolved, &candidate_ty);
                             newly_resolved.push(call);
                             continue;
                         }

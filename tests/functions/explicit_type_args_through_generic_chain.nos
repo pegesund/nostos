@@ -1,0 +1,22 @@
+# expect: Some(User{name: "a", email: "a@x"})
+# Explicit type args must take precedence over value-type monomorphization:
+# qOne[User] binds T=User through the nested generic call q[T], even when a
+# deferred method (isEmpty) forces monomorphization of qOne.
+use stdlib.db.{toRecords}
+
+type User = { name: String, email: String }
+
+q[T](conn, sql: String, params) = {
+    rows = [("a", "a@x"), ("b", "b@x")]
+    toRecords[T](rows)
+}
+
+qOne[T](conn, sql: String, params) = {
+    results = q[T](conn, sql, params)
+    if results.isEmpty() then None else Some(results[0])
+}
+
+main() = {
+    r = qOne[User](7, "sel", ["x"])
+    println(show(r))
+}

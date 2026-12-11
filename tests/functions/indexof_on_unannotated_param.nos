@@ -1,0 +1,10 @@
+# expect: Some(1)
+# Unique-candidate inference must count stdlib container modules: xs.indexOf
+# in a generic function dispatches by the caller's receiver (List here),
+# not statically to String.indexOf.
+idx(c, x) = c.indexOf(x)
+
+main() = {
+    println(show(idx("hello", "l")))
+    println(show(idx([10, 20, 30], 20)))
+}

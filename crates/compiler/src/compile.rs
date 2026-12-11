@@ -18826,7 +18826,12 @@ impl Compiler {
             // "Option" is enough to dispatch .map() to optMap, even if inner params like
             // Option[?X] are unresolved). Only use "_" for truly unknown types.
             let has_some_known = concrete_arg_types.iter().any(|t| self.has_known_base_type(t));
-            let final_call_name = if is_polymorphic && has_some_known {
+            // Explicit type arguments take precedence over value-type
+            // monomorphization: qOne[User](conn, sql, params) must bind T=User.
+            // Monomorphizing on value types alone (qOne$Int_String_...) loses T,
+            // and everything downstream of typeNameOf[T]() silently degrades to
+            // Unit at runtime.
+            let final_call_name = if is_polymorphic && has_some_known && type_args.is_empty() {
                 // Build arg type list: strip unresolved inner params for monomorphization key,
                 // use "_" for truly unknown types
                 let mono_arg_types: Vec<String> = arg_types.iter()
