@@ -1,0 +1,11 @@
+# expect_error: does not implement Concat
+# Phase-2 seeding: `bad` has no annotation, but enrichment resolves c to Cfg
+# from the call site. The body's Concat requirement on c.port (Int) must then
+# fail at compile time, not panic at runtime.
+type Cfg = { port: Int, host: String }
+
+mkCfg() = Cfg(port: 8080, host: "x")
+
+bad(c) = c.port ++ "!"
+
+main() = println(bad(mkCfg()))

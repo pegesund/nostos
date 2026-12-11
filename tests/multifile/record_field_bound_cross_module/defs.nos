@@ -1,0 +1,2 @@
+pub type Cfg = { port: Int, host: String }
+pub mkCfg() = Cfg(port: 8080, host: "x")

@@ -1,0 +1,12 @@
+# expect: 5
+# Issue #50: method-call syntax must pick the right overload when the
+# receiver has a parameterised type (List[Int]) — same as the function form.
+g(m: List[Int], v: Float) = m.length() + 1
+
+g(m: List[Int], v: String) = m.length() + v.length()
+
+main() = {
+    m = [1, 2]
+    println(show(m.g(2.5)))
+    println(show(m.g("abc")))
+}

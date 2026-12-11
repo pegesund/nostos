@@ -1,0 +1,4 @@
+# expect_error: does not implement Concat
+use defs.{Cfg, mkCfg}
+bad(c) = c.port ++ "!"
+main() = println(bad(mkCfg()))

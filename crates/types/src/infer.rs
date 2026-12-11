@@ -341,6 +341,9 @@ pub struct InferCtx<'a> {
     /// Deferred concat (++) checks: (left_type, right_type, span).
     /// ++ only works on String ++ String or List[T] ++ List[T].
     deferred_concat_checks: Vec<(Type, Type, Span)>,
+    /// Two-phase seeding: (body param type, concrete enriched signature type)
+    /// pairs, applied inside solve() once Equal constraints are processed.
+    param_seeds: Vec<(Type, Type)>,
     /// Var IDs that are the result type of a HasField constraint (field access).
     /// When `x.name` creates HasField(?X, "name", ?Y), ?Y's ID is recorded here.
     /// In BinOp::Add, we avoid eagerly unifying field-result Vars with Int,
@@ -489,6 +492,7 @@ impl<'a> InferCtx<'a> {
             deferred_has_field: Vec::new(),
             deferred_length_checks: Vec::new(),
             deferred_concat_checks: Vec::new(),
+            param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             deferred_collection_ret_checks: Vec::new(),
             deferred_fn_call_checks: Vec::new(),
@@ -3217,6 +3221,9 @@ impl<'a> InferCtx<'a> {
         loop {
             max_passes -= 1;
             if max_passes == 0 { break; }
+            if !self.param_seeds.is_empty() {
+                self.apply_param_seeds();
+            }
             let deferred = std::mem::take(&mut self.deferred_has_field);
             if deferred.is_empty() { break; }
             let mut still_deferred = Vec::new();
@@ -4356,6 +4363,85 @@ impl<'a> InferCtx<'a> {
     /// Check pending method calls after constraint solving.
     /// This enables UFCS type checking for cases where the receiver type
     /// wasn't known during initial inference (e.g., status from Server.bind).
+    /// Phase-2 seeding for two-phase checking: unify a function's own parameter
+    /// type vars with the CONCRETE parameter types from its enriched signature.
+    /// Signature enrichment (phase 1) can resolve a parameter to a concrete type
+    /// (e.g. a record) from call sites that the per-function context never sees;
+    /// seeding lets body constraints like HasField/Concat resolve against it and
+    /// report real errors at compile time. Non-concrete enriched types are
+    /// skipped: seeding must never make a function LESS general than its body.
+    pub fn set_param_seeds(&mut self, fn_params: &[Type], enriched: &[Type]) {
+        if fn_params.len() != enriched.len() {
+            return;
+        }
+        self.param_seeds = fn_params.iter().cloned().zip(enriched.iter().cloned()).collect();
+    }
+
+    /// Applied inside solve(), after Equal constraints have been processed (so a
+    /// parameter var and its uses in the body share one representative) but
+    /// before the deferred HasField/trait passes that need the seeded types.
+    fn apply_param_seeds(&mut self) {
+        let seeds = std::mem::take(&mut self.param_seeds);
+        let fn_params: Vec<Type> = seeds.iter().map(|(p, _)| p.clone()).collect();
+        let enriched: Vec<Type> = seeds.iter().map(|(_, e)| e.clone()).collect();
+        // Seed ONLY parameters that carry structural obligations (they are the
+        // receiver of a HasField constraint or of a pending method call): those
+        // are exactly the constraints that stay silently deferred when the
+        // receiver never resolves past a Var. Parameters without structural
+        // obligations are already fully checked generically, and seeding them
+        // would wrongly specialize genuinely generic functions (e.g. a default
+        // value None typed Option[a] against one call site's Option[Int]).
+        let mut structural_vars: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for c in &self.constraints {
+            if let Constraint::HasField(t, _, _, _) = c {
+                if let Type::Var(v) = self.env.apply_subst(t) {
+                    structural_vars.insert(v);
+                }
+            }
+        }
+        for (t, _, _, _) in &self.deferred_has_field {
+            if let Type::Var(v) = self.env.apply_subst(t) {
+                structural_vars.insert(v);
+            }
+        }
+        for call in &self.pending_method_calls {
+            if let Type::Var(v) = self.env.apply_subst(&call.receiver_ty) {
+                structural_vars.insert(v);
+            }
+        }
+        for (p, e) in fn_params.iter().zip(enriched.iter()) {
+            if !e.has_any_type_var() && !e.has_type_params() {
+                let resolved_p = self.env.apply_subst(p);
+                if let Type::Var(v) = resolved_p {
+                    if structural_vars.contains(&v) {
+                        let _ = self.unify_types(&Type::Var(v), e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pick the unqualified function for a UFCS method call, overload-aware.
+    /// `arg_types` includes the receiver first, matching how overloaded
+    /// functions declare the receiver as their first parameter. With several
+    /// same-arity overloads the best-scoring one is chosen (issue #50: a bare
+    /// `env.functions.get(name)` returned an arbitrary overload, so
+    /// `m.g(2.5)` could unify against `g(m, v: String)` and report a false
+    /// type error). Falls back to the bare entry when nothing matches.
+    fn choose_unqualified_overload(&self, name: &str, arg_types: &[Type]) -> Option<FunctionType> {
+        let overloads = self.env.lookup_all_functions_with_arity(name, arg_types.len());
+        match overloads.len() {
+            0 => self.env.functions.get(name).cloned(),
+            1 => Some(overloads[0].clone()),
+            _ => {
+                let (best_idx, _ambiguous) = self.find_best_overload_idx(&overloads, arg_types);
+                best_idx
+                    .map(|i| overloads[i].clone())
+                    .or_else(|| self.env.functions.get(name).cloned())
+            }
+        }
+    }
+
     fn check_pending_method_calls(&mut self) -> Result<(), TypeError> {
         // Take ownership of pending calls to avoid borrow issues
         let pending = std::mem::take(&mut self.pending_method_calls);
@@ -4512,7 +4598,7 @@ impl<'a> InferCtx<'a> {
                     match type_name.as_str() {
                         "List" => {
                             // Try unqualified first, then qualified "List.method"
-                            self.env.functions.get(&call.method_name).cloned().filter(|ft| {
+                            self.choose_unqualified_overload(&call.method_name, &call.arg_types).filter(|ft| {
                                 matches!(ft.params.first(), Some(Type::List(_)) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("List.{}", call.method_name);
@@ -4529,7 +4615,7 @@ impl<'a> InferCtx<'a> {
                         }
                         "Map" => {
                             // Try unqualified first, then qualified "Map.method"
-                            self.env.functions.get(&call.method_name).cloned().filter(|ft| {
+                            self.choose_unqualified_overload(&call.method_name, &call.arg_types).filter(|ft| {
                                 matches!(ft.params.first(), Some(Type::Map(_, _)) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("Map.{}", call.method_name);
@@ -4538,7 +4624,7 @@ impl<'a> InferCtx<'a> {
                         }
                         "Set" => {
                             // Try unqualified first, then qualified "Set.method"
-                            self.env.functions.get(&call.method_name).cloned().filter(|ft| {
+                            self.choose_unqualified_overload(&call.method_name, &call.arg_types).filter(|ft| {
                                 matches!(ft.params.first(), Some(Type::Set(_)) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("Set.{}", call.method_name);
@@ -4547,7 +4633,7 @@ impl<'a> InferCtx<'a> {
                         }
                         "String" => {
                             // Try unqualified first, then qualified "String.method"
-                            self.env.functions.get(&call.method_name).cloned().filter(|ft| {
+                            self.choose_unqualified_overload(&call.method_name, &call.arg_types).filter(|ft| {
                                 matches!(ft.params.first(), Some(Type::String) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("String.{}", call.method_name);

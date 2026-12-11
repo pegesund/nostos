@@ -31062,6 +31062,7 @@ scope_depth: self.block_depth,
         // false positive type errors from heterogeneous maps. Don't retry for them.
         let span = def.name.span;
         let mut did_retry = false;
+        let mut inferred_fn_ty: Option<nostos_types::FunctionType> = None;
         {
             let mut result = ctx.infer_function(def);
             let mut max_retries = 10usize;
@@ -31087,7 +31088,9 @@ scope_depth: self.block_depth,
                 did_retry = true;
                 result = ctx.infer_function(def);
             }
-            if let Err(e) = result {
+            match result {
+                Ok(ft) => inferred_fn_ty = Some(ft),
+                Err(e) => {
             // Apply the same suppression logic as for solve() errors.
             // HM inference doesn't know about all identifiers (e.g., throw, panic,
             // stdlib functions) or types (e.g., RHtml), so UnknownIdent/UnknownType
@@ -31106,8 +31109,28 @@ scope_depth: self.block_depth,
             // Inference failed with a suppressed error — constraints are incomplete,
             // so skip solve() and return empty resolved types.
             return Ok(vec![]);
-        }
+                }
+            }
         } // close retry block
+
+        // Phase 2 of two-phase checking: seed this function's own parameter type
+        // vars with the CONCRETE parameter types from its enriched signature
+        // (phase 1 resolved them from call sites this per-function context never
+        // sees). This lets deferred constraints like HasField/Concat resolve
+        // against real types: `bad(c) = c.port ++ "!"` with c enriched to a
+        // record whose port is Int must fail here, not at runtime. Non-concrete
+        // signature types are skipped, so generic functions stay general.
+        if let Some(ref inferred) = inferred_fn_ty {
+            let prefix = format!("{}/", qualified_name);
+            let enriched_sig = self.functions.iter()
+                .filter(|(k, _)| k.as_str() == qualified_name || k.starts_with(&prefix))
+                .find_map(|(_, fv)| fv.signature.clone());
+            if let Some(sig) = enriched_sig {
+                if let Some(sig_ft) = self.parse_signature_string(&sig) {
+                    ctx.set_param_seeds(&inferred.params, &sig_ft.params);
+                }
+            }
+        }
 
         // Solve constraints - this is where type mismatches are detected
         let solve_result = ctx.solve();
