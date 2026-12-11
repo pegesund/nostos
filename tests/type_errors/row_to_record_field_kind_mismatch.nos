@@ -1,0 +1,12 @@
+# expect_error: field `score`: expected Int, found String
+# A raw row value whose runtime kind conflicts with the declared field type
+# must raise instead of silently building a corrupt record.
+use stdlib.db.{toRecords}
+
+type Item = { tag: String, score: Int }
+
+main() = {
+    rows = [("x", "notAnInt")]
+    xs = toRecords[Item](rows)
+    println(show(xs))
+}

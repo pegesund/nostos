@@ -42,8 +42,13 @@ zipToMap(keys, values) =
 # Column order in the row must match field order in the type
 pub rowToRecord(typeName: String, row) = {
     fieldNames = getFieldNames(typeName)
-    fieldMap = zipToMap(fieldNames, tupleToList(row))
-    makeRecordByName(typeName, fieldMap)
+    vals = tupleToList(row)
+    if fieldNames.length() != vals.length() then
+        panic("rowToRecord: type " ++ typeName ++ " has " ++ show(fieldNames.length()) ++ " fields but row has " ++ show(vals.length()) ++ " columns")
+    else {
+        fieldMap = zipToMap(fieldNames, vals)
+        makeRecordByName(typeName, fieldMap)
+    }
 }
 
 # Map a list of tuple rows to typed records
@@ -55,9 +60,7 @@ pub rowsToRecords(typeName: String, rows) =
 # Convert a tuple row to a typed record using type parameter
 pub toRecord[T](row) = {
     typeName = typeNameOf[T]()
-    fieldNames = getFieldNames(typeName)
-    fieldMap = zipToMap(fieldNames, tupleToList(row))
-    makeRecordByName(typeName, fieldMap)
+    rowToRecord(typeName, row)
 }
 
 # Map a list of tuple rows to typed records using type parameter

@@ -4991,7 +4991,7 @@ impl AsyncProcess {
                     GcValue::Set(ptr) => {
                         self.heap.get_set(ptr).map(|s| s.items.len() as i64).unwrap_or(0)
                     }
-                    _ => return Err(RuntimeError::Panic("Length: unsupported type".into())),
+                    other => return Err(RuntimeError::Panic(format!("Length: unsupported type ({:?})", other))),
                 };
                 set_reg!(dst, GcValue::Int64(len));
             }
@@ -11862,8 +11862,49 @@ impl AsyncProcess {
                     Ok(json.clone())
                 }
             }
-            _ => Ok(json.clone()),
+            raw => {
+                // Raw (non-Json) value, e.g. a Pg row element flowing through
+                // makeRecordByName. Validate it against the declared field type:
+                // a silent pass-through here builds a corrupt record (a String
+                // stored in an Int field) that only blows up much later.
+                if let Some(found) = Self::raw_value_type_conflict(raw, expected_type) {
+                    return Err(RuntimeError::Panic(format!(
+                        "expected {}, found {}", expected_type, found
+                    )));
+                }
+                Ok(json.clone())
+            }
         }
+    }
+
+    /// For a raw runtime value destined for a field declared as `expected_type`,
+    /// return Some(found_kind) when the kinds definitely conflict, None when the
+    /// value is acceptable or the expected type is not a concrete scalar we can
+    /// judge (type params, containers, user types pass through).
+    fn raw_value_type_conflict(value: &GcValue, expected_type: &str) -> Option<&'static str> {
+        let found = match value {
+            GcValue::Int64(_) | GcValue::Int32(_) | GcValue::Int16(_) | GcValue::Int8(_)
+            | GcValue::UInt64(_) | GcValue::UInt32(_) | GcValue::UInt16(_) | GcValue::UInt8(_)
+            | GcValue::BigInt(_) => "Int",
+            GcValue::Float64(_) | GcValue::Float32(_) => "Float",
+            GcValue::String(_) => "String",
+            GcValue::Bool(_) => "Bool",
+            GcValue::Char(_) => "Char",
+            _ => return None,
+        };
+        let ok = match expected_type {
+            "Int" | "Int64" | "Int32" | "Int16" | "Int8"
+            | "UInt64" | "UInt32" | "UInt16" | "UInt8" | "BigInt" => found == "Int",
+            // numeric widening Int -> Float is fine
+            "Float" | "Float64" | "Float32" => found == "Float" || found == "Int",
+            "String" => found == "String",
+            "Bool" => found == "Bool",
+            "Char" => found == "Char",
+            // Not a concrete scalar we can judge (containers, Option, user types,
+            // type parameters): accept.
+            _ => true,
+        };
+        if ok { None } else { Some(found) }
     }
 
     /// Construct a record from a Map[String, Json] (for makeRecord builtin)
@@ -11908,7 +11949,13 @@ impl AsyncProcess {
             let field_json = map_entries.get(&key)
                 .ok_or_else(|| RuntimeError::Panic(format!("Missing field: {}", field.name)))?
                 .clone();
-            let field_value = self.json_to_primitive(&field_json, &field.type_name)?;
+            let field_value = self.json_to_primitive(&field_json, &field.type_name)
+                .map_err(|e| match e {
+                    RuntimeError::Panic(msg) => RuntimeError::Panic(format!(
+                        "makeRecord {}: field `{}`: {}", type_name, field.name, msg
+                    )),
+                    other => other,
+                })?;
             is_float.push(field.type_name == "Float" || field.type_name == "Float64" || field.type_name == "Float32");
             field_values.push(field_value);
         }

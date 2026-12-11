@@ -1,0 +1,12 @@
+# expect_error: rowToRecord: type Other has 1 fields but row has 2 columns
+# A row with more columns than the record has fields must not silently drop
+# values and build a partial record.
+use stdlib.db.{toRecords}
+
+type Other = { a: Int }
+
+main() = {
+    rows = [("x", 1)]
+    xs = toRecords[Other](rows)
+    println(show(xs))
+}
