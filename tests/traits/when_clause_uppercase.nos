@@ -1,0 +1,19 @@
+# expect: box
+# Issue #56: a `when` clause with an uppercase type parameter must attach
+# the methods to this impl, not split into a second impl named T.
+
+type Box[T] = Box(T)
+
+trait Desc
+  desc(self) -> String
+end
+
+Int: Desc
+  desc(self) = "int"
+end
+
+Box[T]: Desc when T: Desc
+  desc(self) = "box"
+end
+
+main() = println(Box(1).desc())

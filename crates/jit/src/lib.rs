@@ -1122,7 +1122,9 @@ impl JitCompiler {
                     if !callee_func_refs.contains_key(callee_idx) {
                         // Get the callee's FuncId from declared_funcs
                         if let Some(&callee_func_id) = self.declared_funcs.get(&(*callee_idx, num_type)) {
-                            let callee_ref = self.module.declare_func_in_func(callee_func_id, builder.func);
+                            // Non-colocated: cross-function calls must not use direct
+                            // `bl` relocations (±128MB range, panics when exceeded).
+                            let callee_ref = Self::declare_func_in_func_far(&self.module, callee_func_id, builder.func);
                             callee_func_refs.insert(*callee_idx, callee_ref);
                         }
                     }
@@ -1664,25 +1666,116 @@ impl JitCompiler {
                 self.module.clear_context(&mut self.ctx);
                 JitError::Module(format!("Compilation error: {}", e))
             })?;
+        self.module.clear_context(&mut self.ctx);
+
+        // A function compiled with the Tail calling convention must not be called
+        // through a plain host-ABI fn pointer: the Tail CC's register assignment
+        // differs from the platform default on some targets (observed on
+        // aarch64/Apple, where such a call returned its first argument untouched).
+        // Export a host-CC wrapper that forwards to the tail-CC function with an
+        // ordinary call, which Cranelift supports across calling conventions.
+        let exported_func_id = if has_tail_call {
+            let wrapper_name = format!("nos_{}_{}_entry", num_type.suffix(), func_index);
+            let params: Vec<CraneliftType> = vec![cl_type; func.arity];
+            self.define_host_entry_wrapper(func_id, &wrapper_name, &params, &[cl_type])?
+        } else {
+            func_id
+        };
 
         self.module.finalize_definitions()
             .map_err(|e| JitError::Module(e.to_string()))?;
 
-        let code_ptr = self.module.get_finalized_function(func_id);
+        let code_ptr = self.module.get_finalized_function(exported_func_id);
 
         // Cache the compiled function
         let returns_bool = self.function_returns_bool(func);
         self.cache.insert((func_index, num_type), CompiledFunction {
             code_ptr,
-            func_id,
+            func_id: exported_func_id,
             arity: func.arity,
             numeric_type: num_type,
             returns_bool,
         });
 
-        self.module.clear_context(&mut self.ctx);
-
         Ok(())
+    }
+
+    /// Wrap a function compiled with the Tail calling convention in a host-CC
+    /// entry point, and return the wrapper's id. A tail-CC function must not be
+    /// called through a plain host-ABI fn pointer: the Tail CC's register
+    /// assignment differs from the platform default on some targets (observed
+    /// on aarch64/Apple, where such a call returned its first argument
+    /// untouched). An ordinary call from a host-CC function to a tail-CC one is
+    /// supported by Cranelift across calling conventions, so the wrapper just
+    /// forwards its arguments and returns the result.
+    /// Import a module function into `func` as a NON-colocated reference.
+    /// A colocated reference emits a direct `bl` (Arm64Call relocation) limited
+    /// to ±128MB; in long-lived processes JIT code segments can end up farther
+    /// apart than that, making relocation panic. Non-colocated references go
+    /// through the GOT and have no range limit. Self-references (a function
+    /// calling itself) stay colocated since the target is in the same blob.
+    fn declare_func_in_func_far(
+        module: &JITModule,
+        func_id: FuncId,
+        func: &mut cranelift_codegen::ir::Function,
+    ) -> FuncRef {
+        use cranelift_codegen::ir::{ExtFuncData, ExternalName, UserExternalName};
+        let sig = module.declarations().get_function_decl(func_id).signature.clone();
+        let sigref = func.import_signature(sig);
+        let name_ref = func.declare_imported_user_function(
+            UserExternalName::new(0, func_id.as_u32()),
+        );
+        func.import_function(ExtFuncData {
+            name: ExternalName::user(name_ref),
+            signature: sigref,
+            colocated: false,
+        })
+    }
+
+    fn define_host_entry_wrapper(
+        &mut self,
+        inner_id: FuncId,
+        wrapper_name: &str,
+        params: &[CraneliftType],
+        returns: &[CraneliftType],
+    ) -> Result<FuncId, JitError> {
+        let mut wrapper_sig = self.module.make_signature();
+        for &p in params {
+            wrapper_sig.params.push(AbiParam::new(p));
+        }
+        for &r in returns {
+            wrapper_sig.returns.push(AbiParam::new(r));
+        }
+        let wrapper_id = self.module
+            .declare_function(wrapper_name, Linkage::Local, &wrapper_sig)
+            .map_err(|e| JitError::Module(e.to_string()))?;
+
+        self.ctx.func.signature = wrapper_sig;
+        self.ctx.func.name = UserFuncName::user(9, wrapper_id.as_u32());
+        {
+            let mut builder_ctx = FunctionBuilderContext::new();
+            let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut builder_ctx);
+            let entry_block = builder.create_block();
+            builder.append_block_params_for_function_params(entry_block);
+            builder.switch_to_block(entry_block);
+            // Non-colocated reference: cross-function calls must not use direct
+            // `bl` relocations (±128MB range, panics when exceeded).
+            let callee_ref = Self::declare_func_in_func_far(&self.module, inner_id, builder.func);
+            let args: Vec<CraneliftValue> = builder.block_params(entry_block).to_vec();
+            let call = builder.ins().call(callee_ref, &args);
+            let results: Vec<CraneliftValue> = builder.inst_results(call).to_vec();
+            builder.ins().return_(&results);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        self.module
+            .define_function(wrapper_id, &mut self.ctx)
+            .map_err(|e| {
+                self.module.clear_context(&mut self.ctx);
+                JitError::Module(format!("Compilation error (tail wrapper): {}", e))
+            })?;
+        self.module.clear_context(&mut self.ctx);
+        Ok(wrapper_id)
     }
 
     /// Load a constant value, returning the appropriate Cranelift value
@@ -2293,19 +2386,27 @@ impl JitCompiler {
                 JitError::Module(format!("define_function error: {}", e))
             })?;
 
+        self.module.clear_context(&mut self.ctx);
+
+        // The function has the Tail calling convention (for return_call): export
+        // a host-CC wrapper instead of the tail-CC function itself.
+        let wrapper_name = format!("nos_arr_fill_{}_{}_entry",
+            if elem_type.is_float() { "f64" } else { "i64" },
+            func_index);
+        let exported_func_id =
+            self.define_host_entry_wrapper(func_id, &wrapper_name, &[I64, I64, I64], &[I64])?;
+
         self.module.finalize_definitions()
             .map_err(|e| JitError::Module(e.to_string()))?;
 
-        let code_ptr = self.module.get_finalized_function(func_id);
+        let code_ptr = self.module.get_finalized_function(exported_func_id);
 
         self.array_fill_cache.insert((func_index, elem_type), CompiledArrayFunction {
             code_ptr,
-            func_id,
+            func_id: exported_func_id,
             extra_args: 1, // just idx (arr_ptr and arr_len are implicit)
             element_type: elem_type,
         });
-
-        self.module.clear_context(&mut self.ctx);
 
         Ok(())
     }
@@ -2686,20 +2787,31 @@ impl JitCompiler {
         self.module
             .define_function(func_id, &mut self.ctx)
             .map_err(|e| JitError::Module(format!("define_function error: {}", e)))?;
+        self.module.clear_context(&mut self.ctx);
+
+        // The function has the Tail calling convention (for return_call): export
+        // a host-CC wrapper instead of the tail-CC function itself.
+        let wrapper_name = format!("nos_arr_{}_{}_entry",
+            if elem_type.is_float() { "f64" } else { "i64" },
+            func_index);
+        let exported_func_id = self.define_host_entry_wrapper(
+            func_id,
+            &wrapper_name,
+            &[I64, I64, I64, elem_cl_type],
+            &[elem_cl_type],
+        )?;
 
         self.module.finalize_definitions()
             .map_err(|e| JitError::Module(e.to_string()))?;
 
-        let code_ptr = self.module.get_finalized_function(func_id);
+        let code_ptr = self.module.get_finalized_function(exported_func_id);
 
         self.array_cache.insert((func_index, elem_type), CompiledArrayFunction {
             code_ptr,
-            func_id,
+            func_id: exported_func_id,
             extra_args: 2, // idx and acc
             element_type: elem_type,
         });
-
-        self.module.clear_context(&mut self.ctx);
 
         Ok(())
     }
@@ -4420,8 +4532,9 @@ impl JitCompiler {
                 }
             }
 
-            // Import nos_str_eq for calling from this function
-            let str_eq_ref = self.module.declare_func_in_func(str_eq_func_id, builder.func);
+            // Import nos_str_eq for calling from this function (non-colocated:
+            // cross-function calls must not use range-limited direct relocations)
+            let str_eq_ref = Self::declare_func_in_func_far(&self.module, str_eq_func_id, builder.func);
 
             // Compile instructions
             let mut ip = 0;

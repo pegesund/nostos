@@ -1,0 +1,9 @@
+# expect_error: String
+# A trait-bound violation must be caught at compile time even when the
+# offending argument is a call to another function (not a literal):
+# mk() returns String, add requires Num on both args.
+mk() = "a"
+
+add(x, y) = x + y
+
+main() = println(show(add(mk(), 2)))

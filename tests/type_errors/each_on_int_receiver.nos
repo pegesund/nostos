@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# Issue #51: method-call each on an Int receiver must be a compile-time
+# type error, not a runtime panic.
+
+main() = {
+  m = 5
+  m.each(r => println(show(r)))
+}

@@ -1,0 +1,11 @@
+# expect: (10, 5, 5)
+# Issue #54: immutable q = r followed by var p = q. Assigning to p must
+# change neither q nor r.
+
+main() = {
+    r = 5
+    q = r
+    var p = q
+    p = 10
+    println(show((p, q, r)))
+}

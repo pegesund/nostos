@@ -1,0 +1,10 @@
+# expect: (4, 5)
+# Issue #54: `var p = r` must copy the value of the immutable binding r,
+# not alias its register. Assigning to p must not change r.
+
+main() = {
+    r = 5
+    var p = r
+    p = p - 1
+    println(show((p, r)))
+}

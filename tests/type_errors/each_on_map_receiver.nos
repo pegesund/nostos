@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# Issue #51: method-call each on a Map receiver must be a compile-time
+# type error (like the function-call form), not a runtime panic.
+
+main() = {
+  m = %{"a": 1}
+  m.each(r => println(show(r)))
+}

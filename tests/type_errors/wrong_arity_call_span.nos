@@ -1,0 +1,9 @@
+# expect_error: wrong_arity_call_span.nos:7
+# Issue #46: a wrong-arity error must point at the offending call
+# (the empty println() on line 7), not span the whole enclosing function.
+
+main() = {
+    println("a")
+    println()
+    println("b")
+}

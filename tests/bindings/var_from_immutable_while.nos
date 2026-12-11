@@ -1,0 +1,12 @@
+# expect: (0, 5)
+# Issue #54: var initialized from an immutable binding, then mutated in a
+# while loop. The source binding must keep its value.
+
+main() = {
+    result = 5
+    var part = result
+    while part > 0 {
+        part = part - 1
+    }
+    println(show((part, result)))
+}

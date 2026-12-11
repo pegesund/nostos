@@ -1,0 +1,8 @@
+# expect_error: Concat
+# Named args in reversed order must map to the right parameter positions
+# when checking trait bounds: b gets Int (from mkN) but needs Concat.
+pair(a, b) = (a + 1, b ++ "!")
+
+mkN() = 9
+
+main() = println(show(pair(b: mkN(), a: 1)))

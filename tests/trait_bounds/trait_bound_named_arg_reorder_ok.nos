@@ -1,0 +1,6 @@
+# expect: (2, "hi!")
+# Valid named-arg reordering with inferred trait bounds must still compile:
+# a: Num position gets Int, b: Concat position gets String.
+pair(a, b) = (a + 1, b ++ "!")
+
+main() = println(show(pair(b: "hi", a: 1)))

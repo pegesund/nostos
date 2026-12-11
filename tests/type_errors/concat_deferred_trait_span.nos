@@ -1,0 +1,10 @@
+# expect_error: concat_deferred_trait_span.nos:9
+# Issue #47: a MissingTraitImpl (Concat) error from the deferred concat
+# check must be reported at the ++ expression (line 9), not earlier.
+
+main() = {
+    n = 1
+    if n < 2 then println("small")
+    c = "abc".chars().head()
+    println("x: " ++ c)
+}

@@ -1,0 +1,10 @@
+# expect: true
+# Issue #54: `var p = r` with a Map value. Reassigning p must not
+# remove keys from r.
+
+main() = {
+    r = %{"a": 1, "b": 2}
+    var p = r
+    p = p.remove("a")
+    println(show(r.contains("a")))
+}

@@ -1,0 +1,10 @@
+# expect_error: concat_deferred_span.nos:9
+# Issue #47: a ++ type error found by the deferred concat check must be
+# reported at the ++ expression (line 9), not at an earlier expression.
+
+main() = {
+    n = 1
+    if n < 2 then println("small")
+    xs = "abc".chars()
+    println("x: " ++ xs)
+}

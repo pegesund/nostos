@@ -10128,6 +10128,62 @@ impl Compiler {
 
     /// Check trait bounds for a function call.
     /// Returns an error if any type parameter's trait bounds are not satisfied.
+    /// Reorder call-site argument types into parameter order, honoring named
+    /// arguments (`f(b: 1, a: 2)`). Positional args fill the remaining parameter
+    /// slots left to right. Falls back to the call-site order when the function's
+    /// AST or a named parameter cannot be found.
+    fn order_arg_types_by_params(
+        &self,
+        fn_name: &str,
+        arg_types: &[Option<String>],
+        arg_names: &[Option<String>],
+    ) -> Vec<Option<String>> {
+        if arg_names.iter().all(|n| n.is_none()) {
+            return arg_types.to_vec();
+        }
+        let Some(fn_def) = self.fn_asts.get(fn_name) else {
+            return arg_types.to_vec();
+        };
+        let Some(clause) = fn_def.clauses.first() else {
+            return arg_types.to_vec();
+        };
+        let param_names: Vec<Option<&str>> = clause.params.iter()
+            .map(|p| match &p.pattern {
+                Pattern::Var(id) => Some(id.node.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut ordered: Vec<Option<String>> = vec![None; clause.params.len()];
+        let mut claimed = vec![false; clause.params.len()];
+        // Named args claim their parameter slot first.
+        for (j, name) in arg_names.iter().enumerate() {
+            if let Some(name) = name {
+                match param_names.iter().position(|p| *p == Some(name.as_str())) {
+                    Some(i) => {
+                        ordered[i] = arg_types.get(j).cloned().flatten();
+                        claimed[i] = true;
+                    }
+                    None => return arg_types.to_vec(),
+                }
+            }
+        }
+        // Positional args fill the remaining slots left to right.
+        let mut next = 0;
+        for (j, name) in arg_names.iter().enumerate() {
+            if name.is_none() {
+                while next < claimed.len() && claimed[next] {
+                    next += 1;
+                }
+                if next >= claimed.len() {
+                    return arg_types.to_vec();
+                }
+                ordered[next] = arg_types.get(j).cloned().flatten();
+                claimed[next] = true;
+            }
+        }
+        ordered
+    }
+
     fn check_trait_bounds(
         &self,
         fn_name: &str,
@@ -10168,6 +10224,36 @@ impl Compiler {
             }
         }
 
+        // Parameters without annotations (e.g. `add(x, y) = x + y`) still carry
+        // HM-discovered bounds: the inferred signature "Num a => a -> a -> a" says
+        // which positions hold which type param. Map those positions to the callers'
+        // HM-inferred argument types so the bound is checked for unannotated params too.
+        // Only fully concrete argument types are bound this way, and only builtin
+        // value traits are checked for them (mirroring instantiate_function's split
+        // between actively checked builtin traits and passively recorded ones).
+        let mut sig_inferred_bindings: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(fn_val) = self.functions.get(fn_name) {
+            if let Some(sig) = fn_val.signature.as_ref() {
+                let sig_body = sig.find("=>").map(|i| sig[i + 2..].trim()).unwrap_or(sig.trim());
+                let parts = self.split_arrow_types(sig_body);
+                if parts.len() == arg_types.len() + 1 {
+                    for (i, part) in parts[..parts.len() - 1].iter().enumerate() {
+                        let part = part.trim();
+                        if type_params.iter().any(|tp| tp.name.node == part)
+                            && !type_bindings.contains_key(part)
+                        {
+                            if let Some(ref concrete_type) = arg_types[i] {
+                                if self.is_type_concrete(concrete_type) {
+                                    type_bindings.insert(part.to_string(), concrete_type.clone());
+                                    sig_inferred_bindings.insert(part.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Now check that each type parameter's bounds are satisfied
         for type_param in type_params {
             let type_param_name = &type_param.name.node;
@@ -10193,6 +10279,44 @@ impl Compiler {
             // Check each constraint (trait bound)
             for constraint in &type_param.constraints {
                 let trait_name = &constraint.node;
+
+                // Bindings discovered via the inferred signature (not annotations) are
+                // only checked against builtin value traits on decidable builtin types;
+                // structural bounds like HasMethod/HasField, user traits, and user-defined
+                // types (which may carry user impls or aliases) are left to HM inference.
+                if sig_inferred_bindings.contains(type_param_name) {
+                    if !matches!(trait_name.as_str(), "Num" | "Ord" | "Eq" | "Concat" | "Hash" | "Show") {
+                        continue;
+                    }
+                    // Decidable only for builtin scalar types: containers and Named
+                    // types depend on element types, aliases and user impls.
+                    fn builtin_scalar_implements(ty: &nostos_types::Type, trait_name: &str) -> Option<bool> {
+                        use nostos_types::Type;
+                        Some(match ty {
+                            Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 |
+                            Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 |
+                            Type::Float | Type::Float32 | Type::Float64 |
+                            Type::BigInt | Type::Decimal =>
+                                matches!(trait_name, "Eq" | "Show" | "Num" | "Ord" | "Hash"),
+                            Type::String => matches!(trait_name, "Eq" | "Show" | "Ord" | "Hash" | "Concat"),
+                            Type::Bool => matches!(trait_name, "Eq" | "Show" | "Hash"),
+                            Type::Char => matches!(trait_name, "Eq" | "Show" | "Hash" | "Ord"),
+                            Type::Unit => matches!(trait_name, "Eq" | "Show" | "Hash"),
+                            _ => return None,
+                        })
+                    }
+                    let parsed = self.type_name_to_type(concrete_type);
+                    if builtin_scalar_implements(&parsed, trait_name) == Some(false)
+                        && !self.type_implements_trait(concrete_type, trait_name)
+                    {
+                        return Err(CompileError::TraitBoundNotSatisfied {
+                            type_name: concrete_type.clone(),
+                            trait_name: trait_name.clone(),
+                            span,
+                        });
+                    }
+                    continue;
+                }
 
                 if !self.type_implements_trait(concrete_type, trait_name) {
                     return Err(CompileError::TraitBoundNotSatisfied {
@@ -17342,10 +17466,26 @@ impl Compiler {
             vec![]
         };
 
+        // If the callee is a bare name bound to a LOCAL VALUE (parameter, pattern
+        // binding or let binding) that is not a tracked function reference, it must
+        // never pick up parameter names or defaults from a same-named global/stdlib
+        // function. Without this, `p(h)` inside a function with parameter `p` filled
+        // in stdlib.rhtml.p's five defaults and called the local value with 6 args.
+        let callee_is_local_value = if let Some(ref qname) = maybe_qualified_name {
+            !qname.contains('.')
+                && self.locals.contains_key(qname.as_str())
+                && !self.local_fn_internal_names.contains_key(qname.as_str())
+                && !self.local_var_fn_refs.contains_key(qname.as_str())
+        } else {
+            false
+        };
+
         // Get parameter names and defaults from the function definition
         // For local function variables, look up via the internal name mapping.
         let (param_names, param_defaults): (Vec<Option<String>>, Vec<Option<Expr>>) =
-            if let Some(ref qname) = maybe_qualified_name {
+            if callee_is_local_value {
+                (vec![], vec![])
+            } else if let Some(ref qname) = maybe_qualified_name {
                 // Check if this is a local function variable with defaults
                 // Try local_fn_internal_names first (for locally-defined functions with defaults)
                 // then local_var_fn_refs (for variables assigned from functions with defaults, e.g. f = add)
@@ -18517,7 +18657,16 @@ impl Compiler {
             // Note: fn_type_params keys now include signature, so we need to find the right one
             for (fn_name, type_params) in &self.fn_type_params {
                 if fn_name.starts_with(&format!("{}/", resolved_name)) && !type_params.is_empty() {
-                    self.check_trait_bounds(fn_name, type_params, &arg_types, func.span())?;
+                    // Named arguments can appear in any order at the call site; map each
+                    // arg type to its parameter position before checking bounds.
+                    let arg_names: Vec<Option<String>> = args.iter()
+                        .map(|a| match a {
+                            CallArg::Named(name, _) => Some(name.node.clone()),
+                            CallArg::Positional(_) => None,
+                        })
+                        .collect();
+                    let ordered_arg_types = self.order_arg_types_by_params(fn_name, &arg_types, &arg_names);
+                    self.check_trait_bounds(fn_name, type_params, &ordered_arg_types, func.span())?;
                     break;
                 }
             }
@@ -24105,7 +24254,10 @@ scope_depth: self.block_depth,
         // so the new binding captures the value, not a reference to the mutable cell.
         // Without this, `temp = b` where `var b` would alias b's register, and
         // mutating b would also change temp.
-        let value_reg = if self.locals.values().any(|info| info.reg == value_reg && info.mutable) {
+        // Symmetrically, a new MUTABLE binding must never share a register with any
+        // existing binding: `var p = r` would otherwise alias r's register, and every
+        // assignment to p would also change r (and anything else aliasing that register).
+        let value_reg = if self.locals.values().any(|info| info.reg == value_reg && (info.mutable || binding.mutable)) {
             let new_reg = self.alloc_reg();
             self.chunk.emit(Instruction::Move(new_reg, value_reg), 0);
             new_reg

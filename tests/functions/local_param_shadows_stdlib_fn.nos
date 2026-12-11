@@ -1,0 +1,10 @@
+# expect: [2, 3]
+# A parameter named like a stdlib function (here `p`, which stdlib.rhtml also
+# exports with five default params) must stay a plain local value: p(h) calls
+# the parameter. It used to pick up stdlib.rhtml.p's defaults and call the
+# lambda with 6 arguments, panicking at runtime.
+
+myFilter(_, []) = []
+myFilter(p, [h | t]) = if p(h) then [h | myFilter(p, t)] else myFilter(p, t)
+
+main() = println(show(myFilter(x => x > 1, [1, 2, 3])))

@@ -1,8 +1,10 @@
 # expect_error: String does not implement Num
 # Trait bounds should propagate through call chains:
-# a(x) = x + 1 requires Num
-# b(x) = a(x) propagates Num requirement
-# main() = b("hello") should fail at compile time
-a(x) = x + 1
-b(x) = a(x)
-main() = b("hello")
+# bump(x) = x + 1 requires Num
+# wrap(x) = bump(x) propagates the Num requirement
+# main() = wrap("hello") should fail at compile time
+# (Functions are not named a/b: stdlib.rhtml exports `a`, and shadowing
+# a stdlib function is itself a compile error.)
+bump(x) = x + 1
+wrap(x) = bump(x)
+main() = wrap("hello")

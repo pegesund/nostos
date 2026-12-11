@@ -1,0 +1,11 @@
+# expect: (4, 5)
+# Issue #54: `var p = r` where r is a function parameter. Assigning to p
+# must not change r inside the function.
+
+f(r: Int) = {
+    var p = r
+    p = p - 1
+    (p, r)
+}
+
+main() = println(show(f(5)))

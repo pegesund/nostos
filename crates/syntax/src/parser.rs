@@ -2556,12 +2556,18 @@ fn trait_def() -> impl Parser<Token, TraitDef, Error = Simple<Token>> + Clone {
 fn trait_impl() -> impl Parser<Token, TraitImpl, Error = Simple<Token>> + Clone {
     let nl = just(Token::Newline).repeated();
 
-    let constraint = ident()
+    // The constrained name is a type parameter, which is written in uppercase
+    // (`when T: Desc`), but accept lowercase too for backwards compatibility.
+    let constraint = type_name()
+        .or(ident())
         .then_ignore(just(Token::Colon))
         .then(type_name().separated_by(just(Token::Plus)).at_least(1));
 
+    // `when` must be followed by at least one constraint: with zero allowed,
+    // `Box[T]: Desc when T: Desc` used to parse as an empty when-clause followed
+    // by a SECOND trait impl `T: Desc`, which silently stole the methods.
     let when_clause = just(Token::When)
-        .ignore_then(constraint.separated_by(just(Token::Comma)))
+        .ignore_then(constraint.separated_by(just(Token::Comma)).at_least(1))
         .or_not()
         .map(|w| w.unwrap_or_default());
 

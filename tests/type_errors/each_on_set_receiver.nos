@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# Issue #51: method-call each on a Set receiver must be a compile-time
+# type error, not a runtime panic.
+
+main() = {
+  s = #{"a", "b"}
+  s.each(r => println(r))
+}
