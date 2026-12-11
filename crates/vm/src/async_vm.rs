@@ -11722,6 +11722,16 @@ impl AsyncProcess {
         // If the target type is Option[T], handle Null->None and non-Null->Some(T)
         // Only when called from Postgres typed query path (wrap_option=true)
         if wrap_option && expected_type.starts_with("Option[") {
+            // Already an Option value (the stdlib json path pre-converts its
+            // fields): wrapping again would give Some(Some(x)) / Some(None).
+            if let GcValue::Variant(var_ptr) = json {
+                if let Some(v) = self.heap.get_variant(*var_ptr) {
+                    let ctor: &str = &v.constructor;
+                    if ctor == "Some" || ctor == "None" {
+                        return Ok(json.clone());
+                    }
+                }
+            }
             let inner_type = &expected_type[7..expected_type.len()-1];
             // Check if json is a Null variant
             let is_null = match json {
@@ -11752,7 +11762,7 @@ impl AsyncProcess {
             }
         }
 
-        match json {
+        let converted = match json {
             GcValue::Variant(var_ptr) => {
                 let variant = self.heap.get_variant(*var_ptr)
                     .ok_or_else(|| RuntimeError::Panic("Invalid variant".to_string()))?;
@@ -11898,19 +11908,20 @@ impl AsyncProcess {
                     Ok(json.clone())
                 }
             }
-            raw => {
-                // Raw (non-Json) value, e.g. a Pg row element flowing through
-                // makeRecordByName. Validate it against the declared field type:
-                // a silent pass-through here builds a corrupt record (a String
-                // stored in an Int field) that only blows up much later.
-                if let Some(found) = Self::raw_value_type_conflict(raw, expected_type) {
-                    return Err(RuntimeError::Panic(format!(
-                        "expected {}, found {}", expected_type, found
-                    )));
-                }
-                Ok(json.clone())
-            }
+            _raw => Ok(json.clone()),
+        }?;
+        // Validate the converted value against the declared type. This is the
+        // single safety net for every reflection path (makeRecordByName,
+        // makeVariantByName, fromJsonValue, Pg rows): without it a Json String
+        // flows into an Int field, a Json Number into a String field, or a
+        // null into a non-Option field, and the corrupt value only blows up
+        // much later, far from the cause.
+        if let Some(found) = Self::raw_value_type_conflict(&converted, expected_type) {
+            return Err(RuntimeError::Panic(format!(
+                "expected {}, found {}", expected_type, found
+            )));
         }
+        Ok(converted)
     }
 
     /// For a raw runtime value destined for a field declared as `expected_type`,
@@ -11926,6 +11937,9 @@ impl AsyncProcess {
             GcValue::String(_) => "String",
             GcValue::Bool(_) => "Bool",
             GcValue::Char(_) => "Char",
+            // A null (SQL NULL, Json null) never fits a concrete non-Option
+            // scalar; Option fields are unwrapped before this check.
+            GcValue::Unit => "Null",
             _ => return None,
         };
         let ok = match expected_type {
@@ -11985,7 +11999,10 @@ impl AsyncProcess {
             let field_json = map_entries.get(&key)
                 .ok_or_else(|| RuntimeError::Panic(format!("Missing field: {}", field.name)))?
                 .clone();
-            let field_value = self.json_to_primitive(&field_json, &field.type_name)
+            // wrap_option=true: an Option[T] field must hold None/Some(T), also
+            // when the value arrives raw (a Pg NULL is a raw Unit, a Pg TEXT a
+            // raw String) — otherwise a later match on the field panics.
+            let field_value = self.json_to_primitive_with_option(&field_json, &field.type_name)
                 .map_err(|e| match e {
                     RuntimeError::Panic(msg) => RuntimeError::Panic(format!(
                         "makeRecord {}: field `{}`: {}", type_name, field.name, msg
@@ -12054,7 +12071,13 @@ impl AsyncProcess {
             let field_json = map_entries.get(&key)
                 .ok_or_else(|| RuntimeError::Panic(format!("Missing field '{}' for constructor '{}'", field.name, ctor_name)))?
                 .clone();
-            let field_value = self.json_to_primitive(&field_json, &field.type_name)?;
+            let field_value = self.json_to_primitive_with_option(&field_json, &field.type_name)
+                .map_err(|e| match e {
+                    RuntimeError::Panic(msg) => RuntimeError::Panic(format!(
+                        "makeVariant {}.{}: field `{}`: {}", type_name, ctor_name, field.name, msg
+                    )),
+                    other => other,
+                })?;
             field_values.push(field_value);
         }
 

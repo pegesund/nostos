@@ -1,0 +1,15 @@
+# expect_error: field `note`: expected String, found Null
+# A NULL column mapped to a non-Option field must raise instead of silently
+# storing a unit value in a String field.
+use stdlib.db.{queryAs}
+
+type Row = { name: String, note: String }
+
+main() = {
+    conn = Pg.connect("host=localhost user=postgres password=postgres")
+    Pg.execute(conn, "CREATE TEMP TABLE nonopt_null_t (name TEXT, note TEXT)", [])
+    Pg.execute(conn, "INSERT INTO nonopt_null_t VALUES ($1, NULL)", ["a"])
+    rows = queryAs("Row", conn, "SELECT name, note FROM nonopt_null_t", [])
+    Pg.close(conn)
+    println(show(rows))
+}

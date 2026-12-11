@@ -1,0 +1,21 @@
+# expect: <null>;hei;
+# Option[T] record fields built from Pg rows must hold real None/Some values:
+# a NULL column becomes None and a present value Some(v), so match works.
+use stdlib.db.{queryAs}
+
+type Row = { name: String, note: Option[String] }
+
+descr(r) = match r.note {
+    Some(s) -> s
+    None -> "<null>"
+}
+
+main() = {
+    conn = Pg.connect("host=localhost user=postgres password=postgres")
+    Pg.execute(conn, "CREATE TEMP TABLE opt_null_t (name TEXT, note TEXT)", [])
+    Pg.execute(conn, "INSERT INTO opt_null_t VALUES ($1, NULL)", ["a"])
+    Pg.execute(conn, "INSERT INTO opt_null_t VALUES ($1, $2)", ("b", "hei"))
+    rows = queryAs("Row", conn, "SELECT name, note FROM opt_null_t ORDER BY name", [])
+    Pg.close(conn)
+    println(rows.map(r => descr(r)).fold("", (a, s) => a ++ s ++ ";"))
+}
