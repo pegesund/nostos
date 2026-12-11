@@ -2,7 +2,7 @@
 //!
 //! Uses ariadne for rich error output with source code snippets.
 
-use ariadne::{Color, ColorGenerator, Label, Report, ReportKind, Source};
+use ariadne::{Color, ColorGenerator, Config, IndexType, Label, Report, ReportKind, Source};
 use std::fmt;
 use std::io::Write;
 
@@ -121,7 +121,10 @@ impl SourceError {
 
         let mut colors = ColorGenerator::new();
 
+        // Spans are byte offsets into the source. ariadne counts chars by default,
+        // which shifts or drops the location after any multibyte character.
         let mut builder = Report::build(report_kind, filename, self.span.start)
+            .with_config(Config::default().with_index_type(IndexType::Byte))
             .with_message(&self.message)
             .with_label(
                 Label::new((filename, self.span.start..self.span.end))
@@ -635,6 +638,38 @@ mod tests {
 
         assert!(output.contains("unknown variable"));
         assert!(output.contains("x"));
+    }
+
+    #[test]
+    fn test_error_formatting_after_multibyte_chars() {
+        // Spans are byte offsets. Multibyte characters before the error must not
+        // shift the reported location (‾ is 3 bytes in UTF-8).
+        let source = "# ‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾\nmain() = {\n    g = f(\"x\")\n    g\n}\n";
+        let start = source.find("f(\"x\")").unwrap();
+        let span = Span::new(start, start + "f(\"x\")".len());
+        let err = SourceError::unknown_variable("f", span);
+        let output = err.format("test.nos", source);
+        let plain = String::from_utf8(strip_ansi(output.as_bytes())).unwrap();
+
+        assert!(plain.contains("test.nos:3:9"), "wrong location in:\n{}", plain);
+        assert!(plain.contains("g = f(\"x\")"), "source line missing in:\n{}", plain);
+    }
+
+    fn strip_ansi(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b {
+                while i < bytes.len() && bytes[i] != b'm' {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        out
     }
 
     #[test]
