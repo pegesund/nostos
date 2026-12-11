@@ -1,0 +1,5 @@
+# expect_error: type mismatch
+# Issue #48: top-level bindings must be type-checked — Square takes List[Bool].
+type Square = Square(List[Bool])
+square = Square(5)
+main() = println(show(square))

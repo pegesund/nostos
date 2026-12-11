@@ -2196,6 +2196,17 @@ impl Compiler {
             .map(|(fn_name, _, _, _, _)| fn_name.clone())
             .collect();
 
+        // Module -> source map for the top-level binding check further down
+        // (pending_fn_info is consumed by the loop below).
+        let binding_check_module_sources: HashMap<String, (String, Arc<String>)> = {
+            let mut m: HashMap<String, (String, Arc<String>)> = HashMap::new();
+            for (fn_name, _, _, source_name, source) in &pending_fn_info {
+                let key = fn_name.rfind('.').map(|p| fn_name[..p].to_string()).unwrap_or_default();
+                m.entry(key).or_insert_with(|| (source_name.clone(), source.clone()));
+            }
+            m
+        };
+
         // Validate parameter type annotations for functions compiled in THIS pass
         // This catches undefined types like `greet(p: Person)` where Person doesn't exist
         // Skip stdlib files - they're tested separately and have complex inter-dependencies
@@ -2435,6 +2446,85 @@ impl Compiler {
             self.module_path = saved_path;
         }
 
+        // Type-check top-level bindings (issues #48/#57). Bindings are compiled
+        // lazily inline at their use sites, so without this pass a wrong binding
+        // (`square = Square(5)` for `Square(List[Bool])`) is accepted silently —
+        // and an UNUSED broken binding is never even looked at. Each binding is
+        // checked as a synthetic zero-parameter function, reusing type_check_fn's
+        // entire environment and suppression logic.
+        {
+            use nostos_syntax::ast::{FnClause, Ident, Visibility};
+            // Module -> source map for error rendering (computed before
+            // pending_fn_info was consumed).
+            let module_sources = &binding_check_module_sources;
+            let bindings: Vec<(String, (nostos_syntax::ast::Binding, Vec<String>, HashMap<String, String>))> =
+                self.top_level_bindings.iter()
+                    .filter(|(name, (_, module_path, _))| {
+                        !name.starts_with("stdlib.")
+                            && !name.starts_with("__repl")
+                            && module_path.first().map(|m| m != "stdlib").unwrap_or(true)
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+            for (binding_name, (binding, module_path, imports)) in bindings {
+                // Check each binding once per definition: a redefinition (e.g. in
+                // the REPL) is re-checked, an already-reported one is not.
+                let fingerprint = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    binding.span.hash(&mut h);
+                    format!("{:?}", binding.value).hash(&mut h);
+                    h.finish()
+                };
+                if self.checked_bindings.get(&binding_name) == Some(&fingerprint) {
+                    continue;
+                }
+                self.checked_bindings.insert(binding_name.clone(), fingerprint);
+                let module_key = module_path.join(".");
+                let source_entry = self.binding_sources.get(&binding_name)
+                    .or_else(|| module_sources.get(&module_key))
+                    .cloned();
+                // Compile the binding as a synthetic zero-parameter function that is
+                // never called: this runs the exact code path a use site runs
+                // (name resolution included, so `data = totallyUnknownFn(1)` is
+                // reported even when `data` is never used), plus type_check_fn.
+                let local_name = binding_name.rsplit('.').next().unwrap_or(&binding_name);
+                let synth = nostos_syntax::ast::FnDef {
+                    visibility: Visibility::Private,
+                    doc: None,
+                    decorators: vec![],
+                    name: Ident { node: format!("__bindcheck_{}", local_name), span: binding.span },
+                    type_params: vec![],
+                    clauses: vec![FnClause {
+                        params: vec![],
+                        guard: None,
+                        return_type: binding.ty.clone(),
+                        body: binding.value.clone(),
+                        span: binding.span,
+                    }],
+                    is_template: false,
+                    span: binding.span,
+                };
+                let saved_path = std::mem::replace(&mut self.module_path, module_path.clone());
+                let saved_imports = std::mem::replace(&mut self.imports, imports.clone());
+                let check_result = self.compile_fn_def(&synth);
+                self.module_path = saved_path;
+                self.imports = saved_imports;
+                if let Err(e) = check_result {
+                    let should_report = match &e {
+                        CompileError::TypeError { .. } => true,
+                        CompileError::UnresolvedTraitMethod { .. } => false,
+                        _ => true,
+                    };
+                    if should_report {
+                        let (source_name, source) = source_entry
+                            .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())));
+                        errors.push((binding_name, e, source_name, source));
+                    }
+                }
+            }
+        }
+
         // Report structural type errors from try_hm_inference.
         {
             let mut reported_fns: HashSet<String> = HashSet::new();
@@ -2591,6 +2681,7 @@ impl Compiler {
 
     /// Compile a module and add it to the current compilation context.
     pub fn add_module(&mut self, module: &Module, module_path: Vec<String>, source: Arc<String>, source_name: String) -> Result<(), CompileError> {
+        self.record_binding_sources(module, &module_path, &source, &source_name);
         // Update line_starts for this file
         self.line_starts = vec![0];
         for (i, c) in source.char_indices() {
@@ -2661,9 +2752,29 @@ impl Compiler {
         Ok(())
     }
 
+    /// Record each top-level binding's source file so the binding type-check
+    /// pass (issues #48/#57) can render errors, even for modules that define
+    /// no functions.
+    fn record_binding_sources(&mut self, module: &Module, module_path: &[String], source: &Arc<String>, source_name: &str) {
+        use nostos_syntax::ast::{Item, Pattern};
+        for item in &module.items {
+            if let Item::Binding(binding) = item {
+                if let Pattern::Var(ident) = &binding.pattern {
+                    let qualified = if module_path.is_empty() {
+                        ident.node.clone()
+                    } else {
+                        format!("{}.{}", module_path.join("."), ident.node)
+                    };
+                    self.binding_sources.insert(qualified, (source_name.to_string(), source.clone()));
+                }
+            }
+        }
+    }
+
     /// Add module metadata (types, traits) without compiling functions.
     /// Used when loading functions from bytecode cache.
     pub fn add_module_metadata_only(&mut self, module: &Module, module_path: Vec<String>, source: Arc<String>, source_name: String) -> Result<(), CompileError> {
+        self.record_binding_sources(module, &module_path, &source, &source_name);
         // Update line_starts for this file
         self.line_starts = vec![0];
         for (i, c) in source.char_indices() {

@@ -1,0 +1,3 @@
+# expect_error: unknown variable
+use defs.{pi}
+main() = println(show(pi * 2.0))

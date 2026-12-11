@@ -1,0 +1,5 @@
+# expect_error: unknown variable
+# Issue #57: unused top-level bindings must still be compiled and checked.
+data = totallyUnknownFn(1)
+
+main() = println("hi")

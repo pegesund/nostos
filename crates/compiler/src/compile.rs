@@ -1848,6 +1848,13 @@ pub struct Compiler {
     /// Top-level bindings: qualified name -> (Binding, module_path, imports)
     /// These are compiled inline at each use site
     top_level_bindings: HashMap<String, (Binding, Vec<String>, HashMap<String, String>)>,
+    /// Source (name, text) per top-level binding, for error reporting in the
+    /// binding type-check pass (issues #48/#57).
+    binding_sources: HashMap<String, (String, Arc<String>)>,
+    /// Bindings already type-checked, keyed by qualified name -> fingerprint of
+    /// the definition (span + expression), so each binding is checked once per
+    /// definition and a redefinition is re-checked.
+    checked_bindings: HashMap<String, u64>,
     /// Template definitions: qualified name -> FnDef
     /// Templates are compile-time functions for metaprogramming
     templates: HashMap<String, FnDef>,
@@ -2194,6 +2201,8 @@ impl Compiler {
             fn_asts_by_base: HashMap::new(),
             module_init_functions: Vec::new(),
             top_level_bindings: HashMap::new(),
+            binding_sources: HashMap::new(),
+            checked_bindings: HashMap::new(),
             templates: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
@@ -2892,6 +2901,8 @@ impl Compiler {
             fn_asts_by_base: HashMap::new(),
             module_init_functions: Vec::new(),
             top_level_bindings: HashMap::new(),
+            binding_sources: HashMap::new(),
+            checked_bindings: HashMap::new(),
             templates: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
