@@ -1072,7 +1072,19 @@ impl SourceManager {
                     .map_err(|e| format!("Failed to create directory: {}", e))?;
             }
 
-            let content = module.generate_file_content();
+            // Prefer a surgical reconcile against the existing file: only the
+            // modeled definitions (functions, types, traits, bindings) are
+            // touched, so imports, const, mvar, trait impls, test blocks,
+            // comments and the file's own ordering survive a save. Full
+            // regeneration is the fallback for new or unparsable files.
+            let content = if file_path.exists() {
+                let existing = fs::read_to_string(&file_path)
+                    .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
+                Self::reconcile_file_content(&existing, module)
+                    .unwrap_or_else(|| module.generate_file_content())
+            } else {
+                module.generate_file_content()
+            };
             fs::write(&file_path, content)
                 .map_err(|e| format!("Failed to write {}: {}", file_path.display(), e))?;
 
@@ -1081,6 +1093,156 @@ impl SourceManager {
         }
 
         Ok(written)
+    }
+
+    /// Extend a definition's span start to cover a `var`/`pub` keyword prefix on
+    /// the same line, and any doc comment block directly above it.
+    fn extend_decl_start(content: &str, span_start: usize) -> usize {
+        let line_start = content[..span_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prefix = content[line_start..span_start].trim();
+        let start = if prefix.is_empty() || matches!(prefix, "var" | "pub" | "pub var") {
+            line_start
+        } else {
+            span_start
+        };
+        find_doc_comment_start(content, start)
+    }
+
+    /// Merge the module's modeled definitions into the existing file content,
+    /// leaving everything the model does not know about (imports, const, mvar,
+    /// trait impls, test blocks, comments, ordering) untouched.
+    ///
+    /// Returns None when the existing file cannot be parsed; the caller then
+    /// falls back to full regeneration.
+    fn reconcile_file_content(existing: &str, module: &Module) -> Option<String> {
+        use nostos_syntax::parse;
+
+        let (parsed, _errors) = parse(existing);
+        let parsed = parsed?;
+
+        // Collect the file ranges of every modeled definition, by name:
+        // (doc_start, code_start, end) — doc_start includes the doc comment
+        // block and any var/pub keyword prefix, code_start only the keywords.
+        let mut def_ranges: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
+        for item in &parsed.items {
+            let (name, span_start, span_end) = match item {
+                Item::FnDef(f) => (f.name.node.clone(), f.span.start, f.span.end),
+                Item::TypeDef(t) => (t.name.node.clone(), t.span.start, t.span.end),
+                Item::TraitDef(t) => (t.name.node.clone(), t.span.start, t.span.end),
+                Item::Binding(b) => {
+                    if let nostos_syntax::ast::Pattern::Var(ident) = &b.pattern {
+                        (ident.node.clone(), b.pattern.span().start, b.value.span().end)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let line_start = existing[..span_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let prefix = existing[line_start..span_start].trim();
+            let code_start = if prefix.is_empty() || matches!(prefix, "var" | "pub" | "pub var") {
+                line_start
+            } else {
+                span_start
+            };
+            let doc_start = find_doc_comment_start(existing, code_start);
+            def_ranges.entry(name).or_default().push((doc_start, code_start, span_end));
+        }
+
+        // Build the edit list: replace the first range of each changed
+        // definition with its combined source, delete extra overload ranges,
+        // delete ranges whose definition is gone from the model, and append
+        // definitions the file does not have yet.
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut appended = String::new();
+        for def in module.definitions() {
+            let new_src = def.combined_source();
+            match def_ranges.get(&def.name) {
+                Some(ranges) => {
+                    // When the new source brings its own leading comment it
+                    // owns the doc block; otherwise the file's existing doc
+                    // comment is kept in place.
+                    let (doc_start, code_start, end) = ranges[0];
+                    let start = if new_src.trim_start().starts_with('#') {
+                        doc_start
+                    } else {
+                        code_start
+                    };
+                    edits.push((start, end, new_src));
+                    for r in &ranges[1..] {
+                        edits.push((r.0, r.2, String::new()));
+                    }
+                }
+                None => {
+                    appended.push('\n');
+                    appended.push_str(&new_src);
+                    appended.push('\n');
+                }
+            }
+        }
+        for (name, ranges) in &def_ranges {
+            if module.get_definition(name).is_none() {
+                for r in ranges {
+                    edits.push((r.0, r.2, String::new()));
+                }
+            }
+        }
+
+        // Apply edits back-to-front so earlier offsets stay valid.
+        edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+        let mut result = existing.to_string();
+        for (start, end, replacement) in edits {
+            // A deletion also swallows the immediately following blank line(s),
+            // up to two newlines, so removed definitions do not leave holes.
+            let mut del_end = end;
+            if replacement.is_empty() {
+                let bytes = result.as_bytes();
+                let mut newlines = 0;
+                while del_end < bytes.len() && newlines < 2 {
+                    match bytes[del_end] {
+                        b'\n' => {
+                            newlines += 1;
+                            del_end += 1;
+                        }
+                        b' ' | b'\t' | b'\r' => del_end += 1,
+                        _ => break,
+                    }
+                }
+            }
+            result.replace_range(start..del_end, &replacement);
+        }
+
+        result.push_str(&appended);
+
+        // Keep `# together` directives in step with the model: they are
+        // semantic, not free-form comments.
+        let model_groups = &module.groups;
+        let file_groups = parse_together_directives(&result);
+        if *model_groups != file_groups {
+            let without_directives: String = result
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("# together "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut directives = String::new();
+            for group in model_groups {
+                if !group.is_empty() {
+                    directives.push_str("# together ");
+                    directives.push_str(&group.join(" "));
+                    directives.push('\n');
+                }
+            }
+            result = if directives.is_empty() {
+                without_directives
+            } else {
+                format!("{}\n{}", directives, without_directives)
+            };
+            if !result.ends_with('\n') {
+                result.push('\n');
+            }
+        }
+
+        Some(result)
     }
 
     /// Get all module names
@@ -1450,6 +1612,92 @@ cube(n: Int) = n * n * n
         // "Update" with same content (whitespace normalized)
         let changed = sm.update_definition("greet", &original).unwrap();
         assert!(!changed, "Should not report change for same content");
+    }
+
+    #[test]
+    fn probe_rewrite_keeps_whole_file() {
+        // Issue #45: saving one definition must not drop imports, const, mvar,
+        // trait impls, test blocks or comments, and must not reorder the file.
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("utils")).unwrap();
+        let original = r#"# Comment at the top
+use stdlib.json.{jsonParse}
+
+const LIMIT = 10
+
+mvar counter: Int = 0
+
+type Point = { x: Int, y: Int }
+
+trait Named
+    name(self) -> String
+end
+
+Point: Named
+    name(self) = "point"
+end
+
+# Doc comment for square
+square(n: Int) = n * n
+
+test "square of 3 is 9" = {
+    assert_eq(square(3), 9)
+}
+
+cube(n: Int) = n * n * n
+"#;
+        fs::write(root.join("utils").join("math.nos"), original).unwrap();
+        fs::write(root.join("main.nos"), "main() = 0\n").unwrap();
+
+        let mut sm = SourceManager::new(root.to_path_buf()).unwrap();
+        sm.update_definition("square", "square(n: Int) = n * n * 1").unwrap();
+
+        let after = fs::read_to_string(root.join("utils").join("math.nos")).unwrap();
+        for expected in [
+            "use stdlib.json",
+            "const LIMIT",
+            "mvar counter",
+            "Point: Named",
+            "test \"square of 3 is 9\"",
+            "# Comment at the top",
+            "square(n: Int) = n * n * 1",
+            "cube(n: Int) = n * n * n",
+        ] {
+            assert!(after.contains(expected), "lost from file: {}\nfile now:\n{}", expected, after);
+        }
+        // Order preserved: const before type before trait before square before cube
+        let pos = |needle: &str| after.find(needle)
+            .unwrap_or_else(|| panic!("needle '{}' not found in:\n{}", needle, after));
+        assert!(pos("const LIMIT") < pos("type Point"));
+        assert!(pos("type Point") < pos("trait Named"));
+        assert!(pos("Point: Named") < pos("# Doc comment for square"));
+        assert!(pos("square(n: Int)") < pos("cube(n: Int)"));
+    }
+
+    #[test]
+    fn surgical_remove_and_new_definition() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let original = "# header comment\nconst MAX = 3\n\nfoo() = 1\n\nbar() = 2\n";
+        fs::write(root.join("main.nos"), "main() = 0\n").unwrap();
+        fs::write(root.join("lib.nos"), original).unwrap();
+
+        let mut sm = SourceManager::new(root.to_path_buf()).unwrap();
+
+        // Removing one definition keeps the rest of the file intact.
+        sm.delete_definition("foo").unwrap();
+        let after = fs::read_to_string(root.join("lib.nos")).unwrap();
+        assert!(!after.contains("foo() = 1"), "foo should be gone:\n{}", after);
+        assert!(after.contains("# header comment"), "comment lost:\n{}", after);
+        assert!(after.contains("const MAX = 3"), "const lost:\n{}", after);
+        assert!(after.contains("bar() = 2"), "bar lost:\n{}", after);
+
+        // Adding a brand-new definition appends without rewriting the rest.
+        sm.update_definition("lib.baz", "baz() = 9").unwrap();
+        let after2 = fs::read_to_string(root.join("lib.nos")).unwrap();
+        assert!(after2.contains("const MAX = 3"));
+        assert!(after2.contains("baz() = 9"));
     }
 
     #[test]
@@ -2337,11 +2585,14 @@ banana() = 4
 
         let content = fs::read_to_string(root.join("main.nos")).unwrap();
 
-        // apple-banana group should come before zoo-mango group (alphabetical by first member)
-        // Note: We only test that apple comes before zoo, the exact implementation may vary
+        // Issue #45: saving a definition must preserve the file's own order,
+        // so zoo stays first, with its updated body. Both together directives
+        // must survive.
+        let zoo_pos = content.find("zoo() = 11").unwrap();
         let apple_pos = content.find("apple()").unwrap();
-        let zoo_pos = content.find("zoo()").unwrap();
-        assert!(apple_pos < zoo_pos, "apple group should come before zoo group, content:\n{}", content);
+        assert!(zoo_pos < apple_pos, "file order should be preserved, content:\n{}", content);
+        assert!(content.contains("# together zoo mango"), "directive lost:\n{}", content);
+        assert!(content.contains("# together apple banana"), "directive lost:\n{}", content);
     }
 
     #[test]
