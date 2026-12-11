@@ -5361,6 +5361,16 @@ impl AsyncProcess {
             }
 
             Index(dst, coll, idx) => {
+                // Maps and sets reach the generic Index instruction when the container type
+                // is unknown at compile time, e.g. in a generic function f(m, k) = m[k].
+                // Use the same semantics as the Map.get / Set.contains natives.
+                if matches!(reg_ref!(coll), GcValue::Map(_) | GcValue::SharedMap(_) | GcValue::Set(_)) {
+                    let coll_val = reg!(coll);
+                    let key_val = reg!(idx);
+                    let value = Self::index_keyed_collection(&mut self.heap, &coll_val, &key_val)?;
+                    set_reg!(dst, value);
+                    continue 'instruction_loop;
+                }
                 let idx_val = match reg!(idx) {
                     GcValue::Int64(i) => i as usize,
                     _ => return Err(RuntimeError::Panic("Index: index must be Int64".into())),
@@ -10474,6 +10484,32 @@ impl AsyncProcess {
         continue 'instruction_loop;
 
         } // end of 'instruction_loop
+    }
+
+    /// Index a Map (lookup, Unit when missing, like Map.get) or a Set (membership,
+    /// like Set.contains). Used by the Index instruction for generic containers.
+    fn index_keyed_collection(heap: &mut Heap, coll: &GcValue, key: &GcValue) -> Result<GcValue, RuntimeError> {
+        let map_key = key.to_gc_map_key(heap).ok_or_else(|| RuntimeError::TypeError {
+            expected: "hashable".to_string(),
+            found: key.type_name(heap).to_string(),
+        })?;
+        match coll {
+            GcValue::Map(ptr) => {
+                let map = heap.get_map(*ptr).ok_or_else(|| RuntimeError::Panic("Invalid map pointer".to_string()))?;
+                Ok(map.entries.get(&map_key).cloned().unwrap_or(GcValue::Unit))
+            }
+            GcValue::SharedMap(shared_map) => {
+                match shared_map.get(&map_key.to_shared_key()) {
+                    Some(value) => Ok(heap.shared_to_gc_value(value)),
+                    None => Ok(GcValue::Unit),
+                }
+            }
+            GcValue::Set(ptr) => {
+                let set = heap.get_set(*ptr).ok_or_else(|| RuntimeError::Panic("Invalid set pointer".to_string()))?;
+                Ok(GcValue::Bool(set.items.contains(&map_key)))
+            }
+            _ => Err(RuntimeError::TypeError { expected: "Map or Set".to_string(), found: coll.type_name(heap).to_string() }),
+        }
     }
 
     /// Handle an IO result - on success returns the value, on error throws an exception.
