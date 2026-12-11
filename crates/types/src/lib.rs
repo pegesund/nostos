@@ -474,8 +474,8 @@ impl TypeError {
                 if expected == found {
                     return true;
                 }
-                // Internal HM constraints (HasMethod/HasField) should never surface
-                if expected.contains("HasMethod") || expected.contains("HasField") {
+                // Internal HM constraints (HasMethod/HasField/HasIndex) should never surface
+                if expected.contains("HasMethod") || expected.contains("HasField") || expected.contains("HasIndex") {
                     return true;
                 }
                 // Single-letter type parameter names (A, B, T, a, b, etc.) appearing as

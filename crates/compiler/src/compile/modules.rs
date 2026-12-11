@@ -1119,7 +1119,7 @@ impl Compiler {
                             let bounds: Vec<String> = ctx.get_trait_bounds(root_id)
                                 .into_iter()
                                 .cloned()
-                                .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField("))
+                                .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField(") && !b.starts_with("HasIndex("))
                                 .collect();
 
                             let mut unique_bounds: Vec<String> = Vec::new();
@@ -1488,7 +1488,7 @@ impl Compiler {
                                     let bounds: Vec<String> = ctx.get_trait_bounds(*var_id)
                                         .into_iter()
                                         .cloned()
-                                        .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField("))
+                                        .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField(") && !b.starts_with("HasIndex("))
                                         .collect();
                                     let mut unique_bounds: Vec<String> = Vec::new();
                                     for b in bounds {
@@ -1533,7 +1533,7 @@ impl Compiler {
                                         let bounds: Vec<String> = ctx.get_trait_bounds(*var_id)
                                             .into_iter()
                                             .cloned()
-                                            .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField("))
+                                            .filter(|b| !b.starts_with("HasMethod(") && !b.starts_with("HasField(") && !b.starts_with("HasIndex("))
                                             .collect();
                                         let mut unique_bounds: Vec<String> = Vec::new();
                                         for b in bounds {

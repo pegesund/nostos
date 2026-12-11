@@ -1,0 +1,6 @@
+# expect_error: Int does not implement Concat
+# Differences of nested elements are Int and cannot be concatenated without show().
+
+diff(wanted, check) = "(" ++ (wanted[0][0] - check[0][0]) ++ ")"
+
+main() = diff([(5, 5)], [(1, 2)])

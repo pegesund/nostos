@@ -1,0 +1,6 @@
+# expect_error: type mismatch
+# a[0] + 1 makes the element Int, so a list of strings must be rejected.
+
+incFirst(a) = a[0] + 1
+
+main() = incFirst(["s"])

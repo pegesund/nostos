@@ -1,0 +1,21 @@
+# expect: [x] [y] 5 5 yx ((4, 3), (5, 4), (6, 5))
+# Literal indexing on generic parameters works for lists, tuples and nested values.
+
+wrap(a) = "[" ++ a[0] ++ "]"
+wrapSecond(a) = "[" ++ a[1] ++ "]"
+incFirst(a) = a[0] + 1
+suffix(a) = a[1] ++ "x"
+
+diff(wanted, check) = {
+    "(" ++
+        "(" ++ show(wanted[0][0] - check[0][0]) ++ ", " ++ show(wanted[0][1] - check[0][1]) ++ "), " ++
+        "(" ++ show(wanted[1][0] - check[1][0]) ++ ", " ++ show(wanted[1][1] - check[1][1]) ++ "), " ++
+        "(" ++ show(wanted[2][0] - check[2][0]) ++ ", " ++ show(wanted[2][1] - check[2][1]) ++ ")" ++
+    ")"
+}
+
+main() =
+    wrap(["x"]) ++ " " ++ wrapSecond((1, "y")) ++ " " ++
+    show(incFirst([4])) ++ " " ++ show(incFirst((4, "x"))) ++ " " ++
+    suffix((4, "y")) ++ " " ++
+    diff([(5, 5), (6, 6), (7, 7)], [(1, 2), (1, 2), (1, 2)])
