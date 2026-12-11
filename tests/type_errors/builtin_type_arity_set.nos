@@ -1,0 +1,6 @@
+# expect_error: wrong number of type arguments for `Set`: expected 1, got 2
+# Set takes exactly one type argument.
+
+f(c: Set[String, Int]) = c.size()
+
+main() = f(#{"b"})

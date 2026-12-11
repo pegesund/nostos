@@ -2199,6 +2199,10 @@ impl Compiler {
         // Validate parameter type annotations for functions compiled in THIS pass
         // This catches undefined types like `greet(p: Person)` where Person doesn't exist
         // Skip stdlib files - they're tested separately and have complex inter-dependencies
+        // Annotation errors are collected separately and placed first, because an invalid
+        // annotation (e.g. `c: Set[String, Int]`) is the root cause of the type errors it
+        // produces at call sites in functions compiled earlier.
+        let mut annotation_errors = Vec::new();
         for (fn_name, fn_def, imports, source_name, source) in pending_fn_info {
             // Skip validation for stdlib files
             if source_name.contains("stdlib/") || source_name.starts_with("stdlib") {
@@ -2225,14 +2229,14 @@ impl Compiler {
                 for param in &clause.params {
                     if let Some(ty_expr) = &param.ty {
                         if let Some(err) = self.validate_type_expr_with_type_params(ty_expr, &fn_name, &fn_type_param_names) {
-                            errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
+                            annotation_errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
                         }
                     }
                 }
                 // Also check return type annotation
                 if let Some(ret_ty) = &clause.return_type {
                     if let Some(err) = self.validate_type_expr_with_type_params(ret_ty, &fn_name, &fn_type_param_names) {
-                        errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
+                        annotation_errors.push((fn_name.clone(), err, source_name.clone(), source.clone()));
                     }
                 }
             }
@@ -2240,6 +2244,7 @@ impl Compiler {
             self.imports = saved_imports;
             self.module_path = saved_path;
         }
+        errors.splice(0..0, annotation_errors);
 
         // Second pass: re-run HM inference for functions with type variables in their signatures
         // This handles cases like bar23() = bar() + 1 where bar was compiled after bar23's first inference

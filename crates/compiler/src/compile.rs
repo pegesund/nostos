@@ -7190,6 +7190,24 @@ impl Compiler {
         )
     }
 
+    /// Number of type arguments a builtin type takes in an annotation, e.g. 1 for `Set`
+    /// and 2 for `Map`. Returns None for user-defined types (including user types that
+    /// shadow a builtin name), whose arity is checked during unification.
+    fn type_param_count_for_annotation(&self, name: &str) -> Option<usize> {
+        let qualified = self.qualify_name(name);
+        if self.types.contains_key(&qualified) || self.types.contains_key(name)
+            || self.type_alias_targets.contains_key(&qualified) || self.type_alias_targets.contains_key(name)
+            || self.imports.contains_key(name) {
+            return None;
+        }
+        match name {
+            "List" | "Array" | "Set" | "IO" => Some(1),
+            "Map" => Some(2),
+            _ if self.is_builtin_type_name(name) => Some(0),
+            _ => None,
+        }
+    }
+
     /// Validate a type expression and return an error if the type is unknown.
     /// Returns None if the type is valid, Some(error) if not.
     fn validate_type_expr(&self, ty: &nostos_syntax::TypeExpr, _fn_name: &str) -> Option<CompileError> {
@@ -7275,6 +7293,18 @@ impl Compiler {
                 // Check the base type
                 if let Some(err) = self.validate_type_expr_with_type_params(&TypeExpr::Name(base.clone()), _fn_name, fn_type_params) {
                     return Some(err);
+                }
+                // Check the number of type arguments (e.g. `Set[String, Int]` is an error)
+                if let Some(expected) = self.type_param_count_for_annotation(&base.node) {
+                    if params.len() != expected {
+                        return Some(CompileError::TypeError {
+                            message: format!(
+                                "wrong number of type arguments for `{}`: expected {}, got {}",
+                                base.node, expected, params.len()
+                            ),
+                            span: base.span,
+                        });
+                    }
                 }
                 // Check all type parameters
                 for param in params {
