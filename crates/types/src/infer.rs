@@ -3432,48 +3432,52 @@ impl<'a> InferCtx<'a> {
         // Process deferred index access checks.
         // When Index expressions had unresolved container types (Var), we deferred them.
         // Now that solve() has run, resolve the container and add proper constraints.
-        for (container_ty, index_ty, elem_ty, _span, literal_index) in std::mem::take(&mut self.deferred_index_checks) {
+        for (container_ty, index_ty, elem_ty, span, literal_index) in std::mem::take(&mut self.deferred_index_checks) {
             let resolved = self.env.apply_subst(&container_ty);
+            // Report mismatches at the index expression. Without this, a use like
+            // `f(xs[0])` where `xs = ["a"].filter(...)` and `f` takes Int would
+            // compile, because the element type was only linked to the list here.
+            self.last_error_span = Some(span);
             match &resolved {
                 Type::Map(key_ty, val_ty) => {
                     // Map[K,V] indexing: index must be K, result is V
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), key_ty);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), val_ty);
+                    self.unify_types(&self.env.apply_subst(&index_ty), key_ty)?;
+                    self.unify_types(&self.env.apply_subst(&elem_ty), val_ty)?;
                 }
                 Type::Set(set_elem_ty) => {
                     // Set[T] indexing: index must be T, result is Bool
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), set_elem_ty);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), &Type::Bool);
+                    self.unify_types(&self.env.apply_subst(&index_ty), set_elem_ty)?;
+                    self.unify_types(&self.env.apply_subst(&elem_ty), &Type::Bool)?;
                 }
                 Type::List(list_elem_ty) => {
                     // List[T] indexing: index must be Int, result is T
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), list_elem_ty);
+                    self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+                    self.unify_types(&self.env.apply_subst(&elem_ty), list_elem_ty)?;
                 }
                 Type::Tuple(elems) => {
                     // Tuple indexing: index must be Int
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
+                    self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
                     // If literal index available, resolve to specific element type
                     if let Some(n) = literal_index {
                         let idx = n as usize;
                         if idx < elems.len() {
-                            let _ = self.unify_types(&self.env.apply_subst(&elem_ty), &elems[idx]);
+                            self.unify_types(&self.env.apply_subst(&elem_ty), &elems[idx])?;
                         }
                     }
                 }
                 Type::String => {
                     // String indexing: index must be Int, result is String
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), &Type::String);
+                    self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+                    self.unify_types(&self.env.apply_subst(&elem_ty), &Type::String)?;
                 }
                 Type::Array(arr_elem_ty) => {
                     // Typed array indexing: index must be Int, result is element type
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
-                    let _ = self.unify_types(&self.env.apply_subst(&elem_ty), arr_elem_ty);
+                    self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
+                    self.unify_types(&self.env.apply_subst(&elem_ty), arr_elem_ty)?;
                 }
                 Type::Named { .. } => {
                     // Custom type indexing: index must be Int
-                    let _ = self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int);
+                    self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
                 }
                 Type::Var(_) => {
                     // Container type is still unresolved. Check if the index type

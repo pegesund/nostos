@@ -1,0 +1,10 @@
+# expect_error: Cannot unify types
+# Elements of Map.toList(...).filter(...) are tuples, not sets.
+
+firstCorner(c: Set[String]) = c.size()
+
+main() = {
+    m = %{"a": #{"b"}}
+    corners = Map.toList(m).filter(t => true)
+    firstCorner(corners[0])
+}

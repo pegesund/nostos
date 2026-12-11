@@ -1,0 +1,10 @@
+# expect_error: type mismatch
+# Indexing a list returned by filter must still be type checked.
+# cs[0] is a String, so passing it to a function taking Int is an error.
+
+addOne(c: Int) = c + 1
+
+main() = {
+    cs = ["a"].filter(t => true)
+    addOne(cs[0])
+}
