@@ -2272,7 +2272,19 @@ impl Compiler {
                     // try_hm_inference calls, each creating a full inference context).
                     let has_type_var = sig.contains('?');
 
-                    if has_type_var {
+                    // Also re-infer generic functions compiled in this pass. A generic wrapper
+                    // like g(x) = f(x) that was inferred before f was compiled only saw f's
+                    // provisional signature, without bounds like "HasIndex(0,b) a, Concat b".
+                    // Re-inferring lets those bounds reach g's signature and g's callers.
+                    // Limited to this pass's functions, and repeated only while signatures change.
+                    let base_name = fn_name.split('/').next().unwrap_or(fn_name);
+                    let is_generic_this_pass = (pending_fn_names.contains(base_name) || pending_fn_names.contains(fn_name.as_str()))
+                        && !fn_name.starts_with("__repl_")
+                        && self.parse_signature_string(&sig)
+                            .map(|ft| ft.params.iter().any(|p| p.has_any_type_var()))
+                            .unwrap_or(false);
+
+                    if has_type_var || is_generic_this_pass {
                         // Set module_path from function name for correct type resolution
                         let module_path: Vec<String> = fn_name.split('.')
                             .take(fn_name.matches('.').count())

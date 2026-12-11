@@ -1,0 +1,9 @@
+# expect_error: Int does not implement Concat
+# Bounds of f must reach generic wrappers even when the wrappers are defined
+# before f. Here h and g only pass their argument on.
+
+h(y) = g(y)
+g(x) = f(x)
+f(a) = "(" ++ a[0] ++ ")"
+
+main() = h([5])
