@@ -1,0 +1,5 @@
+# expect_error: type mismatch in argument 2: expected `Int`, found `String`
+# A genuine misuse (String key against a List receiver) must surface as a
+# compile error from the monomorphized variant, not an empty-bytecode panic.
+getIt(m) = m.get("a")
+main() = println(show(getIt([1, 2])))

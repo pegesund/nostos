@@ -1,0 +1,10 @@
+# expect_error: Int does not implement Noisy
+# The bound from trait_bound_through_declared_param.nos IS enforced when the
+# outer generic is instantiated with a type lacking the impl.
+trait Noisy
+    speak(self) -> String
+end
+
+inner[T: Noisy](x: T) = x.speak()
+outer[U](y: U) = inner(y)
+main() = println(outer(42))

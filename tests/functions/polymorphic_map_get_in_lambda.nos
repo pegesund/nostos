@@ -1,0 +1,6 @@
+# expect: 3
+# .get on a polymorphic receiver inside a fold lambda must defer dispatch
+# to monomorphization, not hard-bind to stdlib.list.get.
+combine(xs, acc) = xs.fold(acc, (s, m) => s + m.get("a"))
+total() = combine([%{"a": 1}, %{"a": 2}], 0)
+main() = println(show(total()))

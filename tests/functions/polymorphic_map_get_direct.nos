@@ -1,0 +1,4 @@
+# expect: 5
+# Simplest form: generic function calling .get with a String key, used with a Map.
+getIt(m) = m.get("a")
+main() = println(show(getIt(%{"a": 5})))

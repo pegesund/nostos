@@ -10470,6 +10470,13 @@ impl Compiler {
             if type_params.iter().any(|tp| &tp.name.node == concrete_type) {
                 continue;
             }
+            // Also skip when it is one of the CALLER's declared type params:
+            // outer[U](y: U) = inner(y) binds inner's T to the abstract "U".
+            // The bound is enforced when outer is monomorphized with a concrete
+            // type and inner's check runs against it.
+            if self.current_fn_type_params.iter().any(|tp| &tp.name.node == concrete_type) {
+                continue;
+            }
 
             // Check each constraint (trait bound)
             for constraint in &type_param.constraints {
@@ -14986,6 +14993,7 @@ impl Compiler {
                                         Ok(mangled_name) => mangled_name,
                                         Err(e) => {
                                             if matches!(e, CompileError::TypeError { .. }
+                                | CompileError::ArgumentTypeMismatch { .. }
                                                 | CompileError::UnresolvedTraitMethod { .. }
                                                 | CompileError::TraitBoundNotSatisfied { .. }
                                                 | CompileError::UnknownFunction { .. }
@@ -15038,6 +15046,7 @@ impl Compiler {
                                             Ok(mangled_name) => mangled_name,
                                             Err(e) => {
                                                 if matches!(e, CompileError::TypeError { .. }
+                                | CompileError::ArgumentTypeMismatch { .. }
                                                     | CompileError::UnresolvedTraitMethod { .. }
                                                     | CompileError::TraitBoundNotSatisfied { .. }
                                                     | CompileError::UnknownFunction { .. }
@@ -16314,6 +16323,64 @@ impl Compiler {
                             message,
                             span,
                         })
+                    }
+                    Err(e @ (CompileError::ArgumentTypeMismatch { .. } | CompileError::TypeError { .. })) => {
+                        // The UFCS fallback picked SOME function (e.g. stdlib.list.get
+                        // for m.get("a")) and its argument check failed. If the method
+                        // is an ambiguous builtin and the receiver's type is still
+                        // unresolved in a generic function, the pick itself was
+                        // premature: defer to monomorphization, where the concrete
+                        // receiver type dispatches correctly (Map.get vs list.get).
+                        let caller_is_generic = self.current_fn_generic_hm
+                            || !self.current_fn_type_params.is_empty();
+                        // A receiver with a concrete type in param_types/local_types
+                        // (set during monomorphization or let-binding) is RESOLVED even
+                        // when stale HM expr types from the generic version say Var:
+                        // the error is then genuine and must be reported.
+                        let has_concrete_type = if let Expr::Var(ident) = obj.as_ref() {
+                            self.param_types.get(&ident.node)
+                                .or_else(|| self.local_types.get(&ident.node))
+                                .map(|t| {
+                                    let is_param_like = match t {
+                                        nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_) => true,
+                                        // Leaked type-param conventions: Named single
+                                        // lowercase letter, or a declared type param name.
+                                        nostos_types::Type::Named { name, args } if args.is_empty() => {
+                                            name.starts_with('?')
+                                                || (name.len() == 1 && name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
+                                                || self.current_fn_type_params.iter().any(|tp| &tp.name.node == name)
+                                        }
+                                        _ => false,
+                                    };
+                                    !is_param_like && !t.has_any_type_var()
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if caller_is_generic && !has_concrete_type && self.is_ambiguous_builtin_method(&method.node) {
+                            let receiver_unresolved = if let Some(hm_ty) = self.inferred_expr_types.get(&obj.span()) {
+                                matches!(hm_ty, nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_))
+                            } else {
+                                self.expr_type_info(obj).display_name()
+                                    .map(|tn| tn.contains("(polymorphic)") || tn.contains("(type parameter)")
+                                        || tn.starts_with('?')
+                                        || (tn.len() == 1 && tn.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)))
+                                    .unwrap_or(true)
+                            };
+                            let is_captured_var = if let Expr::Var(ident) = obj.as_ref() {
+                                self.capture_indices.contains_key(&ident.node)
+                            } else {
+                                false
+                            };
+                            if receiver_unresolved && !is_captured_var {
+                                return Err(CompileError::UnresolvedTraitMethod {
+                                    method: method.node.clone(),
+                                    span: method.span,
+                                });
+                            }
+                        }
+                        Err(e)
                     }
                     Err(e) => Err(e),
                 }
@@ -19072,6 +19139,7 @@ impl Compiler {
                                     return Err(e);
                                 }
                             } else if matches!(e, CompileError::TypeError { .. }
+                                | CompileError::ArgumentTypeMismatch { .. }
                                 | CompileError::UnresolvedTraitMethod { .. }
                                 | CompileError::TraitBoundNotSatisfied { .. }
                                 | CompileError::UnknownFunction { .. }
@@ -19226,6 +19294,7 @@ impl Compiler {
                             Ok(mangled_name) => mangled_name,
                             Err(e) => {
                                 if matches!(e, CompileError::TypeError { .. }
+                                | CompileError::ArgumentTypeMismatch { .. }
                                     | CompileError::UnresolvedTraitMethod { .. }
                                     | CompileError::TraitBoundNotSatisfied { .. }
                                     | CompileError::UnknownFunction { .. }

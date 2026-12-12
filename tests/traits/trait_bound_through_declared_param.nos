@@ -1,0 +1,16 @@
+# expect: woof
+# A trait bound on an inner generic must not reject the CALLER's declared
+# type param: outer[U](y: U) = inner(y) binds inner's T to the abstract U;
+# enforcement happens at monomorphization with the concrete type.
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { name: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+inner[T: Noisy](x: T) = x.speak()
+outer[U](y: U) = inner(y)
+main() = println(outer(Dog("d")))
