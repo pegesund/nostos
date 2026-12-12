@@ -1207,6 +1207,14 @@ impl<'a> InferCtx<'a> {
     }
 
     pub fn instantiate_function(&mut self, func_ty: &FunctionType) -> Type {
+        self.instantiate_function_mapped(func_ty).0
+    }
+
+    /// Like instantiate_function, but also returns the fresh type chosen for
+    /// each DECLARED type parameter, in declaration order. Callers with
+    /// explicit type arguments (f[Int](x)) unify these against the arguments,
+    /// which is what binds T at the call site.
+    pub fn instantiate_function_mapped(&mut self, func_ty: &FunctionType) -> (Type, Vec<(String, Type)>) {
         // Collect all existing Var IDs in the function type
         let mut var_ids: Vec<u32> = Vec::new();
         self.collect_var_ids(&Type::Function(func_ty.clone()), &mut var_ids);
@@ -1595,13 +1603,18 @@ impl<'a> InferCtx<'a> {
             .collect();
         let instantiated_ret = self.freshen_type(&func_ty.ret, &var_subst, &param_subst);
 
-        Type::Function(FunctionType { required_params: func_ty.required_params,
+        let type_param_map: Vec<(String, Type)> = func_ty.type_params.iter()
+            .filter_map(|tp| param_subst.get(&tp.name).map(|t| (tp.name.clone(), t.clone())))
+            .collect();
+
+        (Type::Function(FunctionType { required_params: func_ty.required_params,
             type_params: func_ty.type_params.clone(), // Preserve for check_annotation_required
             params: instantiated_params,
             ret: Box::new(instantiated_ret),
             var_bounds: vec![],
-        })
+        }), type_param_map)
     }
+
 
     /// Apply a variable substitution map to a type, replacing Var(id) with the
     /// mapped type if present. Used to replicate body constraints with fresh vars.

@@ -6152,6 +6152,35 @@ impl Compiler {
     }
 
     /// Convert a TypeExpr to a Type with current_type_bindings substituted.
+    /// Render a parameter annotation as a display string with the declared
+    /// type params replaced by explicit call-site types. Returns None for
+    /// shapes we cannot render faithfully (function/record annotations), in
+    /// which case the caller skips the check.
+    fn type_expr_display_substituted(
+        te: &nostos_syntax::TypeExpr,
+        subst: &std::collections::HashMap<&str, &str>,
+    ) -> Option<String> {
+        use nostos_syntax::TypeExpr as TE;
+        match te {
+            TE::Name(id) => Some(subst.get(id.node.as_str()).map(|s| s.to_string())
+                .unwrap_or_else(|| id.node.clone())),
+            TE::Generic(id, args) => {
+                let inner: Option<Vec<String>> = args.iter()
+                    .map(|a| Self::type_expr_display_substituted(a, subst))
+                    .collect();
+                Some(format!("{}[{}]", id.node, inner?.join(", ")))
+            }
+            TE::Tuple(elems) => {
+                let inner: Option<Vec<String>> = elems.iter()
+                    .map(|e| Self::type_expr_display_substituted(e, subst))
+                    .collect();
+                Some(format!("({})", inner?.join(", ")))
+            }
+            TE::Unit => Some("()".to_string()),
+            TE::Function(_, _) | TE::Record(_) => None,
+        }
+    }
+
     fn type_expr_to_type_substituted(&self, ty: &nostos_syntax::TypeExpr) -> nostos_types::Type {
         let base = self.type_expr_to_type(ty);
         self.substitute_type_params_in_type(&base)
@@ -19008,6 +19037,33 @@ impl Compiler {
                         }
 
                         if all_explicit_concrete {
+                            // Explicit type args bind the declared type params, so
+                            // annotated parameters must match the arguments NOW:
+                            // f[Int]("no") with f[T](x: T) is a type error even
+                            // though plain f("no") would infer T=String. HM cannot
+                            // do this check — signature round-trips rename declared
+                            // type params — but the AST here has true identity.
+                            let subst: std::collections::HashMap<&str, &str> = fn_def.type_params.iter()
+                                .map(|tp| tp.name.node.as_str())
+                                .zip(explicit_type_names.iter().map(|s| s.as_str()))
+                                .collect();
+                            for (idx, p) in fn_def.clauses[0].params.iter().enumerate() {
+                                let (Some(ty_expr), Some(Some(actual))) = (&p.ty, arg_types.get(idx).map(|a| a.as_ref())) else { continue };
+                                let Some(expected) = Self::type_expr_display_substituted(ty_expr, &subst) else { continue };
+                                if self.is_type_concrete(&expected)
+                                    && self.is_type_concrete(actual)
+                                    && !self.types_compatible(&expected, actual)
+                                {
+                                    let span = args.get(idx)
+                                        .map(|a| Self::call_arg_expr(a).span())
+                                        .unwrap_or_else(|| func.span());
+                                    return Err(CompileError::TypeError {
+                                        message: format!("type mismatch: expected `{}`, found `{}`", expected, actual),
+                                        span,
+                                    });
+                                }
+                            }
+
                             // Get parameter names (may be empty for zero-arg functions)
                             let param_names: Vec<String> = fn_def.clauses[0].params.iter()
                                 .filter_map(|p| self.pattern_binding_name(&p.pattern))

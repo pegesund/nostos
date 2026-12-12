@@ -1,0 +1,5 @@
+# expect_error: type mismatch: expected `Int`, found `String`
+# f[Int] binds T, so an annotated parameter x: T must reject a String argument
+# even though plain f("no") would infer T=String.
+f[T](x: T) = [x]
+main() = println(show(f[Int]("no")))
