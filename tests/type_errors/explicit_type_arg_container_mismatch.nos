@@ -1,0 +1,4 @@
+# expect_error: type mismatch: expected `List[Int]`, found `List[String]`
+# Explicit container type args must constrain annotated params structurally.
+wrap[T](x: T) = [x]
+main() = println(show(wrap[List[Int]](["a"])))

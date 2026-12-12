@@ -6152,6 +6152,52 @@ impl Compiler {
     }
 
     /// Convert a TypeExpr to a Type with current_type_bindings substituted.
+
+    /// Conservative structural comparison of two CONCRETE type display
+    /// strings: true only when they definitely denote different types.
+    /// Single-letter segments, differing module qualification and any parse
+    /// uncertainty count as "no conflict". Used by the explicit-type-args
+    /// check, where types_compatible is too lenient (it accepts
+    /// List[Int] vs List[String]).
+    fn type_displays_conflict(expected: &str, actual: &str) -> bool {
+        fn split_head_args(s: &str) -> Option<(String, Vec<String>)> {
+            let s = s.trim();
+            if let Some(open) = s.find('[') {
+                if !s.ends_with(']') { return None; }
+                let head = s[..open].trim().to_string();
+                let inner = &s[open + 1..s.len() - 1];
+                let mut args = Vec::new();
+                let mut depth = 0usize;
+                let mut cur = String::new();
+                for c in inner.chars() {
+                    match c {
+                        '[' | '(' => { depth += 1; cur.push(c); }
+                        ']' | ')' => { depth = depth.saturating_sub(1); cur.push(c); }
+                        ',' if depth == 0 => { args.push(cur.trim().to_string()); cur.clear(); }
+                        _ => cur.push(c),
+                    }
+                }
+                if !cur.trim().is_empty() { args.push(cur.trim().to_string()); }
+                Some((head, args))
+            } else {
+                Some((s.to_string(), Vec::new()))
+            }
+        }
+        fn base_name(s: &str) -> &str {
+            s.rsplit('.').next().unwrap_or(s)
+        }
+        fn is_param_like(s: &str) -> bool {
+            s.len() == 1 && s.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        }
+        // Tuples and fn types: don't judge.
+        if expected.starts_with('(') || actual.starts_with('(') { return false; }
+        let (Some((eh, ea)), Some((ah, aa))) = (split_head_args(expected), split_head_args(actual)) else { return false; };
+        if is_param_like(&eh) || is_param_like(&ah) { return false; }
+        if base_name(&eh) != base_name(&ah) { return true; }
+        if ea.len() != aa.len() { return false; }
+        ea.iter().zip(aa.iter()).any(|(e, a)| Self::type_displays_conflict(e, a))
+    }
+
     /// Render a parameter annotation as a display string with the declared
     /// type params replaced by explicit call-site types. Returns None for
     /// shapes we cannot render faithfully (function/record annotations), in
@@ -19052,7 +19098,7 @@ impl Compiler {
                                 let Some(expected) = Self::type_expr_display_substituted(ty_expr, &subst) else { continue };
                                 if self.is_type_concrete(&expected)
                                     && self.is_type_concrete(actual)
-                                    && !self.types_compatible(&expected, actual)
+                                    && Self::type_displays_conflict(&expected, actual)
                                 {
                                     let span = args.get(idx)
                                         .map(|a| Self::call_arg_expr(a).span())
@@ -29710,20 +29756,45 @@ scope_depth: self.block_depth,
         for ty in resolved_params.iter().chain(std::iter::once(&resolved_ret)) {
             self.collect_type_param_names(ty, &mut type_param_order);
         }
-        // Assign letters to TypeParams AFTER Var letters to avoid collisions
-        let type_param_map: HashMap<String, char> = type_param_order.iter().enumerate()
-            .map(|(i, name)| {
-                let mut letter_idx = next_var_letter + i;
-                let mut letter = (b'a' + (letter_idx as u8 % 26)) as char;
-                // Also skip reserved Named type param letters for TypeParams
-                while named_type_param_letters.contains(&letter) {
-                    letter_idx += 1;
-                    letter = (b'a' + (letter_idx as u8 % 26)) as char;
+        // Assign letters to TypeParams AFTER Var letters to avoid collisions.
+        // CRITICAL: a TypeParam that inference bound to a Var (via
+        // type_param_mappings) must reuse THAT var's letter. Otherwise
+        // wrap[TT](x: TT) = [x] renders as "a -> List[b]" — the parameter
+        // (TypeParam) and the return element (the Var it unified with) get
+        // different letters, the signature loses the connection, and callers
+        // see an unconstrained return type.
+        // Two TypeParam names that inference bound to the SAME Var (via
+        // type_param_mappings) must share one letter: wrap[TT](x: TT) = [x]
+        // leaves the param as TypeParam("TT") and the return element as
+        // TypeParam("b"), both mapped to one Var. Lettering them
+        // independently rendered "a -> List[b]" and the signature lost the
+        // param/return connection, so callers saw an unconstrained result.
+        let mut mapped_var_letter: HashMap<u32, char> = HashMap::new();
+        let mut type_param_map: HashMap<String, char> = HashMap::new();
+        for name in &type_param_order {
+            let mapped_var = ctx.get_type_param_mapping(name)
+                .map(|m| ctx.env.apply_subst(&m))
+                .and_then(|r| if let nostos_types::Type::Var(id) = r { Some(id) } else { None });
+            if let Some(var_id) = mapped_var {
+                // Reuse the letter of the var itself (if it occurs in the
+                // signature) or of an earlier TypeParam with the same var.
+                if let Some(&letter) = var_map.get(&var_id).or_else(|| mapped_var_letter.get(&var_id)) {
+                    type_param_map.insert(name.clone(), letter);
+                    continue;
                 }
-                (name.clone(), letter)
-            })
-            .collect();
-        next_var_letter += type_param_order.len();
+            }
+            let mut letter = (b'a' + (next_var_letter as u8 % 26)) as char;
+            // Also skip reserved Named type param letters for TypeParams
+            while named_type_param_letters.contains(&letter) {
+                next_var_letter += 1;
+                letter = (b'a' + (next_var_letter as u8 % 26)) as char;
+            }
+            next_var_letter += 1;
+            if let Some(var_id) = mapped_var {
+                mapped_var_letter.insert(var_id, letter);
+            }
+            type_param_map.insert(name.clone(), letter);
+        }
 
         // Format with normalized type variables (handles both Var and TypeParam)
         let combined_map = (var_map.clone(), type_param_map.clone());

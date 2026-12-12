@@ -1,0 +1,11 @@
+# expect: 3
+# A declared UPPERCASE type param must keep the param/return connection in
+# the enriched signature: wrap[TT](x: TT) = [x] is "a -> List[a]", so the
+# caller knows b[0] is a Map and dispatches .get correctly.
+wrap[TT](x: TT) = [x]
+
+main() = {
+    a = wrap[List[Int]]([1, 2])
+    b = wrap(%{"k": 1})
+    println(show(a[0].length() + b[0].get("k")))
+}
