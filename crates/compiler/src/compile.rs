@@ -1714,6 +1714,15 @@ pub struct Compiler {
     fn_name_already_qualified: bool,
     /// Current function's type parameters (for checking nested trait bounds)
     current_fn_type_params: Vec<TypeParam>,
+    /// TYPED inferred signatures, keyed like self.functions. This is the typed
+    /// phase boundary: the FunctionType exactly as HM inference resolved it,
+    /// with Var/TypeParam identity preserved and trait bounds carried per var
+    /// id. Consumers prefer this over re-parsing the display string, which
+    /// renames type params by letter convention and loses identity.
+    inferred_fn_types: HashMap<String, nostos_types::FunctionType>,
+    /// The typed signature produced by the most recent try_hm_inference call,
+    /// for the signature-string storage sites to pick up (take()).
+    last_inferred_fn_type: Option<nostos_types::FunctionType>,
     /// Whether the current function has a generic HM-inferred signature (unresolved type vars).
     /// Used to detect polymorphic functions that need monomorphization even without explicit
     /// type params. For example, process(xs) where xs: List[a] has type vars but no trait bounds.
@@ -2154,6 +2163,8 @@ impl Compiler {
             current_function_name: None,
             fn_name_already_qualified: false,
             current_fn_type_params: Vec::new(),
+            inferred_fn_types: HashMap::new(),
+            last_inferred_fn_type: None,
             current_fn_generic_hm: false,
             compiling_stranded_fn: false,
             local_fn_internal_names: HashMap::new(),
@@ -2905,6 +2916,8 @@ impl Compiler {
             current_function_name: None,
             fn_name_already_qualified: false,
             current_fn_type_params: Vec::new(),
+            inferred_fn_types: HashMap::new(),
+            last_inferred_fn_type: None,
             current_fn_generic_hm: false,
             compiling_stranded_fn: false,
             local_fn_internal_names: HashMap::new(),
@@ -11481,6 +11494,9 @@ impl Compiler {
                             new_fn_val.signature = Some(sig);
                             self.functions.insert(name.clone(), Arc::new(new_fn_val));
                         }
+                        if let Some(ft) = self.last_inferred_fn_type.take() {
+                            self.inferred_fn_types.insert(name.clone(), ft);
+                        }
                         // Restore state and return success
                         self.chunk = saved_chunk;
                         self.locals = saved_locals;
@@ -11605,7 +11621,13 @@ impl Compiler {
             source_code,
             source_file: self.current_source_name.clone(),
             doc,
-            signature: Some(self.infer_signature(def)),
+            signature: {
+                let sig = self.infer_signature(def);
+                if let Some(ft) = self.last_inferred_fn_type.take() {
+                    self.inferred_fn_types.insert(name.clone(), ft);
+                }
+                Some(sig)
+            },
             param_types: def.param_type_strings(),
             // Resolve return type using imports (e.g., Option -> stdlib.list.Option)
             return_type: def.clauses.first()
@@ -29370,6 +29392,10 @@ scope_depth: self.block_depth,
     /// Returns None if inference fails, allowing fallback to AST-based signature.
     /// Also returns resolved expression types for the function body.
     fn try_hm_inference(&mut self, def: &FnDef) -> (Option<(String, Vec<(Span, nostos_types::Type)>)>, Option<(String, nostos_types::TypeError)>) {
+        // Typed phase boundary: cleared here, set when inference succeeds via
+        // the main path below. Storage sites take() it right after they store
+        // the display string, under the same function key.
+        self.last_inferred_fn_type = None;
         // Use cached base env if available, otherwise build and cache it
         let mut env = if let Some(ref cached) = self.cached_hm_base_env {
             cached.clone()
@@ -29504,10 +29530,68 @@ scope_depth: self.block_depth,
                 continue;
             }
 
-            // IMPORTANT: Parse from the signature string to preserve type variable relationships
-            // For example, "a -> List(a) -> a" should have the same Var ID for all occurrences of 'a'
-            // Using param_types separately would create independent type variables
-            let func_type = if let Some(sig) = fn_val.signature.as_ref() {
+            // Prefer the TYPED inferred signature (exact Var/TypeParam identity)
+            // over re-parsing the display string, which renames type params by
+            // letter convention and loses identity. SCOPE (incremental
+            // migration): only for signatures WITHOUT a bounds section — the
+            // string can encode bounds on hidden vars that do not occur in the
+            // plain type ("HasIndex(0, b) a, Concat b => a -> String"), which
+            // FunctionType.var_bounds cannot yet represent faithfully. The
+            // registration logic below is shared: only the SOURCE differs.
+            let typed_usable = self.inferred_fn_types.contains_key(fn_name)
+                && fn_val.signature.as_ref().map(|sig| !sig.contains("=>")).unwrap_or(false);
+            let func_type = if typed_usable {
+                let ft = self.inferred_fn_types.get(fn_name).cloned().expect("checked above");
+                // Convert to the exact shape parsing an unconstrained display
+                // sig produces — generic positions as small sequential Vars, no
+                // declared-type-param entries — but built from the TYPED
+                // signature, so identity comes from inference (same TypeParam
+                // name or Var id => same Var), not from display letters.
+                let mut canon: HashMap<String, u32> = HashMap::new();
+                let mut next_id: u32 = 1;
+                fn to_var_form(ty: &nostos_types::Type, canon: &mut HashMap<String, u32>, next_id: &mut u32) -> nostos_types::Type {
+                    use nostos_types::Type;
+                    let mut key_to_var = |key: String, canon: &mut HashMap<String, u32>, next_id: &mut u32| {
+                        let id = *canon.entry(key).or_insert_with(|| { let i = *next_id; *next_id += 1; i });
+                        Type::Var(id)
+                    };
+                    match ty {
+                        Type::TypeParam(n) if n != "Self" => key_to_var(format!("p:{}", n), canon, next_id),
+                        Type::Var(id) => key_to_var(format!("v:{}", id), canon, next_id),
+                        Type::List(e) => Type::List(Box::new(to_var_form(e, canon, next_id))),
+                        Type::Array(e) => Type::Array(Box::new(to_var_form(e, canon, next_id))),
+                        Type::Set(e) => Type::Set(Box::new(to_var_form(e, canon, next_id))),
+                        Type::IO(e) => Type::IO(Box::new(to_var_form(e, canon, next_id))),
+                        Type::Map(k, v) => Type::Map(
+                            Box::new(to_var_form(k, canon, next_id)),
+                            Box::new(to_var_form(v, canon, next_id))),
+                        Type::Tuple(es) => Type::Tuple(es.iter().map(|e| to_var_form(e, canon, next_id)).collect()),
+                        Type::Named { name, args } => Type::Named {
+                            name: name.clone(),
+                            args: args.iter().map(|a| to_var_form(a, canon, next_id)).collect(),
+                        },
+                        Type::Function(f) => Type::Function(nostos_types::FunctionType {
+                            type_params: f.type_params.clone(),
+                            params: f.params.iter().map(|p| to_var_form(p, canon, next_id)).collect(),
+                            ret: Box::new(to_var_form(&f.ret, canon, next_id)),
+                            required_params: f.required_params,
+                            var_bounds: f.var_bounds.clone(),
+                        }),
+                        other => other.clone(),
+                    }
+                }
+                let params: Vec<nostos_types::Type> = ft.params.iter()
+                    .map(|t| to_var_form(t, &mut canon, &mut next_id))
+                    .collect();
+                let ret = to_var_form(&ft.ret, &mut canon, &mut next_id);
+                nostos_types::FunctionType {
+                    type_params: vec![],
+                    params,
+                    ret: Box::new(ret),
+                    required_params: fn_val.required_params,
+                    var_bounds: vec![],
+                }
+            } else if let Some(sig) = fn_val.signature.as_ref() {
                 if let Some(mut ft) = self.parse_signature_string(sig) {
                     // Preserve required_params from FunctionValue
                     ft.required_params = fn_val.required_params;
@@ -30035,6 +30119,114 @@ scope_depth: self.block_depth,
             .map(|ty| ctx.env.apply_subst(ty))
             .collect();
         let resolved_ret = ctx.env.apply_subst(&func_ty.ret);
+
+        // Typed phase boundary: capture the function type EXACTLY as resolved,
+        // BEFORE display lettering. Var and TypeParam identity is preserved;
+        // trait bounds are carried per var id (for signature vars), and bounds
+        // that inference attached to a declared type param's mapped var are
+        // folded into that param's constraints.
+        {
+            let mut sig_var_ids: Vec<u32> = Vec::new();
+            for ty in resolved_params.iter().chain(std::iter::once(&resolved_ret)) {
+                self.collect_type_vars(ty, &mut sig_var_ids);
+            }
+            let mut var_bounds: Vec<(u32, String)> = Vec::new();
+            for id in &sig_var_ids {
+                for b in ctx.get_trait_bounds(*id) {
+                    let entry = (*id, b.clone());
+                    if !var_bounds.contains(&entry) {
+                        var_bounds.push(entry);
+                    }
+                }
+            }
+            let mut typed_params: Vec<nostos_types::TypeParam> = def.type_params.iter()
+                .map(|tp| nostos_types::TypeParam {
+                    name: tp.name.node.clone(),
+                    constraints: tp.constraints.iter().map(|c| c.node.clone()).collect(),
+                })
+                .collect();
+            for tp in &mut typed_params {
+                if let Some(mapped) = ctx.get_type_param_mapping(&tp.name) {
+                    if let nostos_types::Type::Var(id) = ctx.env.apply_subst(&mapped) {
+                        for b in ctx.get_trait_bounds(id) {
+                            if !tp.constraints.contains(b) {
+                                tp.constraints.push(b.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            // Canonicalize TypeParam names: two names whose type_param_mappings
+            // resolve to the SAME inference Var denote the SAME parameter —
+            // e.g. wrap[U](x: U) = [x] leaves the param as TypeParam("U") and
+            // the return element as a synthetic TypeParam("b"), both mapped to
+            // one Var. The display lettering used to repair this in the STRING
+            // only; here the identity is restored structurally, preferring the
+            // declared name.
+            let mut tp_names_in_sig: Vec<String> = Vec::new();
+            for ty in resolved_params.iter().chain(std::iter::once(&resolved_ret)) {
+                self.collect_type_param_names(ty, &mut tp_names_in_sig);
+            }
+            let mut canonical_of_var: HashMap<u32, String> = HashMap::new();
+            for tp in def.type_params.iter() {
+                if let Some(mapped) = ctx.get_type_param_mapping(&tp.name.node) {
+                    if let nostos_types::Type::Var(id) = ctx.env.apply_subst(&mapped) {
+                        canonical_of_var.entry(id).or_insert_with(|| tp.name.node.clone());
+                    }
+                }
+            }
+            let mut rename: HashMap<String, String> = HashMap::new();
+            for name in &tp_names_in_sig {
+                if let Some(mapped) = ctx.get_type_param_mapping(name) {
+                    if let nostos_types::Type::Var(id) = ctx.env.apply_subst(&mapped) {
+                        let canon = canonical_of_var.entry(id).or_insert_with(|| name.clone()).clone();
+                        if &canon != name {
+                            rename.insert(name.clone(), canon);
+                        }
+                    }
+                }
+            }
+            fn rename_tps(ty: &nostos_types::Type, rename: &HashMap<String, String>) -> nostos_types::Type {
+                use nostos_types::Type;
+                match ty {
+                    Type::TypeParam(n) => Type::TypeParam(
+                        rename.get(n).cloned().unwrap_or_else(|| n.clone())),
+                    Type::List(e) => Type::List(Box::new(rename_tps(e, rename))),
+                    Type::Array(e) => Type::Array(Box::new(rename_tps(e, rename))),
+                    Type::Set(e) => Type::Set(Box::new(rename_tps(e, rename))),
+                    Type::IO(e) => Type::IO(Box::new(rename_tps(e, rename))),
+                    Type::Map(k, v) => Type::Map(
+                        Box::new(rename_tps(k, rename)),
+                        Box::new(rename_tps(v, rename))),
+                    Type::Tuple(es) => Type::Tuple(es.iter().map(|e| rename_tps(e, rename)).collect()),
+                    Type::Named { name, args } => Type::Named {
+                        name: name.clone(),
+                        args: args.iter().map(|a| rename_tps(a, rename)).collect(),
+                    },
+                    Type::Function(ft) => Type::Function(nostos_types::FunctionType {
+                        type_params: ft.type_params.clone(),
+                        params: ft.params.iter().map(|p| rename_tps(p, rename)).collect(),
+                        ret: Box::new(rename_tps(&ft.ret, rename)),
+                        required_params: ft.required_params,
+                        var_bounds: ft.var_bounds.clone(),
+                    }),
+                    other => other.clone(),
+                }
+            }
+            let (typed_param_types, typed_ret) = if rename.is_empty() {
+                (resolved_params.clone(), resolved_ret.clone())
+            } else {
+                (resolved_params.iter().map(|t| rename_tps(t, &rename)).collect(),
+                 rename_tps(&resolved_ret, &rename))
+            };
+            self.last_inferred_fn_type = Some(nostos_types::FunctionType {
+                type_params: typed_params,
+                params: typed_param_types,
+                ret: Box::new(typed_ret),
+                required_params: func_ty.required_params,
+                var_bounds,
+            });
+        }
         // (debug removed)
 
 

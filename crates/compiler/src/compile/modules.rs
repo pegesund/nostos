@@ -1922,6 +1922,9 @@ impl Compiler {
                         new_fn_val.signature = Some(sig);
                         self.functions.insert(lookup_key.clone(), Arc::new(new_fn_val));
                     }
+                    if let Some(ft) = self.last_inferred_fn_type.take() {
+                        self.inferred_fn_types.insert(lookup_key.clone(), ft);
+                    }
                     self.module_path = saved_path2;
                     self.imports = saved_imports2;
                 }
@@ -2342,6 +2345,12 @@ impl Compiler {
                             .and_then(|fn_ast| self.try_hm_inference(&fn_ast).0);
 
                         if let Some((inferred_sig, _expr_types)) = inferred {
+                            // Keep the TYPED signature in step with the string on
+                            // every successful re-inference (identity-preserving
+                            // phase boundary).
+                            if let Some(ft) = self.last_inferred_fn_type.take() {
+                                self.inferred_fn_types.insert(fn_name.clone(), ft);
+                            }
                             // Check if signature actually changed
                             if inferred_sig != sig {
                                 // Update the function's signature - need to clone and replace
