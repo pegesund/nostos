@@ -1,0 +1,21 @@
+# expect: a7 b*7
+# Dynamic lambda dispatch of a default method taking extra arguments.
+trait Tag
+    base(self) -> String
+    tag(self, n: Int) = self.base() ++ show(n)
+end
+
+type X1 = { s: String }
+X1: Tag
+    base(self) = self.s
+end
+
+type X2 = { s: String }
+X2: Tag
+    base(self) = self.s ++ "*"
+end
+
+main() = {
+    f = (x) => x.tag(7)
+    println(f(X1("a")) ++ " " ++ f(X2("b")))
+}

@@ -15888,8 +15888,20 @@ impl Compiler {
                                 let found: Vec<(String, String)> = self.functions.keys()
                                     .filter(|k| k.starts_with(&impl_prefix))
                                     .map(|k| {
-                                        let suffix = &k[impl_prefix.len() - 1..]; // includes '/'
-                                        (k.clone(), format!("{}{}", method.node, suffix))
+                                        // Shape the alias like the key the VM constructs at
+                                        // runtime: "method/ActualType1,ActualType2,...".
+                                        // The impl's own suffix may use "_" for the
+                                        // unannotated self param (default trait methods are
+                                        // compiled as "P1.Greet.hello/_"), so the first
+                                        // component is always replaced by the impl type.
+                                        let suffix = &k[impl_prefix.len()..];
+                                        let mut parts = Self::split_type_args(suffix);
+                                        if parts.is_empty() {
+                                            parts.push(type_name.clone());
+                                        } else {
+                                            parts[0] = type_name.clone();
+                                        }
+                                        (k.clone(), format!("{}/{}", method.node, parts.join(",")))
                                     })
                                     .collect();
                                 for (impl_key, alias_key) in found {

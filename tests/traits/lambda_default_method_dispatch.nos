@@ -1,0 +1,23 @@
+# expect: hi a hi b!
+# Default trait methods are compiled per impl as "P1.Greet.hello/_" with a
+# wildcard self suffix; the runtime dispatch alias must be shaped like the
+# key the VM constructs from actual argument types ("hello/P1").
+trait Greet
+    name(self) -> String
+    hello(self) = "hi " ++ self.name()
+end
+
+type P1 = { n: String }
+P1: Greet
+    name(self) = self.n
+end
+
+type P2 = { n: String }
+P2: Greet
+    name(self) = self.n ++ "!"
+end
+
+main() = {
+    f = (p) => p.hello()
+    println(f(P1("a")) ++ " " ++ f(P2("b")))
+}

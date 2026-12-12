@@ -1,0 +1,21 @@
+# expect_error: Int does not implement Noisy
+# Dynamic lambda dispatch must not weaken static bound checking.
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { n: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+type Cat = { n: String }
+Cat: Noisy
+    speak(self) = "meow"
+end
+
+inner[T: Noisy](x: T) = x.speak()
+main() = {
+    f = (d) => inner(d)
+    println(f(Dog("a")) ++ f(Cat("b")) ++ f(42))
+}
