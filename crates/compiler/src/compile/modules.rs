@@ -1741,6 +1741,8 @@ impl Compiler {
 
         // Store all function compilation info for potential recompilation pass
         let mut fn_compile_info: Vec<(FnDef, Vec<String>, HashMap<String, String>, Vec<usize>, Arc<String>, String)> = Vec::new();
+        // (index into fn_compile_info, fn_name, error, source_name, source)
+        let mut failed_first_pass: Vec<(usize, String, CompileError, String, Arc<String>)> = Vec::new();
 
         for (fn_def, module_path, imports, line_starts, source, source_name) in pending {
             let saved_path = self.module_path.clone();
@@ -1768,11 +1770,16 @@ impl Compiler {
             self.current_source = Some(source.clone());
             self.current_source_name = Some(source_name.clone());
 
-            // Continue compiling other functions even if one fails
+            // Continue compiling other functions even if one fails.
+            // A failure here may be PREMATURE: the function may depend on one
+            // compiled later in the file (forward reference), whose provisional
+            // signature cannot connect parameters to its return type. Record
+            // the failure and retry below once everything else has compiled;
+            // only errors that survive the retry rounds are reported.
             match self.compile_fn_def(&fn_def) {
                 Ok(()) => {}
                 Err(e) => {
-                    errors.push((fn_name, e, source_name.clone(), source.clone()));
+                    failed_first_pass.push((fn_compile_info.len() - 1, fn_name, e, source_name.clone(), source.clone()));
                 }
             }
 
@@ -1782,6 +1789,7 @@ impl Compiler {
             self.current_source = saved_source;
             self.current_source_name = saved_source_name;
         }
+
 
         // Recompilation pass: if new polymorphic functions were discovered during the first pass,
         // propagate polymorphism transitively and recompile concrete callers.
@@ -2355,6 +2363,45 @@ impl Compiler {
             if !changed {
                 break;
             }
+        }
+
+        // Retry pass for forward references: now that every other function has
+        // compiled (and registered its REAL inferred signature), functions that
+        // failed against provisional signatures get another chance. Repeat while
+        // progress is made; report the final error for the rest.
+        let mut retry_round = 0;
+        while !failed_first_pass.is_empty() && retry_round < 3 {
+            retry_round += 1;
+            // Fresh base env so retries see signatures compiled after their first attempt.
+            self.cached_hm_base_env = None;
+            let mut still_failed = Vec::new();
+            let mut progress = false;
+            for (idx, fn_name, prev_err, err_source_name, err_source) in failed_first_pass.drain(..) {
+                let (fn_def, module_path, imports, line_starts, source, source_name) = fn_compile_info[idx].clone();
+                let saved_path = std::mem::replace(&mut self.module_path, module_path);
+                let saved_imports = self.imports.clone();
+                self.imports.extend(imports);
+                let saved_line_starts = std::mem::replace(&mut self.line_starts, line_starts);
+                let saved_source = std::mem::replace(&mut self.current_source, Some(source));
+                let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name));
+                match self.compile_fn_def(&fn_def) {
+                    Ok(()) => { progress = true; }
+                    Err(e) => {
+                        still_failed.push((idx, fn_name, e, err_source_name, err_source));
+                        let _ = prev_err;
+                    }
+                }
+                self.module_path = saved_path;
+                self.imports = saved_imports;
+                self.line_starts = saved_line_starts;
+                self.current_source = saved_source;
+                self.current_source_name = saved_source_name;
+            }
+            failed_first_pass = still_failed;
+            if !progress { break; }
+        }
+        for (_, fn_name, e, source_name, source) in failed_first_pass {
+            errors.push((fn_name, e, source_name, source));
         }
 
         // NOTE: No pre-pass needed here. The Second Pass (above) already re-runs HM inference

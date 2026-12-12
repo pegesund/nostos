@@ -1,0 +1,11 @@
+# expect: 6
+# Reverse-order generic chain: h2 -> g2 -> f2, each defined before its callee.
+# The signature fixpoint must enrich the intermediates before failed callers
+# are retried.
+h2(y) = g2(y)
+g2[T](x: T) = f2(x)
+f2[U](a: U) = [a]
+main() = {
+    r = h2(%{"k": 6})
+    println(show(r[0].get("k")))
+}

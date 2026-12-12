@@ -1,0 +1,11 @@
+# expect: 8
+# A caller compiled BEFORE a generic function (forward reference) must not
+# bake in dispatch decisions from the provisional signature, whose return
+# type is an unconnected fresh var. The failed first compile is retried
+# after real signatures exist.
+use1() = {
+    b = wrapL(%{"k": 8})
+    b[0].get("k")
+}
+wrapL[TT](x: TT) = [x]
+main() = println(show(use1()))

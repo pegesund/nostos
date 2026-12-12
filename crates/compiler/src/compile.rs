@@ -2669,13 +2669,61 @@ impl Compiler {
             })
             .collect();
 
+        // Declared NON-lowercase type params (TT, U, ...) must become type
+        // variables in the provisional signature: the string route turned
+        // `wrap[TT](x: TT)` into param Named("TT") — a phantom concrete type —
+        // so forward-referencing callers saw a broken signature and
+        // mis-dispatched on the result. Lowercase single letters already map
+        // to Vars by the a..z -> 1..26 convention and MUST keep doing so.
+        // TypeParam (not Var!) is the right representation: instantiate_function
+        // freshens TypeParams consistently BY NAME, while raw Var ids collide
+        // across functions registered in one env.
+        let declared_tp_vars: HashMap<String, Type> = def.type_params.iter()
+            .filter(|tp| {
+                let n = &tp.name.node;
+                !(n.len() == 1 && n.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
+            })
+            .map(|tp| (tp.name.node.clone(), Type::TypeParam(tp.name.node.clone())))
+            .collect();
+        fn subst_declared(ty: &Type, map: &HashMap<String, Type>) -> Type {
+            if map.is_empty() { return ty.clone(); }
+            match ty {
+                Type::Named { name, args } if args.is_empty() => {
+                    map.get(name).cloned().unwrap_or_else(|| ty.clone())
+                }
+                Type::Named { name, args } => Type::Named {
+                    name: name.clone(),
+                    args: args.iter().map(|a| subst_declared(a, map)).collect(),
+                },
+                Type::TypeParam(name) => map.get(name).cloned().unwrap_or_else(|| ty.clone()),
+                Type::List(e) => Type::List(Box::new(subst_declared(e, map))),
+                Type::Array(e) => Type::Array(Box::new(subst_declared(e, map))),
+                Type::Set(e) => Type::Set(Box::new(subst_declared(e, map))),
+                Type::IO(e) => Type::IO(Box::new(subst_declared(e, map))),
+                Type::Map(k, v) => Type::Map(
+                    Box::new(subst_declared(k, map)),
+                    Box::new(subst_declared(v, map)),
+                ),
+                Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| subst_declared(e, map)).collect()),
+                Type::Function(ft) => Type::Function(FunctionType {
+                    params: ft.params.iter().map(|p| subst_declared(p, map)).collect(),
+                    ret: Box::new(subst_declared(&ft.ret, map)),
+                    type_params: ft.type_params.clone(),
+                    var_bounds: ft.var_bounds.clone(),
+                    required_params: ft.required_params,
+                }),
+                _ => ty.clone(),
+            }
+        }
+
         for (clause_idx, clause) in def.clauses.iter().enumerate() {
             // Build type signature for pending_fn_signatures
             let param_types: Vec<Type> = clause.params
                 .iter()
                 .map(|p| {
                     if let Some(ty_expr) = &p.ty {
-                        self.type_name_to_type(&self.type_expr_to_string(ty_expr))
+                        let t = self.type_name_to_type(&self.type_expr_to_string(ty_expr));
+                        subst_declared(&t, &declared_tp_vars)
                     } else {
                         // Create unique type variable for each untyped param
                         type_var_counter += 1;
@@ -2685,7 +2733,10 @@ impl Compiler {
                 .collect();
 
             let ret_ty = clause.return_type.as_ref()
-                .map(|ty| self.type_name_to_type(&self.type_expr_to_string(ty)))
+                .map(|ty| {
+                    let t = self.type_name_to_type(&self.type_expr_to_string(ty));
+                    subst_declared(&t, &declared_tp_vars)
+                })
                 .unwrap_or_else(|| {
                     type_var_counter += 1;
                     Type::Var(type_var_counter)

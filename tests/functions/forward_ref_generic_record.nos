@@ -1,0 +1,6 @@
+# expect: 11
+# Forward reference to a generic returning a record parameterized by T.
+type Cell[T] = { v: T }
+peek2() = boxit(%{"k": 11}).v.get("k")
+boxit[T](x: T) = Cell(x)
+main() = println(show(peek2()))
