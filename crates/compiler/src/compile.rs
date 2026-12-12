@@ -6204,6 +6204,131 @@ impl Compiler {
 
     /// Convert a TypeExpr to a Type with current_type_bindings substituted.
 
+    /// Lambda-context fallback for calls to a trait-bounded generic function
+    /// whose argument types stay polymorphic (the lambda is used at several
+    /// types): specialize the callee for EVERY type implementing its bounds
+    /// and register "base/Type,..." dispatch aliases, so a CallByName picks
+    /// the variant from the actual argument types at runtime. Parameters must
+    /// each be either the single bounded type param or a concrete annotated
+    /// type. Returns the base name to CallByName when variants were
+    /// registered.
+    fn specialize_bounded_generic_for_all_impls(&mut self, call_name: &str) -> Option<String> {
+        let base = call_name.split('/').next().unwrap_or(call_name).to_string();
+        let fn_def = self.fn_asts.get(call_name).cloned()
+            .or_else(|| self.fn_asts.iter()
+                .find(|(k, _)| k.split('/').next() == Some(base.as_str()))
+                .map(|(_, v)| v.clone()))?;
+        let single_bounded_tp = fn_def.type_params.len() == 1
+            && !fn_def.type_params[0].constraints.is_empty();
+        if !single_bounded_tp {
+            return None;
+        }
+        let tp_name = fn_def.type_params[0].name.node.clone();
+        // Each parameter must be either the bounded type param itself or a
+        // CONCRETE annotated type; at least one must be the type param.
+        let param_kinds: Vec<Option<String>> = fn_def.clauses.first()
+            .filter(|c| !c.params.is_empty())?
+            .params.iter()
+            .map(|p| {
+                let ts = self.type_expr_to_string(p.ty.as_ref()?);
+                if ts == tp_name {
+                    Some(None)
+                } else if self.is_type_concrete(&ts) {
+                    Some(Some(ts))
+                } else {
+                    None
+                }
+            })
+            .collect::<Option<Vec<Option<String>>>>()?;
+        if !param_kinds.iter().any(|k| k.is_none()) {
+            return None;
+        }
+        let param_names: Vec<String> = fn_def.clauses[0].params.iter()
+            .filter_map(|p| self.pattern_binding_name(&p.pattern))
+            .collect();
+        let bounds: Vec<String> = fn_def.type_params[0].constraints.iter()
+            .map(|c| c.node.clone())
+            .collect();
+        let mut impl_types: Vec<String> = self.trait_impls.keys()
+            .filter(|(_, tr)| bounds.contains(tr))
+            .map(|(ty, _)| ty.clone())
+            .collect();
+        impl_types.sort();
+        impl_types.dedup();
+        impl_types.retain(|ty| bounds.iter()
+            .all(|tr| self.trait_impls.contains_key(&(ty.clone(), tr.clone()))));
+        let mut registered_any = false;
+        for ty in impl_types {
+            let mono_types: Vec<String> = param_kinds.iter()
+                .map(|k| k.clone().unwrap_or_else(|| ty.clone()))
+                .collect();
+            if let Ok(mangled) = self.compile_monomorphized_variant(call_name, &mono_types, &param_names) {
+                let alias_key = format!("{}/{}", base, mono_types.join(","));
+                if !self.functions.contains_key(&alias_key) {
+                    if let Some(fv) = self.functions.get(&mangled).cloned() {
+                        self.functions.insert(alias_key.clone(), fv);
+                        if !self.function_indices.contains_key(&alias_key) {
+                            let idx = self.function_list.len() as u16;
+                            self.function_indices.insert(alias_key.clone(), idx);
+                            self.function_list.push(alias_key);
+                        }
+                    }
+                }
+                registered_any = true;
+            }
+        }
+        if registered_any { Some(base) } else { None }
+    }
+
+    /// Register runtime dispatch aliases "method/Type,..." for every impl of
+    /// a trait method, so the VM's CallByName overload fallback (name + actual
+    /// argument types, e.g. "speak/Dog") finds the impl functions, which are
+    /// stored as Type.Trait.method/... . The alias is shaped like the key the
+    /// VM constructs at runtime: the first suffix component is always the impl
+    /// type, because default trait methods are compiled with a wildcard self
+    /// suffix ("P1.Greet.hello/_"). Returns true when the method is a trait
+    /// method with at least one impl (aliases registered or already present).
+    fn register_trait_dispatch_aliases(&mut self, method_name: &str) -> bool {
+        let impls: Vec<(String, String)> = self.trait_impls.keys()
+            .filter(|(_, tr)| {
+                self.trait_defs.get(tr)
+                    .map(|td| td.methods.iter().any(|m| m.name == method_name))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let any = !impls.is_empty();
+        for (type_name, trait_name) in impls {
+            let impl_prefix = format!("{}.{}.{}/", type_name, trait_name, method_name);
+            let found: Vec<(String, String)> = self.functions.keys()
+                .filter(|k| k.starts_with(&impl_prefix))
+                .map(|k| {
+                    let suffix = &k[impl_prefix.len()..];
+                    let mut parts = Self::split_type_args(suffix);
+                    if parts.is_empty() {
+                        parts.push(type_name.clone());
+                    } else {
+                        parts[0] = type_name.clone();
+                    }
+                    (k.clone(), format!("{}/{}", method_name, parts.join(",")))
+                })
+                .collect();
+            for (impl_key, alias_key) in found {
+                if !self.functions.contains_key(&alias_key) {
+                    if let Some(fv) = self.functions.get(&impl_key).cloned() {
+                        self.functions.insert(alias_key.clone(), fv);
+                        if !self.function_indices.contains_key(&alias_key) {
+                            let idx = self.function_list.len() as u16;
+                            self.function_indices.insert(alias_key.clone(), idx);
+                            self.function_list.push(alias_key);
+                        }
+                    }
+                }
+            }
+        }
+        any
+    }
+
     /// Conservative structural comparison of two CONCRETE type display
     /// strings: true only when they definitely denote different types.
     /// Single-letter segments, differing module qualification and any parse
@@ -15680,6 +15805,19 @@ impl Compiler {
                                 }
                             }
                         }
+                        if self.current_function_name.is_none()
+                            && self.register_trait_dispatch_aliases(&method.node) {
+                            let obj_reg = self.compile_expr_tail(obj, false)?;
+                            let mut arg_regs = vec![obj_reg];
+                            for arg in args {
+                                let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
+                                arg_regs.push(reg);
+                            }
+                            let name_idx = self.chunk.add_constant(Value::String(Arc::new(method.node.clone())));
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+                            return Ok(dst);
+                        }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: method.node.clone(),
                             span: method.span,
@@ -15870,53 +16008,8 @@ impl Compiler {
                         // ("speak/Dog"), and CallByName resolves "name/ArgType" from
                         // the actual argument types at runtime, so a trait method on
                         // an unresolved receiver can dispatch dynamically.
-                        if self.current_function_name.is_none() {
-                            // Register runtime dispatch aliases "method/Type" for every
-                            // impl of this trait method, so the VM's CallByName overload
-                            // fallback ("speak" + Dog argument -> "speak/Dog") finds the
-                            // impl functions, which are stored as Type.Trait.method/... .
-                            let impls: Vec<(String, String)> = self.trait_impls.keys()
-                                .filter(|(_, tr)| {
-                                    self.trait_defs.get(tr)
-                                        .map(|td| td.methods.iter().any(|m| m.name == method.node))
-                                        .unwrap_or(false)
-                                })
-                                .cloned()
-                                .collect();
-                            for (type_name, trait_name) in impls {
-                                let impl_prefix = format!("{}.{}.{}/", type_name, trait_name, method.node);
-                                let found: Vec<(String, String)> = self.functions.keys()
-                                    .filter(|k| k.starts_with(&impl_prefix))
-                                    .map(|k| {
-                                        // Shape the alias like the key the VM constructs at
-                                        // runtime: "method/ActualType1,ActualType2,...".
-                                        // The impl's own suffix may use "_" for the
-                                        // unannotated self param (default trait methods are
-                                        // compiled as "P1.Greet.hello/_"), so the first
-                                        // component is always replaced by the impl type.
-                                        let suffix = &k[impl_prefix.len()..];
-                                        let mut parts = Self::split_type_args(suffix);
-                                        if parts.is_empty() {
-                                            parts.push(type_name.clone());
-                                        } else {
-                                            parts[0] = type_name.clone();
-                                        }
-                                        (k.clone(), format!("{}/{}", method.node, parts.join(",")))
-                                    })
-                                    .collect();
-                                for (impl_key, alias_key) in found {
-                                    if !self.functions.contains_key(&alias_key) {
-                                        if let Some(fv) = self.functions.get(&impl_key).cloned() {
-                                            self.functions.insert(alias_key.clone(), fv);
-                                            if !self.function_indices.contains_key(&alias_key) {
-                                                let idx = self.function_list.len() as u16;
-                                                self.function_indices.insert(alias_key.clone(), idx);
-                                                self.function_list.push(alias_key);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        if self.current_function_name.is_none()
+                            && self.register_trait_dispatch_aliases(&method.node) {
                             let obj_reg = self.compile_expr_tail(obj, false)?;
                             let mut arg_regs = vec![obj_reg];
                             for arg in args {
@@ -19208,6 +19301,20 @@ impl Compiler {
                                 | CompileError::TraitBoundNotSatisfied { .. }
                                 | CompileError::UnknownFunction { .. }
                                 | CompileError::UnknownVariable { .. }) {
+                                // In a lambda body a mono failure may just mean the
+                                // argument types are genuinely polymorphic there:
+                                // specialize for every impl of the bound and dispatch
+                                // at runtime instead of failing.
+                                if self.current_function_name.is_none()
+                                    && matches!(e, CompileError::UnresolvedTraitMethod { .. })
+                                {
+                                    if let Some(base) = self.specialize_bounded_generic_for_all_impls(&call_name) {
+                                        let name_idx = self.chunk.add_constant(Value::String(Arc::new(base)));
+                                        let dst = self.alloc_reg();
+                                        self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+                                        return Ok(dst);
+                                    }
+                                }
                                 // If monomorphization fails with a real error, propagate it instead
                                 // of falling back to the empty polymorphic stub which would crash
                                 // at runtime with "Instruction pointer out of bounds".
@@ -19508,65 +19615,11 @@ impl Compiler {
                         // CallByName so the VM picks the variant from the actual
                         // argument types at runtime.
                         if self.current_function_name.is_none() {
-                            let base = call_name.split('/').next().unwrap_or(&call_name).to_string();
-                            let fn_def_opt = self.fn_asts.get(&call_name).cloned()
-                                .or_else(|| self.fn_asts.iter()
-                                    .find(|(k, _)| k.split('/').next() == Some(base.as_str()))
-                                    .map(|(_, v)| v.clone()));
-                            if let Some(fn_def) = fn_def_opt {
-                                let single_bounded_tp = fn_def.type_params.len() == 1
-                                    && !fn_def.type_params[0].constraints.is_empty();
-                                let tp_name = fn_def.type_params.first()
-                                    .map(|tp| tp.name.node.clone())
-                                    .unwrap_or_default();
-                                let all_params_are_tp = fn_def.clauses.first()
-                                    .map(|c| !c.params.is_empty() && c.params.iter().all(|p| {
-                                        p.ty.as_ref()
-                                            .map(|t| self.type_expr_to_string(t) == tp_name)
-                                            .unwrap_or(false)
-                                    }))
-                                    .unwrap_or(false);
-                                if single_bounded_tp && all_params_are_tp {
-                                    let n_params = fn_def.clauses[0].params.len();
-                                    let param_names: Vec<String> = fn_def.clauses[0].params.iter()
-                                        .filter_map(|p| self.pattern_binding_name(&p.pattern))
-                                        .collect();
-                                    let bounds: Vec<String> = fn_def.type_params[0].constraints.iter()
-                                        .map(|c| c.node.clone())
-                                        .collect();
-                                    let mut impl_types: Vec<String> = self.trait_impls.keys()
-                                        .filter(|(_, tr)| bounds.contains(tr))
-                                        .map(|(ty, _)| ty.clone())
-                                        .collect();
-                                    impl_types.sort();
-                                    impl_types.dedup();
-                                    impl_types.retain(|ty| bounds.iter()
-                                        .all(|tr| self.trait_impls.contains_key(&(ty.clone(), tr.clone()))));
-                                    let mut registered_any = false;
-                                    for ty in impl_types {
-                                        let mono_types: Vec<String> = vec![ty.clone(); n_params];
-                                        if let Ok(mangled) = self.compile_monomorphized_variant(&call_name, &mono_types, &param_names) {
-                                            let alias_key = format!("{}/{}", base, mono_types.join(","));
-                                            if !self.functions.contains_key(&alias_key) {
-                                                if let Some(fv) = self.functions.get(&mangled).cloned() {
-                                                    self.functions.insert(alias_key.clone(), fv);
-                                                    if !self.function_indices.contains_key(&alias_key) {
-                                                        let idx = self.function_list.len() as u16;
-                                                        self.function_indices.insert(alias_key.clone(), idx);
-                                                        self.function_list.push(alias_key);
-                                                    }
-                                                }
-                                            }
-                                            registered_any = true;
-                                        }
-                                    }
-                                    if registered_any {
-                                        let name_idx = self.chunk.add_constant(Value::String(Arc::new(base)));
-                                        let dst = self.alloc_reg();
-                                        self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
-                                        return Ok(dst);
-                                    }
-                                }
+                            if let Some(base) = self.specialize_bounded_generic_for_all_impls(&call_name) {
+                                let name_idx = self.chunk.add_constant(Value::String(Arc::new(base)));
+                                let dst = self.alloc_reg();
+                                self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+                                return Ok(dst);
                             }
                         }
                         return Err(CompileError::UnresolvedTraitMethod {
@@ -19804,6 +19857,13 @@ impl Compiler {
                             // Arg type is known but no trait impl was found for it - the type
                             // may be a generic/type-param (e.g., "a" or "T") that will be
                             // resolved during monomorphization.
+                            if self.current_function_name.is_none()
+                                && self.register_trait_dispatch_aliases(&qualified_name) {
+                                let name_idx = self.chunk.add_constant(Value::String(Arc::new(qualified_name.clone())));
+                                let dst = self.alloc_reg();
+                                self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+                                return Ok(dst);
+                            }
                             return Err(CompileError::UnresolvedTraitMethod {
                                 method: qualified_name.clone(),
                                 span: func.span(),
@@ -19816,6 +19876,13 @@ impl Compiler {
                         // Signal that monomorphization is needed - when the enclosing
                         // function is monomorphized with concrete types, the arg type
                         // will be known and the trait dispatch above will succeed.
+                        if self.current_function_name.is_none()
+                            && self.register_trait_dispatch_aliases(&qualified_name) {
+                            let name_idx = self.chunk.add_constant(Value::String(Arc::new(qualified_name.clone())));
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+                            return Ok(dst);
+                        }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: qualified_name.clone(),
                             span: func.span(),

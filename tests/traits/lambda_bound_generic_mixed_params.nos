@@ -1,0 +1,22 @@
+# expect: >woof>meow
+# Bound generic with MIXED params (concrete + bounded T) called from a
+# polymorphic lambda: specialized per impl, dispatched by runtime arg types.
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { n: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+type Cat = { n: String }
+Cat: Noisy
+    speak(self) = "meow"
+end
+
+tagd[T: Noisy](tag: String, x: T) = tag ++ x.speak()
+main() = {
+    f = (d) => tagd(">", d)
+    println(f(Dog("a")) ++ f(Cat("b")))
+}

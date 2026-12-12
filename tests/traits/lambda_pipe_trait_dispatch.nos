@@ -1,0 +1,21 @@
+# expect: woofmeow
+# Pipe syntax (plain function-call form of a trait method) on a polymorphic
+# lambda parameter dispatches dynamically.
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { n: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+type Cat = { n: String }
+Cat: Noisy
+    speak(self) = "meow"
+end
+
+main() = {
+    f = (d) => d |> speak
+    println(f(Dog("a")) ++ f(Cat("b")))
+}

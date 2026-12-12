@@ -1,0 +1,23 @@
+# expect: woofmeow
+# Dynamic lambda trait dispatch works across process boundaries.
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { n: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+type Cat = { n: String }
+Cat: Noisy
+    speak(self) = "meow"
+end
+
+main() = {
+    f = (d) => d.speak()
+    me = self()
+    spawn { me <- (f(Dog("a")) ++ f(Cat("b"))) }
+    msg = receive { m -> m }
+    println(msg)
+}

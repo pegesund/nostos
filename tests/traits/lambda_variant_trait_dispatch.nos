@@ -1,0 +1,18 @@
+# expect: woofmeow
+# Trait impl on a VARIANT type through a polymorphic lambda.
+trait Noisy
+    speak(self) -> String
+end
+
+type Animal = Dog(String) | Cat(String)
+Animal: Noisy
+    speak(self) = match self {
+        Dog(_) -> "woof"
+        Cat(_) -> "meow"
+    }
+end
+
+main() = {
+    f = (a) => a.speak()
+    println(f(Dog("a")) ++ f(Cat("b")))
+}
