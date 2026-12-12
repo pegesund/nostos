@@ -30126,49 +30126,83 @@ scope_depth: self.block_depth,
                     }
                 }
             }
+            // Two kinds of TypeParam resolution the display string used to mask:
+            //  - mapping resolves to a Var: another NAME for the same parameter
+            //    (rename to one canonical name, preferring the declared one);
+            //  - mapping resolves to a structured type (List[a], Int, ...):
+            //    the SOLUTION lives in type_param_mapping, which apply_subst
+            //    cannot see (it is keyed by var id) — substitute it in.
             let mut rename: HashMap<String, String> = HashMap::new();
+            let mut solved: HashMap<String, nostos_types::Type> = HashMap::new();
             for name in &tp_names_in_sig {
                 if let Some(mapped) = ctx.get_type_param_mapping(name) {
-                    if let nostos_types::Type::Var(id) = ctx.env.apply_subst(&mapped) {
-                        let canon = canonical_of_var.entry(id).or_insert_with(|| name.clone()).clone();
-                        if &canon != name {
-                            rename.insert(name.clone(), canon);
+                    match ctx.env.apply_subst(&mapped) {
+                        nostos_types::Type::Var(id) => {
+                            let canon = canonical_of_var.entry(id).or_insert_with(|| name.clone()).clone();
+                            if &canon != name {
+                                rename.insert(name.clone(), canon);
+                            }
+                        }
+                        other => {
+                            solved.insert(name.clone(), other);
                         }
                     }
                 }
             }
-            fn rename_tps(ty: &nostos_types::Type, rename: &HashMap<String, String>) -> nostos_types::Type {
+            fn resolve_tps(
+                ty: &nostos_types::Type,
+                rename: &HashMap<String, String>,
+                solved: &HashMap<String, nostos_types::Type>,
+                canon_vars: &HashMap<u32, String>,
+                depth: u32,
+            ) -> nostos_types::Type {
                 use nostos_types::Type;
+                if depth > 32 {
+                    return ty.clone();
+                }
                 match ty {
-                    Type::TypeParam(n) => Type::TypeParam(
-                        rename.get(n).cloned().unwrap_or_else(|| n.clone())),
-                    Type::List(e) => Type::List(Box::new(rename_tps(e, rename))),
-                    Type::Array(e) => Type::Array(Box::new(rename_tps(e, rename))),
-                    Type::Set(e) => Type::Set(Box::new(rename_tps(e, rename))),
-                    Type::IO(e) => Type::IO(Box::new(rename_tps(e, rename))),
+                    Type::TypeParam(n) => {
+                        if let Some(solution) = solved.get(n) {
+                            // Guard: a self-referential mapping must not recurse forever.
+                            resolve_tps(solution, rename, solved, canon_vars, depth + 1)
+                        } else {
+                            Type::TypeParam(rename.get(n).cloned().unwrap_or_else(|| n.clone()))
+                        }
+                    }
+                    // A Var that IS some type param's mapped inference var is
+                    // that parameter: write it back by name so every occurrence
+                    // of the parameter is spelled the same way.
+                    Type::Var(id) => match canon_vars.get(id) {
+                        Some(n) => Type::TypeParam(n.clone()),
+                        None => ty.clone(),
+                    },
+                    Type::List(e) => Type::List(Box::new(resolve_tps(e, rename, solved, canon_vars, depth))),
+                    Type::Array(e) => Type::Array(Box::new(resolve_tps(e, rename, solved, canon_vars, depth))),
+                    Type::Set(e) => Type::Set(Box::new(resolve_tps(e, rename, solved, canon_vars, depth))),
+                    Type::IO(e) => Type::IO(Box::new(resolve_tps(e, rename, solved, canon_vars, depth))),
                     Type::Map(k, v) => Type::Map(
-                        Box::new(rename_tps(k, rename)),
-                        Box::new(rename_tps(v, rename))),
-                    Type::Tuple(es) => Type::Tuple(es.iter().map(|e| rename_tps(e, rename)).collect()),
+                        Box::new(resolve_tps(k, rename, solved, canon_vars, depth)),
+                        Box::new(resolve_tps(v, rename, solved, canon_vars, depth))),
+                    Type::Tuple(es) => Type::Tuple(es.iter().map(|e| resolve_tps(e, rename, solved, canon_vars, depth)).collect()),
                     Type::Named { name, args } => Type::Named {
                         name: name.clone(),
-                        args: args.iter().map(|a| rename_tps(a, rename)).collect(),
+                        args: args.iter().map(|a| resolve_tps(a, rename, solved, canon_vars, depth)).collect(),
                     },
                     Type::Function(ft) => Type::Function(nostos_types::FunctionType {
                         type_params: ft.type_params.clone(),
-                        params: ft.params.iter().map(|p| rename_tps(p, rename)).collect(),
-                        ret: Box::new(rename_tps(&ft.ret, rename)),
+                        params: ft.params.iter().map(|p| resolve_tps(p, rename, solved, canon_vars, depth)).collect(),
+                        ret: Box::new(resolve_tps(&ft.ret, rename, solved, canon_vars, depth)),
                         required_params: ft.required_params,
                         var_bounds: ft.var_bounds.clone(),
                     }),
                     other => other.clone(),
                 }
             }
-            let (typed_param_types, typed_ret) = if rename.is_empty() {
+            let (typed_param_types, typed_ret) = if rename.is_empty() && solved.is_empty() && canonical_of_var.is_empty() {
                 (resolved_params.clone(), resolved_ret.clone())
             } else {
-                (resolved_params.iter().map(|t| rename_tps(t, &rename)).collect(),
-                 rename_tps(&resolved_ret, &rename))
+                (resolved_params.iter().map(|t| resolve_tps(t, &rename, &solved, &canonical_of_var, 0)).collect(),
+                 resolve_tps(&resolved_ret, &rename, &solved, &canonical_of_var, 0))
             };
             self.last_inferred_fn_type = Some(nostos_types::FunctionType {
                 type_params: typed_params,
