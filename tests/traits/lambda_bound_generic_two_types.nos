@@ -1,0 +1,23 @@
+# expect: woofmeow
+# A lambda calling a trait-BOUNDED GENERIC at two types: the callee is
+# specialized for every type implementing its bound and dispatched by
+# runtime argument type.
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { name: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+type Cat = { name: String }
+Cat: Noisy
+    speak(self) = "meow"
+end
+
+inner[T: Noisy](x: T) = x.speak()
+main() = {
+    f = (d) => inner(d)
+    println(f(Dog("d")) ++ f(Cat("c")))
+}

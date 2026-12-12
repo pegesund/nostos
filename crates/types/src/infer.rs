@@ -431,6 +431,12 @@ pub struct InferCtx<'a> {
     /// because they don't have body constraints in the current inference scope.
     /// Vars from lambda body inference are NOT in this set and should not be freshened.
     polymorphic_vars: HashSet<u32>,
+    /// Links from an original let-poly var to the fresh copies made per use
+    /// by instantiate_local_binding. Used post-solve for single-use repair:
+    /// a lambda used at exactly ONE concrete type gets its original var bound
+    /// to that type, so the lambda compiles with concrete parameter types
+    /// (needed for calls to trait-bounded generics inside the body).
+    let_poly_links: HashMap<u32, Vec<u32>>,
     /// Internal Equal constraints from let-bound lambda bodies that involve
     /// only polymorphic (generalizable) vars. When instantiate_local_binding
     /// freshens these vars, it replicates these constraints with fresh copies
@@ -517,6 +523,7 @@ impl<'a> InferCtx<'a> {
             clause_ret_types: HashMap::new(),
             clause_param_types: HashMap::new(),
             polymorphic_vars: HashSet::new(),
+            let_poly_links: HashMap::new(),
             polymorphic_body_constraints: Vec::new(),
             polymorphic_body_method_calls: Vec::new(),
             polymorphic_body_deferred_overloads: Vec::new(),
@@ -1679,6 +1686,24 @@ impl<'a> InferCtx<'a> {
         // scope and must NOT be freshened, or those constraints get disconnected.
         let mut var_subst: HashMap<u32, Type> = HashMap::new();
         for var_id in &var_ids {
+            // A var bounded by a USER-DEFINED trait must stay SHARED (not
+            // freshened): calls to trait-bounded generic functions compile via
+            // static monomorphization, which needs the concrete type at the
+            // binding's call site to flow back into the lambda body. Builtin
+            // traits (Num, Eq, ...) dispatch dynamically at runtime, and
+            // structural bounds (HasField/HasMethod/HasIndex) are checked
+            // structurally, so those keep full let-polymorphism.
+            if let Some(bounds) = self.trait_bounds.get(var_id) {
+                let has_user_trait = bounds.iter().any(|b| {
+                    !matches!(b.as_str(), "Num" | "Eq" | "Ord" | "Show" | "Hash" | "Concat" | "Default")
+                        && !b.starts_with("HasField(")
+                        && !b.starts_with("HasMethod(")
+                        && !b.starts_with("HasIndex(")
+                });
+                if has_user_trait {
+                    continue;
+                }
+            }
             if self.polymorphic_vars.contains(var_id) {
                 let fresh = self.fresh();
                 // Copy trait bounds from old var to fresh var, and push
@@ -1704,6 +1729,9 @@ impl<'a> InferCtx<'a> {
                     // Mark the fresh var as polymorphic too, so chained
                     // let-bindings (f = g where g = id) work correctly
                     self.polymorphic_vars.insert(fresh_id);
+                }
+                if let Type::Var(fresh_id) = &fresh {
+                    self.let_poly_links.entry(*var_id).or_default().push(*fresh_id);
                 }
                 var_subst.insert(*var_id, fresh);
             }
@@ -3130,6 +3158,43 @@ impl<'a> InferCtx<'a> {
         // We use deferred_has_trait (which tracks the ORIGINAL constraint types)
         // rather than trait_bounds (which includes merged bounds from variable
         // unification that may create false positives).
+        // Single-use let-polymorphism repair: a let-bound lambda whose original
+        // signature var stayed unresolved, but whose per-use fresh copies all
+        // resolved to ONE concrete type, is bound to that type. The lambda then
+        // compiles with concrete parameter types, which calls to trait-bounded
+        // generic functions inside its body require (static monomorphization).
+        // A lambda genuinely used at several types keeps its polymorphism.
+        {
+            let links: Vec<(u32, Vec<u32>)> = self.let_poly_links.iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
+            for (orig, freshes) in links {
+                let orig_res = self.env.apply_subst(&Type::Var(orig));
+                if !matches!(orig_res, Type::Var(id) if id == orig) {
+                    continue; // already resolved through some other path
+                }
+                let mut concrete: Option<Type> = None;
+                let mut conflict = false;
+                for f in &freshes {
+                    let r = self.env.apply_subst(&Type::Var(*f));
+                    if matches!(r, Type::Var(_)) || r.has_any_type_var() {
+                        continue;
+                    }
+                    match &concrete {
+                        None => concrete = Some(r),
+                        Some(c) if c.display() == r.display() => {}
+                        Some(_) => { conflict = true; break; }
+                    }
+                }
+                if conflict {
+                    continue;
+                }
+                if let Some(c) = concrete {
+                    let _ = self.unify_types(&Type::Var(orig), &c);
+                }
+            }
+        }
+
         for (ty, trait_name, span) in &self.deferred_has_trait.clone() {
             let resolved = self.env.apply_subst(ty);
             // Expand type aliases so e.g. `type Score = Int` makes Score implement Num

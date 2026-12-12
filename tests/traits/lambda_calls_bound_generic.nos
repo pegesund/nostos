@@ -1,0 +1,18 @@
+# expect: woof
+# A let-bound lambda calling a trait-bounded generic at ONE concrete type:
+# single-use let-polymorphism repair binds the lambda's param var to that
+# type post-solve, so the body monomorphizes normally.
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { name: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+inner[T: Noisy](x: T) = x.speak()
+main() = {
+    f = (d) => inner(d)
+    println(f(Dog("d")))
+}

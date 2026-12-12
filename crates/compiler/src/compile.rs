@@ -15864,6 +15864,58 @@ impl Compiler {
                             }
                             // Function not found by index - fall through to error
                         }
+                        // Inside a lambda/closure body there is no monomorphization
+                        // to defer to: the lambda is compiled once. Trait impls are
+                        // registered as overloads keyed by receiver type
+                        // ("speak/Dog"), and CallByName resolves "name/ArgType" from
+                        // the actual argument types at runtime, so a trait method on
+                        // an unresolved receiver can dispatch dynamically.
+                        if self.current_function_name.is_none() {
+                            // Register runtime dispatch aliases "method/Type" for every
+                            // impl of this trait method, so the VM's CallByName overload
+                            // fallback ("speak" + Dog argument -> "speak/Dog") finds the
+                            // impl functions, which are stored as Type.Trait.method/... .
+                            let impls: Vec<(String, String)> = self.trait_impls.keys()
+                                .filter(|(_, tr)| {
+                                    self.trait_defs.get(tr)
+                                        .map(|td| td.methods.iter().any(|m| m.name == method.node))
+                                        .unwrap_or(false)
+                                })
+                                .cloned()
+                                .collect();
+                            for (type_name, trait_name) in impls {
+                                let impl_prefix = format!("{}.{}.{}/", type_name, trait_name, method.node);
+                                let found: Vec<(String, String)> = self.functions.keys()
+                                    .filter(|k| k.starts_with(&impl_prefix))
+                                    .map(|k| {
+                                        let suffix = &k[impl_prefix.len() - 1..]; // includes '/'
+                                        (k.clone(), format!("{}{}", method.node, suffix))
+                                    })
+                                    .collect();
+                                for (impl_key, alias_key) in found {
+                                    if !self.functions.contains_key(&alias_key) {
+                                        if let Some(fv) = self.functions.get(&impl_key).cloned() {
+                                            self.functions.insert(alias_key.clone(), fv);
+                                            if !self.function_indices.contains_key(&alias_key) {
+                                                let idx = self.function_list.len() as u16;
+                                                self.function_indices.insert(alias_key.clone(), idx);
+                                                self.function_list.push(alias_key);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let obj_reg = self.compile_expr_tail(obj, false)?;
+                            let mut arg_regs = vec![obj_reg];
+                            for arg in args {
+                                let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
+                                arg_regs.push(reg);
+                            }
+                            let name_idx = self.chunk.add_constant(Value::String(Arc::new(method.node.clone())));
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+                            return Ok(dst);
+                        }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: method.node.clone(),
                             span: method.span,
@@ -19434,7 +19486,77 @@ impl Compiler {
                             }
                         }
                         // Not during monomorphization, or monomorphization failed.
-                        // Propagate error so enclosing function gets marked as polymorphic.
+                        //
+                        // Inside a lambda/closure body (current_function_name is None)
+                        // there is no enclosing monomorphization to defer to: the lambda
+                        // compiles ONCE. For a call to a trait-bounded generic whose
+                        // argument types stay polymorphic (the lambda is used at several
+                        // types), specialize the callee for EVERY type implementing its
+                        // bounds, register "base/Type" dispatch aliases, and emit
+                        // CallByName so the VM picks the variant from the actual
+                        // argument types at runtime.
+                        if self.current_function_name.is_none() {
+                            let base = call_name.split('/').next().unwrap_or(&call_name).to_string();
+                            let fn_def_opt = self.fn_asts.get(&call_name).cloned()
+                                .or_else(|| self.fn_asts.iter()
+                                    .find(|(k, _)| k.split('/').next() == Some(base.as_str()))
+                                    .map(|(_, v)| v.clone()));
+                            if let Some(fn_def) = fn_def_opt {
+                                let single_bounded_tp = fn_def.type_params.len() == 1
+                                    && !fn_def.type_params[0].constraints.is_empty();
+                                let tp_name = fn_def.type_params.first()
+                                    .map(|tp| tp.name.node.clone())
+                                    .unwrap_or_default();
+                                let all_params_are_tp = fn_def.clauses.first()
+                                    .map(|c| !c.params.is_empty() && c.params.iter().all(|p| {
+                                        p.ty.as_ref()
+                                            .map(|t| self.type_expr_to_string(t) == tp_name)
+                                            .unwrap_or(false)
+                                    }))
+                                    .unwrap_or(false);
+                                if single_bounded_tp && all_params_are_tp {
+                                    let n_params = fn_def.clauses[0].params.len();
+                                    let param_names: Vec<String> = fn_def.clauses[0].params.iter()
+                                        .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                                        .collect();
+                                    let bounds: Vec<String> = fn_def.type_params[0].constraints.iter()
+                                        .map(|c| c.node.clone())
+                                        .collect();
+                                    let mut impl_types: Vec<String> = self.trait_impls.keys()
+                                        .filter(|(_, tr)| bounds.contains(tr))
+                                        .map(|(ty, _)| ty.clone())
+                                        .collect();
+                                    impl_types.sort();
+                                    impl_types.dedup();
+                                    impl_types.retain(|ty| bounds.iter()
+                                        .all(|tr| self.trait_impls.contains_key(&(ty.clone(), tr.clone()))));
+                                    let mut registered_any = false;
+                                    for ty in impl_types {
+                                        let mono_types: Vec<String> = vec![ty.clone(); n_params];
+                                        if let Ok(mangled) = self.compile_monomorphized_variant(&call_name, &mono_types, &param_names) {
+                                            let alias_key = format!("{}/{}", base, mono_types.join(","));
+                                            if !self.functions.contains_key(&alias_key) {
+                                                if let Some(fv) = self.functions.get(&mangled).cloned() {
+                                                    self.functions.insert(alias_key.clone(), fv);
+                                                    if !self.function_indices.contains_key(&alias_key) {
+                                                        let idx = self.function_list.len() as u16;
+                                                        self.function_indices.insert(alias_key.clone(), idx);
+                                                        self.function_list.push(alias_key);
+                                                    }
+                                                }
+                                            }
+                                            registered_any = true;
+                                        }
+                                    }
+                                    if registered_any {
+                                        let name_idx = self.chunk.add_constant(Value::String(Arc::new(base)));
+                                        let dst = self.alloc_reg();
+                                        self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+                                        return Ok(dst);
+                                    }
+                                }
+                            }
+                        }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: call_name.clone(),
                             span: func.span(),

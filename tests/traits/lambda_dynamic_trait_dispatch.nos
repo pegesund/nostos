@@ -1,0 +1,22 @@
+# expect: woofmeow
+# A lambda used at TWO trait-implementing types: the trait method dispatches
+# dynamically at runtime via CallByName overload resolution (speak/Dog,
+# speak/Cat aliases).
+trait Noisy
+    speak(self) -> String
+end
+
+type Dog = { name: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+
+type Cat = { name: String }
+Cat: Noisy
+    speak(self) = "meow"
+end
+
+main() = {
+    f = (d) => d.speak()
+    println(f(Dog("d")) ++ f(Cat("c")))
+}

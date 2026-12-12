@@ -1,0 +1,9 @@
+# expect: 2
+# Let-polymorphism must survive the single-use repair: a lambda genuinely
+# used at two types keeps full polymorphism.
+main() = {
+    g = (x) => [x]
+    a = g(1)
+    b = g("s")
+    println(show(a.length() + b.length()))
+}
