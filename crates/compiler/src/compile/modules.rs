@@ -322,7 +322,11 @@ impl Compiler {
                 if fn_name.starts_with("stdlib.") {
                     continue; // Registered from pending_fn_signatures with correct type_params
                 }
-                if let Some(sig) = fn_val.signature.as_ref() {
+                if let Some(ft) = self.typed_env_fn_type(
+                    fn_name, fn_val.signature.as_deref(), fn_val.required_params)
+                {
+                    env.insert_function(fn_name.clone(), ft);
+                } else if let Some(sig) = fn_val.signature.as_ref() {
                     if let Some(fn_type) = self.parse_signature_string(sig) {
                         env.insert_function(fn_name.clone(), fn_type);
                     }
@@ -530,7 +534,13 @@ impl Compiler {
             // For non-stdlib functions: only register if they have a compiled signature.
             for (fn_name, fn_val) in &self.functions {
                 if fn_val.signature.is_some() {
-                    if let Some(sig) = fn_val.signature.as_ref() {
+                    if let Some(ft) = self.typed_env_fn_type(
+                        fn_name, fn_val.signature.as_deref(), fn_val.required_params)
+                    {
+                        if !env.functions.contains_key(fn_name) {
+                            env.insert_function(fn_name.clone(), ft);
+                        }
+                    } else if let Some(sig) = fn_val.signature.as_ref() {
                         if let Some(fn_type) = self.parse_signature_string(sig) {
                             // Preserve required_params from FunctionValue so optional params work
                             let mut ft = fn_type;

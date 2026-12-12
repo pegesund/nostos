@@ -429,6 +429,87 @@ impl Compiler {
 
     /// Parse a signature string like "String -> Int" or "Int -> String -> ()" into a FunctionType.
     /// This is used to register built-in functions for type inference.
+    /// Typed phase boundary: the FunctionType to register in an HM env for a
+    /// compiled function, taken from the TYPED inferred signature instead of
+    /// re-parsing the display string (which renames type params by letter
+    /// convention and loses identity). Only signatures WITHOUT a bounds
+    /// section qualify for now: the string can encode bounds on hidden vars
+    /// ("HasIndex(0, b) a, Concat b => a -> String") that
+    /// FunctionType.var_bounds cannot yet represent faithfully. The result is
+    /// converted to the exact shape parse_signature_string produces — generic
+    /// positions as small sequential Vars, no declared-type-param entries —
+    /// so identity comes from inference (same TypeParam name or Var id =>
+    /// same Var) while the representation stays the one the solver's lookup
+    /// paths are known to handle.
+    pub(super) fn typed_env_fn_type(
+        &self,
+        fn_name: &str,
+        signature: Option<&str>,
+        required_params: Option<usize>,
+    ) -> Option<nostos_types::FunctionType> {
+        if signature.map(|sig| sig.contains("=>")).unwrap_or(true) {
+            return None;
+        }
+        let ft = self.inferred_fn_types.get(fn_name)?;
+        let mut canon: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut next_id: u32 = 1;
+        fn to_var_form(
+            ty: &nostos_types::Type,
+            canon: &mut std::collections::HashMap<String, u32>,
+            next_id: &mut u32,
+        ) -> nostos_types::Type {
+            use nostos_types::Type;
+            let mut key_to_var = |key: String,
+                                  canon: &mut std::collections::HashMap<String, u32>,
+                                  next_id: &mut u32| {
+                let id = *canon.entry(key).or_insert_with(|| {
+                    let i = *next_id;
+                    *next_id += 1;
+                    i
+                });
+                Type::Var(id)
+            };
+            match ty {
+                Type::TypeParam(n) if n != "Self" => key_to_var(format!("p:{}", n), canon, next_id),
+                Type::Var(id) => key_to_var(format!("v:{}", id), canon, next_id),
+                Type::List(e) => Type::List(Box::new(to_var_form(e, canon, next_id))),
+                Type::Array(e) => Type::Array(Box::new(to_var_form(e, canon, next_id))),
+                Type::Set(e) => Type::Set(Box::new(to_var_form(e, canon, next_id))),
+                Type::IO(e) => Type::IO(Box::new(to_var_form(e, canon, next_id))),
+                Type::Map(k, v) => Type::Map(
+                    Box::new(to_var_form(k, canon, next_id)),
+                    Box::new(to_var_form(v, canon, next_id)),
+                ),
+                Type::Tuple(es) => Type::Tuple(es.iter().map(|e| to_var_form(e, canon, next_id)).collect()),
+                Type::Named { name, args } => Type::Named {
+                    name: name.clone(),
+                    args: args.iter().map(|a| to_var_form(a, canon, next_id)).collect(),
+                },
+                Type::Function(f) => Type::Function(nostos_types::FunctionType {
+                    type_params: f.type_params.clone(),
+                    params: f.params.iter().map(|p| to_var_form(p, canon, next_id)).collect(),
+                    ret: Box::new(to_var_form(&f.ret, canon, next_id)),
+                    required_params: f.required_params,
+                    var_bounds: f.var_bounds.clone(),
+                }),
+                other => other.clone(),
+            }
+        }
+        let params: Vec<nostos_types::Type> = ft
+            .params
+            .iter()
+            .map(|t| to_var_form(t, &mut canon, &mut next_id))
+            .collect();
+        let ret = to_var_form(&ft.ret, &mut canon, &mut next_id);
+        Some(nostos_types::FunctionType {
+            type_params: vec![],
+            params,
+            ret: Box::new(ret),
+            required_params,
+            var_bounds: vec![],
+        })
+    }
+
     pub(super) fn parse_signature_string(&self, sig: &str) -> Option<nostos_types::FunctionType> {
         let sig = sig.trim();
 

@@ -29538,59 +29538,10 @@ scope_depth: self.block_depth,
             // plain type ("HasIndex(0, b) a, Concat b => a -> String"), which
             // FunctionType.var_bounds cannot yet represent faithfully. The
             // registration logic below is shared: only the SOURCE differs.
-            let typed_usable = self.inferred_fn_types.contains_key(fn_name)
-                && fn_val.signature.as_ref().map(|sig| !sig.contains("=>")).unwrap_or(false);
-            let func_type = if typed_usable {
-                let ft = self.inferred_fn_types.get(fn_name).cloned().expect("checked above");
-                // Convert to the exact shape parsing an unconstrained display
-                // sig produces — generic positions as small sequential Vars, no
-                // declared-type-param entries — but built from the TYPED
-                // signature, so identity comes from inference (same TypeParam
-                // name or Var id => same Var), not from display letters.
-                let mut canon: HashMap<String, u32> = HashMap::new();
-                let mut next_id: u32 = 1;
-                fn to_var_form(ty: &nostos_types::Type, canon: &mut HashMap<String, u32>, next_id: &mut u32) -> nostos_types::Type {
-                    use nostos_types::Type;
-                    let mut key_to_var = |key: String, canon: &mut HashMap<String, u32>, next_id: &mut u32| {
-                        let id = *canon.entry(key).or_insert_with(|| { let i = *next_id; *next_id += 1; i });
-                        Type::Var(id)
-                    };
-                    match ty {
-                        Type::TypeParam(n) if n != "Self" => key_to_var(format!("p:{}", n), canon, next_id),
-                        Type::Var(id) => key_to_var(format!("v:{}", id), canon, next_id),
-                        Type::List(e) => Type::List(Box::new(to_var_form(e, canon, next_id))),
-                        Type::Array(e) => Type::Array(Box::new(to_var_form(e, canon, next_id))),
-                        Type::Set(e) => Type::Set(Box::new(to_var_form(e, canon, next_id))),
-                        Type::IO(e) => Type::IO(Box::new(to_var_form(e, canon, next_id))),
-                        Type::Map(k, v) => Type::Map(
-                            Box::new(to_var_form(k, canon, next_id)),
-                            Box::new(to_var_form(v, canon, next_id))),
-                        Type::Tuple(es) => Type::Tuple(es.iter().map(|e| to_var_form(e, canon, next_id)).collect()),
-                        Type::Named { name, args } => Type::Named {
-                            name: name.clone(),
-                            args: args.iter().map(|a| to_var_form(a, canon, next_id)).collect(),
-                        },
-                        Type::Function(f) => Type::Function(nostos_types::FunctionType {
-                            type_params: f.type_params.clone(),
-                            params: f.params.iter().map(|p| to_var_form(p, canon, next_id)).collect(),
-                            ret: Box::new(to_var_form(&f.ret, canon, next_id)),
-                            required_params: f.required_params,
-                            var_bounds: f.var_bounds.clone(),
-                        }),
-                        other => other.clone(),
-                    }
-                }
-                let params: Vec<nostos_types::Type> = ft.params.iter()
-                    .map(|t| to_var_form(t, &mut canon, &mut next_id))
-                    .collect();
-                let ret = to_var_form(&ft.ret, &mut canon, &mut next_id);
-                nostos_types::FunctionType {
-                    type_params: vec![],
-                    params,
-                    ret: Box::new(ret),
-                    required_params: fn_val.required_params,
-                    var_bounds: vec![],
-                }
+            let func_type = if let Some(ft) = self.typed_env_fn_type(
+                fn_name, fn_val.signature.as_deref(), fn_val.required_params)
+            {
+                ft
             } else if let Some(sig) = fn_val.signature.as_ref() {
                 if let Some(mut ft) = self.parse_signature_string(sig) {
                     // Preserve required_params from FunctionValue
@@ -30958,7 +30909,11 @@ scope_depth: self.block_depth,
             }
             // Parse the full signature to get accurate param and return types
             // This is better than using param_types which may contain "?" placeholders
-            let fn_type = if let Some(sig) = fn_val.signature.as_ref() {
+            let fn_type = if let Some(ft) = self.typed_env_fn_type(
+                fn_name, fn_val.signature.as_deref(), fn_val.required_params)
+            {
+                ft
+            } else if let Some(sig) = fn_val.signature.as_ref() {
                 if let Some(mut parsed) = self.parse_signature_string(sig) {
                     // Use the required_params from FunctionValue (computed during compilation)
                     parsed.required_params = fn_val.required_params;
@@ -31375,19 +31330,23 @@ scope_depth: self.block_depth,
                     .collect();
                 // Collect signatures to parse (avoids borrow conflicts with self.functions)
                 // Also collect required_params from the compiled FunctionValue.
-                let sigs_to_parse: Vec<(String, Option<usize>)> = qualified_keys.iter()
+                let sigs_to_parse: Vec<(String, String, Option<usize>)> = qualified_keys.iter()
                     .filter_map(|qkey| {
                         self.functions.get(qkey).and_then(|f| {
-                            f.signature.as_ref().map(|s| (s.clone(), f.required_params))
+                            f.signature.as_ref().map(|s| (qkey.clone(), s.clone(), f.required_params))
                         })
                     })
                     .collect();
-                for (sig, required_params) in sigs_to_parse {
-                    // Parse the signature string to get a FunctionType
-                    if let Some(mut ft) = self.parse_signature_string(&sig) {
+                for (qkey, sig, required_params) in sigs_to_parse {
+                    // Prefer the typed inferred signature; fall back to parsing.
+                    let typed = self.typed_env_fn_type(&qkey, Some(&sig), required_params);
+                    if let Some(ft) = typed.or_else(|| {
+                        let mut ft = self.parse_signature_string(&sig)?;
                         // Restore required_params from the compiled function
                         // (parse_signature_string always returns None, losing this info)
                         ft.required_params = required_params;
+                        Some(ft)
+                    }) {
                         // Register under short name (bare) on first occurrence
                         if !found_any {
                             env.insert_function(short_name.clone(), ft.clone());
