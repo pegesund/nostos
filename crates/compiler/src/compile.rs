@@ -5762,8 +5762,37 @@ impl Compiler {
         let param_names: Vec<String> = fn_def.clauses[0].params.iter()
             .filter_map(|p| self.pattern_binding_name(&p.pattern))
             .collect();
+        // Resolve each bound to the name trait_impls is keyed by. The bound is
+        // spelled as in the callee's SOURCE ("Noisy"), while impls register
+        // under the trait_defs key, which is module-qualified for module
+        // traits ("noisy.Noisy"). Resolve in the callee's own module context:
+        // as written, then qualified with the callee's module, then through
+        // the callee's imports.
+        let fn_module = base.rsplit_once('.').map(|(m, _)| m.to_string());
+        let fn_imports = self.fn_ast_imports.get(call_name)
+            .or_else(|| self.fn_ast_imports.get(&base))
+            .cloned();
         let bounds: Vec<String> = fn_def.type_params[0].constraints.iter()
-            .map(|c| c.node.clone())
+            .map(|c| {
+                let b = &c.node;
+                if self.trait_defs.contains_key(b) {
+                    return b.clone();
+                }
+                if let Some(m) = &fn_module {
+                    let qualified = format!("{}.{}", m, b);
+                    if self.trait_defs.contains_key(&qualified) {
+                        return qualified;
+                    }
+                }
+                if let Some(imports) = &fn_imports {
+                    if let Some(resolved) = imports.get(b) {
+                        if self.trait_defs.contains_key(resolved) {
+                            return resolved.clone();
+                        }
+                    }
+                }
+                b.clone()
+            })
             .collect();
         let mut impl_types: Vec<String> = self.trait_impls.keys()
             .filter(|(_, tr)| bounds.contains(tr))

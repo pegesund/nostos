@@ -1,0 +1,5 @@
+pub trait Greet
+    name(self) -> String
+    hello(self) -> String
+    hello(self) = "hi " ++ self.name()
+end

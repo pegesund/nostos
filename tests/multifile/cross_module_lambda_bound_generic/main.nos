@@ -1,0 +1,10 @@
+# expect: woof!meow!
+# Bound generic from another module, called from a polymorphic lambda: the
+# bound "Noisy" must resolve to the trait_impls key "noisy.Noisy" via the
+# callee's own module context.
+use noisy.{loud}
+use animals.{Dog, Cat}
+main() = {
+    f = (d) => loud(d)
+    println(f(Dog("a")) ++ f(Cat("b")))
+}

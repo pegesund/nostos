@@ -1,0 +1,8 @@
+# expect: hi p1 hi p2
+# Declared signature + separate default body in a module trait: implementors
+# in another module must conform without overriding, and lambda dispatch works.
+use people.{P1, P2}
+main() = {
+    f = (p) => p.hello()
+    println(f(P1(1)) ++ " " ++ f(P2(2)))
+}

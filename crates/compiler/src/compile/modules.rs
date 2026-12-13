@@ -3043,44 +3043,7 @@ impl Compiler {
                         .iter()
                         .map(|t| t.node.clone())
                         .collect();
-                    let methods: Vec<TraitMethodInfo> = trait_def.methods
-                        .iter()
-                        .map(|m| {
-                            let param_types: Vec<(String, String)> = m.params.iter()
-                                .map(|p| {
-                                    let pname = self.pattern_binding_name(&p.pattern)
-                                        .unwrap_or_else(|| "_".to_string());
-                                    let ptype = p.ty.as_ref()
-                                        .map(|ty| {
-                                            let s = self.type_expr_to_string(ty);
-                                            // Normalize lowercase "self" to "Self" so downstream
-                                            // .replace("Self", impl_type) works for params like `other: self`
-                                            if s == "self" { "Self".to_string() } else { s }
-                                        })
-                                        .unwrap_or_else(|| "_".to_string());
-                                    (pname, ptype)
-                                })
-                                .collect();
-                            TraitMethodInfo {
-                                name: m.name.node.clone(),
-                                param_count: m.params.len(),
-                                has_default: m.default_impl.is_some(),
-                                return_type: m.return_type.as_ref()
-                                    .map(|ty| {
-                                        let s = self.type_expr_to_string(ty);
-                                        // Normalize lowercase "self" to "Self" so downstream
-                                        // code that does .replace("Self", impl_type) works correctly.
-                                        if s == "self" { "Self".to_string() } else { s }
-                                    })
-                                    .unwrap_or_else(|| "()".to_string()),
-                                param_types,
-                                required_params: {
-                                    let req = m.params.iter().filter(|p| p.default.is_none()).count();
-                                    if req < m.params.len() { Some(req) } else { None }
-                                },
-                            }
-                        })
-                        .collect();
+                    let methods = self.build_trait_method_infos(&trait_def.methods);
                     self.trait_defs.insert(qualified_name.clone(), TraitInfo {
                         name: qualified_name,
                         visibility: trait_def.visibility,
@@ -3137,42 +3100,7 @@ impl Compiler {
                         .iter()
                         .map(|t| t.node.clone())
                         .collect();
-                    let methods: Vec<TraitMethodInfo> = trait_def.methods
-                        .iter()
-                        .map(|m| {
-                            let param_types: Vec<(String, String)> = m.params.iter()
-                                .map(|p| {
-                                    let pname = self.pattern_binding_name(&p.pattern)
-                                        .unwrap_or_else(|| "_".to_string());
-                                    let ptype = p.ty.as_ref()
-                                        .map(|ty| {
-                                            let s = self.type_expr_to_string(ty);
-                                            if s == "self" { "Self".to_string() } else { s }
-                                        })
-                                        .unwrap_or_else(|| "_".to_string());
-                                    (pname, ptype)
-                                })
-                                .collect();
-                            TraitMethodInfo {
-                                name: m.name.node.clone(),
-                                param_count: m.params.len(),
-                                has_default: m.default_impl.is_some(),
-                                return_type: m.return_type.as_ref()
-                                    .map(|ty| {
-                                        let s = self.type_expr_to_string(ty);
-                                        // Normalize lowercase "self" to "Self" so downstream
-                                        // code that does .replace("Self", impl_type) works correctly.
-                                        if s == "self" { "Self".to_string() } else { s }
-                                    })
-                                    .unwrap_or_else(|| "()".to_string()),
-                                param_types,
-                                required_params: {
-                                    let req = m.params.iter().filter(|p| p.default.is_none()).count();
-                                    if req < m.params.len() { Some(req) } else { None }
-                                },
-                            }
-                        })
-                        .collect();
+                    let methods = self.build_trait_method_infos(&trait_def.methods);
                     self.trait_defs.insert(qualified_name.clone(), TraitInfo {
                         name: qualified_name,
                         visibility: trait_def.visibility,

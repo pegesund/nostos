@@ -1,0 +1,4 @@
+pub trait Noisy
+    speak(self) -> String
+end
+pub loud[T: Noisy](x: T) = x.speak() ++ "!"

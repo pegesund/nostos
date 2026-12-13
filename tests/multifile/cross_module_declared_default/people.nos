@@ -1,0 +1,9 @@
+use greet.{Greet}
+pub type P1 = { v: Int }
+P1: Greet
+    name(self) = "p1"
+end
+pub type P2 = { v: Int }
+P2: Greet
+    name(self) = "p2"
+end

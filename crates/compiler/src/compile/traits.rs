@@ -106,70 +106,7 @@ impl Compiler {
             }
         }
 
-        let methods: Vec<TraitMethodInfo> = def.methods
-            .iter()
-            .map(|m| {
-                let param_types: Vec<(String, String)> = m.params.iter()
-                    .map(|p| {
-                        let pname = self.pattern_binding_name(&p.pattern)
-                            .unwrap_or_else(|| "_".to_string());
-                        let ptype = p.ty.as_ref()
-                            .map(|ty| {
-                                let s = self.type_expr_to_string(ty);
-                                // Normalize lowercase "self" to "Self" so downstream
-                                // .replace("Self", impl_type) works for params like `other: self`
-                                if s == "self" { "Self".to_string() } else { s }
-                            })
-                            .unwrap_or_else(|| "_".to_string());
-                        (pname, ptype)
-                    })
-                    .collect();
-                TraitMethodInfo {
-                    name: m.name.node.clone(),
-                    param_count: m.params.len(),
-                    has_default: m.default_impl.is_some(),
-                    return_type: m.return_type.as_ref()
-                        .map(|ty| {
-                            let s = self.type_expr_to_string(ty);
-                            // Normalize lowercase "self" to "Self" so downstream
-                            // code that does .replace("Self", impl_type) works correctly.
-                            if s == "self" { "Self".to_string() } else { s }
-                        })
-                        .unwrap_or_else(|| "()".to_string()),
-                    param_types,
-                    required_params: {
-                        let req = m.params.iter().filter(|p| p.default.is_none()).count();
-                        if req < m.params.len() { Some(req) } else { None }
-                    },
-                }
-            })
-            .collect();
-
-        // A trait may DECLARE a method's signature and give its default body as
-        // a separate item: `hello(self) -> String` + `hello(self) = ...`. The
-        // parser then yields two entries for one method; merge them so the
-        // completeness check sees it as defaulted, keeping the declared types
-        // (the declaration carries the annotations, the default body usually
-        // does not).
-        let methods: Vec<TraitMethodInfo> = {
-            let mut merged: Vec<TraitMethodInfo> = Vec::new();
-            for m in methods {
-                if let Some(prev) = merged.iter_mut().find(|p| p.name == m.name && p.param_count == m.param_count) {
-                    prev.has_default = prev.has_default || m.has_default;
-                    if prev.return_type == "()" && m.return_type != "()" {
-                        prev.return_type = m.return_type;
-                    }
-                    let prev_untyped = prev.param_types.iter().all(|(_, t)| t == "_" || t == "Self");
-                    let m_typed = m.param_types.iter().any(|(_, t)| t != "_" && t != "Self");
-                    if prev_untyped && m_typed {
-                        prev.param_types = m.param_types;
-                    }
-                } else {
-                    merged.push(m);
-                }
-            }
-            merged
-        };
+        let methods = self.build_trait_method_infos(&def.methods);
 
         // Store the full AST if it has any default methods (needed for compile_trait_impl)
         if def.methods.iter().any(|m| m.default_impl.is_some()) {
@@ -1354,6 +1291,68 @@ impl Compiler {
         }
 
         Ok(())
+    }
+
+    /// Build TraitMethodInfo entries for a trait definition's methods, merging
+    /// a method's separate signature declaration and default body into ONE
+    /// entry (defaulted if ANY entry has a body; the declared types win over
+    /// the default body's untyped params). Every place that registers a trait
+    /// definition must use this, or declared+defaulted methods get demanded
+    /// from implementors again.
+    pub(super) fn build_trait_method_infos(&self, methods: &[TraitMethod]) -> Vec<TraitMethodInfo> {
+        let raw: Vec<TraitMethodInfo> = methods
+            .iter()
+            .map(|m| {
+                let param_types: Vec<(String, String)> = m.params.iter()
+                    .map(|p| {
+                        let pname = self.pattern_binding_name(&p.pattern)
+                            .unwrap_or_else(|| "_".to_string());
+                        let ptype = p.ty.as_ref()
+                            .map(|ty| {
+                                let s = self.type_expr_to_string(ty);
+                                // Normalize lowercase "self" to "Self" so downstream
+                                // .replace("Self", impl_type) works for params like `other: self`
+                                if s == "self" { "Self".to_string() } else { s }
+                            })
+                            .unwrap_or_else(|| "_".to_string());
+                        (pname, ptype)
+                    })
+                    .collect();
+                TraitMethodInfo {
+                    name: m.name.node.clone(),
+                    param_count: m.params.len(),
+                    has_default: m.default_impl.is_some(),
+                    return_type: m.return_type.as_ref()
+                        .map(|ty| {
+                            let s = self.type_expr_to_string(ty);
+                            if s == "self" { "Self".to_string() } else { s }
+                        })
+                        .unwrap_or_else(|| "()".to_string()),
+                    param_types,
+                    required_params: {
+                        let req = m.params.iter().filter(|p| p.default.is_none()).count();
+                        if req < m.params.len() { Some(req) } else { None }
+                    },
+                }
+            })
+            .collect();
+        let mut merged: Vec<TraitMethodInfo> = Vec::new();
+        for m in raw {
+            if let Some(prev) = merged.iter_mut().find(|p| p.name == m.name && p.param_count == m.param_count) {
+                prev.has_default = prev.has_default || m.has_default;
+                if prev.return_type == "()" && m.return_type != "()" {
+                    prev.return_type = m.return_type;
+                }
+                let prev_untyped = prev.param_types.iter().all(|(_, t)| t == "_" || t == "Self");
+                let m_typed = m.param_types.iter().any(|(_, t)| t != "_" && t != "Self");
+                if prev_untyped && m_typed {
+                    prev.param_types = m.param_types;
+                }
+            } else {
+                merged.push(m);
+            }
+        }
+        merged
     }
 
     /// Check that all trait implementations have all required methods.

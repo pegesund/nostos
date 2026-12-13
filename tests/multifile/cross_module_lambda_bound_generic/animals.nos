@@ -1,0 +1,9 @@
+use noisy.{Noisy}
+pub type Dog = { n: String }
+Dog: Noisy
+    speak(self) = "woof"
+end
+pub type Cat = { n: String }
+Cat: Noisy
+    speak(self) = "meow"
+end
