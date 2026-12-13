@@ -6296,6 +6296,51 @@ impl Compiler {
         if registered_any { Some(base) } else { None }
     }
 
+    /// THE whitelist for errors that may abort a monomorphization attempt and
+    /// be propagated (or deferred) instead of falling back to the empty
+    /// polymorphic stub, which would crash at runtime with "Instruction
+    /// pointer out of bounds". One definition — every mono-attempt error
+    /// handler must use this, not its own copy.
+    fn is_mono_deferrable_error(e: &CompileError) -> bool {
+        matches!(
+            e,
+            CompileError::TypeError { .. }
+                | CompileError::ArgumentTypeMismatch { .. }
+                | CompileError::UnresolvedTraitMethod { .. }
+                | CompileError::TraitBoundNotSatisfied { .. }
+                | CompileError::UnknownFunction { .. }
+                | CompileError::UnknownVariable { .. }
+        )
+    }
+
+    /// THE decision point for runtime trait dispatch from a lambda/closure
+    /// body (current_function_name is None — the lambda compiles ONCE, so
+    /// there is no enclosing monomorphization to defer to). Tries, in order:
+    /// trait-method dispatch aliases ("method/Type" per impl), then whole-impl
+    /// specialization of a trait-bounded generic callee. Returns the name to
+    /// CallByName when some strategy registered dispatch targets; the caller
+    /// compiles the arguments and emits the call. Every site that handles
+    /// UnresolvedTraitMethod in lambda context must go through this, not wire
+    /// its own strategy subset.
+    fn lambda_runtime_dispatch_name(&mut self, name: &str) -> Option<String> {
+        if self.current_function_name.is_some() {
+            return None;
+        }
+        if self.register_trait_dispatch_aliases(name) {
+            return Some(name.split('/').next().unwrap_or(name).to_string());
+        }
+        self.specialize_bounded_generic_for_all_impls(name)
+    }
+
+    /// Emit a runtime-dispatched call by name (companion to
+    /// lambda_runtime_dispatch_name).
+    fn emit_call_by_name(&mut self, name: String, arg_regs: Vec<Reg>, line: usize) -> Reg {
+        let name_idx = self.chunk.add_constant(Value::String(Arc::new(name)));
+        let dst = self.alloc_reg();
+        self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
+        dst
+    }
+
     /// Register runtime dispatch aliases "method/Type,..." for every impl of
     /// a trait method, so the VM's CallByName overload fallback (name + actual
     /// argument types, e.g. "speak/Dog") finds the impl functions, which are
@@ -15142,12 +15187,7 @@ impl Compiler {
                                     match self.compile_monomorphized_variant(&call_name, &mono_arg_types_ufcs, &param_names_mono) {
                                         Ok(mangled_name) => mangled_name,
                                         Err(e) => {
-                                            if matches!(e, CompileError::TypeError { .. }
-                                | CompileError::ArgumentTypeMismatch { .. }
-                                                | CompileError::UnresolvedTraitMethod { .. }
-                                                | CompileError::TraitBoundNotSatisfied { .. }
-                                                | CompileError::UnknownFunction { .. }
-                                                | CompileError::UnknownVariable { .. }) {
+                                            if Self::is_mono_deferrable_error(&e) {
                                                 return Err(e);
                                             }
                                             call_name.clone()
@@ -15195,12 +15235,7 @@ impl Compiler {
                                         match self.compile_monomorphized_variant(&call_name, &resolved_concrete, &param_names_mono) {
                                             Ok(mangled_name) => mangled_name,
                                             Err(e) => {
-                                                if matches!(e, CompileError::TypeError { .. }
-                                | CompileError::ArgumentTypeMismatch { .. }
-                                                    | CompileError::UnresolvedTraitMethod { .. }
-                                                    | CompileError::TraitBoundNotSatisfied { .. }
-                                                    | CompileError::UnknownFunction { .. }
-                                                    | CompileError::UnknownVariable { .. }) {
+                                                if Self::is_mono_deferrable_error(&e) {
                                                     return Err(e);
                                                 }
                                                 call_name.clone()
@@ -15830,18 +15865,14 @@ impl Compiler {
                                 }
                             }
                         }
-                        if self.current_function_name.is_none()
-                            && self.register_trait_dispatch_aliases(&method.node) {
+                        if let Some(dispatch) = self.lambda_runtime_dispatch_name(&method.node) {
                             let obj_reg = self.compile_expr_tail(obj, false)?;
                             let mut arg_regs = vec![obj_reg];
                             for arg in args {
                                 let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
                                 arg_regs.push(reg);
                             }
-                            let name_idx = self.chunk.add_constant(Value::String(Arc::new(method.node.clone())));
-                            let dst = self.alloc_reg();
-                            self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
-                            return Ok(dst);
+                            return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: method.node.clone(),
@@ -16033,18 +16064,14 @@ impl Compiler {
                         // ("speak/Dog"), and CallByName resolves "name/ArgType" from
                         // the actual argument types at runtime, so a trait method on
                         // an unresolved receiver can dispatch dynamically.
-                        if self.current_function_name.is_none()
-                            && self.register_trait_dispatch_aliases(&method.node) {
+                        if let Some(dispatch) = self.lambda_runtime_dispatch_name(&method.node) {
                             let obj_reg = self.compile_expr_tail(obj, false)?;
                             let mut arg_regs = vec![obj_reg];
                             for arg in args {
                                 let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
                                 arg_regs.push(reg);
                             }
-                            let name_idx = self.chunk.add_constant(Value::String(Arc::new(method.node.clone())));
-                            let dst = self.alloc_reg();
-                            self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
-                            return Ok(dst);
+                            return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: method.node.clone(),
@@ -19320,24 +19347,14 @@ impl Compiler {
                                     // No existing variant found - propagate error
                                     return Err(e);
                                 }
-                            } else if matches!(e, CompileError::TypeError { .. }
-                                | CompileError::ArgumentTypeMismatch { .. }
-                                | CompileError::UnresolvedTraitMethod { .. }
-                                | CompileError::TraitBoundNotSatisfied { .. }
-                                | CompileError::UnknownFunction { .. }
-                                | CompileError::UnknownVariable { .. }) {
+                            } else if Self::is_mono_deferrable_error(&e) {
                                 // In a lambda body a mono failure may just mean the
                                 // argument types are genuinely polymorphic there:
                                 // specialize for every impl of the bound and dispatch
                                 // at runtime instead of failing.
-                                if self.current_function_name.is_none()
-                                    && matches!(e, CompileError::UnresolvedTraitMethod { .. })
-                                {
-                                    if let Some(base) = self.specialize_bounded_generic_for_all_impls(&call_name) {
-                                        let name_idx = self.chunk.add_constant(Value::String(Arc::new(base)));
-                                        let dst = self.alloc_reg();
-                                        self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
-                                        return Ok(dst);
+                                if matches!(e, CompileError::UnresolvedTraitMethod { .. }) {
+                                    if let Some(dispatch) = self.lambda_runtime_dispatch_name(&call_name) {
+                                        return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                                     }
                                 }
                                 // If monomorphization fails with a real error, propagate it instead
@@ -19489,12 +19506,7 @@ impl Compiler {
                         match self.compile_monomorphized_variant(&call_name, &resolved_concrete, &param_names) {
                             Ok(mangled_name) => mangled_name,
                             Err(e) => {
-                                if matches!(e, CompileError::TypeError { .. }
-                                | CompileError::ArgumentTypeMismatch { .. }
-                                    | CompileError::UnresolvedTraitMethod { .. }
-                                    | CompileError::TraitBoundNotSatisfied { .. }
-                                    | CompileError::UnknownFunction { .. }
-                                    | CompileError::UnknownVariable { .. }) {
+                                if Self::is_mono_deferrable_error(&e) {
                                     return Err(e);
                                 }
                                 call_name.clone()
@@ -19639,13 +19651,8 @@ impl Compiler {
                         // bounds, register "base/Type" dispatch aliases, and emit
                         // CallByName so the VM picks the variant from the actual
                         // argument types at runtime.
-                        if self.current_function_name.is_none() {
-                            if let Some(base) = self.specialize_bounded_generic_for_all_impls(&call_name) {
-                                let name_idx = self.chunk.add_constant(Value::String(Arc::new(base)));
-                                let dst = self.alloc_reg();
-                                self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
-                                return Ok(dst);
-                            }
+                        if let Some(dispatch) = self.lambda_runtime_dispatch_name(&call_name) {
+                            return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: call_name.clone(),
@@ -19882,12 +19889,8 @@ impl Compiler {
                             // Arg type is known but no trait impl was found for it - the type
                             // may be a generic/type-param (e.g., "a" or "T") that will be
                             // resolved during monomorphization.
-                            if self.current_function_name.is_none()
-                                && self.register_trait_dispatch_aliases(&qualified_name) {
-                                let name_idx = self.chunk.add_constant(Value::String(Arc::new(qualified_name.clone())));
-                                let dst = self.alloc_reg();
-                                self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
-                                return Ok(dst);
+                            if let Some(dispatch) = self.lambda_runtime_dispatch_name(&qualified_name) {
+                                return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                             }
                             return Err(CompileError::UnresolvedTraitMethod {
                                 method: qualified_name.clone(),
@@ -19901,12 +19904,8 @@ impl Compiler {
                         // Signal that monomorphization is needed - when the enclosing
                         // function is monomorphized with concrete types, the arg type
                         // will be known and the trait dispatch above will succeed.
-                        if self.current_function_name.is_none()
-                            && self.register_trait_dispatch_aliases(&qualified_name) {
-                            let name_idx = self.chunk.add_constant(Value::String(Arc::new(qualified_name.clone())));
-                            let dst = self.alloc_reg();
-                            self.chunk.emit(Instruction::CallByName(dst, name_idx, arg_regs.into()), line);
-                            return Ok(dst);
+                        if let Some(dispatch) = self.lambda_runtime_dispatch_name(&qualified_name) {
+                            return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
                         return Err(CompileError::UnresolvedTraitMethod {
                             method: qualified_name.clone(),
