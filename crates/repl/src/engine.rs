@@ -976,13 +976,26 @@ impl ReplEngine {
                     let module_short_name = module_prefix.strip_prefix("stdlib.").unwrap_or(&module_prefix);
                     let is_core_module = !core_modules.is_empty() && core_modules.contains(module_short_name);
 
-                    // Collect function names from this module for prelude imports (only core modules)
+                    // Collect function and public type names from this module for
+                    // prelude imports (only core modules). The types must be included,
+                    // as in the CLI: without them `Result` and `Option` in a signature
+                    // are reported as unknown types when a project is loaded.
                     if is_core_module {
                         for item in &module.items {
-                            if let nostos_syntax::ast::Item::FnDef(fn_def) = item {
-                                let local_name = fn_def.name.node.clone();
-                                let qualified_name = format!("{}.{}", module_prefix, local_name);
-                                stdlib_functions.push((local_name, qualified_name));
+                            match item {
+                                nostos_syntax::ast::Item::FnDef(fn_def) => {
+                                    let local_name = fn_def.name.node.clone();
+                                    let qualified_name = format!("{}.{}", module_prefix, local_name);
+                                    stdlib_functions.push((local_name, qualified_name));
+                                }
+                                nostos_syntax::ast::Item::TypeDef(type_def)
+                                    if matches!(type_def.visibility, nostos_syntax::ast::Visibility::Public) =>
+                                {
+                                    let local_name = type_def.name.node.clone();
+                                    let qualified_name = format!("{}.{}", module_prefix, local_name);
+                                    stdlib_functions.push((local_name, qualified_name));
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -7075,6 +7088,52 @@ impl ReplEngine {
             }
         }
 
+        // Add everything defined in inline `module Name ... end` blocks, under
+        // its qualified name (`Grid.size`). Without this, every call into such
+        // a module from the rest of the file was reported as unknown.
+        // Private functions are registered too: calling one from outside is an
+        // error, but it is "cannot access private function", which the compile
+        // pass below reports. "unknown function" would be the wrong message.
+        fn register_inline_module(
+            module_def: &nostos_syntax::ast::ModuleDef,
+            outer_path: &str,
+            known_functions: &mut HashSet<String>,
+            known_modules: &mut HashSet<String>,
+        ) {
+            let path = if outer_path.is_empty() {
+                module_def.name.node.clone()
+            } else {
+                format!("{}.{}", outer_path, module_def.name.node)
+            };
+            known_modules.insert(path.clone());
+            for item in &module_def.items {
+                match item {
+                    Item::FnDef(fn_def) => {
+                        known_functions.insert(format!("{}.{}", path, fn_def.name.node));
+                    }
+                    Item::TypeDef(type_def) => {
+                        known_functions.insert(format!("{}.{}", path, type_def.name.node));
+                        known_functions.insert(type_def.name.node.clone());
+                        if let TypeBody::Variant(variants) = &type_def.body {
+                            for variant in variants {
+                                known_functions.insert(format!("{}.{}", path, variant.name.node));
+                                known_functions.insert(variant.name.node.clone());
+                            }
+                        }
+                    }
+                    Item::ModuleDef(inner) => {
+                        register_inline_module(inner, &path, known_functions, known_modules);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for item in &module.items {
+            if let Item::ModuleDef(module_def) = item {
+                register_inline_module(module_def, "", &mut known_functions, &mut known_modules);
+            }
+        }
+
         // Build maps for supertrait checking
         // 1. Collect trait definitions from this module and compiler
         let mut trait_supertraits: HashMap<String, Vec<String>> = HashMap::new();
@@ -7485,6 +7544,23 @@ impl ReplEngine {
             }
         }
 
+        // The dotted path of a receiver like `Outer.Inner`, when it names a
+        // known nested module. Single names are handled by the callers.
+        fn nested_module_path(expr: &Expr, known_modules: &HashSet<String>) -> Option<String> {
+            fn dotted(expr: &Expr) -> Option<String> {
+                match expr {
+                    Expr::Var(ident) => Some(ident.node.clone()),
+                    Expr::Record(ident, fields, _) if fields.is_empty() => Some(ident.node.clone()),
+                    Expr::FieldAccess(base, field, _) => Some(format!("{}.{}", dotted(base)?, field.node)),
+                    _ => None,
+                }
+            }
+            if !matches!(expr, Expr::FieldAccess(..)) {
+                return None;
+            }
+            dotted(expr).filter(|path| known_modules.contains(path))
+        }
+
         // Helper to extract function name from call expression
         // Span of the name in a call: `f` in `f(x)`, `func` in `Module.func(x)`.
         fn call_name_span(callee: &Expr, call_span: nostos_syntax::ast::Span) -> nostos_syntax::ast::Span {
@@ -7658,6 +7734,21 @@ impl ReplEngine {
                     }
                 }
                 Expr::MethodCall(receiver, method, args, span) => {
+                    // `Outer.Inner.f(x)`: the receiver is a path of nested modules,
+                    // not a value. Check it as one qualified call, and do not
+                    // treat `Outer` as a constructor or `f` as a method on an
+                    // unknown type.
+                    if let Some(module_path) = nested_module_path(receiver, known_modules) {
+                        calls.push((format!("{}.{}", module_path, method.node), method.span, args.len(), true));
+                        for arg in args {
+                            let expr = match arg {
+                                CallArg::Positional(e) | CallArg::Named(_, e) => e,
+                            };
+                            collect_calls(expr, calls, local_types, variant_constructors, known_modules);
+                        }
+                        return;
+                    }
+
                     // Try to determine the receiver type for method validation
                     // Priority: Imported module > Capitalized module > Variable type lookup > Expression type inference
                     let receiver_type = match receiver.as_ref() {
@@ -7949,9 +8040,13 @@ impl ReplEngine {
                     }
                 }
 
-                // Check if method exists (either as known function or UFCS)
+                // Check if method exists (either as known function or UFCS).
+                // `x.f(a)` is `f(x, a)` for any function f, whatever the type of
+                // x, so a known function name is enough for an instance call.
+                // A qualified call (`Map.f(x)`) must name a function of that type.
                 if known_functions.contains(&call_name) ||
-                   is_valid_ufcs_method(type_name, method_name, &known_functions) {
+                   is_valid_ufcs_method(type_name, method_name, &known_functions) ||
+                   (!is_qualified_call && known_functions.contains(method_name)) {
                     // Method exists - now check trait requirements
                     // Extract element type for List types (e.g., "List[Bool]" -> "Bool")
                     let elem_type = if type_name.starts_with("List[") && type_name.ends_with(']') {
@@ -8140,6 +8235,10 @@ impl ReplEngine {
                     // Report trait errors (e.g., Color does not implement Ord)
                     collected_errors.push(line.error(format!("{} does not implement {} (required by this operation)", ty, trait_name)));
                 }
+                nostos_compiler::CompileError::PrivateAccess { .. } => {
+                    // The function exists, so a missing stdlib cannot be the cause.
+                    collected_errors.push(line.error(e.to_string()));
+                }
                 _ => {
                     // Other errors (like unknown function) might be due to missing stdlib
                 }
@@ -8207,6 +8306,10 @@ impl ReplEngine {
                 nostos_compiler::CompileError::TraitNotImplemented { ty, trait_name, .. } => {
                     // Report trait errors (e.g., Color does not implement Ord)
                     collected_errors.push(line.error(format!("{} does not implement {} (required by this operation)", ty, trait_name)));
+                }
+                nostos_compiler::CompileError::PrivateAccess { .. } => {
+                    // The function exists, so a missing stdlib cannot be the cause.
+                    collected_errors.push(line.error(error.to_string()));
                 }
                 _ => {
                     // Other errors (like unknown function) might be due to missing stdlib
@@ -10652,6 +10755,29 @@ mod tests {
 
         // Cleanup
         fs::remove_dir_all(&temp_dir).ok();
+    }
+
+    #[test]
+    fn test_load_directory_knows_result_and_option_in_signatures() {
+        // Result and Option come from the stdlib prelude. A signature that
+        // names them must not make the project load report "unknown type".
+        let temp_dir = std::env::temp_dir().join(format!("nostos_test_prelude_types_{}", std::process::id()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let mut f = fs::File::create(temp_dir.join("main.nos")).unwrap();
+        writeln!(f, "module Grid\n    pub parse(s: String) -> Result[Int, String] = Ok(1)\nend\n").unwrap();
+        writeln!(f, "top(s: String) -> Result[Int, String] = Ok(2)\n").unwrap();
+        writeln!(f, "maybe(s: String) -> Option[Int] = Some(3)\n").unwrap();
+        writeln!(f, "main() = Grid.parse(\"1\").unwrap() + top(\"1\").unwrap() + maybe(\"1\").unwrap()").unwrap();
+        drop(f);
+
+        let config = ReplConfig { enable_jit: false, num_threads: 1 };
+        let mut engine = ReplEngine::new(config);
+        engine.load_stdlib().unwrap();
+        engine.load_directory(temp_dir.to_str().unwrap()).unwrap();
+
+        let errors = engine.get_error_definitions();
+        fs::remove_dir_all(&temp_dir).ok();
+        assert!(errors.is_empty(), "project load reported errors: {:?}", errors);
     }
 
     #[test]
@@ -16722,6 +16848,75 @@ main() = {
         let err = result.unwrap_err().join("; ");
         println!("Error: {}", err);
         assert!(err.contains("contains") && err.contains("expects"), "Should catch arity error");
+    }
+
+    /// Errors from the check that claim something is unknown.
+    fn unknown_errors(code: &str) -> Vec<String> {
+        let engine = ReplEngine::new(ReplConfig::default());
+        engine.check_module_compiles("", code).err().unwrap_or_default()
+            .into_iter().filter(|e| e.contains("unknown")).collect()
+    }
+
+    #[test]
+    fn test_functions_of_inline_module_are_known() {
+        let code = "module Grid\n    pub size(n: Int) = n\n    helper(n: Int) = n\n    pub twice(n: Int) = helper(n) * 2\nend\n\nmain() = Grid.size(1) + Grid.twice(2)\n";
+        let errors = unknown_errors(code);
+        assert!(errors.is_empty(), "inline module functions must be known, got {:?}", errors);
+    }
+
+    #[test]
+    fn test_unknown_function_in_inline_module_is_still_reported() {
+        let code = "module Grid\n    pub size(n: Int) = n\nend\n\nmain() = Grid.nope(1)\n";
+        let errors = unknown_errors(code);
+        assert!(errors.iter().any(|e| e.contains("Grid.nope")), "expected an error for Grid.nope, got {:?}", errors);
+    }
+
+    #[test]
+    fn test_result_type_inside_inline_module_is_known() {
+        let code = "module Grid\n    pub parse(s: String) -> Result[Int, String] = Ok(1)\nend\n\nmain() = Grid.parse(\"1\")\n";
+        let errors = unknown_errors(code);
+        assert!(errors.is_empty(), "Result inside a module must be known, got {:?}", errors);
+    }
+
+    #[test]
+    fn test_functions_of_nested_inline_modules_are_known() {
+        let code = "module Outer\n    module Inner\n        pub f(n: Int) = n + 1\n    end\nend\n\nmain() = Outer.Inner.f(1)\n";
+        let engine = ReplEngine::new(ReplConfig::default());
+        let result = engine.check_module_compiles("", code);
+        assert!(result.is_ok(), "nested module calls must be accepted, got {:?}", result);
+    }
+
+    #[test]
+    fn test_unknown_function_in_nested_inline_module_is_reported() {
+        let code = "module Outer\n    module Inner\n        pub f(n: Int) = n + 1\n    end\nend\n\nmain() = Outer.Inner.nope(1)\n";
+        let errors = unknown_errors(code);
+        assert!(errors.iter().any(|e| e.contains("Outer.Inner.nope")), "expected an error for Outer.Inner.nope, got {:?}", errors);
+    }
+
+    #[test]
+    fn test_private_function_of_inline_module_is_reported_as_private() {
+        let code = "module Grid\n    helper(n: Int) = n\n    pub size(n: Int) = helper(n)\nend\n\nmain() = Grid.helper(1)\n";
+        let engine = ReplEngine::new(ReplConfig::default());
+        let errors = engine.check_module_compiles("", code).err().unwrap_or_default();
+        assert!(
+            errors.iter().any(|e| e.contains("cannot access private function `helper`")),
+            "expected a private access error, got {:?}", errors
+        );
+        assert!(!errors.iter().any(|e| e.contains("unknown")), "must not be reported as unknown, got {:?}", errors);
+    }
+
+    #[test]
+    fn test_user_function_called_as_method_on_map_is_known() {
+        let code = "addOrInsert(map: Map[String, Int], key: String, value: Int) = map.insert(key, value)\n\nmain() = {\n    m = %{\"a\": 1}\n    m.addOrInsert(\"b\", 2)\n}\n";
+        let errors = unknown_errors(code);
+        assert!(errors.is_empty(), "a user function called with UFCS on a Map must be known, got {:?}", errors);
+    }
+
+    #[test]
+    fn test_unknown_method_on_map_is_still_reported() {
+        let code = "main() = {\n    m = %{\"a\": 1}\n    m.nope(\"b\", 2)\n}\n";
+        let errors = unknown_errors(code);
+        assert!(errors.iter().any(|e| e.contains("nope")), "expected an error for nope, got {:?}", errors);
     }
 
     #[test]
