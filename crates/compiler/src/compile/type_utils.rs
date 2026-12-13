@@ -471,7 +471,7 @@ impl Compiler {
             next_id: &mut u32,
         ) -> nostos_types::Type {
             use nostos_types::Type;
-            let mut key_to_var = |key: String,
+            let key_to_var = |key: String,
                                   canon: &mut std::collections::HashMap<String, u32>,
                                   next_id: &mut u32| {
                 let id = *canon.entry(key).or_insert_with(|| {

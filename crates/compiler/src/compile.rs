@@ -5718,8 +5718,6 @@ impl Compiler {
         }
     }
 
-    /// Convert a TypeExpr to a Type with current_type_bindings substituted.
-
     /// Lambda-context fallback for calls to a trait-bounded generic function
     /// whose argument types stay polymorphic (the lambda is used at several
     /// types): specialize the callee for EVERY type implementing its bounds

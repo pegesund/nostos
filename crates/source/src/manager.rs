@@ -1095,19 +1095,6 @@ impl SourceManager {
         Ok(written)
     }
 
-    /// Extend a definition's span start to cover a `var`/`pub` keyword prefix on
-    /// the same line, and any doc comment block directly above it.
-    fn extend_decl_start(content: &str, span_start: usize) -> usize {
-        let line_start = content[..span_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let prefix = content[line_start..span_start].trim();
-        let start = if prefix.is_empty() || matches!(prefix, "var" | "pub" | "pub var") {
-            line_start
-        } else {
-            span_start
-        };
-        find_doc_comment_start(content, start)
-    }
-
     /// Merge the module's modeled definitions into the existing file content,
     /// leaving everything the model does not know about (imports, const, mvar,
     /// trait impls, test blocks, comments, ordering) untouched.
