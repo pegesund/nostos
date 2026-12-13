@@ -31861,12 +31861,23 @@ scope_depth: self.block_depth,
         // signature types are skipped, so generic functions stay general.
         if let Some(ref inferred) = inferred_fn_ty {
             let prefix = format!("{}/", qualified_name);
+            // The signature STRING is the more enriched source here: phase-1
+            // batch enrichment can resolve params to concrete types from call
+            // sites without re-running per-function inference, so the typed
+            // channel may lag behind it. Parse the string first; use the typed
+            // params only when no string can be parsed.
             let enriched_sig = self.functions.iter()
                 .filter(|(k, _)| k.as_str() == qualified_name || k.starts_with(&prefix))
                 .find_map(|(_, fv)| fv.signature.clone());
-            if let Some(sig) = enriched_sig {
-                if let Some(sig_ft) = self.parse_signature_string(&sig) {
-                    ctx.set_param_seeds(&inferred.params, &sig_ft.params);
+            if let Some(sig_ft) = enriched_sig.as_ref().and_then(|sig| self.parse_signature_string(sig)) {
+                ctx.set_param_seeds(&inferred.params, &sig_ft.params);
+            } else {
+                let typed_params = self.functions.keys()
+                    .find(|k| k.as_str() == qualified_name || k.starts_with(&prefix))
+                    .and_then(|k| self.inferred_fn_types.get(k))
+                    .map(|ft| ft.params.clone());
+                if let Some(params) = typed_params {
+                    ctx.set_param_seeds(&inferred.params, &params);
                 }
             }
         }

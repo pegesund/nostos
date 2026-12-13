@@ -1,0 +1,11 @@
+# expect: 20
+# Reverse-order generic chain where the innermost returns a tuple mixing the
+# param directly and inside a container: identity must survive the typed
+# signature channel through both re-inference and registration.
+h(y) = g(y)
+g[T](x: T) = f(x)
+f[U](a: U) = (a, [a])
+main() = {
+    (v, l) = h(10)
+    println(show(v + l[0]))
+}
