@@ -44,6 +44,84 @@ impl Compiler {
     /// Returns a vec of (function_name, error, source_filename, source_code) for functions that failed to compile.
     /// Functions that compile successfully get their signatures set.
     ///
+    /// Reorder a compilation batch callee-first (see the call site for the
+    /// full rationale). Dependencies are approximated by tokenizing each
+    /// function's source span and matching tokens against the other batch
+    /// functions' bare names; emission is a stable Kahn-style loop that falls
+    /// back to declaration order inside cycles.
+    fn order_pending_by_dependencies(
+        pending: Vec<(FnDef, Vec<String>, HashMap<String, String>, Vec<usize>, Arc<String>, String)>,
+    ) -> Vec<(FnDef, Vec<String>, HashMap<String, String>, Vec<usize>, Arc<String>, String)> {
+        let n = pending.len();
+        if n <= 1 {
+            return pending;
+        }
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, (fn_def, ..)) in pending.iter().enumerate() {
+            by_name.entry(fn_def.name.node.as_str()).or_default().push(i);
+        }
+        // deps[i] = batch indices referenced from fn i's source text.
+        let mut deps: Vec<std::collections::HashSet<usize>> = vec![Default::default(); n];
+        for (i, (fn_def, _, _, _, source, _)) in pending.iter().enumerate() {
+            let start = fn_def.span.start.min(source.len());
+            let end = fn_def.span.end.min(source.len());
+            let text = &source[start..end];
+            let mut token_start: Option<usize> = None;
+            let bytes = text.as_bytes();
+            let mut flush = |ts: usize, te: usize, deps_i: &mut std::collections::HashSet<usize>| {
+                let tok = &text[ts..te];
+                if tok != fn_def.name.node.as_str() {
+                    if let Some(js) = by_name.get(tok) {
+                        for &j in js {
+                            if j != i {
+                                deps_i.insert(j);
+                            }
+                        }
+                    }
+                }
+            };
+            for (pos, &bch) in bytes.iter().enumerate() {
+                let is_ident = bch == b'_' || bch.is_ascii_alphanumeric();
+                match (token_start, is_ident) {
+                    (None, true) => {
+                        // identifiers cannot start with a digit
+                        if !bch.is_ascii_digit() {
+                            token_start = Some(pos);
+                        }
+                    }
+                    (Some(ts), false) => {
+                        flush(ts, pos, &mut deps[i]);
+                        token_start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ts) = token_start {
+                flush(ts, bytes.len(), &mut deps[i]);
+            }
+        }
+        // Stable Kahn: emit the earliest-declared function whose deps are all
+        // emitted; when none qualifies (cycle), emit the earliest remaining.
+        let mut emitted = vec![false; n];
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        while order.len() < n {
+            let next = (0..n)
+                .filter(|&i| !emitted[i])
+                .find(|&i| deps[i].iter().all(|&j| emitted[j]))
+                .or_else(|| (0..n).find(|&i| !emitted[i]))
+                .expect("some function remains");
+            emitted[next] = true;
+            order.push(next);
+        }
+        // Reassemble in the chosen order.
+        let mut slots: Vec<Option<(FnDef, Vec<String>, HashMap<String, String>, Vec<usize>, Arc<String>, String)>> =
+            pending.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .map(|i| slots[i].take().expect("each index used once"))
+            .collect()
+    }
+
     /// This uses two passes to handle dependencies:
     /// 1. First pass: compile all functions (some may get placeholder type 'a' for dependencies)
     /// 2. Second pass: re-run HM inference for functions with 'a' in their signatures
@@ -1753,6 +1831,17 @@ impl Compiler {
         let mut fn_compile_info: Vec<(FnDef, Vec<String>, HashMap<String, String>, Vec<usize>, Arc<String>, String)> = Vec::new();
         // (index into fn_compile_info, fn_name, error, source_name, source)
         let mut failed_first_pass: Vec<(usize, String, CompileError, String, Arc<String>)> = Vec::new();
+
+        // Dependency-ordered compilation: compile callees before callers where
+        // the reference graph allows, so first-pass inference sees real
+        // signatures instead of provisional ones. The graph is approximated by
+        // scanning each function's source tokens for the names of the other
+        // functions in the batch — an over-approximation (a name in a comment
+        // or string counts) that only affects ORDER, never correctness: cycles
+        // and any missed edges are still handled by the signature fixpoint and
+        // the failed-first-pass retry below. Ties and cycles keep declaration
+        // order.
+        let pending = Self::order_pending_by_dependencies(pending);
 
         for (fn_def, module_path, imports, line_starts, source, source_name) in pending {
             let saved_path = self.module_path.clone();
