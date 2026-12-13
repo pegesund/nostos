@@ -1,0 +1,17 @@
+# expect_error: mismatch_span_in_lambda.nos:13:13
+# The map gets both (Int, Int) and () as values. The mismatch must be reported
+# at an insert, not at the unrelated `w ++ "y"` on the last line of the lambda.
+# The solver saves this error and keeps going, and the later checks of
+# `w ++ "y"` used to replace the span of the saved error with their own.
+
+nothing() = {
+}
+
+main() = {
+    var m = %{}
+    ["p"].each(w => {
+        m = m.insert("a", (1, 2))
+        m = m.insert("b", nothing())
+        println(w ++ "y")
+    })
+}
