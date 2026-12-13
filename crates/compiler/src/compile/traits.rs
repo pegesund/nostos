@@ -145,6 +145,32 @@ impl Compiler {
             })
             .collect();
 
+        // A trait may DECLARE a method's signature and give its default body as
+        // a separate item: `hello(self) -> String` + `hello(self) = ...`. The
+        // parser then yields two entries for one method; merge them so the
+        // completeness check sees it as defaulted, keeping the declared types
+        // (the declaration carries the annotations, the default body usually
+        // does not).
+        let methods: Vec<TraitMethodInfo> = {
+            let mut merged: Vec<TraitMethodInfo> = Vec::new();
+            for m in methods {
+                if let Some(prev) = merged.iter_mut().find(|p| p.name == m.name && p.param_count == m.param_count) {
+                    prev.has_default = prev.has_default || m.has_default;
+                    if prev.return_type == "()" && m.return_type != "()" {
+                        prev.return_type = m.return_type;
+                    }
+                    let prev_untyped = prev.param_types.iter().all(|(_, t)| t == "_" || t == "Self");
+                    let m_typed = m.param_types.iter().any(|(_, t)| t != "_" && t != "Self");
+                    if prev_untyped && m_typed {
+                        prev.param_types = m.param_types;
+                    }
+                } else {
+                    merged.push(m);
+                }
+            }
+            merged
+        };
+
         // Store the full AST if it has any default methods (needed for compile_trait_impl)
         if def.methods.iter().any(|m| m.default_impl.is_some()) {
             self.trait_defs_ast.insert(name.clone(), def.clone());

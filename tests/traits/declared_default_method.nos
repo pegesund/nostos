@@ -1,0 +1,24 @@
+# expect: hi p1 hi p2
+# A trait may DECLARE a method's signature and give its default body as a
+# separate item. Implementors without an explicit override must still conform,
+# and dynamic dispatch from a lambda (both pipe and method-call form) works.
+trait Greet
+    name(self) -> String
+    hello(self) -> String
+    hello(self) = "hi " ++ self.name()
+end
+
+type P1 = { v: Int }
+P1: Greet
+    name(self) = "p1"
+end
+
+type P2 = { v: Int }
+P2: Greet
+    name(self) = "p2"
+end
+
+main() = {
+    f = (p) => p |> hello
+    println(f(P1(1)) ++ " " ++ f(P2(2)))
+}
