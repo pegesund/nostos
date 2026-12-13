@@ -1,0 +1,10 @@
+# expect_error: expected Option[Int], found Int
+# `parts[0].toInt()` on a String element is an Option[Int], so using it as a
+# number must be a compile error. It used to compile and fail at runtime,
+# because the call was typed from the generic builtin `toInt: a -> Int`.
+
+main() = {
+    parts = "25 321".split(" ")
+    o = parts[0].toInt()
+    o + 1
+}
