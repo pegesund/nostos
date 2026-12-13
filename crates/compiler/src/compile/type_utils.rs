@@ -447,10 +447,22 @@ impl Compiler {
         signature: Option<&str>,
         required_params: Option<usize>,
     ) -> Option<nostos_types::FunctionType> {
-        if signature.map(|sig| sig.contains("=>")).unwrap_or(true) {
+        let sig = signature?;
+        let (captured_sig, ft) = self.inferred_fn_types.get(fn_name)?;
+        // Coherence: serve the typed entry only while the display string it
+        // was captured with is still the function's signature. Enrichment
+        // paths that bypass per-function inference update only the string.
+        if captured_sig != sig {
             return None;
         }
-        let ft = self.inferred_fn_types.get(fn_name)?;
+        if sig.contains("=>") {
+            // Bounds-carrying signature: the typed entry was captured in the
+            // exact parser shape (letter Vars + letter-named type_params with
+            // the generated constraint clauses) — serve it as-is.
+            let mut ft = ft.clone();
+            ft.required_params = required_params;
+            return Some(ft);
+        }
         let mut canon: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let mut next_id: u32 = 1;
         fn to_var_form(

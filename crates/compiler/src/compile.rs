@@ -1716,10 +1716,13 @@ pub struct Compiler {
     current_fn_type_params: Vec<TypeParam>,
     /// TYPED inferred signatures, keyed like self.functions. This is the typed
     /// phase boundary: the FunctionType exactly as HM inference resolved it,
-    /// with Var/TypeParam identity preserved and trait bounds carried per var
-    /// id. Consumers prefer this over re-parsing the display string, which
-    /// renames type params by letter convention and loses identity.
-    inferred_fn_types: HashMap<String, nostos_types::FunctionType>,
+    /// with Var/TypeParam identity preserved. Each entry carries the display
+    /// string it was captured with: consumers serve the typed value only when
+    /// that string still matches the function's current signature, so an
+    /// enrichment that bypasses per-function inference (phase-1 batch
+    /// enrichment writes concrete strings) can never be shadowed by a stale
+    /// typed entry.
+    inferred_fn_types: HashMap<String, (String, nostos_types::FunctionType)>,
     /// The typed signature produced by the most recent try_hm_inference call,
     /// for the signature-string storage sites to pick up (take()).
     last_inferred_fn_type: Option<nostos_types::FunctionType>,
@@ -11491,11 +11494,11 @@ impl Compiler {
                         }
                         if let Some(fn_val) = self.functions.get(&name) {
                             let mut new_fn_val = (**fn_val).clone();
-                            new_fn_val.signature = Some(sig);
+                            new_fn_val.signature = Some(sig.clone());
                             self.functions.insert(name.clone(), Arc::new(new_fn_val));
                         }
                         if let Some(ft) = self.last_inferred_fn_type.take() {
-                            self.inferred_fn_types.insert(name.clone(), ft);
+                            self.inferred_fn_types.insert(name.clone(), (sig, ft));
                         }
                         // Restore state and return success
                         self.chunk = saved_chunk;
@@ -11624,7 +11627,7 @@ impl Compiler {
             signature: {
                 let sig = self.infer_signature(def);
                 if let Some(ft) = self.last_inferred_fn_type.take() {
-                    self.inferred_fn_types.insert(name.clone(), ft);
+                    self.inferred_fn_types.insert(name.clone(), (sig.clone(), ft));
                 }
                 Some(sig)
             },
@@ -30633,6 +30636,118 @@ scope_depth: self.block_depth,
             }
         }
 
+        // Typed phase boundary for BOUNDS-CARRYING signatures: rebuild the
+        // typed capture in the exact shape parse_signature_string would
+        // produce from the final display string — letter-indexed Vars tied to
+        // letter-named type_params (instantiate_function's letter convention)
+        // — but converted directly from the resolved types and the letter
+        // maps, with no string parsing involved. The constraint clauses are
+        // the ones generated just above, already letter-encoded. When a type
+        // cannot be expressed in letter form the capture is cleared and the
+        // string path serves this function.
+        if !bounds.is_empty() {
+            fn letter_var(ch: char) -> nostos_types::Type {
+                nostos_types::Type::Var((ch as u32) - ('a' as u32) + 1)
+            }
+            fn to_letter_form(
+                ty: &nostos_types::Type,
+                var_map: &HashMap<u32, char>,
+                type_param_map: &HashMap<String, char>,
+                named_letters: &HashSet<char>,
+            ) -> Option<nostos_types::Type> {
+                use nostos_types::Type;
+                Some(match ty {
+                    Type::Var(id) => letter_var(*var_map.get(id)?),
+                    Type::TypeParam(n) if n == "Self" => ty.clone(),
+                    Type::TypeParam(n) => letter_var(*type_param_map.get(n)?),
+                    Type::Named { name, args } if args.is_empty()
+                        && name.len() == 1
+                        && name.chars().next().map(|c| c.is_ascii_lowercase() && named_letters.contains(&c)).unwrap_or(false) =>
+                    {
+                        letter_var(name.chars().next().unwrap())
+                    }
+                    Type::List(e) => Type::List(Box::new(to_letter_form(e, var_map, type_param_map, named_letters)?)),
+                    Type::Array(e) => Type::Array(Box::new(to_letter_form(e, var_map, type_param_map, named_letters)?)),
+                    Type::Set(e) => Type::Set(Box::new(to_letter_form(e, var_map, type_param_map, named_letters)?)),
+                    Type::IO(e) => Type::IO(Box::new(to_letter_form(e, var_map, type_param_map, named_letters)?)),
+                    Type::Map(k, v) => Type::Map(
+                        Box::new(to_letter_form(k, var_map, type_param_map, named_letters)?),
+                        Box::new(to_letter_form(v, var_map, type_param_map, named_letters)?),
+                    ),
+                    Type::Tuple(es) => Type::Tuple(
+                        es.iter()
+                            .map(|e| to_letter_form(e, var_map, type_param_map, named_letters))
+                            .collect::<Option<Vec<_>>>()?,
+                    ),
+                    Type::Named { name, args } => Type::Named {
+                        name: name.clone(),
+                        args: args
+                            .iter()
+                            .map(|a| to_letter_form(a, var_map, type_param_map, named_letters))
+                            .collect::<Option<Vec<_>>>()?,
+                    },
+                    Type::Function(ft) => Type::Function(nostos_types::FunctionType {
+                        type_params: ft.type_params.clone(),
+                        params: ft
+                            .params
+                            .iter()
+                            .map(|p| to_letter_form(p, var_map, type_param_map, named_letters))
+                            .collect::<Option<Vec<_>>>()?,
+                        ret: Box::new(to_letter_form(&ft.ret, var_map, type_param_map, named_letters)?),
+                        required_params: ft.required_params,
+                        var_bounds: ft.var_bounds.clone(),
+                    }),
+                    other => other.clone(),
+                })
+            }
+            let letter_params: Option<Vec<nostos_types::Type>> = resolved_params
+                .iter()
+                .map(|t| to_letter_form(t, &var_map, &type_param_map, &named_type_param_letters))
+                .collect();
+            let letter_ret = to_letter_form(&resolved_ret, &var_map, &type_param_map, &named_type_param_letters);
+            self.last_inferred_fn_type = match (letter_params, letter_ret) {
+                (Some(lp), Some(lr)) => {
+                    // One TypeParam entry per constrained letter, grouped from
+                    // the generated clauses ("Num a", "HasField(0,c) a", ...).
+                    let mut tps: Vec<nostos_types::TypeParam> = Vec::new();
+                    let mut well_formed = true;
+                    for clause in &bounds {
+                        let mut it = clause.rsplitn(2, ' ');
+                        match (it.next(), it.next()) {
+                            (Some(name), Some(constraint)) if !name.is_empty() && !constraint.is_empty() => {
+                                if let Some(tp) = tps.iter_mut().find(|tp| tp.name == name) {
+                                    if !tp.constraints.iter().any(|c| c == constraint) {
+                                        tp.constraints.push(constraint.to_string());
+                                    }
+                                } else {
+                                    tps.push(nostos_types::TypeParam {
+                                        name: name.to_string(),
+                                        constraints: vec![constraint.to_string()],
+                                    });
+                                }
+                            }
+                            _ => {
+                                well_formed = false;
+                                break;
+                            }
+                        }
+                    }
+                    if well_formed {
+                        Some(nostos_types::FunctionType {
+                            type_params: tps,
+                            params: lp,
+                            ret: Box::new(lr),
+                            required_params: func_ty.required_params,
+                            var_bounds: vec![],
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+        }
+
         // Format the signature with constraint prefix if there are bounds
         let type_sig = if param_types.is_empty() {
             ret_type
@@ -31875,7 +31990,7 @@ scope_depth: self.block_depth,
                 let typed_params = self.functions.keys()
                     .find(|k| k.as_str() == qualified_name || k.starts_with(&prefix))
                     .and_then(|k| self.inferred_fn_types.get(k))
-                    .map(|ft| ft.params.clone());
+                    .map(|(_, ft)| ft.params.clone());
                 if let Some(params) = typed_params {
                     ctx.set_param_seeds(&inferred.params, &params);
                 }

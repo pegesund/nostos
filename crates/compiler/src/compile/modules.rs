@@ -1929,11 +1929,11 @@ impl Compiler {
                     }
                     if let Some(fn_val) = self.functions.get(lookup_key) {
                         let mut new_fn_val = (**fn_val).clone();
-                        new_fn_val.signature = Some(sig);
+                        new_fn_val.signature = Some(sig.clone());
                         self.functions.insert(lookup_key.clone(), Arc::new(new_fn_val));
                     }
                     if let Some(ft) = self.last_inferred_fn_type.take() {
-                        self.inferred_fn_types.insert(lookup_key.clone(), ft);
+                        self.inferred_fn_types.insert(lookup_key.clone(), (sig, ft));
                     }
                     self.module_path = saved_path2;
                     self.imports = saved_imports2;
@@ -2359,7 +2359,7 @@ impl Compiler {
                             // every successful re-inference (identity-preserving
                             // phase boundary).
                             if let Some(ft) = self.last_inferred_fn_type.take() {
-                                self.inferred_fn_types.insert(fn_name.clone(), ft);
+                                self.inferred_fn_types.insert(fn_name.clone(), (inferred_sig.clone(), ft));
                             }
                             // Check if signature actually changed
                             if inferred_sig != sig {
