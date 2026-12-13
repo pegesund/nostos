@@ -250,7 +250,7 @@ impl NostosLanguageServer {
                 return;
             };
 
-            let r = engine.check_module_compiles(&module_name, content);
+            let r = engine.check_module_diagnostics(&module_name, content);
             let fm = engine.get_failed_modules();
             let um = engine.get_unanalyzed_modules();
             (r, fm, um)
@@ -259,23 +259,15 @@ impl NostosLanguageServer {
         trace!("Check result for {}: {:?}", module_name, result);
 
         // Build diagnostics from the check result
-        let error_diagnostics: Vec<Diagnostic> = if let Err(errors) = &result {
-            errors.iter().map(|e| {
-                let (line, message) = Self::parse_error_location(e, Some(content));
-                Diagnostic {
-                    range: Range {
-                        start: Position { line, character: 0 },
-                        end: Position { line, character: 100 },
-                    },
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    message,
-                    source: Some("nostos".to_string()),
-                    ..Default::default()
-                }
-            }).collect()
-        } else {
-            vec![]
-        };
+        let error_diagnostics: Vec<Diagnostic> = result.iter().map(|d| {
+            Diagnostic {
+                range: Self::check_diagnostic_range(d, content),
+                severity: Some(DiagnosticSeverity::ERROR),
+                message: d.message.clone(),
+                source: Some("nostos".to_string()),
+                ..Default::default()
+            }
+        }).collect();
 
         // Filter out cascading import errors from failed modules
         let error_diagnostics = Self::filter_cascading_import_errors(error_diagnostics, &failed_modules, &unanalyzed_modules);
@@ -328,10 +320,7 @@ impl NostosLanguageServer {
             if let Err(e) = &result {
                 let (line, message) = Self::parse_error_location(e, Some(content));
                 errors.push(Diagnostic {
-                    range: Range {
-                        start: Position { line, character: 0 },
-                        end: Position { line, character: 100 },
-                    },
+                    range: Self::whole_line_range(line, Some(content)),
                     severity: Some(DiagnosticSeverity::ERROR),
                     message,
                     source: Some("nostos".to_string()),
@@ -351,10 +340,7 @@ impl NostosLanguageServer {
                                 // Avoid duplicate errors
                                 if !errors.iter().any(|d| d.message == message) {
                                     errors.push(Diagnostic {
-                                        range: Range {
-                                            start: Position { line, character: 0 },
-                                            end: Position { line, character: 100 },
-                                        },
+                                        range: Self::whole_line_range(line, Some(content)),
                                         severity: Some(DiagnosticSeverity::ERROR),
                                         message,
                                         source: Some("nostos".to_string()),
@@ -432,10 +418,7 @@ impl NostosLanguageServer {
                 Err(e) => {
                     let (line, message) = Self::parse_error_location(e, Some(&content));
                     vec![Diagnostic {
-                        range: Range {
-                            start: Position { line, character: 0 },
-                            end: Position { line, character: 100 },
-                        },
+                        range: Self::whole_line_range(line, Some(&content)),
                         severity: Some(DiagnosticSeverity::ERROR),
                         message,
                         source: Some("nostos".to_string()),
@@ -456,6 +439,44 @@ impl NostosLanguageServer {
 
             self.file_errors.insert(uri.clone(), error_diagnostics.clone());
             self.client.publish_diagnostics(uri, error_diagnostics, None).await;
+        }
+    }
+
+    /// LSP range for an error from the pre-compile check.
+    ///
+    /// Uses the exact source range when the check knows it, so the editor
+    /// underlines only the offending token. Falls back to the whole line when
+    /// only the line is known, and to the first line when nothing is.
+    fn check_diagnostic_range(diag: &nostos_repl::CheckDiagnostic, content: &str) -> Range {
+        if let Some((start, end)) = diag.range {
+            if start < end && end <= content.len()
+                && content.is_char_boundary(start) && content.is_char_boundary(end)
+            {
+                let (start_line, start_col) = Self::offset_to_line_col(content, start);
+                let (end_line, end_col) = Self::offset_to_line_col(content, end);
+                return Range {
+                    start: Position { line: start_line, character: start_col },
+                    end: Position { line: end_line, character: end_col },
+                };
+            }
+        }
+        let line = diag.line.map(|l| l.saturating_sub(1) as u32).unwrap_or(0);
+        Self::whole_line_range(line, Some(content))
+    }
+
+    /// Range covering the text of one line, without its indentation.
+    ///
+    /// Used for errors that only carry a line number. Columns are UTF-16 code
+    /// units, as LSP requires.
+    fn whole_line_range(line: u32, content: Option<&str>) -> Range {
+        let text = content.and_then(|c| c.lines().nth(line as usize)).unwrap_or("");
+        let utf16_len = |s: &str| s.encode_utf16().count() as u32;
+        let indent = utf16_len(&text[..text.len() - text.trim_start().len()]);
+        let end = utf16_len(text.trim_end());
+        Range {
+            start: Position { line, character: indent.min(end) },
+            // An empty range is invisible in editors, so keep at least one column.
+            end: Position { line, character: end.max(indent + 1) },
         }
     }
 
@@ -868,10 +889,7 @@ impl LanguageServer for NostosLanguageServer {
                                         let (line, message) = Self::parse_error_location(&error_msg, content.as_deref());
 
                                         let diagnostic = Diagnostic {
-                                            range: Range {
-                                                start: Position { line, character: 0 },
-                                                end: Position { line, character: 100 },
-                                            },
+                                            range: Self::whole_line_range(line, content.as_deref()),
                                             severity: Some(DiagnosticSeverity::ERROR),
                                             message,
                                             source: Some("nostos".to_string()),
@@ -5300,6 +5318,46 @@ impl NostosLanguageServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_diag(line: usize, range: Option<(usize, usize)>) -> nostos_repl::CheckDiagnostic {
+        nostos_repl::CheckDiagnostic { line: Some(line), range, message: "m".to_string() }
+    }
+
+    #[test]
+    fn test_check_diagnostic_range_covers_only_the_given_span() {
+        let content = "a = 1\n  x.unwrap()\n";
+        let start = content.find("unwrap").unwrap();
+        let range = NostosLanguageServer::check_diagnostic_range(
+            &check_diag(2, Some((start, start + "unwrap".len()))), content);
+        assert_eq!(range.start, Position { line: 1, character: 4 });
+        assert_eq!(range.end, Position { line: 1, character: 10 });
+    }
+
+    #[test]
+    fn test_check_diagnostic_range_counts_utf16_units() {
+        // "æ" is 2 bytes but 1 UTF-16 unit, "😀" is 4 bytes but 2 units.
+        let content = "s = \"æ😀\"; x.unwrap()\n";
+        let start = content.find("unwrap").unwrap();
+        let range = NostosLanguageServer::check_diagnostic_range(
+            &check_diag(1, Some((start, start + "unwrap".len()))), content);
+        assert_eq!(range.start, Position { line: 0, character: 13 });
+        assert_eq!(range.end, Position { line: 0, character: 19 });
+    }
+
+    #[test]
+    fn test_check_diagnostic_range_falls_back_to_the_line_text() {
+        let content = "a = 1\n    x.unwrap()  \n";
+        let range = NostosLanguageServer::check_diagnostic_range(&check_diag(2, None), content);
+        assert_eq!(range.start, Position { line: 1, character: 4 });
+        assert_eq!(range.end, Position { line: 1, character: 14 });
+    }
+
+    #[test]
+    fn test_whole_line_range_is_never_empty() {
+        let range = NostosLanguageServer::whole_line_range(5, Some("a = 1\n"));
+        assert_eq!(range.start, Position { line: 5, character: 0 });
+        assert_eq!(range.end, Position { line: 5, character: 1 });
+    }
 
     #[test]
     fn test_count_parameters_tuple_style() {
