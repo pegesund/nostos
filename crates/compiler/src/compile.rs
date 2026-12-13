@@ -189,6 +189,18 @@ fn resolve_result_method(method_name: &str) -> Option<&'static str> {
     RESULT_METHODS.get(method_name).copied()
 }
 
+/// Whether `method_name` is a method the compiler can dispatch on some builtin
+/// receiver: a builtin UFCS method on any base type, or an Option/Result alias.
+///
+/// Tools that validate method calls without knowing the receiver type (the
+/// LSP's pre-compile check) must ask this instead of keeping their own name
+/// list, so they cannot drift from what the compiler actually accepts.
+pub fn is_builtin_method_name(method_name: &str) -> bool {
+    resolve_option_method(method_name).is_some()
+        || resolve_result_method(method_name).is_some()
+        || BUILTIN_METHODS.keys().any(|(_, m)| *m == method_name)
+}
+
 /// Clean type variable names in error messages for user display.
 /// Replaces `?47`, `?123` etc. with sequential letters `a`, `b`, `c`.
 fn clean_type_vars(s: &str) -> String {

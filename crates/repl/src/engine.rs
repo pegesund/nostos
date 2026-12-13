@@ -7835,9 +7835,13 @@ impl ReplEngine {
                     let valid_arities = get_all_valid_arities(method_name);
 
                     if valid_arities.is_empty() {
-                        // Method not found on any built-in type
-                        // Check if it might be a user-defined function
-                        if !known_functions.contains(method_name) {
+                        // Not in the arity tables above. Ask the compiler's own
+                        // dispatch tables (builtin UFCS methods plus the
+                        // Option/Result aliases such as unwrap -> optUnwrap)
+                        // before rejecting, then fall back to user-defined functions.
+                        if !nostos_compiler::is_builtin_method_name(method_name)
+                            && !known_functions.contains(method_name)
+                        {
                             let line = get_adjusted_line(offset);
                             collected_errors.push(format!(
                                 "line {}: unknown method `{}`",
@@ -16671,6 +16675,22 @@ main() = {
         println!("Result: {:?}", result);
         assert!(result.is_err(), "Expected error for unknown method xxx");
         assert!(result.unwrap_err().join("; ").contains("unknown method"), "Error should mention unknown method");
+    }
+
+    #[test]
+    fn test_option_result_methods_on_unknown_receiver_are_known() {
+        // The compiler resolves these through its Option/Result alias tables
+        // (opt.unwrap() -> optUnwrap(opt)), so the check must accept them even
+        // when it cannot infer the receiver type.
+        let engine = ReplEngine::new(ReplConfig::default());
+        for method in ["unwrap()", "unwrapOr(0)", "isSome()", "isNone()", "isOk()", "isErr()", "toOption()"] {
+            let code = format!("foo(i) = i.toString().toInt().{}\n", method);
+            let result = engine.check_module_compiles("", &code);
+            let unknown = result.as_ref().err()
+                .map(|errs| errs.iter().any(|e| e.contains("unknown method")))
+                .unwrap_or(false);
+            assert!(!unknown, "`.{}` must not be reported as unknown, got {:?}", method, result);
+        }
     }
 
     #[test]
