@@ -176,6 +176,44 @@ pub struct NostletInfo {
     pub key_handler_fn: String,
 }
 
+/// One error from [`ReplEngine::check_module_diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDiagnostic {
+    /// 1-based line in the checked content, when the error has a location.
+    pub line: Option<usize>,
+    /// Byte range (start, end) in the checked content that the error refers
+    /// to. `None` when only the line is known.
+    pub range: Option<(usize, usize)>,
+    pub message: String,
+}
+
+impl CheckDiagnostic {
+    fn without_location(message: &str) -> Self {
+        Self { line: None, range: None, message: message.to_string() }
+    }
+}
+
+impl std::fmt::Display for CheckDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "line {}: {}", line, self.message),
+            None => write!(f, "{}", self.message),
+        }
+    }
+}
+
+/// Where a check error points: the line, and the exact byte range if known.
+struct CheckLocation {
+    line: usize,
+    range: Option<(usize, usize)>,
+}
+
+impl CheckLocation {
+    fn error(&self, message: String) -> CheckDiagnostic {
+        CheckDiagnostic { line: Some(self.line), range: self.range, message }
+    }
+}
+
 /// The REPL state
 pub struct ReplEngine {
     compiler: Compiler,
@@ -6693,7 +6731,22 @@ impl ReplEngine {
 
     /// Check if module content would compile without actually saving it
     /// This is used for live compile status in the editor
+    ///
+    /// Errors are rendered as "line N: message". Callers that need the exact
+    /// source range should use [`Self::check_module_diagnostics`].
     pub fn check_module_compiles(&self, module_name: &str, content: &str) -> Result<(), Vec<String>> {
+        let diagnostics = self.check_module_diagnostics(module_name, content);
+        if diagnostics.is_empty() {
+            Ok(())
+        } else {
+            Err(diagnostics.iter().map(|d| d.to_string()).collect())
+        }
+    }
+
+    /// Same check as [`Self::check_module_compiles`], but each error keeps the
+    /// byte range in `content` it refers to, so an editor can underline the
+    /// offending token instead of the whole line. Empty when the module is fine.
+    pub fn check_module_diagnostics(&self, module_name: &str, content: &str) -> Vec<CheckDiagnostic> {
         // Helper to check if a method name is a stdlib UFCS method
         fn is_stdlib_ufcs_method(method: &str) -> bool {
             const STDLIB_METHODS: &[&str] = &[
@@ -6786,6 +6839,21 @@ impl ReplEngine {
             (content.to_string(), 0)
         };
 
+        // Spans from the parser and the compiler are offsets into full_content.
+        // Translate them to a 1-based line and a byte range in the user's
+        // `content`, both with the prepended prefix taken out again.
+        let prefix_len = full_content.len() - content.len();
+        let locate = |span: nostos_syntax::ast::Span| -> CheckLocation {
+            let (raw_line, _col) = offset_to_line_col(&full_content, span.start);
+            let line = if raw_line > prefix_line_count { raw_line - prefix_line_count } else { raw_line };
+            let range = if span.end > span.start && span.start >= prefix_len && span.end <= full_content.len() {
+                Some((span.start - prefix_len, span.end - prefix_len))
+            } else {
+                None
+            };
+            CheckLocation { line, range }
+        };
+
         // First do a quick parse check
         let (module_opt, errors) = parse(&full_content);
 
@@ -6793,23 +6861,20 @@ impl ReplEngine {
             // Convert raw parse errors to SourceErrors and return ALL of them
             let source_errors = parse_errors_to_source_errors(&errors);
             if !source_errors.is_empty() {
-                let parse_errs: Vec<String> = source_errors.iter().map(|err| {
-                    let (line, _col) = offset_to_line_col(&full_content, err.span.start);
-                    let adjusted_line = if line > prefix_line_count { line - prefix_line_count } else { line };
-                    format!("line {}: {}", adjusted_line, err.message)
-                }).collect();
-                return Err(parse_errs);
+                return source_errors.iter()
+                    .map(|err| locate(err.span).error(err.message.clone()))
+                    .collect();
             }
-            return Err(vec!["Parse error".to_string()]);
+            return vec![CheckDiagnostic::without_location("Parse error")];
         }
 
         let module = match module_opt {
             Some(m) => m,
-            None => return Err(vec!["Failed to parse module".to_string()]),
+            None => return vec![CheckDiagnostic::without_location("Failed to parse module")],
         };
 
         // Collect all validation errors instead of returning on first one
-        let mut collected_errors: Vec<String> = Vec::new();
+        let mut collected_errors: Vec<CheckDiagnostic> = Vec::new();
 
         // Build set of known function base names (without signature suffix)
         let mut known_functions: HashSet<String> = HashSet::new();
@@ -7078,12 +7143,10 @@ impl ReplEngine {
                             .unwrap_or(false);
                         if !has_supertrait {
                             // Adjust line number for prefix
-                            let (_line, _col) = offset_to_line_col(&full_content, trait_impl.trait_name.span.start);
-                            let adjusted_line = if _line > prefix_line_count { _line - prefix_line_count } else { _line };
-                            collected_errors.push(format!(
-                                "line {}: type `{}` must implement supertrait `{}` before implementing `{}`",
-                                adjusted_line, type_name, supertrait, trait_name
-                            ));
+                            let adjusted_line = locate(trait_impl.trait_name.span);
+                            collected_errors.push(adjusted_line.error(format!(
+                                "type `{}` must implement supertrait `{}` before implementing `{}`", type_name, supertrait, trait_name
+                            )));
                         }
                     }
                 }
@@ -7423,6 +7486,15 @@ impl ReplEngine {
         }
 
         // Helper to extract function name from call expression
+        // Span of the name in a call: `f` in `f(x)`, `func` in `Module.func(x)`.
+        fn call_name_span(callee: &Expr, call_span: nostos_syntax::ast::Span) -> nostos_syntax::ast::Span {
+            match callee {
+                Expr::Var(ident) => ident.span,
+                Expr::FieldAccess(_, field, _) => field.span,
+                _ => call_span,
+            }
+        }
+
         fn get_call_name(expr: &Expr) -> Option<String> {
             match expr {
                 Expr::Var(ident) => Some(ident.node.clone()),
@@ -7532,7 +7604,7 @@ impl ReplEngine {
         // Collect all function calls from a statement
         fn collect_calls_stmt(
             stmt: &Stmt,
-            calls: &mut Vec<(String, usize, usize, bool)>,
+            calls: &mut Vec<(String, nostos_syntax::ast::Span, usize, bool)>,
             local_types: &mut HashMap<String, String>,
             variant_constructors: &HashMap<String, String>,
             known_modules: &HashSet<String>,
@@ -7554,11 +7626,13 @@ impl ReplEngine {
         }
 
         // Collect all function calls from an expression
-        // Tuple: (call_name, offset, arg_count, is_qualified_call)
+        // Tuple: (call_name, name_span, arg_count, is_qualified_call)
+        // name_span covers the function, method or constructor name only, so an
+        // error about the name underlines that name and not the whole expression.
         // is_qualified_call: true for Type.method(args), false for instance.method(args)
         fn collect_calls(
             expr: &Expr,
-            calls: &mut Vec<(String, usize, usize, bool)>,
+            calls: &mut Vec<(String, nostos_syntax::ast::Span, usize, bool)>,
             local_types: &mut HashMap<String, String>,
             variant_constructors: &HashMap<String, String>,
             known_modules: &HashSet<String>,
@@ -7567,7 +7641,7 @@ impl ReplEngine {
                 Expr::Call(callee, _, args, span) => {
                     if let Some(name) = get_call_name(callee) {
                         // Regular function calls are not qualified method calls
-                        calls.push((name.clone(), span.start, args.len(), false));
+                        calls.push((name.clone(), call_name_span(callee, *span), args.len(), false));
 
                         // Skip recursing into RHtml/Html arguments - these are compiler macros
                         // that transform their arguments (e.g., div -> stdlib.rhtml.div)
@@ -7624,7 +7698,7 @@ impl ReplEngine {
                     let recv_type = receiver_type.unwrap_or_else(|| "?".to_string());
                     let call_name = format!("{}.{}", recv_type, method.node);
                     // arg count for method = explicit args (receiver is implicit for UFCS)
-                    calls.push((call_name, span.start, args.len(), is_qualified_call));
+                    calls.push((call_name, method.span, args.len(), is_qualified_call));
 
                     // Only collect from receiver if it's not a module name
                     // Module names (uppercase Record/Var) are used as qualifiers, not constructors
@@ -7694,7 +7768,7 @@ impl ReplEngine {
                 Expr::Record(name, fields, _) => {
                     // Add constructor name for validation (marked with "C:")
                     // Constructors are not qualified method calls
-                    calls.push((format!("C:{}", name.node), name.span.start, fields.len(), false));
+                    calls.push((format!("C:{}", name.node), name.span, fields.len(), false));
                     for field in fields {
                         match field {
                             nostos_syntax::ast::RecordField::Positional(expr) => collect_calls(expr, calls, local_types, variant_constructors, known_modules),
@@ -7801,25 +7875,16 @@ impl ReplEngine {
             }
         }
 
-        // Helper to compute adjusted line number from offset
-        // Offsets are relative to full_content (which may include prefix)
-        // We need to subtract prefix_line_count to get the user's actual line
-        let get_adjusted_line = |offset: usize| -> usize {
-            let (raw_line, _col) = offset_to_line_col(&full_content, offset);
-            if raw_line > prefix_line_count { raw_line - prefix_line_count } else { raw_line }
-        };
-
         // Validate all calls
-        for (call_name, offset, arg_count, is_qualified_call) in all_calls {
+        for (call_name, name_span, arg_count, is_qualified_call) in all_calls {
             // Check for constructor references (marked with "C:")
             if let Some(name) = call_name.strip_prefix("C:") {
                 // Uppercase name should be a known constructor or type
                 if !known_functions.contains(name) {
-                    let line = get_adjusted_line(offset);
-                    collected_errors.push(format!(
-                        "line {}: unknown constructor `{}`",
-                        line, name
-                    ));
+                    let line = locate(name_span);
+                    collected_errors.push(line.error(format!(
+                        "unknown constructor `{}`", name
+                    )));
                 }
                 continue;
             }
@@ -7842,27 +7907,25 @@ impl ReplEngine {
                         if !nostos_compiler::is_builtin_method_name(method_name)
                             && !known_functions.contains(method_name)
                         {
-                            let line = get_adjusted_line(offset);
-                            collected_errors.push(format!(
-                                "line {}: unknown method `{}`",
-                                line, method_name
-                            ));
+                            let line = locate(name_span);
+                            collected_errors.push(line.error(format!(
+                                "unknown method `{}`", method_name
+                            )));
                             continue;
                         }
                     } else if !valid_arities.contains(&arg_count) {
                         // Method exists but wrong arity
-                        let line = get_adjusted_line(offset);
+                        let line = locate(name_span);
                         let expected = if valid_arities.len() == 1 {
                             format!("{}", valid_arities[0])
                         } else {
                             valid_arities.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" or ")
                         };
-                        collected_errors.push(format!(
-                            "line {}: `{}` expects {} argument{}, got {}",
-                            line, method_name, expected,
+                        collected_errors.push(line.error(format!(
+                            "`{}` expects {} argument{}, got {}", method_name, expected,
                             if valid_arities.len() == 1 && valid_arities[0] == 1 { "" } else { "s" },
                             arg_count
-                        ));
+                        )));
                         continue;
                     }
                     // Skip further validation for unknown types
@@ -7876,13 +7939,12 @@ impl ReplEngine {
                     // For UFCS calls like str.length(), use ufcs_arity directly.
                     let expected_arity = if is_qualified_call { ufcs_arity + 1 } else { ufcs_arity };
                     if arg_count != expected_arity {
-                        let line = get_adjusted_line(offset);
-                        collected_errors.push(format!(
-                            "line {}: `{}` expects {} argument{}, got {}",
-                            line, call_name, expected_arity,
+                        let line = locate(name_span);
+                        collected_errors.push(line.error(format!(
+                            "`{}` expects {} argument{}, got {}", call_name, expected_arity,
                             if expected_arity == 1 { "" } else { "s" },
                             arg_count
-                        ));
+                        )));
                         continue;
                     }
                 }
@@ -7909,11 +7971,10 @@ impl ReplEngine {
                                 "String" | "Char" | "BigInt" | "Decimal"
                             );
                             if !implements_ord {
-                                let line = get_adjusted_line(offset);
-                                collected_errors.push(format!(
-                                    "line {}: {} does not implement Ord (required by {})",
-                                    line, elem, method_name
-                                ));
+                                let line = locate(name_span);
+                                collected_errors.push(line.error(format!(
+                                    "{} does not implement Ord (required by {})", elem, method_name
+                                )));
                             }
                         }
                         // Check Num requirement for sum/product
@@ -7926,11 +7987,10 @@ impl ReplEngine {
                                 "BigInt" | "Decimal"
                             );
                             if !implements_num {
-                                let line = get_adjusted_line(offset);
-                                collected_errors.push(format!(
-                                    "line {}: {} does not implement Num (required by {})",
-                                    line, elem, method_name
-                                ));
+                                let line = locate(name_span);
+                                collected_errors.push(line.error(format!(
+                                    "{} does not implement Num (required by {})", elem, method_name
+                                )));
                             }
                         }
                     }
@@ -7938,10 +7998,10 @@ impl ReplEngine {
                 }
 
                 // Unknown method - strip type parameters for cleaner error message
-                let line = get_adjusted_line(offset);
+                let line = locate(name_span);
                 // Convert "List[Int].xxx" to "List.xxx" for readability
                 let base_type = type_name.split('[').next().unwrap_or(type_name);
-                collected_errors.push(format!("line {}: unknown function `{}.{}`", line, base_type, method_name));
+                collected_errors.push(line.error(format!("unknown function `{}.{}`", base_type, method_name)));
                 continue;
             }
 
@@ -7957,8 +8017,8 @@ impl ReplEngine {
             }
 
             // Unknown function
-            let line = get_adjusted_line(offset);
-            collected_errors.push(format!("line {}: unknown function `{}`", line, call_name));
+            let line = locate(name_span);
+            collected_errors.push(line.error(format!("unknown function `{}`", call_name)));
         }
 
         // === DEEP TYPE CHECKING ===
@@ -8019,7 +8079,7 @@ impl ReplEngine {
         let add_result = check_compiler.add_module(&module, module_path, source.clone(), source_name);
         if let Err(e) = add_result {
             let span = e.span();
-            let line = get_adjusted_line(span.start);
+            let line = locate(span);
             match &e {
                 nostos_compiler::CompileError::TypeError { message, .. } => {
                     // Filter out "Unknown type" and "Unknown constructor" errors
@@ -8054,7 +8114,7 @@ impl ReplEngine {
                         true
                     };
                     if should_report {
-                        collected_errors.push(format!("line {}: {}", line, message));
+                        collected_errors.push(line.error(format!("{}", message)));
                     }
                 }
                 nostos_compiler::CompileError::UnknownType { name, .. } => {
@@ -8062,7 +8122,7 @@ impl ReplEngine {
                     let is_known = known_functions.contains(name) ||
                         known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
                     if !is_known {
-                        collected_errors.push(format!("line {}: unknown type `{}`", line, name));
+                        collected_errors.push(line.error(format!("unknown type `{}`", name)));
                     }
                 }
                 nostos_compiler::CompileError::UnknownVariable { name, .. } => {
@@ -8073,12 +8133,12 @@ impl ReplEngine {
                     let is_known = known_functions.contains(name) ||
                         known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
                     if !is_known {
-                        collected_errors.push(format!("line {}: unknown variable `{}`", line, name));
+                        collected_errors.push(line.error(format!("unknown variable `{}`", name)));
                     }
                 }
                 nostos_compiler::CompileError::TraitNotImplemented { ty, trait_name, .. } => {
                     // Report trait errors (e.g., Color does not implement Ord)
-                    collected_errors.push(format!("line {}: {} does not implement {} (required by this operation)", line, ty, trait_name));
+                    collected_errors.push(line.error(format!("{} does not implement {} (required by this operation)", ty, trait_name)));
                 }
                 _ => {
                     // Other errors (like unknown function) might be due to missing stdlib
@@ -8090,7 +8150,7 @@ impl ReplEngine {
         let errors = check_compiler.compile_all_collecting_errors();
         for (_, error, _, _) in &errors {
             let span = error.span();
-            let line = get_adjusted_line(span.start);
+            let line = locate(span);
             match error {
                 nostos_compiler::CompileError::TypeError { message, .. } => {
                     // Filter out "Unknown type" and "Unknown constructor" errors
@@ -8125,7 +8185,7 @@ impl ReplEngine {
                         true
                     };
                     if should_report {
-                        collected_errors.push(format!("line {}: {}", line, message));
+                        collected_errors.push(line.error(format!("{}", message)));
                     }
                 }
                 nostos_compiler::CompileError::UnknownType { name, .. } => {
@@ -8133,7 +8193,7 @@ impl ReplEngine {
                     let is_known = known_functions.contains(name) ||
                         known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
                     if !is_known {
-                        collected_errors.push(format!("line {}: unknown type `{}`", line, name));
+                        collected_errors.push(line.error(format!("unknown type `{}`", name)));
                     }
                 }
                 nostos_compiler::CompileError::UnknownVariable { name, .. } => {
@@ -8141,12 +8201,12 @@ impl ReplEngine {
                     let is_known = known_functions.contains(name) ||
                         known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
                     if !is_known {
-                        collected_errors.push(format!("line {}: unknown variable `{}`", line, name));
+                        collected_errors.push(line.error(format!("unknown variable `{}`", name)));
                     }
                 }
                 nostos_compiler::CompileError::TraitNotImplemented { ty, trait_name, .. } => {
                     // Report trait errors (e.g., Color does not implement Ord)
-                    collected_errors.push(format!("line {}: {} does not implement {} (required by this operation)", line, ty, trait_name));
+                    collected_errors.push(line.error(format!("{} does not implement {} (required by this operation)", ty, trait_name)));
                 }
                 _ => {
                     // Other errors (like unknown function) might be due to missing stdlib
@@ -8154,11 +8214,15 @@ impl ReplEngine {
             }
         }
 
-        if collected_errors.is_empty() {
-            Ok(())
-        } else {
-            Err(collected_errors)
+        // The same compile error can surface both when the module is added and
+        // when it is compiled. Report each one once.
+        let mut unique: Vec<CheckDiagnostic> = Vec::with_capacity(collected_errors.len());
+        for diagnostic in collected_errors {
+            if !unique.contains(&diagnostic) {
+                unique.push(diagnostic);
+            }
         }
+        unique
     }
 
     /// Clear compile status for a definition (e.g., when deleted)
@@ -16675,6 +16739,57 @@ main() = {
         println!("Result: {:?}", result);
         assert!(result.is_err(), "Expected error for unknown method xxx");
         assert!(result.unwrap_err().join("; ").contains("unknown method"), "Error should mention unknown method");
+    }
+
+    /// The source text each diagnostic points at, paired with its message.
+    fn diagnostic_texts(code: &str) -> Vec<(String, String)> {
+        let engine = ReplEngine::new(ReplConfig::default());
+        engine.check_module_diagnostics("", code).into_iter()
+            .map(|d| {
+                let text = d.range.map(|(s, e)| code[s..e].to_string()).unwrap_or_default();
+                (text, d.message)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_unknown_method_diagnostic_covers_only_the_method_name() {
+        let code = "foo() = (\"ok\", 123)\nmain() = {\n  (status, _) = foo()\n  status.xxx()\n}\n";
+        let diags = diagnostic_texts(code);
+        assert!(
+            diags.iter().any(|(text, msg)| text == "xxx" && msg.contains("unknown method")),
+            "expected the range to cover exactly `xxx`, got {:?}", diags
+        );
+    }
+
+    #[test]
+    fn test_diagnostic_range_is_correct_after_non_ascii_text() {
+        // Ranges are byte offsets, so multi-byte characters earlier on the
+        // line must not shift them.
+        let code = "main() = {\n  (status, _) = (\"blåbærsyltetøy\", 1)\n  x = \"æøå\"; status.xxx()\n}\n";
+        let diags = diagnostic_texts(code);
+        assert!(
+            diags.iter().any(|(text, msg)| text == "xxx" && msg.contains("unknown method")),
+            "expected the range to cover exactly `xxx`, got {:?}", diags
+        );
+    }
+
+    #[test]
+    fn test_unknown_function_diagnostic_covers_only_the_function_name() {
+        let code = "main() = {\n  x = 1\n  Nope.missing(x, 2)\n}\n";
+        let diags = diagnostic_texts(code);
+        assert!(
+            diags.iter().any(|(text, msg)| text == "missing" && msg.contains("unknown function")),
+            "expected the range to cover exactly `missing`, got {:?}", diags
+        );
+    }
+
+    #[test]
+    fn test_check_module_compiles_keeps_line_prefixed_strings() {
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "foo() = (\"ok\", 123)\nmain() = {\n  (status, _) = foo()\n  status.xxx()\n}\n";
+        let errors = engine.check_module_compiles("", code).unwrap_err();
+        assert!(errors.iter().any(|e| e == "line 4: unknown method `xxx`"), "got {:?}", errors);
     }
 
     #[test]
