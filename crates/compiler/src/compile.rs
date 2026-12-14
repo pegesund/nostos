@@ -8423,17 +8423,14 @@ impl Compiler {
                         break;
                     }
                 } else {
-                    // Unknown argument type - accept any candidate type, give lower score
-                    // But prefer primitive types (String, Int, Bool, etc.) over container types (List, Map, etc.)
-                    // This heuristic helps when lambda parameters have unknown types
-                    let is_primitive = matches!(cand_type.as_str(),
-                        "String" | "Int" | "Float" | "Bool" | "Char" | "()" |
-                        "Int64" | "Float64" | "Float32");
-                    if is_primitive {
-                        score += 2; // Prefer primitive types when arg type is unknown
-                    } else {
-                        score += 1;
-                    }
+                    // Unknown argument type: no overload is preferable on no
+                    // information. Every candidate gets the same score, so
+                    // unknown args alone never decide — the resulting tie
+                    // returns None, a generic caller defers and monomorphizes,
+                    // and the overload is picked from real inferred types.
+                    // (A "prefer primitives" heuristic here silently bound
+                    // meter(x) = sz(x) to the String overload for a List.)
+                    score += 1;
                 }
             }
 

@@ -1,0 +1,11 @@
+# An overload call with a still-unknown argument type must not prefer any
+# overload: the tie defers the generic body, monomorphization resolves the
+# overload from real types (a "prefer primitives" heuristic bound meter of a
+# List to the String overload)
+# expect: 23
+sz(x: List[Int]) = x.length()
+sz(x: String) = x.length() * 10
+
+meter(x) = sz(x)
+
+main() = meter([1,2,3]) + meter("ab")
