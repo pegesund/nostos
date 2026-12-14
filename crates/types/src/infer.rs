@@ -374,6 +374,11 @@ pub struct InferCtx<'a> {
     /// At the call site, the method will be re-validated on the concrete type.
     #[allow(clippy::type_complexity)]
     deferred_method_on_var: Vec<(Type, String, Vec<Type>, Type, Option<Span>)>,
+    /// The full calls behind the `deferred_method_on_var` entries that
+    /// check_pending_method_calls had to give up on because the receiver was
+    /// still a type variable. Kept so they can be resolved after all if a later
+    /// step (deferred index checks) makes the receiver concrete.
+    method_calls_stuck_on_var: Vec<PendingMethodCall>,
     /// Deferred method existence checks from HasMethod constraints in instantiate_function.
     /// After solve() resolves the type var, we check if the resolved type supports the method.
     /// Format: (type_var, method_name, span).
@@ -511,6 +516,7 @@ impl<'a> InferCtx<'a> {
             deferred_generic_trait_checks: Vec::new(),
             deferred_default_param_checks: Vec::new(),
             deferred_method_on_var: Vec::new(),
+            method_calls_stuck_on_var: Vec::new(),
             deferred_method_existence_checks: Vec::new(),
             deferred_indirect_call_checks: Vec::new(),
             deferred_typed_binding_checks: Vec::new(),
@@ -2569,6 +2575,34 @@ impl<'a> InferCtx<'a> {
     }
 
     /// Resolve one deferred index access `container[index]` after solve().
+    /// Resolve method calls that were left on a type-variable receiver and whose
+    /// receiver has since become concrete.
+    ///
+    /// Repeats until nothing more is unblocked, because resolving one call gives
+    /// the next call in a chain its receiver type (`x.toInt().unwrap()`).
+    fn resolve_method_calls_unblocked_by_indexing(&mut self) -> Result<(), TypeError> {
+        loop {
+            let (unblocked, stuck): (Vec<_>, Vec<_>) = std::mem::take(&mut self.method_calls_stuck_on_var)
+                .into_iter()
+                .partition(|call| !matches!(self.env.apply_subst(&call.receiver_ty), Type::Var(_)));
+            self.method_calls_stuck_on_var = stuck;
+            if unblocked.is_empty() {
+                return Ok(());
+            }
+            // These receivers are concrete now, so the calls no longer belong
+            // among the HasMethod constraints propagated through the signature.
+            self.deferred_method_on_var.retain(|(receiver_ty, method_name, _, ret_ty, _)| {
+                !unblocked.iter().any(|call| {
+                    &call.receiver_ty == receiver_ty
+                        && &call.method_name == method_name
+                        && &call.ret_ty == ret_ty
+                })
+            });
+            self.pending_method_calls.extend(unblocked);
+            self.check_pending_method_calls()?;
+        }
+    }
+
     /// See `deferred_index_checks` for the tuple layout.
     fn process_deferred_index_check(
         &mut self,
@@ -3689,6 +3723,14 @@ impl<'a> InferCtx<'a> {
         // Entries whose container is still a Var are retried after the others, because
         // resolving an outer access can resolve the container of an inner one, e.g. in
         // a[0][0] the inner container is the element type of the outer access.
+        //
+        // Each round also resolves the method calls it unblocked. In
+        // `parts[0].toInt()` with `parts = s.split(",")`, the element type is only
+        // known here, after check_pending_method_calls gave up on `.toInt()`. Left
+        // unresolved, the call would later be typed from the generic builtin
+        // `toInt: a -> Int` instead of `String.toInt: String -> Option[Int]`.
+        // A resolved call can in turn resolve the container of another access
+        // (`a[0].rows()[1]`), hence the shared loop.
         let mut pending = std::mem::take(&mut self.deferred_index_checks);
         loop {
             let (waiting, ready): (Vec<_>, Vec<_>) = pending.into_iter()
@@ -3700,6 +3742,7 @@ impl<'a> InferCtx<'a> {
             for entry in ready {
                 self.process_deferred_index_check(entry)?;
             }
+            self.resolve_method_calls_unblocked_by_indexing()?;
         }
         for entry in pending {
             self.process_deferred_index_check(entry)?;
@@ -5935,6 +5978,7 @@ impl<'a> InferCtx<'a> {
                         call.ret_ty.clone(),
                         call.span,
                     ));
+                    self.method_calls_stuck_on_var.push(call.clone());
                 }
             }
             } // end for call in pending
@@ -6173,6 +6217,7 @@ impl<'a> InferCtx<'a> {
                             call.ret_ty.clone(),
                             call.span,
                         ));
+                        self.method_calls_stuck_on_var.push(call.clone());
                     }
                 }
                 break;
