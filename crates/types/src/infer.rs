@@ -2703,7 +2703,10 @@ impl<'a> InferCtx<'a> {
         // Collect the first unification error instead of returning early.
         // This allows subsequent constraints to still be processed, building
         // a more complete substitution for enrichment and the second pass.
-        let mut first_unification_error: Option<TypeError> = None;
+        // The error is kept together with its span: the checks that run after
+        // it record spans of their own (often before they know whether they
+        // fail), which would otherwise replace the span of this error.
+        let mut first_unification_error: Option<(TypeError, Option<Span>)> = None;
 
         while let Some(constraint) = self.constraints.pop() {
             iteration += 1;
@@ -2826,7 +2829,7 @@ impl<'a> InferCtx<'a> {
                                     let has_tp = self.contains_type_param(&t1r)
                                         || self.contains_type_param(&t2r);
                                     if !has_tp && first_unification_error.is_none() {
-                                        first_unification_error = Some(better_error);
+                                        first_unification_error = Some((better_error, error_span));
                                     }
                                 } else {
                                     return Err(better_error);
@@ -2882,7 +2885,7 @@ impl<'a> InferCtx<'a> {
                                         let has_tp = self.contains_type_param(&t1r)
                                             || self.contains_type_param(&t2r);
                                         if !has_tp && first_unification_error.is_none() {
-                                            first_unification_error = Some(e);
+                                            first_unification_error = Some((e, error_span));
                                         }
                                     } else {
                                         return Err(e);
@@ -4137,7 +4140,10 @@ impl<'a> InferCtx<'a> {
         // If a unification error was collected (but not returned early), return it now.
         // The substitution and post-solve checks are more complete than if we had
         // returned early, enabling better enrichment and second-pass error detection.
-        if let Some(err) = first_unification_error {
+        if let Some((err, span)) = first_unification_error {
+            // Point at the constraint that failed, not at whatever the later
+            // checks looked at last.
+            self.mark_error_span(span);
             return Err(err);
         }
 
