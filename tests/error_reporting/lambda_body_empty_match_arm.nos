@@ -1,0 +1,13 @@
+# An empty match arm inside a lambda reports near the arm, like the same
+# match outside a lambda, not at the `=>` (issue #69, bug 13)
+# expect_error: expected one of
+f(xs) = {
+    xs.each(x => {
+        match x {
+            4 ->
+            _ -> println("x")
+        }
+    })
+}
+
+main() = f([1])

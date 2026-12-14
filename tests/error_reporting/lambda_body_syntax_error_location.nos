@@ -1,0 +1,10 @@
+# A syntax error inside a lambda body is reported inside the body, not at
+# the lambda's `=>` on the first line (issue #69, bug 13)
+# expect_error: lambda_body_syntax_error_location.nos:7:5
+f(xs) = {
+    xs.each(x => {
+        y = x +
+    })
+}
+
+main() = f([1])

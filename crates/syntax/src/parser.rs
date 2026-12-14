@@ -2934,6 +2934,33 @@ pub fn parse(source: &str) -> (Option<Module>, Vec<Simple<Token>>) {
         }
     }
 
+    // A syntax error anywhere in a lambda body makes the lambda alternative
+    // fail; the enclosing parser then re-parses the parameter as a plain
+    // expression and blames the `=>`, however deep the real mistake is
+    // (issue #69, bug 13). When the failure is "unexpected `=>`", re-parse
+    // the tokens after the arrow as an expression and report the error
+    // inside the body instead. A body that parses cleanly keeps the
+    // original error (the mistake is elsewhere).
+    if errors.len() == 1 && matches!(errors[0].found(), Some(Token::FatArrow)) {
+        let arrow_end = errors[0].span().end;
+        let body_tokens: Vec<_> = tokens
+            .iter()
+            .filter(|(_, sp)| sp.start >= arrow_end)
+            .cloned()
+            .collect();
+        if !body_tokens.is_empty() {
+            let (_, body_errors) = expr().parse_recovery(chumsky::Stream::from_iter(
+                len..len + 1,
+                body_tokens.into_iter(),
+            ));
+            if let Some(be) = body_errors.into_iter().max_by_key(|e| e.span().start) {
+                if be.span().start > arrow_end {
+                    return (result, vec![be]);
+                }
+            }
+        }
+    }
+
     errors.append(&mut out_of_range_errors);
     (result, errors)
 }
