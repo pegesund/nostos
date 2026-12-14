@@ -6760,6 +6760,29 @@ impl ReplEngine {
     /// byte range in `content` it refers to, so an editor can underline the
     /// offending token instead of the whole line. Empty when the module is fine.
     pub fn check_module_diagnostics(&self, module_name: &str, content: &str) -> Vec<CheckDiagnostic> {
+        self.check_module_diagnostics_impl(module_name, content, false).0
+    }
+
+    /// Like check_module_diagnostics, but also returns the check compiler's
+    /// inferred expression types as (start, end, type) byte ranges into
+    /// `content`. The LSP uses these for inlay hints so that hints always
+    /// describe the CURRENT text instead of whatever the live compiler last
+    /// compiled (issue #69, bug 12).
+    pub fn check_module_diagnostics_with_types(
+        &self,
+        module_name: &str,
+        content: &str,
+    ) -> (Vec<CheckDiagnostic>, Vec<(usize, usize, String)>) {
+        let (diags, types) = self.check_module_diagnostics_impl(module_name, content, true);
+        (diags, types.unwrap_or_default())
+    }
+
+    fn check_module_diagnostics_impl(
+        &self,
+        module_name: &str,
+        content: &str,
+        want_types: bool,
+    ) -> (Vec<CheckDiagnostic>, Option<Vec<(usize, usize, String)>>) {
         // Helper to check if a method name is a stdlib UFCS method
         fn is_stdlib_ufcs_method(method: &str) -> bool {
             const STDLIB_METHODS: &[&str] = &[
@@ -6874,16 +6897,16 @@ impl ReplEngine {
             // Convert raw parse errors to SourceErrors and return ALL of them
             let source_errors = parse_errors_to_source_errors(&errors);
             if !source_errors.is_empty() {
-                return source_errors.iter()
+                return (source_errors.iter()
                     .map(|err| locate(err.span).error(err.message.clone()))
-                    .collect();
+                    .collect(), None);
             }
-            return vec![CheckDiagnostic::without_location("Parse error")];
+            return (vec![CheckDiagnostic::without_location("Parse error")], None);
         }
 
         let module = match module_opt {
             Some(m) => m,
-            None => return vec![CheckDiagnostic::without_location("Failed to parse module")],
+            None => return (vec![CheckDiagnostic::without_location("Failed to parse module")], None),
         };
 
         // Collect all validation errors instead of returning on first one
@@ -8209,7 +8232,7 @@ impl ReplEngine {
                         true
                     };
                     if should_report {
-                        collected_errors.push(line.error(format!("{}", message)));
+                        collected_errors.push(line.error(message.to_string()));
                     }
                 }
                 nostos_compiler::CompileError::UnknownType { name, .. } => {
@@ -8229,6 +8252,17 @@ impl ReplEngine {
                         known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
                     if !is_known {
                         collected_errors.push(line.error(format!("unknown variable `{}`", name)));
+                    }
+                }
+                nostos_compiler::CompileError::UnknownFunction { name, .. } => {
+                    // An unknown name inside a lambda passed to a method is
+                    // re-raised as UnknownFunction by the compiler; report it
+                    // like an unknown variable, with the same stdlib
+                    // forgiveness (issue #69, bug 8).
+                    let is_known = known_functions.contains(name) ||
+                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
+                    if !is_known {
+                        collected_errors.push(line.error(format!("unknown function `{}`", name)));
                     }
                 }
                 nostos_compiler::CompileError::TraitNotImplemented { ty, trait_name, .. } => {
@@ -8284,7 +8318,7 @@ impl ReplEngine {
                         true
                     };
                     if should_report {
-                        collected_errors.push(line.error(format!("{}", message)));
+                        collected_errors.push(line.error(message.to_string()));
                     }
                 }
                 nostos_compiler::CompileError::UnknownType { name, .. } => {
@@ -8301,6 +8335,14 @@ impl ReplEngine {
                         known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
                     if !is_known {
                         collected_errors.push(line.error(format!("unknown variable `{}`", name)));
+                    }
+                }
+                nostos_compiler::CompileError::UnknownFunction { name, .. } => {
+                    // See the add_module arm above (issue #69, bug 8).
+                    let is_known = known_functions.contains(name) ||
+                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
+                    if !is_known {
+                        collected_errors.push(line.error(format!("unknown function `{}`", name)));
                     }
                 }
                 nostos_compiler::CompileError::TraitNotImplemented { ty, trait_name, .. } => {
@@ -8325,7 +8367,32 @@ impl ReplEngine {
                 unique.push(diagnostic);
             }
         }
-        unique
+
+        // Capture the check compiler's expression types, translated from
+        // full_content offsets (with the prepended prefix) back into offsets
+        // of the user's `content`.
+        let expr_types = if want_types {
+            Some(
+                check_compiler
+                    .get_all_inferred_types()
+                    .iter()
+                    .filter_map(|(span, ty)| {
+                        if span.start < prefix_len || span.end > full_content.len() || span.end <= span.start {
+                            return None;
+                        }
+                        let display = ty.display();
+                        if display.contains('?') {
+                            return None;
+                        }
+                        Some((span.start - prefix_len, span.end - prefix_len, display))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+
+        (unique, expr_types)
     }
 
     /// Clear compile status for a definition (e.g., when deleted)
@@ -16945,6 +17012,43 @@ main() = {
                 (text, d.message)
             })
             .collect()
+    }
+
+    #[test]
+    fn test_check_expr_types_describe_the_current_text() {
+        // Issue #69, bug 12: inlay hints must come from an analysis of the
+        // CURRENT text. check_module_diagnostics_with_types returns types at
+        // offsets into the text it was given, so an inserted line cannot
+        // shift hints onto other expressions.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let edited = "g() = {\n    a = 1\n    a2 = 1\n    b = \"x\"\n    c = [true]\n    d = 2.5\n    (a, b, c, d)\n}\n\nmain() = g()\n";
+        let (_, types) = engine.check_module_diagnostics_with_types("", edited);
+        let type_at = |off: usize| -> Option<String> {
+            types.iter()
+                .filter(|(s, e, _)| *s <= off && *e > off)
+                .min_by_key(|(s, e, _)| e - s)
+                .map(|(_, _, t)| t.clone())
+        };
+        let at = |needle: &str| edited.find(needle).unwrap();
+        assert_eq!(type_at(at("\"x\"")).as_deref(), Some("String"), "{:?}", types);
+        assert_eq!(type_at(at("[true]")).as_deref(), Some("List[Bool]"), "{:?}", types);
+        assert_eq!(type_at(at("2.5")).as_deref(), Some("Float"), "{:?}", types);
+    }
+
+    #[test]
+    fn test_unknown_name_in_lambda_passed_to_method_is_reported() {
+        // Issue #69, bug 8: the compiler re-raises an UnknownVariable from a
+        // lambda body as UnknownFunction, which the check used to drop.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "g() = [1, 2].map(x => nonexistent(x))\n\nmain() = g()\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(
+            diags.iter().any(|d| d.message.contains("nonexistent")),
+            "expected a diagnostic for `nonexistent`, got {:?}", diags
+        );
+        // A clean lambda stays clean (stdlib names are still forgiven).
+        let ok = engine.check_module_diagnostics("", "g() = [1, 2].map(x => x * 2)\n\nmain() = g()\n");
+        assert!(ok.is_empty(), "clean code must have no diagnostics, got {:?}", ok);
     }
 
     #[test]

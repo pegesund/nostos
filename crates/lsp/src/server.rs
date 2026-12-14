@@ -44,6 +44,11 @@ pub struct NostosLanguageServer {
     check_generation: AtomicU64,
     /// Notifies waiters when the engine has been initialized
     engine_ready: tokio::sync::Notify,
+    /// Inferred expression types per document, keyed by a hash of the content
+    /// they were computed from. Inlay hints only use entries whose hash
+    /// matches the current text, so stale offsets never show other
+    /// expressions' types (issue #69, bug 12).
+    inlay_types: DashMap<Uri, (u64, Vec<(usize, usize, String)>)>,
 }
 
 impl NostosLanguageServer {
@@ -58,6 +63,7 @@ impl NostosLanguageServer {
             dirty_files: DashMap::new(),
             check_generation: AtomicU64::new(0),
             engine_ready: tokio::sync::Notify::new(),
+            inlay_types: DashMap::new(),
         }
     }
 
@@ -213,6 +219,13 @@ impl NostosLanguageServer {
 
     /// Check a file for errors without modifying the live compiler state.
     /// Used for real-time analysis while the user is typing.
+    fn content_hash(content: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        content.hash(&mut h);
+        h.finish()
+    }
+
     async fn check_file(&self, uri: &Uri, content: &str) {
         let file_path = match uri.to_file_path() {
             Some(p) => p.into_owned(),
@@ -250,9 +263,10 @@ impl NostosLanguageServer {
                 return;
             };
 
-            let r = engine.check_module_diagnostics(&module_name, content);
+            let (r, expr_types) = engine.check_module_diagnostics_with_types(&module_name, content);
             let fm = engine.get_failed_modules();
             let um = engine.get_unanalyzed_modules();
+            self.inlay_types.insert(uri.clone(), (Self::content_hash(content), expr_types));
             (r, fm, um)
         };
 
@@ -1568,19 +1582,37 @@ impl LanguageServer for NostosLanguageServer {
             None => return Ok(None),
         };
 
-        let engine_guard = self.engine.lock().unwrap();
-        let Some(engine) = engine_guard.as_ref() else {
-            return Ok(None);
+        // Expression types computed by check_file from THIS text. When the
+        // text changed since the last check (or no check ran yet), show no
+        // hints rather than stale ones: byte offsets into other text describe
+        // other expressions (issue #69, bug 12).
+        let content_hash = Self::content_hash(&content);
+        let expr_types: Vec<(usize, usize, String)> = match self.inlay_types.get(uri) {
+            Some(entry) if entry.0 == content_hash => entry.1.clone(),
+            _ => {
+                let engine_guard = self.engine.lock().unwrap();
+                let Some(engine) = engine_guard.as_ref() else {
+                    return Ok(None);
+                };
+                let uri_path = uri.path().to_string();
+                let module_name = std::path::Path::new(&uri_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("main")
+                    .to_string();
+                let (_, types) = engine.check_module_diagnostics_with_types(&module_name, &content);
+                drop(engine_guard);
+                self.inlay_types.insert(uri.clone(), (content_hash, types.clone()));
+                types
+            }
         };
-
-        // Look up file_id for this module
-        let uri_path = uri.path().to_string();
-        let module_name = std::path::Path::new(&uri_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("main")
-            .to_string();
-        let file_id = engine.get_file_id_for_module(&module_name).unwrap_or(0);
+        let type_at = |offset: usize| -> Option<String> {
+            expr_types
+                .iter()
+                .filter(|(s, e, _)| *s <= offset && *e > offset)
+                .min_by_key(|(s, e, _)| e - s)
+                .map(|(_, _, ty)| ty.clone())
+        };
 
         // Find all simple bindings in the visible range (lines with "name = value")
         // and get their types from HM inference
@@ -1607,7 +1639,7 @@ impl LanguageServer for NostosLanguageServer {
                 let rhs_start = line_start + binding.rhs_start;
 
                 // Get type at the RHS position
-                if let Some(ty) = engine.get_inferred_type_at_position(file_id, rhs_start) {
+                if let Some(ty) = type_at(rhs_start) {
                     // Skip unresolved types (containing ?)
                     if !ty.contains('?') && Self::should_show_type_hint(&ty) {
                         let position = Position {
@@ -1630,8 +1662,6 @@ impl LanguageServer for NostosLanguageServer {
                 }
             }
         }
-
-        drop(engine_guard);
 
         if hints.is_empty() {
             Ok(None)
