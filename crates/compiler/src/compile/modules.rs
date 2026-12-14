@@ -2697,6 +2697,81 @@ impl Compiler {
             }
         }
 
+        // Type-check mvars whose initial value is a literal. Such a value is
+        // stored directly at compile time and never passes through
+        // __module_init__ (which is type-checked like any function), so
+        // `mvar xs: List[String] = 42` was accepted silently. Each one is checked
+        // as a synthetic zero-parameter function with the declared type as its
+        // return type, like the top-level binding check above.
+        {
+            use nostos_syntax::ast::{FnClause, Ident, Visibility};
+            let module_sources = &binding_check_module_sources;
+            let mvar_defs: Vec<(String, (nostos_syntax::ast::MvarDef, Vec<String>, HashMap<String, String>))> =
+                self.literal_mvar_defs.iter()
+                    .filter(|(name, (_, module_path, _))| {
+                        !name.starts_with("stdlib.")
+                            && !name.starts_with("__repl")
+                            && module_path.first().map(|m| m != "stdlib").unwrap_or(true)
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+            for (mvar_name, (mvar_def, module_path, imports)) in mvar_defs {
+                // Check each definition once. A redefinition (e.g. in the REPL)
+                // is re-checked. The key prefix keeps mvars apart from bindings.
+                let fingerprint = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    mvar_def.span.hash(&mut h);
+                    format!("{:?} {:?}", mvar_def.ty, mvar_def.value).hash(&mut h);
+                    h.finish()
+                };
+                let check_key = format!("mvar:{}", mvar_name);
+                if self.checked_bindings.get(&check_key) == Some(&fingerprint) {
+                    continue;
+                }
+                self.checked_bindings.insert(check_key, fingerprint);
+                let module_key = module_path.join(".");
+                let source_entry = self.binding_sources.get(&mvar_name)
+                    .or_else(|| module_sources.get(&module_key))
+                    .cloned();
+                let local_name = mvar_name.rsplit('.').next().unwrap_or(&mvar_name);
+                let value_span = mvar_def.value.span();
+                let synth = nostos_syntax::ast::FnDef {
+                    visibility: Visibility::Private,
+                    doc: None,
+                    decorators: vec![],
+                    name: Ident { node: format!("__mvarcheck_{}", local_name), span: mvar_def.name.span },
+                    type_params: vec![],
+                    clauses: vec![FnClause {
+                        params: vec![],
+                        guard: None,
+                        return_type: Some(mvar_def.ty.clone()),
+                        body: mvar_def.value.clone(),
+                        span: value_span,
+                    }],
+                    is_template: false,
+                    span: value_span,
+                };
+                let saved_path = std::mem::replace(&mut self.module_path, module_path.clone());
+                let saved_imports = std::mem::replace(&mut self.imports, imports.clone());
+                let check_result = self.compile_fn_def(&synth);
+                self.module_path = saved_path;
+                self.imports = saved_imports;
+                if let Err(e) = check_result {
+                    let should_report = match &e {
+                        CompileError::TypeError { .. } => true,
+                        CompileError::UnresolvedTraitMethod { .. } => false,
+                        _ => true,
+                    };
+                    if should_report {
+                        let (source_name, source) = source_entry
+                            .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())));
+                        errors.push((mvar_name, e, source_name, source));
+                    }
+                }
+            }
+        }
+
         // Report structural type errors from try_hm_inference.
         {
             let mut reported_fns: HashSet<String> = HashSet::new();
@@ -2924,22 +2999,26 @@ impl Compiler {
         Ok(())
     }
 
-    /// Record each top-level binding's source file so the binding type-check
-    /// pass (issues #48/#57) can render errors, even for modules that define
-    /// no functions.
+    /// Record each top-level binding's and mvar's source file so the binding
+    /// and mvar type-check passes (issues #48/#57) can render errors, even for
+    /// modules that define no functions.
     fn record_binding_sources(&mut self, module: &Module, module_path: &[String], source: &Arc<String>, source_name: &str) {
         use nostos_syntax::ast::{Item, Pattern};
         for item in &module.items {
-            if let Item::Binding(binding) = item {
-                if let Pattern::Var(ident) = &binding.pattern {
-                    let qualified = if module_path.is_empty() {
-                        ident.node.clone()
-                    } else {
-                        format!("{}.{}", module_path.join("."), ident.node)
-                    };
-                    self.binding_sources.insert(qualified, (source_name.to_string(), source.clone()));
-                }
-            }
+            let name = match item {
+                Item::Binding(binding) => match &binding.pattern {
+                    Pattern::Var(ident) => &ident.node,
+                    _ => continue,
+                },
+                Item::MvarDef(mvar_def) => &mvar_def.name.node,
+                _ => continue,
+            };
+            let qualified = if module_path.is_empty() {
+                name.clone()
+            } else {
+                format!("{}.{}", module_path.join("."), name)
+            };
+            self.binding_sources.insert(qualified, (source_name.to_string(), source.clone()));
         }
     }
 

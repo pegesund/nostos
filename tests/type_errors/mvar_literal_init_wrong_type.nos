@@ -1,0 +1,4 @@
+# expect_error: expected `List[String]`
+# An mvar whose literal initial value does not match the declared type
+mvar input: List[String] = 42
+main() = 0

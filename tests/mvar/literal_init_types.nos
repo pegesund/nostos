@@ -1,0 +1,15 @@
+# expect: (2, 2, 0, 1, 2.5, Alice, 1)
+# Literal initial values of many shapes that match their declared types
+type User = { name: String, age: Int }
+mvar a: Int = 1
+mvar b: List[String] = ["x", "y"]
+mvar c: Map[String, Int] = %{}
+mvar d: List[Int] = []
+mvar e: (Int, String) = (1, "s")
+mvar f: Float = 2.5
+mvar g: Map[String, (Int, Int)] = %{"k": (1, 2)}
+mvar u: User = User("Alice", 30)
+main() = {
+    a = a + 1
+    (a, b.length(), c.size(), d.length() + e.0, f, u.name, g.size())
+}

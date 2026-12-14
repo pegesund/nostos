@@ -1367,6 +1367,11 @@ pub struct Compiler {
     /// the definition (span + expression), so each binding is checked once per
     /// definition and a redefinition is re-checked.
     checked_bindings: HashMap<String, u64>,
+    /// Mvars whose initial value is a compile-time literal, keyed by qualified
+    /// name, with (definition, module_path, imports). Such a value is stored
+    /// directly and never passes through __module_init__. The mvar type-check
+    /// pass in compile_all_collecting_errors checks it against the declared type.
+    literal_mvar_defs: HashMap<String, (MvarDef, Vec<String>, HashMap<String, String>)>,
     /// Template definitions: qualified name -> FnDef
     /// Templates are compile-time functions for metaprogramming
     templates: HashMap<String, FnDef>,
@@ -1717,6 +1722,7 @@ impl Compiler {
             top_level_bindings: HashMap::new(),
             binding_sources: HashMap::new(),
             checked_bindings: HashMap::new(),
+            literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
@@ -2470,6 +2476,7 @@ impl Compiler {
             top_level_bindings: HashMap::new(),
             binding_sources: HashMap::new(),
             checked_bindings: HashMap::new(),
+            literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
@@ -7445,14 +7452,22 @@ impl Compiler {
 
         // Try to evaluate as compile-time constant first
         if let Some(initial_value) = self.eval_const_expr(&def.value) {
-            // Constant value - register directly
+            // Constant value - register directly. It skips __module_init__ (and
+            // with it type checking), so remember the definition for the mvar
+            // type-check pass.
             self.mvars.insert(qualified_name.clone(), MvarInfo {
                 type_name,
                 initial_value,
                 init_expr: None,
             });
+            self.literal_mvar_defs.insert(
+                qualified_name.clone(),
+                (def.clone(), self.module_path.clone(), self.imports.clone()),
+            );
         } else {
-            // Expression needs runtime evaluation - store for module init
+            // Expression needs runtime evaluation - store for module init.
+            // __module_init__ is type-checked like any other function.
+            self.literal_mvar_defs.remove(&qualified_name);
             self.mvars.insert(qualified_name.clone(), MvarInfo {
                 type_name,
                 initial_value: MvarInitValue::Unit, // Placeholder until init
