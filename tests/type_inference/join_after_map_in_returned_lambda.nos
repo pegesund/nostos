@@ -1,0 +1,20 @@
+# expect: [1, 2, 3]
+# `.join` on the result of `xs.map(...)` inside a lambda whose parameter type
+# is unknown when the lambda is compiled. This must compile the same way
+# whether the stdlib was compiled from source or loaded from the bytecode cache.
+type ShowFn11[a] = { sfn11: (a) -> String }
+
+makeListShow11(elemShow) = ShowFn11(sfn11: xs => {
+  strs = xs.map(x => {
+    f = elemShow.sfn11
+    f(x)
+  })
+  "[" ++ strs.join(", ") ++ "]"
+})
+
+main() = {
+  intS = ShowFn11(sfn11: n => show(n))
+  listS = makeListShow11(intS)
+  f = listS.sfn11
+  f([1, 2, 3])
+}

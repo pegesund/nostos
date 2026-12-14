@@ -9288,10 +9288,14 @@ impl Compiler {
     /// belongs to exactly one builtin type AND does NOT exist as a stdlib UFCS
     /// function (which would make it ambiguous between String and List).
     fn find_unique_builtin_method(method_name: &str) -> Option<&'static str> {
-        // Only include String-specific methods that do NOT exist as stdlib List functions.
+        // Only include methods that exist for exactly one receiver type and do NOT
+        // exist as stdlib List functions.
         // Excluded: take, drop, reverse, contains, indexOf, split, length, isEmpty
         // (these exist on both String and List/collections)
         match method_name {
+            // List-only builtin. `xs.join(sep)` is String.join(xs, sep) (BUILTIN_METHODS
+            // has join for List only, and a trait method may not be named join).
+            "join" => Some("String.join"),
             // String-only builtins (no List equivalent)
             "chars" => Some("String.chars"),
             "toInt" | "parseInt" => Some("String.toInt"),
@@ -20184,8 +20188,17 @@ impl Compiler {
                 let method_name = &method.node;
                 let resolved = self.resolve_name(method_name);
 
-                // Try different function name patterns
+                // Try different function name patterns.
+                // fn_asts holds stdlib functions only when the stdlib was compiled
+                // from source, not when it was loaded from the bytecode cache. So
+                // when compiling code outside the stdlib, stdlib entries are skipped.
+                // Otherwise the same program gets different types (and compiles or
+                // fails) depending on whether the cache was used.
+                let compiling_stdlib = self.module_path.first().map(|m| m == "stdlib").unwrap_or(false);
                 for fn_key in self.fn_asts.keys() {
+                    if !compiling_stdlib && fn_key.starts_with("stdlib.") {
+                        continue;
+                    }
                     // Match "method/Type,..." or just "method/..."
                     let base_name = fn_key.split('/').next().unwrap_or(fn_key);
                     if base_name == resolved || base_name == method_name {
