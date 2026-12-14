@@ -18485,6 +18485,30 @@ impl Compiler {
                 if any_arg_unknown {
                     let overload_count = self.count_overloads_with_arity(&resolved_name, call_arity);
                     if overload_count > 1 {
+                        // Inside a generic function that call sites
+                        // monomorphize, defer the body instead of emitting
+                        // runtime dispatch: the monomorphized variant has
+                        // concrete argument types, so the overload resolves
+                        // statically. Runtime CallByName dispatch cannot match
+                        // overloads keyed on parameterized types (a Map value
+                        // only gives "Map", the key says "Map[String,Int]"),
+                        // which made `put(m, v) = store(m, v)` panic with
+                        // "Unknown function: store". A specialized variant
+                        // ('$') and a lambda (no enclosing function name)
+                        // compile once, so for them dispatch stays.
+                        let in_mono_variant = self
+                            .current_function_name
+                            .as_deref()
+                            .is_some_and(|n| n.contains('$'));
+                        if self.current_function_name.is_some()
+                            && !in_mono_variant
+                            && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
+                        {
+                            return Err(CompileError::UnresolvedTraitMethod {
+                                method: resolved_name.clone(),
+                                span: func.span(),
+                            });
+                        }
                         // Register aliases for imported overloads under the local module namespace.
                         // The VM's CallByName constructs "ext.process/Int" from "ext.process" + arg types,
                         // but the imported function is registered as "base.process/Int". We need

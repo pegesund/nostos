@@ -1,0 +1,16 @@
+# A generic function calling an overloaded function with its own parameters
+# is monomorphized, so the overload is picked from the concrete types at
+# each call site; runtime by-name dispatch panicked with
+# "Unknown function: store" because Map overload keys carry type parameters
+# expect: 704
+store(m: Map[String, Int], v: Int) = m.insert("i", v)
+store(m: Map[String, Int], v: String) = m.insert("s", v.length())
+
+put(m, v) = store(m, v)
+
+main() = {
+    var m = %{}
+    m = put(m, 7)
+    m = put(m, "four")
+    m.lookup("i").unwrapOr(0) * 100 + m.lookup("s").unwrapOr(0)
+}
