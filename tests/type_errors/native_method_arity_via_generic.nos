@@ -1,0 +1,6 @@
+# A wrong argument count to a native method on an untyped parameter is a
+# compile error at monomorphization, not a VM panic (issue #69, bug 9)
+# expect_error: Wrong number of arguments
+f(line) = line.split()
+
+main() = f("a b")

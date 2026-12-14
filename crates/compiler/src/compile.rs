@@ -10089,11 +10089,20 @@ impl Compiler {
             // inferred_expr_types - this is needed for UFCS method resolution on
             // intermediate expressions (e.g., `transformed = p.mapFirst(f); transformed.display()`).
             if is_monomorphized {
-                let (hm_result, _) = self.try_hm_inference(def);
+                let (hm_result, hm_err) = self.try_hm_inference(def);
                 if let Some((_, expr_types)) = hm_result {
                     for (span, ty) in expr_types {
                         self.inferred_expr_types.insert(span, ty);
                     }
+                } else if let Some((_, e @ nostos_types::TypeError::ArityMismatch { .. })) = hm_err {
+                    // A wrong argument count to a method on a formerly-generic
+                    // parameter is only checkable once the variant has concrete
+                    // types; the base function's inference left the call pending
+                    // on a type-variable receiver. Without this the bad call
+                    // reaches the VM (issue #69, bug 9). Other variant inference
+                    // errors stay ignored: they can be false positives from
+                    // specialized function types.
+                    return Err(self.convert_type_error(e, def.name.span));
                 }
             }
         } else {

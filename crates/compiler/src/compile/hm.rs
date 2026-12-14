@@ -945,7 +945,17 @@ impl Compiler {
             }
             match result {
                 Ok(ft) => ft,
-                Err(_e) => {
+                Err(e) => {
+                    // For specialized variants ('$') the types are concrete, so
+                    // an arity mismatch on a method call is real (issue #69,
+                    // bug 9: f(line) = line.split() panicked the VM). Other
+                    // inference errors stay swallowed as possible false
+                    // positives from specialized function types.
+                    if def.name.node.contains('$')
+                        && matches!(e, nostos_types::TypeError::ArityMismatch { .. })
+                    {
+                        return (None, Some((def.name.node.clone(), e)));
+                    }
                     return (None, None);
                 }
             }

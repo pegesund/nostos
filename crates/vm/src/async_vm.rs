@@ -3872,6 +3872,12 @@ impl AsyncProcess {
                     .ok_or_else(|| RuntimeError::Panic(format!("Unknown native function: {}", name)))?
                     .clone();
                 let arg_values: Vec<GcValue> = args.iter().map(|r| reg!(*r)).collect();
+                if arg_values.len() < native.arity {
+                    return Err(RuntimeError::Panic(format!(
+                        "{} expects {} arguments, got {}",
+                        native.name, native.arity, arg_values.len()
+                    )));
+                }
                 let result = match (native.func)(&arg_values, &mut self.heap) {
                     Ok(v) => v,
                     Err(e) => {
@@ -3935,6 +3941,12 @@ impl AsyncProcess {
                     .ok_or_else(|| RuntimeError::Panic(format!("Invalid native index: {}", native_idx)))?
                     .clone();
                 let arg_values: Vec<GcValue> = args.iter().map(|r| reg!(*r)).collect();
+                if arg_values.len() < native.arity {
+                    return Err(RuntimeError::Panic(format!(
+                        "{} expects {} arguments, got {}",
+                        native.name, native.arity, arg_values.len()
+                    )));
+                }
                 let result = match (native.func)(&arg_values, &mut self.heap) {
                     Ok(v) => v,
                     Err(e) => {
