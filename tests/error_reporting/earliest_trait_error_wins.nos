@@ -1,0 +1,10 @@
+# With two Num mistakes, the FIRST one in the source is reported, and a
+# follow-on mismatch further down never replaces it (issue #69, bug 11)
+# expect_error: earliest_trait_error_wins.nos:5:27
+g() = {
+    a = String.toInt("1") * 2
+    b = String.toInt("2") * 2
+    a + b
+}
+
+main() = g()

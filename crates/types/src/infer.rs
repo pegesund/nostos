@@ -2738,6 +2738,16 @@ impl<'a> InferCtx<'a> {
         Ok(())
     }
 
+    /// Pick the collected trait-requirement failure that appears earliest in
+    /// the source (issue #69, bug 11).
+    fn earliest_trait_error(errs: &mut Vec<(TypeError, Option<Span>)>) -> (TypeError, Option<Span>) {
+        errs.sort_by_key(|(_, s)| match s {
+            Some(sp) => (0u8, sp.file_id, sp.start),
+            None => (1u8, u32::MAX, usize::MAX),
+        });
+        errs.swap_remove(0)
+    }
+
     pub fn solve(&mut self) -> Result<(), TypeError> {
         const MAX_ITERATIONS: usize = 1000;
         let mut iteration = 0;
@@ -2749,6 +2759,11 @@ impl<'a> InferCtx<'a> {
         // it record spans of their own (often before they know whether they
         // fail), which would otherwise replace the span of this error.
         let mut first_unification_error: Option<(TypeError, Option<Span>)> = None;
+        // Failed trait requirements on fully concrete types. Constraints pop
+        // last-in first-out, so the first failure met is usually the LAST one
+        // in the source; collecting them and reporting the EARLIEST puts the
+        // error where the user's first mistake is (issue #69, bug 11).
+        let mut trait_impl_errors: Vec<(TypeError, Option<Span>)> = Vec::new();
 
         while let Some(constraint) = self.constraints.pop() {
             iteration += 1;
@@ -2874,6 +2889,14 @@ impl<'a> InferCtx<'a> {
                                         first_unification_error = Some((better_error, error_span));
                                     }
                                 } else {
+                                    // A failed trait requirement was already
+                                    // collected: this mismatch popped later, so
+                                    // the trait error is the one the user made.
+                                    if !trait_impl_errors.is_empty() {
+                                        let (err, espan) = Self::earliest_trait_error(&mut trait_impl_errors);
+                                        self.mark_error_span(espan);
+                                        return Err(err);
+                                    }
                                     return Err(better_error);
                                 }
                             },
@@ -2930,6 +2953,12 @@ impl<'a> InferCtx<'a> {
                                             first_unification_error = Some((e, error_span));
                                         }
                                     } else {
+                                        // See the trait_impl_errors guard above.
+                                        if !trait_impl_errors.is_empty() {
+                                            let (err, espan) = Self::earliest_trait_error(&mut trait_impl_errors);
+                                            self.mark_error_span(espan);
+                                            return Err(err);
+                                        }
                                         return Err(e);
                                     }
                                 }
@@ -2999,11 +3028,12 @@ impl<'a> InferCtx<'a> {
                                     deferred_count = 0;
                                 } else {
                                     // Fully concrete function type - definitely an error.
-                                    return Err(TypeError::MissingTraitImpl {
+                                    trait_impl_errors.push((TypeError::MissingTraitImpl {
                                         ty: resolved.display(),
                                         trait_name,
                                         resolved_type: Some(resolved.clone()),
-                                    });
+                                    }, span.or(self.current_constraint_span)));
+                                    deferred_count = 0;
                                 }
                             } else if resolved.has_any_type_var() {
                                 // Type still contains unresolved variables (e.g. List[?a])
@@ -3014,22 +3044,24 @@ impl<'a> InferCtx<'a> {
                                     Type::List(_) | Type::Map(_, _) | Type::Set(_) |
                                     Type::Array(_) | Type::Tuple(_));
                                 if outer_is_container && matches!(trait_name.as_str(), "Num" | "Ord") {
-                                    return Err(TypeError::MissingTraitImpl {
+                                    trait_impl_errors.push((TypeError::MissingTraitImpl {
                                         ty: resolved.display(),
                                         trait_name,
                                         resolved_type: Some(resolved.clone()),
-                                    });
+                                    }, span.or(self.current_constraint_span)));
+                                } else {
+                                    // Save for post-solve retry - type vars may resolve later
+                                    self.deferred_has_trait.push((ty, trait_name, span));
                                 }
-                                // Save for post-solve retry - type vars may resolve later
-                                self.deferred_has_trait.push((ty, trait_name, span));
                                 deferred_count = 0;
                             } else {
                                 // Fully concrete type that doesn't implement the trait
-                                return Err(TypeError::MissingTraitImpl {
+                                trait_impl_errors.push((TypeError::MissingTraitImpl {
                                     ty: resolved.display(),
                                     trait_name,
                                     resolved_type: Some(resolved.clone()),
-                                });
+                                }, span.or(self.current_constraint_span)));
+                                deferred_count = 0;
                             }
                         }
                     }
@@ -3226,6 +3258,15 @@ impl<'a> InferCtx<'a> {
                     }
                 }
             }
+        }
+
+        // Report collected trait-requirement failures before the post-solve
+        // phases run (an early return used to skip them anyway). The one
+        // earliest in the source is where the user's first mistake is.
+        if !trait_impl_errors.is_empty() {
+            let (err, span) = Self::earliest_trait_error(&mut trait_impl_errors);
+            self.mark_error_span(span);
+            return Err(err);
         }
 
         // Post-solve: retry deferred HasTrait constraints now that type variables
@@ -5670,12 +5711,16 @@ impl<'a> InferCtx<'a> {
                         match self.unify_types(&resolved_ret, &ft.ret) {
                             Ok(()) => {}
                             Err(TypeError::UnificationFailed(ref a, ref b)) => {
-                                // Report error if both types are fully resolved
+                                // Report error if both types are fully resolved.
+                                // `a` is the call's context type (what the use site
+                                // demands, e.g. Int from `c[0].toInt() * -1`) and `b`
+                                // the method's actual return type (Option[Int]), so
+                                // the context is the EXPECTED side (issue #69, bug 10).
                                 if !resolved_ret.has_any_type_var() && !resolved_ft_ret.has_any_type_var() {
                                     self.mark_error_span(call.span);
                                     return Err(TypeError::Mismatch {
-                                        expected: b.display(),
-                                        found: a.display(),
+                                        expected: a.display(),
+                                        found: b.display(),
                                     });
                                 }
                                 // Also report error for structural incompatibility even with type vars:

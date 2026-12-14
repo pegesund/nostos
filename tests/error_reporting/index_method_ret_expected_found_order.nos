@@ -1,0 +1,8 @@
+# The context type is the EXPECTED side when a pending method call on an
+# indexed element finally resolves: `* -1` demands Int, toInt gives
+# Option[Int] (issue #69, bug 10 - the message used to be reversed)
+# expect_error: expected Int, found Option[Int]
+main() = {
+    c = ["5"]
+    c[0].toInt() * -1
+}
