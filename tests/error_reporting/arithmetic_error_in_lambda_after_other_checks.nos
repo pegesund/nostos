@@ -1,0 +1,10 @@
+# An earlier comparison must not lend its position to the arithmetic error
+# expect_error: arithmetic_error_in_lambda_after_other_checks.nos:7:25
+main() = {
+    xs = [1, 2, 3]
+    small = xs.filter(x => x < 3)
+    xs.each(x => {
+        println("item " - show(x))
+    })
+    println(small.length())
+}

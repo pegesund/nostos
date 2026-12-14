@@ -467,7 +467,8 @@ impl Compiler {
             // types for inner expressions (e.g., method calls inside the function body).
             // The stdlib is only compiled once and cached, so this cost is acceptable.
             let mut ctx = InferCtx::new(&mut env);
-            for (_, (fn_def, module_path, _, _, _, _)) in &stdlib_fns {
+            for (_, (fn_def, module_path, _, _, source, _)) in &stdlib_fns {
+                ctx.set_source(Some(source.clone()));
                 // Use qualified name for batch inference (same as Phase 2)
                 if !module_path.is_empty() {
                     let qualified_name = format!("{}.{}", module_path.join("."), fn_def.name.node);
@@ -945,7 +946,9 @@ impl Compiler {
             }
             // Build base function_aliases from global imports (stdlib etc.)
             let base_function_aliases = ctx.env.function_aliases.clone();
-            for (_, (fn_def, module_path, _, _, _, _)) in &user_fns {
+            for (_, (fn_def, module_path, _, _, source, _)) in &user_fns {
+                // Operator errors are located in the source of the function's own file.
+                ctx.set_source(Some(source.clone()));
                 // Use qualified name for batch inference to prevent cross-module
                 // type variable collision when different modules define functions
                 // with the same bare name (e.g., IntOps.combine vs StrOps.combine).

@@ -1,0 +1,7 @@
+# The right operand may be on the next line
+# expect_error: arithmetic_error_operator_on_next_line.nos:4:21
+main() = {
+    total = "sum: " +
+        show(1)
+    println(total)
+}

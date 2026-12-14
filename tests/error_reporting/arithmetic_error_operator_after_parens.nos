@@ -1,0 +1,7 @@
+# The operator is found between parenthesized operands
+# expect_error: arithmetic_error_operator_after_parens.nos:5:26
+main() = {
+    n = 2
+    label = ("n" ++ "=") * (n)
+    println(label)
+}

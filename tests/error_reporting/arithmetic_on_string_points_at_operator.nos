@@ -1,0 +1,8 @@
+# `+` on strings is reported at the operator, not at line 1 or at the enclosing call
+# expect_error: arithmetic_on_string_points_at_operator.nos:6:23
+main() = {
+    f = 1
+    if f > 0 then {
+        println("X: " + show(f))
+    }
+}
