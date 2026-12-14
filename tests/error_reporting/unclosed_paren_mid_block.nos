@@ -1,0 +1,11 @@
+# An unclosed `(` is reported as unclosed instead of blaming the next,
+# correct line (issue #64)
+# expect_error: unclosed `(`
+describe(p) = {
+    name = p.0
+    age = p.1
+    println("Name: " ++ name ++ ", age: " ++ show(age)
+    age * 2
+}
+
+main() = describe(("Kari", 41))

@@ -1,0 +1,9 @@
+# An unclosed `(` that stays open to the end of the file is reported as
+# unclosed instead of blaming the next top-level definition (issue #64)
+# expect_error: unclosed `(`
+scale(xs, factor) = xs.map(x => (x * factor, x)
+
+main() = {
+    ys = scale([1, 2, 3], 10)
+    ys.length()
+}

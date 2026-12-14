@@ -1,0 +1,11 @@
+# An unclosed `(` inside a match arm is reported as unclosed, not as a
+# confusing error at the lambda's `=>` on an earlier line (issue #64)
+# expect_error: unclosed `(`
+labels(xs) = xs.map(n => {
+    match n % 3 {
+        0 -> "fizz" ++ show(n
+        _ -> show(n)
+    }
+})
+
+main() = labels([1, 2, 3]).length()

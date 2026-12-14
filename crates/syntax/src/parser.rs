@@ -2922,11 +2922,60 @@ pub fn parse(source: &str) -> (Option<Module>, Vec<Simple<Token>>) {
 
     let (result, mut errors) = module().parse_recovery(chumsky::Stream::from_iter(
         len..len + 1,
-        tokens.into_iter(),
+        tokens.clone().into_iter(),
     ));
+
+    // When parsing failed and the token stream has an unmatched `(`, `[` or `{`,
+    // the grammar's own error usually blames correct code far from the mistake
+    // (newlines are skipped inside parentheses). Report the unclosed opener instead.
+    if !errors.is_empty() {
+        if let Some(unclosed) = unclosed_delimiter_error(&tokens, len) {
+            return (result, vec![unclosed]);
+        }
+    }
 
     errors.append(&mut out_of_range_errors);
     (result, errors)
+}
+
+/// Scan the token stream with a delimiter stack and report the innermost
+/// unmatched opener, if any. Strings (including interpolations) are single
+/// tokens, so delimiters inside them never reach this check.
+fn unclosed_delimiter_error(
+    tokens: &[(Token, std::ops::Range<usize>)],
+    eof: usize,
+) -> Option<Simple<Token>> {
+    let mut stack: Vec<(Token, Token, std::ops::Range<usize>)> = Vec::new();
+    for (tok, span) in tokens {
+        match tok {
+            Token::LParen => stack.push((Token::LParen, Token::RParen, span.clone())),
+            Token::LBracket => stack.push((Token::LBracket, Token::RBracket, span.clone())),
+            Token::LBrace => stack.push((Token::LBrace, Token::RBrace, span.clone())),
+            Token::RParen | Token::RBracket | Token::RBrace => match stack.pop() {
+                Some((_, ref close, _)) if close == tok => {}
+                Some((open, close, open_span)) => {
+                    // Mismatched closer: the innermost opener was never closed.
+                    return Some(Simple::unclosed_delimiter(
+                        open_span,
+                        open,
+                        span.clone(),
+                        close,
+                        Some(tok.clone()),
+                    ));
+                }
+                // A stray closer is not an unclosed opener: let the parser's
+                // own error stand.
+                None => return None,
+            },
+            _ => {}
+        }
+    }
+    stack.pop().map(|(open, close, open_span)| {
+        // Clamp the "expected here" span inside the source so renderers
+        // (ariadne) can slice it.
+        let end = eof.max(1);
+        Simple::unclosed_delimiter(open_span, open, end - 1..end, close, None)
+    })
 }
 
 /// Parse a single expression (useful for REPL).
