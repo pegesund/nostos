@@ -1,0 +1,9 @@
+# Two files may each define a function with the same name without
+# interfering, as long as neither is imported unqualified (issue #66)
+# expect: ok
+use a.{helper}
+
+main() = {
+    n = helper("ab")
+    if n == 2 then println("ok") else println("bad")
+}

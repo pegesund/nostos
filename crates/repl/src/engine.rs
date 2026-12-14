@@ -7733,7 +7733,7 @@ impl ReplEngine {
                         collect_calls(expr, calls, local_types, variant_constructors, known_modules);
                     }
                 }
-                Expr::MethodCall(receiver, method, args, span) => {
+                Expr::MethodCall(receiver, method, args, _span) => {
                     // `Outer.Inner.f(x)`: the receiver is a path of nested modules,
                     // not a value. Check it as one qualified call, and do not
                     // treat `Outer` as a constructor or `f` as a method on an

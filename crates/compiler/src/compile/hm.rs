@@ -611,7 +611,16 @@ impl Compiler {
                     // would conflict with other impls. UFCS handles dispatch instead.
                     let is_trait_method_impl = trait_method_names.contains(short_name)
                         && base_name.matches('.').count() >= 2;
-                    if !is_trait_method_impl {
+                    // Scope a user module's short names to the module being
+                    // inferred and to its explicit imports. Unscoped bare names
+                    // let same-named functions in unrelated files shadow each
+                    // other, hash-order dependent (issue #66).
+                    let is_user_module = !base_name.starts_with("stdlib.");
+                    let fn_module = &base_name[..dot_pos];
+                    let in_scope = !is_user_module
+                        || fn_module == self.module_path.join(".")
+                        || self.imports.get(short_name).is_some_and(|q| q == base_name);
+                    if !is_trait_method_impl && in_scope {
                         let short_qualified = format!("{}{}", short_name, arity_suffix);
                         // Always insert with arity suffix for overload resolution
                         env.insert_function(short_qualified, func_type.clone());
@@ -621,7 +630,6 @@ impl Compiler {
                         // Also insert bare name for simple lookups
                         // User module functions (not stdlib) should override builtins
                         // e.g., user's `nat.toInt` should shadow builtin `toInt: a -> Int`
-                        let is_user_module = !base_name.starts_with("stdlib.");
                         if is_user_module || !env.functions.contains_key(short_name) {
                             env.insert_function(short_name.to_string(), func_type);
                         }
@@ -682,12 +690,21 @@ impl Compiler {
                 let arity_suffix = &fn_name[slash_pos..];
                 if let Some(dot_pos) = base_name.rfind('.') {
                     let short_name = &base_name[dot_pos + 1..];
-                    let short_qualified = format!("{}{}", short_name, arity_suffix);
-                    if !env.functions.contains_key(&short_qualified) {
-                        env.insert_function(short_qualified, fn_type.clone());
-                    }
-                    if !env.functions.contains_key(short_name) {
-                        env.insert_function(short_name.to_string(), fn_type.clone());
+                    // Same scoping as above (issue #66): a user module's short
+                    // names are visible only inside that module or via imports.
+                    let is_user_module = !base_name.starts_with("stdlib.");
+                    let fn_module = &base_name[..dot_pos];
+                    let in_scope = !is_user_module
+                        || fn_module == self.module_path.join(".")
+                        || self.imports.get(short_name).is_some_and(|q| q == base_name);
+                    if in_scope {
+                        let short_qualified = format!("{}{}", short_name, arity_suffix);
+                        if !env.functions.contains_key(&short_qualified) {
+                            env.insert_function(short_qualified, fn_type.clone());
+                        }
+                        if !env.functions.contains_key(short_name) {
+                            env.insert_function(short_name.to_string(), fn_type.clone());
+                        }
                     }
                 } else if is_user_defined {
                     env.insert_function(base_name.to_string(), fn_type.clone());
@@ -2320,6 +2337,17 @@ impl Compiler {
 
         // First pass: register local names for functions NOT in the current module
         // (only if not already present)
+        // A foreign USER module's functions are visible under their bare name only
+        // when imported; without this scoping, two files that each define a
+        // function with the same name shadow each other, hash-order dependent
+        // (issue #66). Stdlib short names stay globally visible as before, and
+        // functions with no module prefix (top-level/inline) are never "foreign".
+        let foreign_visible = |base_name: &str, local_name: &str,
+                               imports: &std::collections::HashMap<String, String>| -> bool {
+            !base_name.contains('.')
+                || base_name.starts_with("stdlib.")
+                || imports.get(local_name).is_some_and(|q| q == base_name)
+        };
         // Sort to ensure "foo/" (0-arity) comes before "foo/_" (1-arity)
         let mut fn_keys_sorted: Vec<_> = self.functions.keys().cloned().collect();
         fn_keys_sorted.sort();
@@ -2334,7 +2362,10 @@ impl Compiler {
                 // Skip trait method impls (e.g., Widget.Showable.display) from bare name registration
                 let is_trait_method_impl = trait_method_names_tc.contains(local_name)
                     && base_name.matches('.').count() >= 2;
-                if !is_trait_method_impl && !env.functions.contains_key(local_name) {
+                if !is_trait_method_impl
+                    && foreign_visible(base_name, local_name, &self.imports)
+                    && !env.functions.contains_key(local_name)
+                {
                     if let Some(fn_type) = env.functions.get(fn_name).cloned() {
                         env.insert_function(local_name.to_string(), fn_type);
                     }
@@ -2370,7 +2401,9 @@ impl Compiler {
                             k.starts_with(&base_prefix) && !k.contains('.')
                         })
                     };
-                    if !has_user_defined {
+                    if !has_user_defined
+                        && foreign_visible(base_name, local_name_base, &self.imports)
+                    {
                         if let Some(fn_type) = env.functions.get(fn_name).cloned() {
                             env.insert_function(local_name, fn_type);
                         }
