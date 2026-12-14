@@ -1,0 +1,4 @@
+# expect_error: type mismatch: expected `List[String]`, found `Int`
+# No list literal is involved, so the message must not talk about one
+f() -> List[String] = 42
+main() = 0

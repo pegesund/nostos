@@ -1,0 +1,4 @@
+# expect_error: type mismatch: expected `Int`, found `String`
+# The argument of Some must match the declared return type Option[Int]
+f() -> Option[Int] = Some("x")
+main() = 0

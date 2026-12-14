@@ -1,0 +1,4 @@
+# expect_error: type mismatch: expected `String`, found `Int`
+# A parameter type is the expected side for the elements of a list argument
+f(xs: List[String]) = xs.length()
+main() = f([1])

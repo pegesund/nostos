@@ -858,12 +858,15 @@ impl CompileError {
                     // list element type errors here (both produce "Cannot unify types: X and Bool").
                     // We use a generic mismatch message to avoid misleading "condition" hints
                     // in list contexts like [1, true] or ["hello", true].
+                    // The inference states Bool contexts (conditions, guards, `&&`,
+                    // `||`, `!`) as unify(Bool, found), so type1 is the expected type
+                    // here as everywhere else.
                     if type1 == "Bool" || type2 == "Bool" {
-                        let (expected, found) = if type1 == "Bool" { (type2, type1) } else { (type1, type2) };
+                        let other = if type1 == "Bool" { type2 } else { type1 };
                         return SourceError::compile(
-                            format!("type mismatch: expected `{}`, found `{}`", expected, found),
+                            format!("type mismatch: expected `{}`, found `{}`", type1, type2),
                             span,
-                        ).with_hint(format!("`{}` and `Bool` are incompatible types", expected));
+                        ).with_hint(format!("`{}` and `Bool` are incompatible types", other));
                     }
 
                     // List vs Function mismatch - common when function arguments are in wrong order
@@ -890,15 +893,11 @@ impl CompileError {
                          .with_note("String.join takes the list as the first argument: String.join(list, delimiter)");
                     }
 
-                    // List type mismatch - but skip if one type is a tuple (defer to runtime)
-                    // Tuples are heterogeneous and their element access is complex for inference
+                    // Generic type mismatch - but skip if tuple involved (defer to runtime).
+                    // A List on either side does not mean the error comes from a list
+                    // literal (`f() -> List[String] = 42` has none), so no list-specific
+                    // wording is used.
                     let is_tuple = |s: &str| s.starts_with('(') && s.contains(',');
-                    if (type1.starts_with("List[") || type2.starts_with("List[")) &&
-                       !is_tuple(type1) && !is_tuple(type2) {
-                        return SourceError::list_type_mismatch(type1, type2, span);
-                    }
-
-                    // Generic type mismatch - but skip if tuple involved (defer to runtime)
                     if !is_tuple(type1) && !is_tuple(type2) {
                         return SourceError::compile(
                             format!("type mismatch: expected `{}`, found `{}`", type1, type2),
@@ -1379,6 +1378,11 @@ pub struct Compiler {
     /// the definition (span + expression), so each binding is checked once per
     /// definition and a redefinition is re-checked.
     checked_bindings: HashMap<String, u64>,
+    /// Mvars whose initial value is a compile-time literal, keyed by qualified
+    /// name, with (definition, module_path, imports). Such a value is stored
+    /// directly and never passes through __module_init__. The mvar type-check
+    /// pass in compile_all_collecting_errors checks it against the declared type.
+    literal_mvar_defs: HashMap<String, (MvarDef, Vec<String>, HashMap<String, String>)>,
     /// Template definitions: qualified name -> FnDef
     /// Templates are compile-time functions for metaprogramming
     templates: HashMap<String, FnDef>,
@@ -1729,6 +1733,7 @@ impl Compiler {
             top_level_bindings: HashMap::new(),
             binding_sources: HashMap::new(),
             checked_bindings: HashMap::new(),
+            literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
@@ -2482,6 +2487,7 @@ impl Compiler {
             top_level_bindings: HashMap::new(),
             binding_sources: HashMap::new(),
             checked_bindings: HashMap::new(),
+            literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
@@ -7484,14 +7490,22 @@ impl Compiler {
 
         // Try to evaluate as compile-time constant first
         if let Some(initial_value) = self.eval_const_expr(&def.value) {
-            // Constant value - register directly
+            // Constant value - register directly. It skips __module_init__ (and
+            // with it type checking), so remember the definition for the mvar
+            // type-check pass.
             self.mvars.insert(qualified_name.clone(), MvarInfo {
                 type_name,
                 initial_value,
                 init_expr: None,
             });
+            self.literal_mvar_defs.insert(
+                qualified_name.clone(),
+                (def.clone(), self.module_path.clone(), self.imports.clone()),
+            );
         } else {
-            // Expression needs runtime evaluation - store for module init
+            // Expression needs runtime evaluation - store for module init.
+            // __module_init__ is type-checked like any other function.
+            self.literal_mvar_defs.remove(&qualified_name);
             self.mvars.insert(qualified_name.clone(), MvarInfo {
                 type_name,
                 initial_value: MvarInitValue::Unit, // Placeholder until init
@@ -9313,10 +9327,14 @@ impl Compiler {
     /// belongs to exactly one builtin type AND does NOT exist as a stdlib UFCS
     /// function (which would make it ambiguous between String and List).
     fn find_unique_builtin_method(method_name: &str) -> Option<&'static str> {
-        // Only include String-specific methods that do NOT exist as stdlib List functions.
+        // Only include methods that exist for exactly one receiver type and do NOT
+        // exist as stdlib List functions.
         // Excluded: take, drop, reverse, contains, indexOf, split, length, isEmpty
         // (these exist on both String and List/collections)
         match method_name {
+            // List-only builtin. `xs.join(sep)` is String.join(xs, sep) (BUILTIN_METHODS
+            // has join for List only, and a trait method may not be named join).
+            "join" => Some("String.join"),
             // String-only builtins (no List equivalent)
             "chars" => Some("String.chars"),
             "toInt" | "parseInt" => Some("String.toInt"),
@@ -20209,8 +20227,17 @@ impl Compiler {
                 let method_name = &method.node;
                 let resolved = self.resolve_name(method_name);
 
-                // Try different function name patterns
+                // Try different function name patterns.
+                // fn_asts holds stdlib functions only when the stdlib was compiled
+                // from source, not when it was loaded from the bytecode cache. So
+                // when compiling code outside the stdlib, stdlib entries are skipped.
+                // Otherwise the same program gets different types (and compiles or
+                // fails) depending on whether the cache was used.
+                let compiling_stdlib = self.module_path.first().map(|m| m == "stdlib").unwrap_or(false);
                 for fn_key in self.fn_asts.keys() {
+                    if !compiling_stdlib && fn_key.starts_with("stdlib.") {
+                        continue;
+                    }
                     // Match "method/Type,..." or just "method/..."
                     let base_name = fn_key.split('/').next().unwrap_or(fn_key);
                     if base_name == resolved || base_name == method_name {

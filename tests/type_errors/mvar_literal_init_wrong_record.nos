@@ -1,0 +1,6 @@
+# expect_error: type mismatch
+# A record literal of the wrong type is rejected
+type User = { name: String, age: Int }
+type Point = { x: Int, y: Int }
+mvar u: User = Point(1, 2)
+main() = 0

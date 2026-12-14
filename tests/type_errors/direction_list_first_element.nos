@@ -1,0 +1,3 @@
+# expect_error: type mismatch: expected `Int`, found `String`
+# Without other context, the first element fixes the element type
+main() = [1, "a"].length()

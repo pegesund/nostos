@@ -1,0 +1,11 @@
+# expect: 1, 2, 3
+# Minimal form: a function returns a lambda that maps and joins its argument.
+mk(f) = xs => {
+    strs = xs.map(x => f(x))
+    strs.join(", ")
+}
+
+main() = {
+    h = mk(n => show(n))
+    h([1, 2, 3])
+}

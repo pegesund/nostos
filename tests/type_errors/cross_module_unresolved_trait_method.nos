@@ -1,7 +1,10 @@
-# expect_error: cannot resolve trait method
+# expect_error: cannot resolve trait method `frobnicate`
 # Previously, cross-module compilation would generate empty bytecode
 # instead of a clean error when UnresolvedTraitMethod occurred during
 # polymorphic recompilation. This test ensures we get a compile-time error.
+# The method must exist on no type. This test used to call `join`,
+# which is a valid List method, and only failed when the stdlib was loaded
+# from the bytecode cache (see type_inference/join_after_map_in_returned_lambda.nos).
 type ShowFn11[a] = { sfn11: (a) -> String }
 
 makeListShow11(elemShow) = ShowFn11(sfn11: xs => {
@@ -9,7 +12,7 @@ makeListShow11(elemShow) = ShowFn11(sfn11: xs => {
     f = elemShow.sfn11
     f(x)
   })
-  "[" ++ strs.join(", ") ++ "]"
+  "[" ++ strs.frobnicate(", ") ++ "]"
 })
 
 main() = {

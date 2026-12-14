@@ -1,0 +1,4 @@
+# expect_error: type mismatch: expected `String`, found `Int`
+# The annotation is the expected side, the list elements are what was found
+f() -> List[String] = [1, 2]
+main() = f()

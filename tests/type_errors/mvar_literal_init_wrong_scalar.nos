@@ -1,0 +1,4 @@
+# expect_error: type mismatch
+# A literal initial value is checked against the declared type even when the mvar is used
+mvar n: Int = "hello"
+main() = n + 1

@@ -381,18 +381,6 @@ impl SourceError {
         ))
     }
 
-    /// Type mismatch in list literal.
-    pub fn list_type_mismatch(expected: &str, found: &str, span: Span) -> Self {
-        Self::compile(
-            format!(
-                "mismatched types in list: expected `{}`, found `{}`",
-                expected, found
-            ),
-            span,
-        )
-        .with_hint("all elements in a list must have the same type")
-    }
-
     /// Missing else branch in if expression used as value.
     pub fn missing_else_branch(then_type: &str, span: Span) -> Self {
         Self::compile(
