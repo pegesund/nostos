@@ -2920,7 +2920,7 @@ impl Compiler {
         // false positive type errors from heterogeneous maps. Don't retry for them.
         let span = def.name.span;
         let mut did_retry = false;
-        let mut inferred_fn_ty: Option<nostos_types::FunctionType> = None;
+        let inferred_fn_ty: Option<nostos_types::FunctionType>;
         {
             let mut result = ctx.infer_function(def);
             let mut max_retries = 10usize;

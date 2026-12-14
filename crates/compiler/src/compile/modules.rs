@@ -68,7 +68,7 @@ impl Compiler {
             let text = &source[start..end];
             let mut token_start: Option<usize> = None;
             let bytes = text.as_bytes();
-            let mut flush = |ts: usize, te: usize, deps_i: &mut std::collections::HashSet<usize>| {
+            let flush = |ts: usize, te: usize, deps_i: &mut std::collections::HashSet<usize>| {
                 let tok = &text[ts..te];
                 if tok != fn_def.name.node.as_str() {
                     if let Some(js) = by_name.get(tok) {

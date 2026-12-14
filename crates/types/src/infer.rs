@@ -5750,7 +5750,7 @@ impl<'a> InferCtx<'a> {
                             if fully_concrete && call.arg_types.len() == ft.params.len() + 1 {
                                 for (arg_ty, param_ty) in call.arg_types[1..].iter().zip(ft.params.iter()) {
                                     let resolved_arg = self.env.apply_subst(arg_ty);
-                                    if let Err(_) = self.unify_types(&resolved_arg, param_ty) {
+                                    if self.unify_types(&resolved_arg, param_ty).is_err() {
                                         self.mark_error_span(call.span);
                                         return Err(TypeError::Mismatch {
                                             expected: param_ty.display(),
