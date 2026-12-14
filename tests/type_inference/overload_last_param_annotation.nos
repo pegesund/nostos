@@ -1,0 +1,13 @@
+# Overloads differing only in the LAST parameter's annotation are matched
+# structurally: Map[...] annotations must unify with real Map types
+# (issue #69, bug 5a)
+# expect: 2
+addOrInsert(map: Map[String, Set[String]], key, values: Set[String]) = map.insert(key, map.lookup(key).unwrapOr(#{}).union(values))
+addOrInsert(map: Map[String, Set[String]], key, value: String) = map.insert(key, map.lookup(key).unwrapOr(#{}).insert(value))
+
+main() = {
+    var m = %{}
+    m = addOrInsert(m, "a", Set.fromList(["b", "c"]))
+    m = addOrInsert(m, "b", "a")
+    m.size()
+}

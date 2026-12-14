@@ -2966,6 +2966,9 @@ impl Compiler {
         // false positive type errors from heterogeneous maps. Don't retry for them.
         let span = def.name.span;
         let mut did_retry = false;
+        // Names invented here must be re-verified if the body is later
+        // abandoned until monomorphization (issue #69, bug 2).
+        self.last_unknown_retry_names.borrow_mut().clear();
         let inferred_fn_ty: Option<nostos_types::FunctionType>;
         {
             let mut result = ctx.infer_function(def);
@@ -2981,6 +2984,7 @@ impl Compiler {
                 }
                 if retried_names.contains(unknown_name) { break; }
                 retried_names.insert(unknown_name.clone());
+                self.last_unknown_retry_names.borrow_mut().push(unknown_name.clone());
                 let unknown_name_clone = unknown_name.clone();
                 drop(ctx);
                 let fresh_ty = env.fresh_var();

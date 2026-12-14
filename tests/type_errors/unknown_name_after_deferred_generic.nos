@@ -1,0 +1,10 @@
+# An unknown name in a generic function whose body is deferred to
+# monomorphization is still a compile error, even when nothing calls the
+# function (issue #69, bug 2)
+# expect_error: unknown variable `nonexistent`
+f(x) = {
+    y = x.isSome()
+    nonexistent()
+}
+
+main() = 0

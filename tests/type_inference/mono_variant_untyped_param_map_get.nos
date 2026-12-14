@@ -1,0 +1,20 @@
+# A monomorphized variant keeps generic-caller dispatch for method calls on
+# parameters without annotations: gr.get must resolve to the Map get, not
+# the List get (issue #69, bug 6)
+# expect: ["x", "b"]
+followSide(gr, fromNode, directionNode) = {
+    alternatives = Set.toList(gr.get(directionNode))
+    row = [fromNode, directionNode]
+    [fromNode, alternatives[0]]
+}
+
+gridFromGraph(graph, corner, direction) = {
+    row = followSide(graph, corner, direction)
+    wrongDirection = if true then row[0] else "-1"
+    row
+}
+
+main() = {
+    m: Map[String, Set[String]] = %{"a": #{"b"}}
+    gridFromGraph(m, "x", "a")
+}

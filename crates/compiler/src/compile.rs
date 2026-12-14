@@ -1218,6 +1218,12 @@ pub struct Compiler {
     /// Functions that need monomorphization (have untyped parameters calling trait methods)
     /// These functions are not compiled normally; specialized variants are compiled at call sites
     polymorphic_fns: HashSet<String>,
+    /// Names type_check_fn had to invent as fresh type variables in its
+    /// UnknownIdent retry loop, for the function checked last. When a body is
+    /// abandoned until monomorphization, code generation never sees it, so
+    /// these must be verified then (issue #69, bug 2). RefCell: type_check_fn
+    /// takes &self.
+    last_unknown_retry_names: std::cell::RefCell<Vec<String>>,
     /// Current function name being compiled (for self-recursion optimization)
     current_function_name: Option<String>,
     /// When true, compile_fn_def skips qualify_name on the function name.
@@ -1679,6 +1685,7 @@ impl Compiler {
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
+            last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             current_function_name: None,
             fn_name_already_qualified: false,
             current_fn_type_params: Vec::new(),
@@ -2433,6 +2440,7 @@ impl Compiler {
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
+            last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             current_function_name: None,
             fn_name_already_qualified: false,
             current_fn_type_params: Vec::new(),
@@ -10362,8 +10370,18 @@ impl Compiler {
         let has_generic_hm_signature = {
             let fn_sig = self.pending_fn_signatures.get(&fn_key_wildcard)
                 .or_else(|| self.pending_fn_signatures.get(&name));
-            fn_sig.map(|sig| sig.params.iter().any(|p| p.has_any_type_var() || p.has_type_params()))
-                .unwrap_or(false)
+            match fn_sig {
+                Some(sig) => sig.params.iter().any(|p| p.has_any_type_var() || p.has_type_params()),
+                // A monomorphized variant has no pending signature. Its def is
+                // the BASE function's AST, so a parameter without a type
+                // annotation was generic there, and method calls on it must
+                // keep the deferred-dispatch behavior of a generic caller
+                // (issue #69, bug 6: gr.get(..) used to bind to the List get).
+                None => name.contains('$')
+                    && def.clauses.first()
+                        .map(|c| c.params.iter().any(|p| p.ty.is_none()))
+                        .unwrap_or(false),
+            }
         };
         let saved_fn_type_params = std::mem::replace(&mut self.current_fn_type_params, def.type_params.clone());
         let saved_fn_generic_hm = std::mem::replace(&mut self.current_fn_generic_hm, has_generic_hm_signature);
@@ -10495,6 +10513,12 @@ impl Compiler {
                     Ok(reg) => reg,
                     Err(CompileError::UnresolvedTraitMethod { method, span }) => {
                         if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
+                            let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
+                            for unknown in retry_unknowns {
+                                if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                                    return Err(err);
+                                }
+                            }
                             self.polymorphic_fns.insert(name.clone());
                             self.chunk = saved_chunk;
                             self.locals = saved_locals;
@@ -10533,6 +10557,12 @@ impl Compiler {
                     Ok(reg) => reg,
                     Err(CompileError::UnresolvedTraitMethod { method, span }) => {
                         if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
+                            let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
+                            for unknown in retry_unknowns {
+                                if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                                    return Err(err);
+                                }
+                            }
                             self.polymorphic_fns.insert(name.clone());
                             self.chunk = saved_chunk;
                             self.locals = saved_locals;
@@ -10682,6 +10712,12 @@ impl Compiler {
                         // (either explicit from AST, inferred from HM via pending_fn_signatures,
                         // or has a generic HM signature with unresolved type vars)
                         if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
+                            let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
+                            for unknown in retry_unknowns {
+                                if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                                    return Err(err);
+                                }
+                            }
                             // Mark this function as needing monomorphization
                             self.polymorphic_fns.insert(name.clone());
                             // Restore state and return success
@@ -10801,6 +10837,12 @@ impl Compiler {
                     // polymorphic with empty code, and calling it (e.g., via .map()) causes a
                     // runtime crash ("instruction pointer out of bounds") instead of a compile error.
                     if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
+                        let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
+                        for unknown in retry_unknowns {
+                            if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                                return Err(err);
+                            }
+                        }
                         // Mark this function as needing monomorphization
                         self.polymorphic_fns.insert(name.clone());
                         // Compute HM-inferred signature even for polymorphic functions.
@@ -22541,6 +22583,26 @@ impl Compiler {
                 // Resolve through user-defined types (handles shadowing of builtins like List, Map, etc.)
                 // E.g., in module "linked" with `type List[a] = ...`, `List[a]` resolves to "linked.List"
                 let resolved_name = compiler.resolve_user_type_name(base_name);
+                // A builtin generic that is NOT shadowed by a user type must use
+                // its structural Type, as the rest of inference does; a Named
+                // "Map" never unifies with Type::Map, which made overloads with
+                // such annotations unmatchable (issue #69, bug 5a).
+                if resolved_name == *base_name {
+                    let mut inner = inner_types;
+                    match (base_name.as_str(), inner.len()) {
+                        ("List", 1) => return nostos_types::Type::List(Box::new(inner.remove(0))),
+                        ("Array", 1) => return nostos_types::Type::Array(Box::new(inner.remove(0))),
+                        ("Set", 1) => return nostos_types::Type::Set(Box::new(inner.remove(0))),
+                        ("IO", 1) => return nostos_types::Type::IO(Box::new(inner.remove(0))),
+                        ("Map", 2) => {
+                            let v = inner.remove(1);
+                            let k = inner.remove(0);
+                            return nostos_types::Type::Map(Box::new(k), Box::new(v));
+                        }
+                        _ => {}
+                    }
+                    return nostos_types::Type::Named { name: resolved_name, args: inner };
+                }
                 // Build Named type with generic args
                 nostos_types::Type::Named {
                     name: resolved_name,
@@ -25297,6 +25359,31 @@ scope_depth: self.block_depth,
                 }
             }
         }
+    }
+
+    /// Whether `name` is unknown to code generation too: compiling it both as
+    /// a variable reference and as a zero-argument call must fail with an
+    /// unknown-name error. Used when a function body is abandoned until
+    /// monomorphization (issue #69, bug 2); emitted code goes to the current
+    /// chunk, which the caller is about to discard.
+    fn really_unknown_name(&mut self, unknown: &str, span: Span) -> Option<CompileError> {
+        let is_unknown = |r: &Result<Reg, CompileError>| matches!(
+            r,
+            Err(CompileError::UnknownVariable { .. }) | Err(CompileError::UnknownFunction { .. })
+        );
+        let var_expr = Expr::Var(Ident { node: unknown.to_string(), span });
+        if !is_unknown(&self.compile_expr_tail(&var_expr, false)) {
+            return None;
+        }
+        let call_expr = Expr::Call(Box::new(var_expr), vec![], vec![], span);
+        if !is_unknown(&self.compile_expr_tail(&call_expr, false)) {
+            return None;
+        }
+        Some(CompileError::UnknownVariable {
+            name: unknown.to_string(),
+            suggestions: vec![],
+            span,
+        })
     }
 
     /// Mark a function as polymorphic (needs monomorphization when called).

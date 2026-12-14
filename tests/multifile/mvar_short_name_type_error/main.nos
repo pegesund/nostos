@@ -1,0 +1,7 @@
+# A type error AFTER an mvar reference in a module function is found by
+# batch inference with a precise span (issue #69, bug 1; mvars used to be
+# missing under their short names there, so inference stopped early)
+# expect_error: defs.nos:5:12
+use defs.*
+
+main() = describe("a")

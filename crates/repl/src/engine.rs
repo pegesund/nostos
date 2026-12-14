@@ -7652,16 +7652,20 @@ impl ReplEngine {
                     _ => None,
                 },
                 "List" => match method {
+                    // UFCS arity = stdlib/list.nos parameters after the list itself
+                    // (issue #69, bug 4: group takes 0; zip, partition, span and
+                    // findIndices take 1)
                     "length" | "len" | "isEmpty" | "head" | "tail" | "last" | "init" |
                     "reverse" | "sum" | "product" | "maximum" | "minimum" |
-                    "flatten" | "unique" | "enumerate" | "pop" | "sort" => Some(0),
+                    "flatten" | "unique" | "enumerate" | "pop" | "sort" | "group" => Some(0),
                     "map" | "filter" | "each" | "take" | "drop" | "contains" | "any" | "all" |
                     "find" | "count" | "takeWhile" | "dropWhile" | "push" | "get" |
-                    "remove" | "removeAt" | "group" | "concat" | "interleave" |
-                    "sortBy" | "groupBy" | "nth" => Some(1),
-                    "fold" | "foldl" | "foldr" | "zip" | "zipWith" | "set" |
-                    "insertAt" | "partition" | "span" | "scanl" => Some(2),
-                    "slice" | "findIndices" => Some(2),
+                    "remove" | "removeAt" | "concat" | "interleave" |
+                    "sortBy" | "groupBy" | "nth" | "zip" | "partition" | "span" |
+                    "findIndices" => Some(1),
+                    "fold" | "foldl" | "foldr" | "zipWith" | "set" |
+                    "insertAt" | "scanl" => Some(2),
+                    "slice" => Some(2),
                     _ => None,
                 },
                 "Map" => match method {
@@ -8177,6 +8181,26 @@ impl ReplEngine {
             check_compiler.add_import_alias(local_name, qualified_name);
         }
 
+        // Whether an unknown name may be a stdlib/builtin function the check
+        // compiler lacks (forgiven), as opposed to a PROJECT module's function
+        // (issue #69, bug 7): a project function is resolved by the check
+        // compiler when imported, so an unknown here is a real error. The
+        // current module's own names stay forgiven: known_functions reflects
+        // the live compiler, which may be ahead of or behind this edit.
+        let unknown_name_forgiven = |name: &str| -> bool {
+            if known_functions.contains(name) {
+                return true;
+            }
+            let suffix = format!(".{}", name);
+            known_functions.iter().any(|f| {
+                if !f.ends_with(&suffix) {
+                    return false;
+                }
+                let owner = &f[..f.len() - suffix.len()];
+                owner == module_name || !self.module_sources.contains_key(owner)
+            })
+        };
+
         // Add the module to check
         let source = std::sync::Arc::new(content.to_string());
         let source_name = if module_name.is_empty() {
@@ -8248,9 +8272,7 @@ impl ReplEngine {
                     // (stdlib functions like map, filter might appear as "unknown variable"
                     // when the check_compiler doesn't have stdlib loaded)
                     // Also check if it's a method name (e.g., "contains" from "String.contains")
-                    let is_known = known_functions.contains(name) ||
-                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
-                    if !is_known {
+                    if !unknown_name_forgiven(name) {
                         collected_errors.push(line.error(format!("unknown variable `{}`", name)));
                     }
                 }
@@ -8259,9 +8281,7 @@ impl ReplEngine {
                     // re-raised as UnknownFunction by the compiler; report it
                     // like an unknown variable, with the same stdlib
                     // forgiveness (issue #69, bug 8).
-                    let is_known = known_functions.contains(name) ||
-                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
-                    if !is_known {
+                    if !unknown_name_forgiven(name) {
                         collected_errors.push(line.error(format!("unknown function `{}`", name)));
                     }
                 }
@@ -8331,17 +8351,13 @@ impl ReplEngine {
                 }
                 nostos_compiler::CompileError::UnknownVariable { name, .. } => {
                     // Only report if this is not a known function name or method
-                    let is_known = known_functions.contains(name) ||
-                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
-                    if !is_known {
+                    if !unknown_name_forgiven(name) {
                         collected_errors.push(line.error(format!("unknown variable `{}`", name)));
                     }
                 }
                 nostos_compiler::CompileError::UnknownFunction { name, .. } => {
                     // See the add_module arm above (issue #69, bug 8).
-                    let is_known = known_functions.contains(name) ||
-                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
-                    if !is_known {
+                    if !unknown_name_forgiven(name) {
                         collected_errors.push(line.error(format!("unknown function `{}`", name)));
                     }
                 }
@@ -20460,6 +20476,48 @@ mod lsp_integration_tests {
         let mut f = std::fs::File::create(temp_dir.join("nostos.toml")).unwrap();
         writeln!(f, "[project]\nname = \"test\"").unwrap();
         temp_dir
+    }
+
+    #[test]
+    fn test_bare_call_to_other_module_pub_fn_is_reported_by_check() {
+        // Issue #69, bug 7: without `use`, a bare call to another project
+        // module's pub function must be reported by check_module_diagnostics,
+        // not forgiven by the suffix match meant for stdlib functions.
+        let dir = create_temp_dir("bug7_bare_call");
+        std::fs::write(dir.join("helper.nos"), "pub helperCalc(x) = x * 2\n").unwrap();
+        std::fs::write(dir.join("main.nos"), "main() = helperCalc(21)\n").unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        let _ = engine.load_directory(dir.to_str().unwrap());
+        let diags = engine.check_module_diagnostics("main", "main() = helperCalc(21)\n");
+        assert!(
+            diags.iter().any(|d| d.message.contains("helperCalc")),
+            "expected a diagnostic for the bare `helperCalc`, got {:?}", diags
+        );
+        // The imported form stays clean.
+        let ok = engine.check_module_diagnostics(
+            "main",
+            "use helper.{helperCalc}\n\nmain() = helperCalc(21)\n",
+        );
+        assert!(ok.is_empty(), "imported call must be clean, got {:?}", ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_list_method_arities_match_stdlib() {
+        // Issue #69, bug 4: group takes 0 args after the list; zip, partition,
+        // span and findIndices take 1. The editor check must accept what the
+        // compiler accepts.
+        let engine = ReplEngine::new(ReplConfig::default());
+        for code in [
+            "main() = [1, 1, 2].group().length()",
+            "main() = [1, 2].zip([3, 4]).length()",
+            "main() = [1, 2, 3].partition(x => x > 1).0.length()",
+            "main() = [1, 2, 3].span(x => x < 3).0.length()",
+            "main() = [1, 2, 3].findIndices(x => x > 1).length()",
+        ] {
+            let diags = engine.check_module_diagnostics("", code);
+            assert!(diags.is_empty(), "false diagnostic for {code}: {:?}", diags);
+        }
     }
 
     fn cleanup(dir: &std::path::Path) {

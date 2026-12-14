@@ -881,46 +881,72 @@ impl LanguageServer for NostosLanguageServer {
                     self.engine_ready.notify_waiters();
                     info!("Engine initialized in {:?}", start.elapsed());
 
-                    // Publish diagnostics for files with errors at startup
+                    // Publish diagnostics for files with errors at startup.
+                    // publish_diagnostics REPLACES a file's diagnostics, so
+                    // they must be collected per FILE and published once each;
+                    // publishing per failing function kept only the last one
+                    // (issue #69, bug 3).
                     if !error_defs.is_empty() {
                         info!("Publishing {} startup errors...", error_defs.len());
+                        let mut module_order: Vec<String> = Vec::new();
+                        let mut first_error: std::collections::HashMap<String, String> =
+                            std::collections::HashMap::new();
                         for (fn_name, error_msg) in error_defs {
                             // Extract module name from function name (e.g., "main.main" -> "main")
-                            let module_name = if let Some(dot_pos) = fn_name.find('.') {
-                                &fn_name[..dot_pos]
-                            } else {
-                                &fn_name[..]
-                            };
-
-                            // Build file path from module name
-                            if let Some(ref root_path) = root {
+                            let module_name = fn_name.split('.').next().unwrap_or(&fn_name).to_string();
+                            if !module_order.contains(&module_name) {
+                                module_order.push(module_name.clone());
+                            }
+                            first_error.entry(module_name).or_insert(error_msg);
+                        }
+                        if let Some(ref root_path) = root {
+                            for module_name in module_order {
                                 let file_path = root_path.join(format!("{}.nos", module_name));
-                                if file_path.exists() {
-                                    let uri = Uri::from_file_path(&file_path);
-                                    if let Some(uri) = uri {
-                                        // Read file content for better error location
-                                        let content = std::fs::read_to_string(&file_path).ok();
-                                        let (line, message) = Self::parse_error_location(&error_msg, content.as_deref());
-
-                                        let diagnostic = Diagnostic {
-                                            range: Self::whole_line_range(line, content.as_deref()),
-                                            severity: Some(DiagnosticSeverity::ERROR),
-                                            message,
-                                            source: Some("nostos".to_string()),
-                                            ..Default::default()
-                                        };
-
-                                        // Filter cascading import errors
-                                        let filtered = Self::filter_cascading_import_errors(vec![diagnostic], &failed_modules, &unanalyzed_modules);
-
-                                        // Store in file_errors for persistence
-                                        self.file_errors.insert(uri.clone(), filtered.clone());
-
-                                        // Publish to client
-                                        self.client.publish_diagnostics(uri, filtered, None).await;
-                                        info!("Published startup error for {}", file_path.display());
-                                    }
+                                if !file_path.exists() {
+                                    continue;
                                 }
+                                let Some(uri) = Uri::from_file_path(&file_path) else { continue };
+                                let Ok(content) = std::fs::read_to_string(&file_path) else { continue };
+                                // The check pass gives every error in the file
+                                // with a precise span.
+                                let check_diags = {
+                                    let engine_guard = self.engine.lock().unwrap();
+                                    match engine_guard.as_ref() {
+                                        Some(engine) => engine.check_module_diagnostics(&module_name, &content),
+                                        None => vec![],
+                                    }
+                                };
+                                let mut diagnostics: Vec<Diagnostic> = check_diags.iter().map(|d| {
+                                    Diagnostic {
+                                        range: Self::check_diagnostic_range(d, &content),
+                                        severity: Some(DiagnosticSeverity::ERROR),
+                                        message: d.message.clone(),
+                                        source: Some("nostos".to_string()),
+                                        ..Default::default()
+                                    }
+                                }).collect();
+                                if diagnostics.is_empty() {
+                                    // The check pass found nothing: keep the
+                                    // original load error for the file.
+                                    let msg = &first_error[&module_name];
+                                    let (line, message) = Self::parse_error_location(msg, Some(&content));
+                                    diagnostics.push(Diagnostic {
+                                        range: Self::whole_line_range(line, Some(&content)),
+                                        severity: Some(DiagnosticSeverity::ERROR),
+                                        message,
+                                        source: Some("nostos".to_string()),
+                                        ..Default::default()
+                                    });
+                                }
+                                // Filter cascading import errors
+                                let filtered = Self::filter_cascading_import_errors(diagnostics, &failed_modules, &unanalyzed_modules);
+
+                                // Store in file_errors for persistence
+                                self.file_errors.insert(uri.clone(), filtered.clone());
+
+                                // Publish to client
+                                self.client.publish_diagnostics(uri, filtered, None).await;
+                                info!("Published startup errors for {}", file_path.display());
                             }
                         }
                     }

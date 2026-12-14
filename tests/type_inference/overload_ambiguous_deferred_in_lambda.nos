@@ -1,0 +1,20 @@
+# A UFCS call whose unqualified overloads are still ambiguous (argument is a
+# lambda parameter) is deferred until the argument types resolve, instead of
+# picking the first overload (issue #69, bug 5b)
+# expect: 4
+addOrInsert(map: Map[String, Set[String]], key, values: Set[String]) = map.insert(key, map.lookup(key).unwrapOr(#{}).union(values))
+addOrInsert(map: Map[String, Set[String]], key, value: String) = map.insert(key, map.lookup(key).unwrapOr(#{}).insert(value))
+
+parse(bindings) = {
+    var m = %{}
+    bindings.lines().each(binding => {
+        split = binding.indexOf("-")
+        from = binding.substring(0, split)
+        to = binding.substring(split + 1, binding.length()).split(",")
+        m = addOrInsert(m, from, Set.fromList(to))
+        to.each(t => { m = m.addOrInsert(t, from)})
+    })
+    m
+}
+
+main() = parse("7-8\n6-9,8").size()

@@ -1,0 +1,6 @@
+mvar names: Map[String, Int] = %{}
+
+pub describe(key) = {
+    n = names.lookup(key)
+    "key " + key
+}

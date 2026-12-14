@@ -4759,6 +4759,18 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// Whether the unqualified overloads of `name` cannot be told apart for
+    /// these argument types yet (issue #69, bug 5b).
+    fn unqualified_overloads_ambiguous(&self, name: &str, arg_types: &[Type]) -> bool {
+        let overloads = self.env.lookup_all_functions_with_arity(name, arg_types.len());
+        if overloads.len() < 2 {
+            return false;
+        }
+        let resolved: Vec<Type> = arg_types.iter().map(|t| self.env.apply_subst(t)).collect();
+        let (_, ambiguous) = self.find_best_overload_idx(&overloads, &resolved);
+        ambiguous
+    }
+
     fn check_pending_method_calls(&mut self) -> Result<(), TypeError> {
         // Take ownership of pending calls to avoid borrow issues
         let pending = std::mem::take(&mut self.pending_method_calls);
@@ -4888,6 +4900,20 @@ impl<'a> InferCtx<'a> {
                 };
 
                 if let Some(type_name) = type_name_opt {
+                // When the call would be resolved through the UNQUALIFIED
+                // overloads and those are still ambiguous for the current
+                // argument types, defer it so other pending calls can resolve
+                // the arguments first (issue #69, bug 5b: `m.addOrInsert(t,
+                // from)` picked the first overload while `t` was still a
+                // variable). The last iteration never defers, so behavior is
+                // never worse than resolving immediately.
+                if iteration + 1 < max_iterations
+                    && !self.env.functions.contains_key(&format!("{}.{}", type_name, call.method_name))
+                    && self.unqualified_overloads_ambiguous(&call.method_name, &call.arg_types)
+                {
+                    deferred.push(call);
+                    continue;
+                }
                 let qualified_name = format!("{}.{}", type_name, call.method_name);
 
                 // Look up the function by qualified name first

@@ -970,7 +970,36 @@ impl Compiler {
                         node: qualified_name.clone(),
                         span: fn_def.name.span,
                     };
+                    // Bind this module's mvars under their short names for the
+                    // duration of this function (issue #69, bug 1): the body
+                    // refers to them unqualified, and without these bindings
+                    // inference stops at UnknownIdent and every type error
+                    // after that point in the function is lost.
+                    let mvar_prefix = format!("{}.", module_key);
+                    let mut added_short_mvars = Vec::new();
+                    let mut shadowed_short_mvars = Vec::new();
+                    let short_mvars: Vec<(String, String)> = self.mvars.keys()
+                        .filter_map(|mvar_name| {
+                            let rest = mvar_name.strip_prefix(&mvar_prefix)?;
+                            if rest.contains('.') { return None; }
+                            Some((rest.to_string(), mvar_name.clone()))
+                        })
+                        .collect();
+                    for (short, full) in &short_mvars {
+                        if let Some(binding) = ctx.env.bindings.get(full).cloned() {
+                            match ctx.env.bindings.insert(short.clone(), binding) {
+                                Some(prev) => shadowed_short_mvars.push((short.clone(), prev)),
+                                None => added_short_mvars.push(short.clone()),
+                            }
+                        }
+                    }
                     let _ = ctx.infer_function(&qualified_def);
+                    for short in added_short_mvars {
+                        ctx.env.bindings.remove(&short);
+                    }
+                    for (short, prev) in shadowed_short_mvars {
+                        ctx.env.bindings.insert(short, prev);
+                    }
                 } else {
                     ctx.env.current_module = None;
                     // Restore base aliases then overlay top-level file's imports.
