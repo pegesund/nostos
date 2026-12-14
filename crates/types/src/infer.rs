@@ -7354,7 +7354,7 @@ impl<'a> InferCtx<'a> {
                         Ok(operand_ty)
                     }
                     UnaryOp::Not => {
-                        self.unify(operand_ty, Type::Bool);
+                        self.unify(Type::Bool, operand_ty);
                         Ok(Type::Bool)
                     }
                 }
@@ -7583,10 +7583,31 @@ impl<'a> InferCtx<'a> {
 
                 let ret_ty = self.fresh();
                 let arg_types_clone = arg_types.clone();
+                // The call constraint below is unify(callee, call shape). For the
+                // parameters the callee is the expected side, but for the return type
+                // the context of the call is. So when the callee is a known function,
+                // its return type goes into the call shape as is, and a separate
+                // unify(ret_ty, callee return) states the return in expected-first
+                // order. It is pushed before the call constraint and therefore solved
+                // right after it, the same point at which the return type was unified
+                // before. Functions with several type parameters keep the combined
+                // constraint, since the false-positive check for merged type
+                // parameters in solve() needs the whole function type.
+                let split_ret = match &func_ty {
+                    Type::Function(ft) if ft.type_params.len() < 2 => Some((*ft.ret).clone()),
+                    _ => None,
+                };
+                let shape_ret = match &split_ret {
+                    Some(callee_ret) => {
+                        self.unify_at(ret_ty.clone(), callee_ret.clone(), *call_span);
+                        callee_ret.clone()
+                    }
+                    None => ret_ty.clone(),
+                };
                 let expected_func_ty = Type::Function(FunctionType { required_params: None,
                     type_params: vec![],
                     params: arg_types,
-                    ret: Box::new(ret_ty.clone()),
+                    ret: Box::new(shape_ret),
                     var_bounds: vec![],
                 });
 
@@ -7798,7 +7819,7 @@ impl<'a> InferCtx<'a> {
             // If expression
             Expr::If(cond, then_branch, else_branch, span) => {
                 let cond_ty = self.infer_expr(cond)?;
-                self.unify(cond_ty, Type::Bool);
+                self.unify(Type::Bool, cond_ty);
 
                 let then_ty = self.infer_expr(then_branch)?;
                 let else_ty = self.infer_expr(else_branch)?;
@@ -7909,14 +7930,25 @@ impl<'a> InferCtx<'a> {
             Expr::List(elems, tail, _) => {
                 let elem_ty = self.fresh();
 
+                // Constraints are solved last-in first-out, and the convention is
+                // unify(expected, found). The element type is the expected side and
+                // each element is found. Pushing the element constraints in reverse
+                // makes the first element fix the element type when nothing else
+                // does, so `[1, "a"]` reads "expected Int, found String", while an
+                // annotation such as `-> List[String]` (solved first) makes the
+                // elements read as found against it.
+                let mut elem_tys = Vec::with_capacity(elems.len());
                 for elem in elems {
-                    let ty = self.infer_expr(elem)?;
-                    self.unify(ty, elem_ty.clone());
+                    elem_tys.push(self.infer_expr(elem)?);
                 }
 
                 if let Some(tail_expr) = tail {
                     let tail_ty = self.infer_expr(tail_expr)?;
-                    self.unify(tail_ty, Type::List(Box::new(elem_ty.clone())));
+                    self.unify(Type::List(Box::new(elem_ty.clone())), tail_ty);
+                }
+
+                for ty in elem_tys.into_iter().rev() {
+                    self.unify(elem_ty.clone(), ty);
                 }
 
                 Ok(Type::List(Box::new(elem_ty)))
@@ -7927,11 +7959,17 @@ impl<'a> InferCtx<'a> {
                 let key_ty = self.fresh();
                 let val_ty = self.fresh();
 
+                // Same order as list literals: unify(expected, found), pushed in
+                // reverse so the first entry fixes the types when nothing else does.
+                let mut entry_tys = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
                     let k_ty = self.infer_expr(k)?;
                     let v_ty = self.infer_expr(v)?;
-                    self.unify(k_ty, key_ty.clone());
-                    self.unify(v_ty, val_ty.clone());
+                    entry_tys.push((k_ty, v_ty));
+                }
+                for (k_ty, v_ty) in entry_tys.into_iter().rev() {
+                    self.unify(val_ty.clone(), v_ty);
+                    self.unify(key_ty.clone(), k_ty);
                 }
 
                 self.require_trait(key_ty.clone(), "Hash");
@@ -7944,9 +7982,14 @@ impl<'a> InferCtx<'a> {
             Expr::Set(elems, _) => {
                 let elem_ty = self.fresh();
 
+                // Same order as list literals: unify(expected, found), pushed in
+                // reverse so the first element fixes the type when nothing else does.
+                let mut elem_tys = Vec::with_capacity(elems.len());
                 for elem in elems {
-                    let ty = self.infer_expr(elem)?;
-                    self.unify(ty, elem_ty.clone());
+                    elem_tys.push(self.infer_expr(elem)?);
+                }
+                for ty in elem_tys.into_iter().rev() {
+                    self.unify(elem_ty.clone(), ty);
                 }
 
                 self.require_trait(elem_ty.clone(), "Hash");
@@ -8177,7 +8220,7 @@ impl<'a> InferCtx<'a> {
                                         RecordField::Named(fname, expr) => {
                                             let ty = self.infer_expr(expr)?;
                                             if let Some((_, expected_field_ty)) = ctor_fields.iter().find(|(n, _)| n == &fname.node) {
-                                                self.unify(ty, expected_field_ty.clone());
+                                                self.unify(expected_field_ty.clone(), ty);
                                                 provided.insert(fname.node.clone(), ());
                                             } else {
                                                 return Err(TypeError::NoSuchField {
@@ -8191,7 +8234,7 @@ impl<'a> InferCtx<'a> {
                                             let ty = self.infer_expr(expr)?;
                                             if positional_count < ctor_fields.len() {
                                                 let (_, expected_field_ty) = &ctor_fields[positional_count];
-                                                self.unify(ty, expected_field_ty.clone());
+                                                self.unify(expected_field_ty.clone(), ty);
                                             }
                                             positional_count += 1;
                                         }
@@ -8226,11 +8269,23 @@ impl<'a> InferCtx<'a> {
                         }
 
                         let ret_ty = self.fresh();
+                        // As for function calls: the constructor is the expected side for
+                        // the arguments, but the context is the expected side for the
+                        // constructed value, so the return type gets its own constraint
+                        // in expected-first order, solved right after the arguments.
+                        let shape_ret = match &ctor_ty {
+                            Type::Function(ft) if ft.type_params.len() < 2 => {
+                                let ctor_ret = (*ft.ret).clone();
+                                self.unify(ret_ty.clone(), ctor_ret.clone());
+                                ctor_ret
+                            }
+                            _ => ret_ty.clone(),
+                        };
                         let expected_func_ty = Type::Function(FunctionType {
                             required_params: None,
                             type_params: vec![],
                             params: arg_types.clone(),
-                            ret: Box::new(ret_ty.clone()),
+                            ret: Box::new(shape_ret),
                             var_bounds: vec![],
                         });
 
@@ -9045,14 +9100,14 @@ impl<'a> InferCtx<'a> {
             Expr::TypeAscription(inner, ty_expr, _) => {
                 let inner_ty = self.infer_expr(inner)?;
                 let ascribed_ty = self.type_from_ast(ty_expr);
-                self.unify(inner_ty, ascribed_ty.clone());
+                self.unify(ascribed_ty.clone(), inner_ty);
                 Ok(ascribed_ty)
             }
 
             // While loop: condition must be Bool, returns Unit or break-value type
             Expr::While(cond, body, _) => {
                 let cond_ty = self.infer_expr(cond)?;
-                self.unify(cond_ty, Type::Bool);
+                self.unify(Type::Bool, cond_ty);
                 // Push a fresh type var for any break value
                 let break_tv = self.fresh();
                 self.loop_break_type_stack.push(break_tv.clone());
@@ -9233,8 +9288,8 @@ impl<'a> InferCtx<'a> {
 
             // Logical: both operands Bool, result Bool
             BinOp::And | BinOp::Or => {
-                self.unify(left_ty, Type::Bool);
-                self.unify(right_ty, Type::Bool);
+                self.unify(Type::Bool, left_ty);
+                self.unify(Type::Bool, right_ty);
                 Ok(Type::Bool)
             }
 
@@ -10250,7 +10305,7 @@ impl<'a> InferCtx<'a> {
         // Check guard if present
         if let Some(guard) = &arm.guard {
             let guard_ty = self.infer_expr(guard)?;
-            self.unify(guard_ty, Type::Bool);
+            self.unify(Type::Bool, guard_ty);
         }
 
         // Save whether a `return` was already seen before this arm, so we can detect
@@ -11305,7 +11360,7 @@ impl<'a> InferCtx<'a> {
         // Check guard if present
         if let Some(guard) = &clause.guard {
             let guard_ty = self.infer_expr(guard)?;
-            self.unify(guard_ty, Type::Bool);
+            self.unify(Type::Bool, guard_ty);
         }
 
         // Set the declared return type hint before inferring the body.

@@ -1,0 +1,4 @@
+# expect_error: type mismatch: expected `String`, found `Int`
+# A record field type is the expected side
+type User = { name: String, age: Int }
+main() = User(name: 42, age: 1).age

@@ -846,12 +846,15 @@ impl CompileError {
                     // list element type errors here (both produce "Cannot unify types: X and Bool").
                     // We use a generic mismatch message to avoid misleading "condition" hints
                     // in list contexts like [1, true] or ["hello", true].
+                    // The inference states Bool contexts (conditions, guards, `&&`,
+                    // `||`, `!`) as unify(Bool, found), so type1 is the expected type
+                    // here as everywhere else.
                     if type1 == "Bool" || type2 == "Bool" {
-                        let (expected, found) = if type1 == "Bool" { (type2, type1) } else { (type1, type2) };
+                        let other = if type1 == "Bool" { type2 } else { type1 };
                         return SourceError::compile(
-                            format!("type mismatch: expected `{}`, found `{}`", expected, found),
+                            format!("type mismatch: expected `{}`, found `{}`", type1, type2),
                             span,
-                        ).with_hint(format!("`{}` and `Bool` are incompatible types", expected));
+                        ).with_hint(format!("`{}` and `Bool` are incompatible types", other));
                     }
 
                     // List vs Function mismatch - common when function arguments are in wrong order
@@ -878,15 +881,11 @@ impl CompileError {
                          .with_note("String.join takes the list as the first argument: String.join(list, delimiter)");
                     }
 
-                    // List type mismatch - but skip if one type is a tuple (defer to runtime)
-                    // Tuples are heterogeneous and their element access is complex for inference
+                    // Generic type mismatch - but skip if tuple involved (defer to runtime).
+                    // A List on either side does not mean the error comes from a list
+                    // literal (`f() -> List[String] = 42` has none), so no list-specific
+                    // wording is used.
                     let is_tuple = |s: &str| s.starts_with('(') && s.contains(',');
-                    if (type1.starts_with("List[") || type2.starts_with("List[")) &&
-                       !is_tuple(type1) && !is_tuple(type2) {
-                        return SourceError::list_type_mismatch(type1, type2, span);
-                    }
-
-                    // Generic type mismatch - but skip if tuple involved (defer to runtime)
                     if !is_tuple(type1) && !is_tuple(type2) {
                         return SourceError::compile(
                             format!("type mismatch: expected `{}`, found `{}`", type1, type2),

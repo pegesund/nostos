@@ -1,0 +1,6 @@
+# expect_error: type mismatch: expected `Int`, found `String`
+# A typed binding fixes the value type of a map literal
+main() = {
+    m: Map[String, Int] = %{"a": "b"}
+    m.size()
+}

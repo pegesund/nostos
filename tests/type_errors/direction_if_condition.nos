@@ -1,0 +1,3 @@
+# expect_error: type mismatch: expected `Bool`, found `Int`
+# An if condition expects Bool
+main() = if 42 then 1 else 2

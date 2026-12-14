@@ -1,0 +1,4 @@
+# expect_error: type mismatch: expected `Bool`, found `Int`
+# A Bool return annotation is the expected side
+f() -> Bool = 42
+main() = f()
