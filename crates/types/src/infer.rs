@@ -302,6 +302,10 @@ pub struct InferCtx<'a> {
     erroring: bool,
     /// Current span being processed (for propagating to nested unifications)
     current_constraint_span: Option<Span>,
+    /// Source text that the spans of the function being inferred point into.
+    /// Used to locate a binary operator between its operands. None is fine:
+    /// operator errors then cover the whole expression.
+    source: Option<std::sync::Arc<String>>,
     /// Inferred types for each expression, keyed by Span.
     /// After solve(), these contain resolved (substituted) types.
     pub expr_types: HashMap<Span, Type>,
@@ -498,6 +502,7 @@ impl<'a> InferCtx<'a> {
             last_error_span: None,
             erroring: false,
             current_constraint_span: None,
+            source: None,
             expr_types: HashMap::new(),
             type_param_mappings: HashMap::new(),
             unannotated_param_vars: HashMap::new(),
@@ -821,6 +826,43 @@ impl<'a> InferCtx<'a> {
         let t1 = if self.contains_type_param(&t1) { self.instantiate_type_params(&t1) } else { t1 };
         let t2 = if self.contains_type_param(&t2) { self.instantiate_type_params(&t2) } else { t2 };
         self.constraints.push(Constraint::Equal(t1, t2, Some(span)));
+    }
+
+    /// Set the source text of the function that is inferred next, so that
+    /// errors about a binary operator can point at the operator itself.
+    pub fn set_source(&mut self, source: Option<std::sync::Arc<String>>) {
+        self.source = source;
+    }
+
+    /// The span of the operator in `left op right`. The syntax tree only has
+    /// the span of the whole expression, so the operator is looked up in the
+    /// source text between the operands. Only parentheses and whitespace can
+    /// come before it there, so the first match is the operator. Falls back to
+    /// the whole expression when the source is unknown or does not match.
+    fn operator_span(&self, left: &Expr, op: BinOp, right: &Expr, whole: Span) -> Span {
+        let symbol = match op {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Pow => "**",
+            BinOp::Eq => "==",
+            BinOp::NotEq => "!=",
+            _ => return whole,
+        };
+        let (gap_start, gap_end) = (left.span().end, right.span().start);
+        let found = self.source.as_ref()
+            .filter(|_| whole.start <= gap_start && gap_end <= whole.end)
+            .and_then(|source| source.get(gap_start..gap_end))
+            .and_then(|gap| gap.find(symbol));
+        match found {
+            Some(offset) => {
+                let start = gap_start + offset;
+                Span { file_id: whole.file_id, start, end: start + symbol.len() }
+            }
+            None => whole,
+        }
     }
 
     /// Add a trait constraint.
@@ -7396,12 +7438,12 @@ impl<'a> InferCtx<'a> {
             Expr::BinOp(left, op, right, span) => self.infer_binop(left, *op, right, *span),
 
             // Unary operations
-            Expr::UnaryOp(op, operand, _) => {
+            Expr::UnaryOp(op, operand, unary_span) => {
                 let operand_ty = self.infer_expr(operand)?;
                 match op {
                     UnaryOp::Neg => {
                         // Neg requires numeric type (Num trait)
-                        self.require_trait(operand_ty.clone(), "Num");
+                        self.require_trait_at(operand_ty.clone(), "Num", *unary_span);
                         Ok(operand_ty)
                     }
                     UnaryOp::Not => {
@@ -9251,6 +9293,9 @@ impl<'a> InferCtx<'a> {
         match op {
             // Arithmetic: both operands numeric, with implicit Int->Float coercion
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+                // A failed Num requirement is reported at the operator. Without
+                // a span it would be reported wherever the previous constraint was.
+                let op_span = self.operator_span(left, op, right, span);
                 // Apply substitutions to get resolved types
                 let resolved_left = self.env.apply_subst(&left_ty);
                 let resolved_right = self.env.apply_subst(&right_ty);
@@ -9284,7 +9329,7 @@ impl<'a> InferCtx<'a> {
                     (Type::Record(_), Type::Var(_)) => {
                         // Custom type with numeric scalar - require Num trait and return the custom type
                         // The compiler will dispatch to {typeLower}{Op}Scalar function
-                        self.require_trait(left_ty.clone(), "Num");
+                        self.require_trait_at(left_ty.clone(), "Num", op_span);
                         Ok(left_ty)
                     }
                     // Type variable + concrete numeric
@@ -9295,29 +9340,29 @@ impl<'a> InferCtx<'a> {
                             // resolves ?Y to the actual field type (e.g., String).
                             // The Num trait bound will be captured by enrichment and
                             // checked at call sites after HasField resolution.
-                            self.require_trait(left_ty.clone(), "Num");
+                            self.require_trait_at(left_ty.clone(), "Num", op_span);
                             Ok(left_ty)
                         } else {
                             // Normal Var (lambda param, etc.) - unify to infer the type
                             self.unify(left_ty.clone(), right_ty.clone());
-                            self.require_trait(left_ty.clone(), "Num");
+                            self.require_trait_at(left_ty.clone(), "Num", op_span);
                             Ok(left_ty)
                         }
                     }
                     (Type::Float | Type::Int | Type::Float64 | Type::Int64, Type::Var(id)) => {
                         if self.field_result_vars.contains(id) {
-                            self.require_trait(right_ty.clone(), "Num");
+                            self.require_trait_at(right_ty.clone(), "Num", op_span);
                             Ok(right_ty)
                         } else {
                             self.unify(left_ty.clone(), right_ty.clone());
-                            self.require_trait(left_ty.clone(), "Num");
+                            self.require_trait_at(left_ty.clone(), "Num", op_span);
                             Ok(left_ty)
                         }
                     }
                     _ => {
                         // Same type or type variables - standard unification
                         self.unify(left_ty.clone(), right_ty);
-                        self.require_trait(left_ty.clone(), "Num");
+                        self.require_trait_at(left_ty.clone(), "Num", op_span);
                         Ok(left_ty)
                     }
                 }
@@ -9333,7 +9378,8 @@ impl<'a> InferCtx<'a> {
             // Equality: both operands same type with Eq, result Bool
             BinOp::Eq | BinOp::NotEq => {
                 self.unify(left_ty.clone(), right_ty);
-                self.require_trait(left_ty, "Eq");
+                let op_span = self.operator_span(left, op, right, span);
+                self.require_trait_at(left_ty, "Eq", op_span);
                 Ok(Type::Bool)
             }
 

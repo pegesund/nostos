@@ -873,6 +873,7 @@ impl Compiler {
 
         // Create inference context
         let mut ctx = InferCtx::new(&mut env);
+        ctx.set_source(self.current_source.clone());
 
         // Register top-level lambda bindings via infer_binding for let-polymorphism.
         // These are NOT in the cached base env - they must be registered here so that
@@ -914,6 +915,7 @@ impl Compiler {
                 env.bind(unknown_name.clone(), fresh_ty, false);
                 // Recreate context with updated env (InferCtx borrows env mutably)
                 ctx = InferCtx::new(&mut env);
+                ctx.set_source(self.current_source.clone());
                 // Re-register top-level lambda bindings
                 for (_, (binding, _, _)) in &self.top_level_bindings {
                     if let Pattern::Var(_) = &binding.pattern {
@@ -2879,6 +2881,7 @@ impl Compiler {
 
         // Create inference context
         let mut ctx = InferCtx::new(&mut env);
+        ctx.set_source(self.current_source.clone());
 
         // Register top-level lambda bindings via ctx.infer_binding() for let-polymorphism.
         // This must happen AFTER ctx is created so that polymorphic_vars are tracked in
@@ -2940,6 +2943,7 @@ impl Compiler {
                 let fresh_ty = env.fresh_var();
                 env.bind(unknown_name_clone, fresh_ty, false);
                 ctx = InferCtx::new(&mut env);
+                ctx.set_source(self.current_source.clone());
                 for binding in &lambda_bindings_to_infer {
                     let _ = ctx.infer_binding(binding);
                 }

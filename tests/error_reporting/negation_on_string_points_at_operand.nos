@@ -1,0 +1,7 @@
+# Unary minus on a string is reported at its operand
+# expect_error: negation_on_string_points_at_operand.nos:5:10
+main() = {
+    s = "abc"
+    t = -s
+    println(t)
+}

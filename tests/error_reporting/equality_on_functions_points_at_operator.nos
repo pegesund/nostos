@@ -1,0 +1,10 @@
+# Comparing functions with `==` is reported at the operator
+# expect_error: equality_on_functions_points_at_operator.nos:8:19
+main() = {
+    f = x => x + 1
+    g = y => y + 2
+    n = 1
+    if n > 0 then {
+        println(f == g)
+    }
+}
