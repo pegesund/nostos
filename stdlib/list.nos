@@ -565,3 +565,18 @@ pub uniqueEq(xs: List[a]) -> List[a] = match xs {
     [] -> []
     [x | rest] -> [x | uniqueEq(rest.filter(y => if x.eq(y) then false else true))]
 }
+
+# Dynamic sum/product: chosen by the compiler when the element type is only
+# known at runtime (receive bindings and other dynamic values). The
+# arithmetic opcodes dispatch to user Num impls at runtime, so one fold
+# covers numbers and user types alike; the zero/one for empty lists matches
+# the ListSum/ListProduct builtins.
+pub sumDyn(xs) = match xs {
+    [] -> 0
+    [h | t] -> t.fold(h, (acc, x) => acc + x)
+}
+
+pub productDyn(xs) = match xs {
+    [] -> 1
+    [h | t] -> t.fold(h, (acc, x) => acc * x)
+}

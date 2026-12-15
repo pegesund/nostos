@@ -17676,17 +17676,51 @@ impl Compiler {
                             return self.compile_expr_tail(&synthetic, is_tail);
                         }
                     } else if elem_unknown
-                        && !self.current_fn_is_variant
-                        && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
                         && self.trait_impls.keys().any(|(ty, tr)| {
                             (tr == trait_name || tr.ends_with(&format!(".{}", trait_name)))
                                 && !Self::is_primitive_type(ty)
                         })
                     {
-                        return Err(CompileError::UnresolvedTraitMethod {
-                            method: format!("{}.{}", trait_name, defer_method),
-                            span: func.span(),
-                        });
+                        if !self.current_fn_is_variant
+                            && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
+                        {
+                            return Err(CompileError::UnresolvedTraitMethod {
+                                method: format!("{}.{}", trait_name, defer_method),
+                                span: func.span(),
+                            });
+                        }
+                        // No deferral possible (monomorphized variant with a
+                        // dynamic value, or a non-generic fn): the element type
+                        // is only known at runtime. For Num the builtin panics
+                        // on user types, so compile a dynamic fold instead; its
+                        // arithmetic opcodes dispatch to user impls at runtime.
+                        // The Ord builtins order structurally and never panic.
+                        if trait_name == "Num" {
+                            let dyn_bare = if matches!(qualified_name, "sum" | "listSum") {
+                                "sumDyn"
+                            } else {
+                                "productDyn"
+                            };
+                            let dyn_qualified = format!("stdlib.list.{}", dyn_bare);
+                            if self.functions_by_base.contains_key(dyn_qualified.as_str()) {
+                                let resolved_dyn = self.resolve_name(dyn_bare);
+                                let target = if resolved_dyn.contains('.') {
+                                    resolved_dyn
+                                } else {
+                                    dyn_qualified
+                                };
+                                let synthetic = Expr::Call(
+                                    Box::new(Expr::Var(nostos_syntax::Ident {
+                                        node: target,
+                                        span: func.span(),
+                                    })),
+                                    vec![],
+                                    arg_order.iter().map(|&i| args[i].clone()).collect(),
+                                    func.span(),
+                                );
+                                return self.compile_expr_tail(&synthetic, is_tail);
+                            }
+                        }
                     }
                 }
             }

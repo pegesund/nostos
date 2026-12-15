@@ -488,6 +488,58 @@ impl AsyncProcess {
     /// ("tally/Result[Int,String]"). Match per-argument on base type; a
     /// wildcard "_" parameter matches anything. Exactly one candidate must
     /// remain, picked in sorted order for determinism.
+    /// A numeric opcode hit user-typed operands (Record/Variant): dispatch
+    /// to the type's Num trait impl function by pushing an ordinary call
+    /// frame, exactly like CallByName. Dynamic values (receive bindings)
+    /// reach the opcodes with types only known at runtime; the static paths
+    /// monomorphize instead and never get here for user types.
+    fn try_numeric_trait_dispatch(
+        &mut self,
+        method: &str,
+        dst: crate::value::Reg,
+        va: GcValue,
+        vb: GcValue,
+    ) -> Option<StepResult> {
+        let ty = match &va {
+            GcValue::Record(ptr) => self.heap.get_record(*ptr)?.type_name.to_string(),
+            GcValue::Variant(ptr) => self.heap.get_variant(*ptr)?.type_name.to_string(),
+            _ => return None,
+        };
+        let f = {
+            let funcs = self.shared.functions.read().unwrap();
+            let ty_prefix = format!("{}.", ty);
+            let method_end = format!(".{}", method);
+            let mut keys: Vec<&String> = funcs
+                .keys()
+                .filter(|k| {
+                    let base = k.split('/').next().unwrap_or(k);
+                    !base.contains('$')
+                        && base.starts_with(&ty_prefix)
+                        && base.ends_with(&method_end)
+                        && base.contains(".Num.")
+                })
+                .collect();
+            keys.sort();
+            funcs.get(keys.first()?.as_str())?.clone()
+        };
+        let mut registers = self.alloc_registers(f.code.register_count);
+        if !registers.is_empty() {
+            registers[0] = va;
+        }
+        if registers.len() > 1 {
+            registers[1] = vb;
+        }
+        self.profile_enter(&f.name);
+        self.frames.push(CallFrame {
+            function: f,
+            ip: 0,
+            registers,
+            captures: Arc::from([] as [GcValue; 0]),
+            return_reg: Some(dst),
+        });
+        Some(StepResult::Continue)
+    }
+
     fn dispatch_by_base_types(
         funcs: &HashMap<String, Arc<FunctionValue>>,
         func_name: &str,
@@ -1553,10 +1605,17 @@ impl AsyncProcess {
                     // Mixed Float64/Int64: coerce Int to Float (for polymorphic functions)
                     (GcValue::Float64(x), GcValue::Int64(y)) => GcValue::Float64(x + *y as f64),
                     (GcValue::Int64(x), GcValue::Float64(y)) => GcValue::Float64(*x as f64 + y),
-                    _ => return Err(RuntimeError::TypeError {
-                        expected: "matching numeric types".to_string(),
-                        found: format!("{:?}", va),
-                    }),
+                    _ => {
+                        let (ca, cb) = (va.clone(), vb.clone());
+                        let found = format!("{:?}", va);
+                        if let Some(step) = self.try_numeric_trait_dispatch("add", *dst, ca, cb) {
+                            return Ok(step);
+                        }
+                        return Err(RuntimeError::TypeError {
+                            expected: "matching numeric types".to_string(),
+                            found,
+                        });
+                    }
                 };
                 set_reg!(dst, result);
             }
@@ -1583,10 +1642,17 @@ impl AsyncProcess {
                     (GcValue::Decimal(x), GcValue::Decimal(y)) => GcValue::Decimal(*x - *y),
                     (GcValue::Float64(x), GcValue::Int64(y)) => GcValue::Float64(x - *y as f64),
                     (GcValue::Int64(x), GcValue::Float64(y)) => GcValue::Float64(*x as f64 - y),
-                    _ => return Err(RuntimeError::TypeError {
-                        expected: "matching numeric types".to_string(),
-                        found: format!("{:?}", va),
-                    }),
+                    _ => {
+                        let (ca, cb) = (va.clone(), vb.clone());
+                        let found = format!("{:?}", va);
+                        if let Some(step) = self.try_numeric_trait_dispatch("sub", *dst, ca, cb) {
+                            return Ok(step);
+                        }
+                        return Err(RuntimeError::TypeError {
+                            expected: "matching numeric types".to_string(),
+                            found,
+                        });
+                    }
                 };
                 set_reg!(dst, result);
             }
@@ -1613,10 +1679,17 @@ impl AsyncProcess {
                     (GcValue::Decimal(x), GcValue::Decimal(y)) => GcValue::Decimal(*x * *y),
                     (GcValue::Float64(x), GcValue::Int64(y)) => GcValue::Float64(x * *y as f64),
                     (GcValue::Int64(x), GcValue::Float64(y)) => GcValue::Float64(*x as f64 * y),
-                    _ => return Err(RuntimeError::TypeError {
-                        expected: "matching numeric types".to_string(),
-                        found: format!("{:?}", va),
-                    }),
+                    _ => {
+                        let (ca, cb) = (va.clone(), vb.clone());
+                        let found = format!("{:?}", va);
+                        if let Some(step) = self.try_numeric_trait_dispatch("mul", *dst, ca, cb) {
+                            return Ok(step);
+                        }
+                        return Err(RuntimeError::TypeError {
+                            expected: "matching numeric types".to_string(),
+                            found,
+                        });
+                    }
                 };
                 set_reg!(dst, result);
             }
@@ -1677,10 +1750,17 @@ impl AsyncProcess {
                         if *y == 0.0 { self.throw_exception("DivisionByZero", "Division by zero".to_string())?; continue 'instruction_loop; }
                         GcValue::Float64(*x as f64 / y)
                     }
-                    _ => return Err(RuntimeError::TypeError {
-                        expected: "matching numeric types".to_string(),
-                        found: format!("{:?}", va),
-                    }),
+                    _ => {
+                        let (ca, cb) = (va.clone(), vb.clone());
+                        let found = format!("{:?}", va);
+                        if let Some(step) = self.try_numeric_trait_dispatch("div", *dst, ca, cb) {
+                            return Ok(step);
+                        }
+                        return Err(RuntimeError::TypeError {
+                            expected: "matching numeric types".to_string(),
+                            found,
+                        });
+                    }
                 };
                 set_reg!(dst, result);
             }

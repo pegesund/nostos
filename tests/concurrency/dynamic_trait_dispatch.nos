@@ -1,0 +1,44 @@
+# Values bound by receive are dynamically typed: a monomorphized variant
+# cannot defer, so arithmetic opcodes and .sum() hit runtime with user
+# types. The opcodes now dispatch to the Num impl (frame call), and sum
+# compiles to a dynamic fold; empty and numeric lists keep builtin
+# semantics.
+# expect: 1
+type Money = { cents: Int }
+
+Money: Num
+    add(self, other: Money) = Money(self.cents + other.cents)
+    sub(self, other: Money) = Money(self.cents - other.cents)
+    mul(self, other: Money) = Money(self.cents * other.cents)
+    div(self, other: Money) = Money(self.cents / other.cents)
+end
+
+worker(parent) = {
+    receive {
+        xs -> {
+            parent <- xs.sum()
+            worker(parent)
+        }
+    }
+}
+
+pairWorker(parent) = {
+    receive {
+        (a, b) -> parent <- a * b
+    }
+}
+
+main() = {
+    me = self()
+    w = spawn(() => worker(me))
+    w <- [Money(5), Money(7)]
+    m = receive { t -> t }
+    w <- [1, 2, 3]
+    i = receive { t -> t }
+    w <- []
+    z = receive { t -> t }
+    p = spawn(() => pairWorker(me))
+    p <- (Money(3), Money(4))
+    q = receive { t -> t }
+    if m.cents == 12 && i == 6 && z == 0 && q.cents == 12 then 1 else 0
+}
