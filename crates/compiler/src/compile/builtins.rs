@@ -132,6 +132,9 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "newFloat32Array", signature: "Int -> Float32Array", doc: "Create a new Float32 array of given size (for vectors)" },
 
     // Float64Array methods
+    BuiltinInfo { name: "Float64Array.new", signature: "Int -> Float64Array", doc: "Create a zero-filled Float64Array of given size" },
+    BuiltinInfo { name: "Int64Array.new", signature: "Int -> Int64Array", doc: "Create a zero-filled Int64Array of given size" },
+    BuiltinInfo { name: "Float32Array.new", signature: "Int -> Float32Array", doc: "Create a zero-filled Float32Array of given size" },
     BuiltinInfo { name: "Float64Array.fromList", signature: "[Float] -> Float64Array", doc: "Create Float64Array from a list of floats" },
     BuiltinInfo { name: "Float64Array.length", signature: "Float64Array -> Int", doc: "Get the number of elements" },
     BuiltinInfo { name: "Float64Array.get", signature: "Float64Array -> Int -> Float", doc: "Get element at index" },

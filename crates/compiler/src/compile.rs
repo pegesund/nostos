@@ -13114,6 +13114,26 @@ impl Compiler {
                             self.chunk.emit(Instruction::Utf8Decode(dst, bytes_reg), line);
                             return Ok(dst);
                         }
+                        // Typed-array constructors, as the reference spells them
+                        // (aliases of newInt64Array/newFloat64Array/newFloat32Array).
+                        "Int64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeInt64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeFloat64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float32Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.emit_call_native(dst, "newFloat32Array", vec![n_reg].into(), line);
+                            return Ok(dst);
+                        }
                         // === Buffer operations (for efficient HTML rendering) ===
                         "Buffer.new" if args.is_empty() => {
                             let dst = self.alloc_reg();
@@ -13622,6 +13642,26 @@ impl Compiler {
                             let bytes_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
                             let dst = self.alloc_reg();
                             self.chunk.emit(Instruction::Utf8Decode(dst, bytes_reg), line);
+                            return Ok(dst);
+                        }
+                        // Typed-array constructors, as the reference spells them
+                        // (aliases of newInt64Array/newFloat64Array/newFloat32Array).
+                        "Int64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeInt64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeFloat64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float32Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.emit_call_native(dst, "newFloat32Array", vec![n_reg].into(), line);
                             return Ok(dst);
                         }
                         // === Buffer operations (for efficient HTML rendering) ===
