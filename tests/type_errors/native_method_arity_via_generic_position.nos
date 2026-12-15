@@ -1,0 +1,7 @@
+# expect_error: native_method_arity_via_generic_position.nos:5:11
+# A wrong argument count to a native method on an untyped parameter is
+# reported at the method call, not over the whole function, when a call site
+# makes `line` a String (issue #69, bug 9).
+f(line) = line.split()
+
+main() = f("a b")

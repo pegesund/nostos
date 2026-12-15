@@ -1,0 +1,7 @@
+# expect_error: method_arity_impossible_uncalled.nos:5:8
+# No function that `o.unwrapOr()` could dispatch to takes a single argument,
+# so the call is wrong whatever `o` is. It is reported even though nothing
+# calls `f` (issue #69, bug 9).
+f(o) = o.unwrapOr()
+
+main() = 0

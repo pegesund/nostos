@@ -16058,6 +16058,43 @@ mod check_module_tests {
     use super::*;
 
     #[test]
+    fn test_impossible_method_arity_on_untyped_receiver_is_marked_at_the_call() {
+        // Issue #69, bug 9: no `unwrapOr` takes one argument, so the editor
+        // reports the call even though nothing calls `f`.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "f(o) = o.unwrapOr()\n\nmain() = 0\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let start = code.find("o.unwrapOr()").unwrap();
+        assert!(diags.iter().any(|d| d.message.contains("expected 2, found 1")
+                && d.range.map(|r| r.0) == Some(start)),
+            "diagnostics: {:?}", diags);
+    }
+
+    #[test]
+    fn test_method_name_bound_locally_is_not_an_arity_error() {
+        // Issue #69, bug 9: `o.unwrapOr()` calls the parameter `unwrapOr`,
+        // so the global `unwrapOr` (two arguments) must not make it an
+        // error in the editor.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "f(o, unwrapOr) = o.unwrapOr()\n\nmain() = f(3, (x) => 1)\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(diags.is_empty(), "diagnostics: {:?}", diags);
+    }
+
+    #[test]
+    fn test_native_arity_in_monomorphized_variant_is_marked_at_the_call() {
+        // Issue #69, bug 9: the error found when `f` is specialized for a
+        // String points at `line.split()`, not at the whole definition.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "f(line) = line.split()\n\nmain() = f(\"a b\")\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let start = code.find("line.split()").unwrap();
+        assert!(diags.iter().any(|d| d.message.contains("expected 2, found 1")
+                && d.range.map(|r| r.0) == Some(start)),
+            "diagnostics: {:?}", diags);
+    }
+
+    #[test]
     fn test_method_on_int_variable() {
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "main() = { me = 42; me.xxx() }";

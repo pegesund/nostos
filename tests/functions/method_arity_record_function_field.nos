@@ -1,0 +1,9 @@
+# expect: 7
+# `c.unwrapOr()` calls the function stored in the record field `unwrapOr`.
+# That every `unwrapOr` function takes two arguments must not make this an
+# arity error while `c` is untyped (issue #69, bug 9).
+type Cfg = { unwrapOr: () -> Int }
+
+f(c) = c.unwrapOr()
+
+main() = f(Cfg(unwrapOr: () => 7))

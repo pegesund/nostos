@@ -1,0 +1,7 @@
+# expect: 0
+# `line.split()` is wrong for a String (String.split takes a separator) but
+# right for a WebSocket (`WebSocket.split(ws)`). With `line` untyped and `f`
+# never called, the call is not an error (issue #69, bug 9).
+f(line) = line.split()
+
+main() = 0
