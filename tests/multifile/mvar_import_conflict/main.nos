@@ -1,0 +1,11 @@
+# Two modules exporting the same pub mvar name is a conflict: shared state
+# cannot be overloaded, and silently picking one module's mvar would read or
+# write the wrong state.
+# expect_error: import conflict
+use st1.*
+use st2.*
+
+main() = {
+    println(counter)
+    0
+}

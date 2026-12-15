@@ -1,0 +1,1 @@
+pub type Fruit = Apple | Green

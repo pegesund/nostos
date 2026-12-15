@@ -7616,15 +7616,52 @@ impl<'a> InferCtx<'a> {
                 // because FunctionType doesn't store parameter names and we can't reorder
                 let has_named_args = args.iter().any(|arg| matches!(arg, CallArg::Named(_, _)));
 
+                // Prefetch the callee's parameter types when the callee is an
+                // unambiguous named function: a parameter's declared type then
+                // disambiguates bare constructor arguments, exactly like a
+                // binding annotation or match scrutinee does. `pick(Green)`
+                // with pick(l: Light) must pick Light.Green even when another
+                // type in scope also has a Green constructor.
+                let param_hints: Vec<Option<String>> = if let Expr::Var(ident) = func.as_ref() {
+                    if self.env.lookup(&ident.node).is_some() {
+                        Vec::new()
+                    } else {
+                        let overloads = self.env.lookup_all_functions_with_arity(&ident.node, args.len());
+                        if overloads.len() == 1 {
+                            overloads[0].params.iter()
+                                .map(|p| match p {
+                                    Type::Named { name, .. } => {
+                                        Some(name.rsplit('.').next().unwrap_or(name.as_str()).to_string())
+                                    }
+                                    _ => None,
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+
                 // Infer argument types first (needed for overload resolution)
                 let mut arg_types = Vec::new();
                 let mut arg_spans = Vec::new();
-                for arg in args {
+                for (arg_idx, arg) in args.iter().enumerate() {
                     let expr = match arg {
                         CallArg::Positional(e) | CallArg::Named(_, e) => e,
                     };
                     arg_spans.push(expr.span());
-                    arg_types.push(self.infer_expr(expr)?);
+                    let hint = param_hints.get(arg_idx).cloned().flatten();
+                    if let Some(h) = hint {
+                        let saved = self.current_declared_return_type.clone();
+                        self.current_declared_return_type = Some(h);
+                        let t = self.infer_expr(expr);
+                        self.current_declared_return_type = saved;
+                        arg_types.push(t?);
+                    } else {
+                        arg_types.push(self.infer_expr(expr)?);
+                    }
                 }
 
                 // Special handling for simple variable function calls: try all overloads
@@ -10629,7 +10666,18 @@ impl<'a> InferCtx<'a> {
             None
         };
 
-        let value_ty = self.infer_expr(&binding.value)?;
+        // A type annotation on the binding disambiguates bare constructor
+        // names in the value, exactly like a match scrutinee's type does:
+        // `f: Fruit = Green` must pick Fruit.Green even when another type in
+        // scope (local or imported) also has a Green constructor.
+        let saved_declared_return_for_binding = self.current_declared_return_type.clone();
+        if let Some(nostos_syntax::ast::TypeExpr::Name(ident)) = &binding.ty {
+            let base_name = ident.node.rsplit('.').next().unwrap_or(&ident.node);
+            self.current_declared_return_type = Some(base_name.to_string());
+        }
+        let value_ty_result = self.infer_expr(&binding.value);
+        self.current_declared_return_type = saved_declared_return_for_binding;
+        let value_ty = value_ty_result?;
 
         // If we pre-registered, unify the fresh var with the actual inferred type
         if let Some((_name, fresh_ty)) = &pre_registered_var {

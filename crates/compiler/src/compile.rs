@@ -29451,7 +29451,9 @@ impl Compiler {
                 let is_type_clash = self.types.contains_key(&qualified_name)
                     || existing_qualified.as_deref().is_some_and(|q| self.types.contains_key(q))
                     || self.mvars.contains_key(&qualified_name)
-                    || existing_qualified.as_deref().is_some_and(|q| self.mvars.contains_key(q));
+                    || existing_qualified.as_deref().is_some_and(|q| self.mvars.contains_key(q))
+                    || self.mvar_visibility.contains_key(&qualified_name)
+                    || existing_qualified.as_deref().is_some_and(|q| self.mvar_visibility.contains_key(q));
                 if is_type_clash {
                     return Err(CompileError::ImportConflict {
                         name: local_name,
@@ -29621,9 +29623,10 @@ impl Compiler {
                         .unwrap_or(&qualified_name)
                         .to_string();
                     if local_name.contains('.') { continue; }
-                    if !self.imports.contains_key(&local_name) {
-                        self.add_import_checked(local_name, qualified_name, &module_path, use_stmt.span)?;
-                    }
+                    // No contains_key guard: two modules exporting the same
+                    // mvar name is a real conflict (shared state cannot be
+                    // overloaded), and add_import_checked reports it.
+                    self.add_import_checked(local_name, qualified_name, &module_path, use_stmt.span)?;
                 }
 
                 // Also import public traits from the module

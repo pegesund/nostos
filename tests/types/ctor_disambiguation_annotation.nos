@@ -1,0 +1,23 @@
+# A binding's type annotation disambiguates a bare constructor shared by
+# several types: f: Light = Green must pick Light.Green even when another
+# type that sorts earlier (Avocado) also has a Green constructor, and a
+# parameter's declared type does the same for arguments: pick(Green) with
+# pick(l: Light) resolves to Light.Green.
+# expect: 220
+type Avocado = Ripe | Green
+type Light = Red | Green
+
+pick(l: Light) -> Int = match l {
+    Red -> 1
+    Green -> 2
+}
+
+main() = {
+    a = pick(Green)
+    f: Light = Green
+    b = match f {
+        Red -> 10
+        Green -> 20
+    }
+    a * 100 + b
+}
