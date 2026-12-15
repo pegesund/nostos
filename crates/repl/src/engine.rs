@@ -8083,16 +8083,30 @@ impl ReplEngine {
                     };
 
                     if let Some(elem) = elem_type {
+                        // These quick checks only judge BUILTIN element types.
+                        // A named user type may implement Num (sum/product
+                        // dispatch through the impl) or be structurally
+                        // orderable; the deep check below runs the real
+                        // compiler with real trait impls and decides those.
+                        let is_builtin_elem = matches!(elem,
+                            "Int" | "Int8" | "Int16" | "Int32" | "Int64" |
+                            "UInt8" | "UInt16" | "UInt32" | "UInt64" |
+                            "Float" | "Float32" | "Float64" |
+                            "String" | "Char" | "Bool" | "Unit" |
+                            "BigInt" | "Decimal"
+                        ) || elem.starts_with('(') || elem.starts_with("List[")
+                            || elem.starts_with("Map[") || elem.starts_with("Set[")
+                            || elem.contains("->");
                         // Check Ord requirement for sort/maximum/minimum/isSorted
                         if matches!(method_name, "sort" | "maximum" | "minimum" | "isSorted") {
-                            // Types that implement Ord: Int, Float, String, Char, and numeric variants
+                            // Builtins that implement Ord: numbers, String, Char
                             let implements_ord = matches!(elem,
                                 "Int" | "Int8" | "Int16" | "Int32" | "Int64" |
                                 "UInt8" | "UInt16" | "UInt32" | "UInt64" |
                                 "Float" | "Float32" | "Float64" |
                                 "String" | "Char" | "BigInt" | "Decimal"
                             );
-                            if !implements_ord {
+                            if is_builtin_elem && !implements_ord {
                                 let line = locate(name_span);
                                 collected_errors.push(line.error(format!(
                                     "{} does not implement Ord (required by {})", elem, method_name
@@ -8101,14 +8115,14 @@ impl ReplEngine {
                         }
                         // Check Num requirement for sum/product
                         if matches!(method_name, "sum" | "product") {
-                            // Types that implement Num: Int, Float, and numeric variants
+                            // Builtins that implement Num: numbers
                             let implements_num = matches!(elem,
                                 "Int" | "Int8" | "Int16" | "Int32" | "Int64" |
                                 "UInt8" | "UInt16" | "UInt32" | "UInt64" |
                                 "Float" | "Float32" | "Float64" |
                                 "BigInt" | "Decimal"
                             );
-                            if !implements_num {
+                            if is_builtin_elem && !implements_num {
                                 let line = locate(name_span);
                                 collected_errors.push(line.error(format!(
                                     "{} does not implement Num (required by {})", elem, method_name
@@ -20593,6 +20607,38 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_check_clean_on_custom_num_sum() {
+        // .sum() on a list of a user Num type is redirected to the generic
+        // stdlib fallback; the editor check must accept it, both with a
+        // concrete receiver and through a generic wrapper (probe batch 50).
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "type Money = { cents: Int }\n\
+                    \n\
+                    Money: Num\n\
+                        add(self, other: Money) = Money(self.cents + other.cents)\n\
+                        sub(self, other: Money) = Money(self.cents - other.cents)\n\
+                        mul(self, other: Money) = Money(self.cents * other.cents)\n\
+                        div(self, other: Money) = Money(self.cents / other.cents)\n\
+                    end\n\
+                    \n\
+                    mySum(xs) = xs.sum()\n\
+                    \n\
+                    main() = [Money(5), Money(7)].sum().cents + mySum([Money(1), Money(2)]).cents\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(diags.is_empty(), "expected no diagnostics, got {:?}", diags);
+
+        // Without an impl the deep check must still flag it.
+        let bad = "type Pt = { x: Int }\n\
+                   \n\
+                   main() = [Pt(1), Pt(2)].sum().x\n";
+        let diags = engine.check_module_diagnostics("", bad);
+        assert!(
+            diags.iter().any(|d| d.message.contains("does not implement Num")),
+            "missing Num diagnostic, got {:?}", diags
+        );
+    }
+
+    #[test]
     fn test_check_clean_on_deferred_overload_caller() {
         // A generic function whose body calls an overloaded function is
         // deferred to monomorphization; the editor check must not report
@@ -25121,12 +25167,14 @@ main() = {
     }
 
     #[test]
-    fn test_variant_sort_caught() {
+    fn test_variant_sort_accepted() {
+        // The real compiler accepts this and the runtime sorts variants by
+        // declaration order, so the editor must not flag it (it used to,
+        // from a hardcoded primitive whitelist).
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "type Color = Red | Green | Blue\nmain() = [Red, Green, Blue].sort()";
         let result = engine.check_module_compiles("", code);
-        assert!(result.is_err(), "Expected error for sorting variants without Ord");
-        assert!(result.unwrap_err().join("; ").contains("Ord"), "Error should mention Ord trait");
+        assert!(result.is_ok(), "editor flagged valid variant sort: {:?}", result);
     }
 
     #[test]
@@ -25139,12 +25187,13 @@ main() = {
     }
 
     #[test]
-    fn test_minimum_variant_caught() {
+    fn test_minimum_variant_accepted() {
+        // minimum() on variants works at runtime (declaration order); the
+        // editor must accept what the compiler accepts.
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "type Color = Red | Green | Blue\nmain() = [Red, Green, Blue].minimum()";
         let result = engine.check_module_compiles("", code);
-        assert!(result.is_err(), "Expected error for minimum on variant list");
-        assert!(result.unwrap_err().join("; ").contains("Ord"), "Error should mention Ord trait");
+        assert!(result.is_ok(), "editor flagged valid variant minimum: {:?}", result);
     }
 
     #[test]

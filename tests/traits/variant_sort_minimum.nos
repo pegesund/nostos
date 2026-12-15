@@ -1,0 +1,15 @@
+# Variants order by declaration position: sort() and minimum()/maximum()
+# work without an Ord impl (the VM compares structurally). The editor
+# check used to flag this although it compiles and runs.
+# expect: 1
+type Color = Red | Green | Blue
+
+main() = {
+    sorted = [Blue, Red, Green].sort()
+    first = sorted.head()
+    m = [Blue, Green].minimum()
+    match (first, m) {
+        (Red, Green) -> 1
+        _ -> 0
+    }
+}

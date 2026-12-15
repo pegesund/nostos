@@ -17826,8 +17826,10 @@ impl Compiler {
                                 // import-qualified names (money.Money vs Money)
                                 // itself; a raw self.types lookup does not.
                                 let resolved_elem_base = self.resolve_type_alias_name(&elem_base);
+                                let fallback_qualified = if is_sum { "stdlib.list.sumNum" } else { "stdlib.list.productNum" };
                                 if !Self::is_primitive_type(&resolved_elem_base)
                                     && self.find_implemented_trait(&resolved_elem_base, "Num").is_some()
+                                    && self.functions_by_base.contains_key(fallback_qualified)
                                 {
                                     // Resolve through the prelude alias so the
                                     // module-import check accepts the call the
