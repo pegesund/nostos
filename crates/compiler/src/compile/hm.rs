@@ -3052,7 +3052,9 @@ impl Compiler {
                 }
                 if retried_names.contains(unknown_name) { break; }
                 retried_names.insert(unknown_name.clone());
-                self.last_unknown_retry_names.borrow_mut().push(unknown_name.clone());
+                // Inference marks the name itself when it cannot find it.
+                let name_span = ctx.last_error_span().unwrap_or(span);
+                self.last_unknown_retry_names.borrow_mut().push((unknown_name.clone(), name_span));
                 let unknown_name_clone = unknown_name.clone();
                 drop(ctx);
                 let fresh_ty = env.fresh_var();
