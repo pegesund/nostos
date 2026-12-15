@@ -9445,9 +9445,10 @@ impl<'a> InferCtx<'a> {
 
                 if let Some((timeout_expr, timeout_body)) = timeout {
                     let timeout_ty = self.infer_expr(timeout_expr)?;
-                    self.unify(timeout_ty, Type::Int);
+                    self.unify_at(timeout_ty, Type::Int, timeout_expr.span());
                     let body_ty = self.infer_expr(timeout_body)?;
-                    self.unify(body_ty, result_ty.clone());
+                    // Point a mismatching `after` body at itself, not the whole function.
+                    self.unify_at(body_ty, result_ty.clone(), timeout_body.span());
                 }
 
                 Ok(result_ty)
@@ -10764,7 +10765,8 @@ impl<'a> InferCtx<'a> {
         // Check guard if present
         if let Some(guard) = &arm.guard {
             let guard_ty = self.infer_expr(guard)?;
-            self.unify(Type::Bool, guard_ty);
+            // Point a non-Bool guard at the guard expression itself.
+            self.unify_at(Type::Bool, guard_ty, guard.span());
         }
 
         // Detect whether THIS arm body contains a `return` statement (making it
@@ -10790,7 +10792,8 @@ impl<'a> InferCtx<'a> {
         // but the arm is actually compatible with any result type (it never falls through).
         // Skip the unification to avoid false type mismatches with non-Unit arms.
         if !arm_has_return || body_ty != Type::Unit {
-            self.unify(body_ty.clone(), result_ty.clone());
+            // Point a mismatching arm at its own body, not the whole function.
+            self.unify_at(body_ty.clone(), result_ty.clone(), arm.body.span());
         }
 
         // Restore the declared return type after body inference.

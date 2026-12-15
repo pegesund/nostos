@@ -1,0 +1,17 @@
+# expect_error: match_arm_mismatch_points_at_arm.nos:10:14
+# A type mismatch between match arms must point at an arm body, not at
+# the whole enclosing function: the expected text above pins the error
+# span's position (line 10 col 14 = the first arm's body) as shown in
+# the rendered error header.
+
+main() = {
+    v = 1
+    x = match v {
+        0 -> mismatchedStringArm(),
+        n -> n
+    }
+    println(show(x))
+    0
+}
+
+mismatchedStringArm() -> String = "zero"
