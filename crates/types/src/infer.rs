@@ -8343,16 +8343,18 @@ impl<'a> InferCtx<'a> {
                 // elements read as found against it.
                 let mut elem_tys = Vec::with_capacity(elems.len());
                 for elem in elems {
-                    elem_tys.push(self.infer_expr(elem)?);
+                    elem_tys.push((self.infer_expr(elem)?, elem.span()));
                 }
 
                 if let Some(tail_expr) = tail {
                     let tail_ty = self.infer_expr(tail_expr)?;
-                    self.unify(Type::List(Box::new(elem_ty.clone())), tail_ty);
+                    self.unify_at(Type::List(Box::new(elem_ty.clone())), tail_ty, tail_expr.span());
                 }
 
-                for ty in elem_tys.into_iter().rev() {
-                    self.unify(elem_ty.clone(), ty);
+                for (ty, span) in elem_tys.into_iter().rev() {
+                    // Carry each element's span so a mismatching element is
+                    // pointed at directly, not at a later use of the list.
+                    self.unify_at(elem_ty.clone(), ty, span);
                 }
 
                 Ok(Type::List(Box::new(elem_ty)))
@@ -8369,11 +8371,13 @@ impl<'a> InferCtx<'a> {
                 for (k, v) in pairs {
                     let k_ty = self.infer_expr(k)?;
                     let v_ty = self.infer_expr(v)?;
-                    entry_tys.push((k_ty, v_ty));
+                    entry_tys.push((k_ty, k.span(), v_ty, v.span()));
                 }
-                for (k_ty, v_ty) in entry_tys.into_iter().rev() {
-                    self.unify(val_ty.clone(), v_ty);
-                    self.unify(key_ty.clone(), k_ty);
+                for (k_ty, k_span, v_ty, v_span) in entry_tys.into_iter().rev() {
+                    // Carry each entry's spans so a mismatching key/value is
+                    // pointed at directly, not at a later use of the map.
+                    self.unify_at(val_ty.clone(), v_ty, v_span);
+                    self.unify_at(key_ty.clone(), k_ty, k_span);
                 }
 
                 self.require_trait(key_ty.clone(), "Hash");

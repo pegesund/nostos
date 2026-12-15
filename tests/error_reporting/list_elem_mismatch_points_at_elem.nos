@@ -1,0 +1,10 @@
+# expect_error: list_elem_mismatch_points_at_elem.nos:7:28
+# A list element that mismatches the annotated element type must be
+# pointed at directly ("three" below), not at a later use of the list.
+# The expected text pins the rendered error header's position.
+
+main() = {
+    xs: List[Int] = [1, 2, "three"]
+    println(show(xs))
+    0
+}
