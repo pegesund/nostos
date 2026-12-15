@@ -1,0 +1,12 @@
+# expect_error: record_field_mismatch_points_at_arg.nos:9:28
+# A record constructor argument that mismatches the field type must be
+# pointed at directly (line 9 col 28 = the "two" literal), not with a
+# whole-function span.
+
+type Pair[a] = { fst: a, snd: a }
+
+main() = {
+    p: Pair[Int] = Pair(1, "two")
+    println(show(p.fst))
+    0
+}

@@ -8485,7 +8485,7 @@ impl<'a> InferCtx<'a> {
                                         if let Some((_, fty, _)) = def_fields.iter().find(|(n, _, _)| n == &fname.node) {
                                             let substituted_fty = Self::substitute_type_params(fty, &substitution);
                                             // unify(expected, actual) so error says "expected field_type, found arg_type"
-                                            self.unify(substituted_fty, ty);
+                                            self.unify_at(substituted_fty, ty, expr.span());
                                         } else {
                                             return Err(TypeError::NoSuchField {
                                                 ty: resolved_type_name.clone(),
@@ -8563,7 +8563,9 @@ impl<'a> InferCtx<'a> {
                                     // Apply type parameter substitution to field type
                                     let substituted_fty = Self::substitute_type_params(fty, &substitution);
                                     // unify(expected, actual) so error says "expected field_type, found arg_type"
-                                    self.unify(substituted_fty, ty);
+                                    // Carry the field expression's span so the error
+                                    // points at the offending argument.
+                                    self.unify_at(substituted_fty, ty, expr.span());
                                     provided.insert(fname.clone(), ());
                                 } else {
                                     // Too many positional arguments
@@ -8591,7 +8593,7 @@ impl<'a> InferCtx<'a> {
                                     // Apply type parameter substitution to field type
                                     let substituted_fty = Self::substitute_type_params(fty, &substitution);
                                     // unify(expected, actual) so error says "expected field_type, found arg_type"
-                                    self.unify(substituted_fty, ty);
+                                    self.unify_at(substituted_fty, ty, expr.span());
                                     provided.insert(fname.node.clone(), ());
                                 } else {
                                     return Err(TypeError::NoSuchField {
@@ -8650,7 +8652,7 @@ impl<'a> InferCtx<'a> {
                                             self.current_declared_return_type = saved_hint;
                                             let ty = ty_result?;
                                             if let Some((_, expected_field_ty)) = ctor_fields.iter().find(|(n, _)| n == &fname.node) {
-                                                self.unify(expected_field_ty.clone(), ty);
+                                                self.unify_at(expected_field_ty.clone(), ty, expr.span());
                                                 provided.insert(fname.node.clone(), ());
                                             } else {
                                                 return Err(TypeError::NoSuchField {
@@ -8671,7 +8673,7 @@ impl<'a> InferCtx<'a> {
                                             let ty = ty_result?;
                                             if positional_count < ctor_fields.len() {
                                                 let (_, expected_field_ty) = &ctor_fields[positional_count];
-                                                self.unify(expected_field_ty.clone(), ty);
+                                                self.unify_at(expected_field_ty.clone(), ty, expr.span());
                                             }
                                             positional_count += 1;
                                         }
