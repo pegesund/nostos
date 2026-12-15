@@ -1,0 +1,15 @@
+# expect_error: Pt does not implement Pretty
+# A trait bound must be enforced when the type parameter only appears
+# inside a container in the signature (List[T], Option[T], tuples).
+# This used to be silently accepted: the bound was only checked for
+# bare `x: T` parameters.
+
+trait Pretty pretty(self) -> String end
+
+needsPretty[T: Pretty](xs: List[T]) -> Int = 42
+
+type Pt = { x: Int, y: Int }
+
+main() = {
+    needsPretty([Pt(1, 2)])
+}

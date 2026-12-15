@@ -9992,19 +9992,66 @@ impl Compiler {
         // Build a map from type param name to the concrete type it's bound to
         let mut type_bindings: HashMap<String, String> = HashMap::new();
 
-        for (i, param) in params.iter().enumerate() {
-            if let Some(ref type_expr) = param.ty {
-                // If the parameter has a type annotation like `x: T`, extract the type param name
-                if let TypeExpr::Name(ident) = type_expr {
-                    let type_param_name = &ident.node;
-                    // Check if this is one of our type parameters
-                    if type_params.iter().any(|tp| &tp.name.node == type_param_name) {
-                        // We found a type parameter - map it to the concrete arg type
-                        if i < arg_types.len() {
-                            if let Some(ref concrete_type) = arg_types[i] {
-                                type_bindings.insert(type_param_name.clone(), concrete_type.clone());
+        // Structurally match each declared parameter type against the caller's
+        // concrete argument type, binding type parameters at ANY nesting depth:
+        // `x: T` binds T directly, and `xs: List[T]` with argument type
+        // "List[main.Pt]" binds T -> "main.Pt". Without the recursion, bounds
+        // on container parameters were silently never enforced.
+        fn bind_structural(
+            type_expr: &TypeExpr,
+            concrete: &str,
+            is_type_param: &dyn Fn(&str) -> bool,
+            bindings: &mut HashMap<String, String>,
+        ) {
+            let concrete = concrete.trim();
+            match type_expr {
+                TypeExpr::Name(ident) => {
+                    if is_type_param(&ident.node) && !concrete.is_empty() {
+                        bindings.entry(ident.node.clone()).or_insert_with(|| concrete.to_string());
+                    }
+                }
+                TypeExpr::Generic(name, args) => {
+                    // Concrete must look like Ctor[a1, a2, ...] with a matching
+                    // constructor name (module qualifiers ignored).
+                    if let Some(open) = concrete.find('[') {
+                        if !concrete.ends_with(']') {
+                            return;
+                        }
+                        let ctor = &concrete[..open];
+                        let ctor_short = ctor.rsplit('.').next().unwrap_or(ctor);
+                        let name_short = name.node.rsplit('.').next().unwrap_or(&name.node);
+                        if ctor_short != name_short {
+                            return;
+                        }
+                        let inner = &concrete[open + 1..concrete.len() - 1];
+                        let parts = Compiler::split_type_args(inner);
+                        if parts.len() == args.len() {
+                            for (a, p) in args.iter().zip(parts.iter()) {
+                                bind_structural(a, p, is_type_param, bindings);
                             }
                         }
+                    }
+                }
+                TypeExpr::Tuple(elems) => {
+                    if concrete.starts_with('(') && concrete.ends_with(')') {
+                        let inner = &concrete[1..concrete.len() - 1];
+                        let parts = Compiler::split_type_args(inner);
+                        if parts.len() == elems.len() {
+                            for (e, p) in elems.iter().zip(parts.iter()) {
+                                bind_structural(e, p, is_type_param, bindings);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_tp = |n: &str| type_params.iter().any(|tp| tp.name.node == n);
+        for (i, param) in params.iter().enumerate() {
+            if let Some(ref type_expr) = param.ty {
+                if i < arg_types.len() {
+                    if let Some(ref concrete_type) = arg_types[i] {
+                        bind_structural(type_expr, concrete_type, &is_tp, &mut type_bindings);
                     }
                 }
             }
