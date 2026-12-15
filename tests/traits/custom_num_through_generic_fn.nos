@@ -1,0 +1,17 @@
+# Arithmetic on a generic parameter must dispatch to a user Num impl when the
+# call site instantiates with such a type: the numeric opcode panicked with
+# "expected matching numeric types, got Record". The Int instantiation keeps
+# the fast opcode.
+# expect: 48
+type Money = { cents: Int }
+
+Money: Num
+    add(self, other: Money) = Money(self.cents + other.cents)
+    sub(self, other: Money) = Money(self.cents - other.cents)
+    mul(self, other: Money) = Money(self.cents * other.cents)
+    div(self, other: Money) = Money(self.cents / other.cents)
+end
+
+total3(a, b, c) = a + b + c
+
+main() = total3(Money(10), Money(20), Money(12)).cents + total3(1, 2, 3)

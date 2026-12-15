@@ -16635,6 +16635,27 @@ impl Compiler {
         // dispatch to the trait method instead of using primitive VM instructions
         if let Some((trait_name, method_name)) = Self::operator_to_trait_method(op) {
             let left_type = self.expr_type_info(left).display_name();
+            // An arithmetic operator on a still-unknown operand type inside a
+            // generic function: when any non-primitive type implements Num, the
+            // operand may be such a value, and the numeric opcode would fail on
+            // it at runtime ("expected matching numeric types, got Record").
+            // Defer the function so monomorphization compiles it with concrete
+            // types: a Money variant dispatches to Money's Num impl, an Int
+            // variant keeps the fast opcode. Eq/Ord/Concat stay on opcodes:
+            // the VM handles those structurally for every value.
+            if trait_name == "Num"
+                && left_type.as_ref().is_none_or(|t| t.contains('?'))
+                && !self.current_fn_is_variant
+                && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
+                && self.trait_impls.keys().any(|(ty, tr)| {
+                    (tr == "Num" || tr.ends_with(".Num")) && !Self::is_primitive_type(ty)
+                })
+            {
+                return Err(CompileError::UnresolvedTraitMethod {
+                    method: format!("{}.{}", trait_name, method_name),
+                    span: left.span(),
+                });
+            }
             if let Some(left_type) = left_type {
                 // Check if left_type is a type parameter with the appropriate trait bound.
                 // If so, trigger monomorphization - the function will be specialized
