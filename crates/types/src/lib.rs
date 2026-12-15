@@ -140,6 +140,92 @@ pub struct FunctionType {
 }
 
 impl FunctionType {
+    /// The function's shape with every type variable and type parameter
+    /// numbered in order of appearance, so two types that differ only in
+    /// those names get the same key.
+    pub fn shape_key(&self) -> String {
+        fn walk(ty: &Type, names: &mut Vec<String>, out: &mut String) {
+            let var = |name: String, names: &mut Vec<String>, out: &mut String| {
+                let n = match names.iter().position(|x| *x == name) {
+                    Some(n) => n,
+                    None => {
+                        names.push(name);
+                        names.len() - 1
+                    }
+                };
+                out.push_str(&format!("'{}", n));
+            };
+            match ty {
+                Type::Var(id) => var(format!("?{}", id), names, out),
+                Type::TypeParam(name) => var(name.clone(), names, out),
+                Type::Tuple(items) => {
+                    out.push('(');
+                    for t in items {
+                        walk(t, names, out);
+                        out.push(',');
+                    }
+                    out.push(')');
+                }
+                Type::List(t) => { out.push_str("List["); walk(t, names, out); out.push(']'); }
+                Type::IO(t) => { out.push_str("IO["); walk(t, names, out); out.push(']'); }
+                Type::Array(t) => { out.push_str("Array["); walk(t, names, out); out.push(']'); }
+                Type::Set(t) => { out.push_str("Set["); walk(t, names, out); out.push(']'); }
+                Type::Map(k, v) => {
+                    out.push_str("Map[");
+                    walk(k, names, out);
+                    out.push(',');
+                    walk(v, names, out);
+                    out.push(']');
+                }
+                Type::Function(ft) => {
+                    out.push_str("Fn(");
+                    for p in &ft.params {
+                        walk(p, names, out);
+                        out.push(',');
+                    }
+                    out.push_str(")->");
+                    walk(&ft.ret, names, out);
+                }
+                Type::Named { name, args } => {
+                    out.push_str(name);
+                    out.push('[');
+                    for a in args {
+                        walk(a, names, out);
+                        out.push(',');
+                    }
+                    out.push(']');
+                }
+                other => out.push_str(&format!("{:?}", other)),
+            }
+        }
+        let mut names = Vec::new();
+        let mut out = format!("{:?}:", self.required_params);
+        walk(&Type::Function(FunctionType {
+            type_params: Vec::new(),
+            params: self.params.clone(),
+            ret: self.ret.clone(),
+            required_params: None,
+            var_bounds: Vec::new(),
+        }), &mut names, &mut out);
+        out
+    }
+
+    /// Whether a parameter or the return type contains a type variable
+    /// (type parameters do not count).
+    pub fn has_type_vars(&self) -> bool {
+        fn has_var(ty: &Type) -> bool {
+            match ty {
+                Type::Var(_) => true,
+                Type::Tuple(items) => items.iter().any(has_var),
+                Type::List(t) | Type::Array(t) | Type::Set(t) | Type::IO(t) => has_var(t),
+                Type::Map(k, v) => has_var(k) || has_var(v),
+                Type::Function(f) => f.params.iter().any(has_var) || has_var(&f.ret),
+                Type::Named { args, .. } => args.iter().any(has_var),
+                _ => false,
+            }
+        }
+        self.params.iter().any(has_var) || has_var(&self.ret)
+    }
     /// Find the maximum type variable ID in this function type, or None if no type variables.
     pub fn max_var_id(&self) -> Option<TypeVarId> {
         let param_max = self.params.iter().filter_map(|t| t.max_var_id()).max();
@@ -1031,7 +1117,25 @@ impl TypeEnv {
             let b_sig: Vec<String> = b.params.iter().map(|p| p.display()).collect();
             a_sig.cmp(&b_sig)
         });
-        results
+        // A builtin is registered both under its bare name and under a
+        // suffixed key ("println" and "println/_"), with type variables in one
+        // and type parameters in the other. That is one function, not two
+        // overloads: counted twice, a call with an argument of unknown type
+        // was ambiguous and never got its return type. The entry with type
+        // parameters is kept, since its constraints are tied to them.
+        let mut kept: Vec<&FunctionType> = Vec::new();
+        for ft in results {
+            let key = ft.shape_key();
+            match kept.iter().position(|k| k.shape_key() == key) {
+                Some(pos) => {
+                    if kept[pos].has_type_vars() && !ft.has_type_vars() {
+                        kept[pos] = ft;
+                    }
+                }
+                None => kept.push(ft),
+            }
+        }
+        kept
     }
 
     /// Look up a function by name, ignoring arity.
