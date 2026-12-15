@@ -766,9 +766,6 @@ impl Compiler {
             // This allows imported functions like `query` from `stdlib.pool` to be found
             // during type inference even when called by their short name
             for (short_name, qualified_name) in &self.imports {
-                if let Some(pos) = qualified_name.rfind('.') {
-                    env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
-                }
                 // Only add function aliases (skip type aliases which are handled separately)
                 // A name is likely a function if the qualified name contains a module path
                 // and the base name starts with a lowercase letter
@@ -3120,8 +3117,14 @@ impl Compiler {
             if !fn_imports.is_empty() {
                 self.module_imports.insert(module_key.clone(), fn_imports);
             }
-            let prefixes: std::collections::HashSet<String> = self.imports.values()
-                .filter_map(|v| v.rfind('.').map(|pos| v[..pos].to_string()))
+            // Derive prefixes from the module's actual `use` statements:
+            // self.imports also carries auto-registered names, which would
+            // wrongly mark every sibling module as imported.
+            let prefixes: std::collections::HashSet<String> = module.items.iter()
+                .filter_map(|item| match item {
+                    Item::Use(u) => Some(u.path.iter().map(|id| id.node.as_str()).collect::<Vec<_>>().join(".")),
+                    _ => None,
+                })
                 .collect();
             if !prefixes.is_empty() {
                 self.module_import_prefixes.insert(module_key, prefixes);
@@ -3720,8 +3723,14 @@ impl Compiler {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             self.module_imports.insert(module_key.clone(), fn_imports);
-            let prefixes: std::collections::HashSet<String> = self.imports.values()
-                .filter_map(|v| v.rfind('.').map(|pos| v[..pos].to_string()))
+            // Derive prefixes from the module's actual `use` statements:
+            // self.imports also carries auto-registered names, which would
+            // wrongly mark every sibling module as imported.
+            let prefixes: std::collections::HashSet<String> = module.items.iter()
+                .filter_map(|item| match item {
+                    Item::Use(u) => Some(u.path.iter().map(|id| id.node.as_str()).collect::<Vec<_>>().join(".")),
+                    _ => None,
+                })
                 .collect();
             if !prefixes.is_empty() {
                 self.module_import_prefixes.insert(module_key, prefixes);

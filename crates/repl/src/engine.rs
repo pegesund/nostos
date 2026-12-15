@@ -20530,6 +20530,22 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_ctor_ambiguity_resolved_by_imports_in_editor() {
+        // Two sibling modules define a constructor named Mark; a file that
+        // imports only red must get red's Mark(Int), in the editor paths too.
+        let dir = create_temp_dir("ctor_ambiguity");
+        std::fs::write(dir.join("red.nos"), "pub type RColor = Mark(Int) | RPlain\n").unwrap();
+        std::fs::write(dir.join("blue.nos"), "pub type BColor = Mark(String) | BPlain\n").unwrap();
+        let main_src = "use red.*\n\nmain() = {\n    m = Mark(5)\n    match m { Mark(n) -> n, RPlain -> 0 }\n}\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "Mark(5) with `use red.*` must resolve to red's Mark(Int), got {:?}", diags);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_bare_call_to_other_module_pub_fn_is_reported_by_check() {
         // Issue #69, bug 7: without `use`, a bare call to another project
         // module's pub function must be reported by check_module_diagnostics,

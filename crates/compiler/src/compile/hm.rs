@@ -485,14 +485,29 @@ impl Compiler {
         // (e.g., `use stdlib.json.{Integer as JInt}` needs JInt -> stdlib.json.Integer
         //  so HM inference can resolve JInt in Record/constructor expressions)
         for (short_name, qualified_name) in &self.imports {
-            if let Some(pos) = qualified_name.rfind('.') {
-                env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
-            }
             let in_types = self.types.contains_key(qualified_name);
             let in_aliases = self.type_alias_targets.contains_key(qualified_name);
             let in_constructors = self.known_constructors.contains(qualified_name);
             if in_types || in_aliases || in_constructors {
                 env.add_type_alias(short_name.clone(), qualified_name.clone());
+            }
+        }
+
+        // Module prefixes this module's `use` statements brought into scope,
+        // for import-aware constructor resolution.
+        {
+            let module_key = if self.module_path.is_empty() {
+                String::new()
+            } else {
+                self.module_path.join(".")
+            };
+            if let Some(prefixes) = self.module_import_prefixes.get("") {
+                env.imported_module_prefixes.extend(prefixes.iter().cloned());
+            }
+            if !module_key.is_empty() {
+                if let Some(prefixes) = self.module_import_prefixes.get(&module_key) {
+                    env.imported_module_prefixes.extend(prefixes.iter().cloned());
+                }
             }
         }
 
@@ -849,9 +864,6 @@ impl Compiler {
 
         // Copy function imports from compiler to TypeEnv for cross-module resolution (per-call, module-specific)
         for (short_name, qualified_name) in &self.imports {
-            if let Some(pos) = qualified_name.rfind('.') {
-                env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
-            }
             let is_type = qualified_name.split('.').last()
                 .map(|s| s.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
                 .unwrap_or(false);
@@ -2789,9 +2801,6 @@ impl Compiler {
         // during type inference even when called by their short name.
         // First: add global imports (from self.imports)
         for (short_name, qualified_name) in &self.imports {
-            if let Some(pos) = qualified_name.rfind('.') {
-                env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
-            }
             // Only add function aliases (skip type aliases which are handled separately)
             let is_type = qualified_name.split('.').last()
                 .map(|s| s.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
