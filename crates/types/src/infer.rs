@@ -854,6 +854,16 @@ impl<'a> InferCtx<'a> {
         self.constraints.push(Constraint::Equal(t1, t2, Some(span)));
     }
 
+    /// Like unify_at, but queued to be solved LAST (solve pops from the end).
+    /// Use when THIS constraint should take the blame on conflict: e.g. an
+    /// index-assignment's value must lose against the map literal that
+    /// established the element type, so the error points at the assignment.
+    pub fn unify_at_last(&mut self, t1: Type, t2: Type, span: Span) {
+        let t1 = if self.contains_type_param(&t1) { self.instantiate_type_params(&t1) } else { t1 };
+        let t2 = if self.contains_type_param(&t2) { self.instantiate_type_params(&t2) } else { t2 };
+        self.constraints.insert(0, Constraint::Equal(t1, t2, Some(span)));
+    }
+
     /// Set the source text of the function that is inferred next, so that
     /// errors about a binary operator can point at the operator itself.
     pub fn set_source(&mut self, source: Option<std::sync::Arc<String>>) {
@@ -9138,8 +9148,12 @@ impl<'a> InferCtx<'a> {
                                 self.infer_binding(binding)?;
                             }
                         }
-                        Stmt::Assign(target, expr, _) => {
+                        Stmt::Assign(target, expr, assign_span) => {
+                            // Attach the assignment's span to every unification so a
+                            // mismatch points at this statement, not the whole function.
                             let expr_ty = self.infer_expr(expr)?;
+                            let value_span = expr.span();
+                            let _ = assign_span;
                             match target {
                                 nostos_syntax::ast::AssignTarget::Var(ident) => {
                                     if let Some((var_ty, mutable)) = self.env.lookup(&ident.node) {
@@ -9148,14 +9162,14 @@ impl<'a> InferCtx<'a> {
                                                 ident.node.clone(),
                                             ));
                                         }
-                                        self.unify(expr_ty, var_ty.clone());
+                                        self.unify_at(var_ty.clone(), expr_ty, value_span);
                                     } else {
                                         return Err(TypeError::UnknownIdent(ident.node.clone()));
                                     }
                                 }
                                 nostos_syntax::ast::AssignTarget::Field(obj, field) => {
                                     let obj_ty = self.infer_expr(obj)?;
-                                    self.require_field(obj_ty, &field.node, expr_ty);
+                                    self.require_field_at(obj_ty, &field.node, expr_ty, Some(value_span));
                                 }
                                 nostos_syntax::ast::AssignTarget::Index(obj, idx) => {
                                     let obj_ty = self.infer_expr(obj)?;
@@ -9164,12 +9178,12 @@ impl<'a> InferCtx<'a> {
                                     let resolved_obj = self.env.apply_subst(&obj_ty);
                                     match &resolved_obj {
                                         Type::Map(key_ty, val_ty) => {
-                                            self.unify(idx_ty, (**key_ty).clone());
-                                            self.unify(expr_ty, (**val_ty).clone());
+                                            self.unify_at_last((**key_ty).clone(), idx_ty, idx.span());
+                                            self.unify_at_last((**val_ty).clone(), expr_ty, value_span);
                                         }
                                         Type::List(elem_ty) => {
-                                            self.unify(idx_ty, Type::Int);
-                                            self.unify(expr_ty, (**elem_ty).clone());
+                                            self.unify_at_last(Type::Int, idx_ty, idx.span());
+                                            self.unify_at_last((**elem_ty).clone(), expr_ty, value_span);
                                         }
                                         _ => {
                                             // Unknown container type - no constraint

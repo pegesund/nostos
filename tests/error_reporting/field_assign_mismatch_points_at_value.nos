@@ -1,0 +1,11 @@
+# expect_error: field_assign_mismatch_points_at_value.nos:9:15
+# Assigning the wrong type to a mutable record field must point at
+# the assigned value, not the whole function.
+
+var type Counter = { count: Int }
+
+main() = {
+    c = Counter(0)
+    c.count = "nope"
+    0
+}
