@@ -1,0 +1,11 @@
+# An overloaded call from a lambda whose parameter type is still open is
+# dispatched at runtime by base constructor: overload keys carry full
+# parameter types (tally/Result[Int,String]) while values only know their
+# base ("Result"); the old exact-key lookup panicked with Unknown function
+# expect: 35
+tally(x: Result[Int, String]) = x.unwrapOr(-1)
+tally(x: Option[Int]) = x.unwrapOr(0)
+
+total(xs) = xs.map(v => tally(v)).sum()
+
+main() = total([Ok(1), Ok(2)]) * 10 + total([Some(5), None])

@@ -482,6 +482,70 @@ impl AsIdx for i16 {
 unsafe impl Send for AsyncProcess {}
 
 impl AsyncProcess {
+    /// Runtime overload dispatch when the exact "name/Type1,Type2" key is
+    /// absent: runtime values only know their base constructors ("Result"),
+    /// while overload keys carry full parameter types
+    /// ("tally/Result[Int,String]"). Match per-argument on base type; a
+    /// wildcard "_" parameter matches anything. Exactly one candidate must
+    /// remain, picked in sorted order for determinism.
+    fn dispatch_by_base_types(
+        funcs: &HashMap<String, Arc<FunctionValue>>,
+        func_name: &str,
+        type_parts: &[String],
+    ) -> Result<Arc<FunctionValue>, RuntimeError> {
+        fn split_top_level(sig: &str) -> Vec<&str> {
+            let mut parts = Vec::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (i, c) in sig.char_indices() {
+                match c {
+                    '[' | '(' => depth += 1,
+                    ']' | ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        parts.push(sig[start..i].trim());
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if start < sig.len() {
+                parts.push(sig[start..].trim());
+            }
+            parts
+        }
+        let prefix = format!("{}/", func_name);
+        let mut matches: Vec<&String> = funcs.keys()
+            .filter(|key| {
+                let Some(sig) = key.strip_prefix(&prefix) else { return false };
+                let params = if sig.is_empty() { Vec::new() } else { split_top_level(sig) };
+                if params.len() != type_parts.len() {
+                    return false;
+                }
+                params.iter().zip(type_parts.iter()).all(|(param, arg)| {
+                    if *param == "_" {
+                        return true;
+                    }
+                    let param_base = param.split('[').next().unwrap_or(param).trim();
+                    let arg_base = arg.split('[').next().unwrap_or(arg).trim();
+                    param_base == arg_base
+                        || param_base.ends_with(&format!(".{}", arg_base))
+                        || arg_base.ends_with(&format!(".{}", param_base))
+                })
+            })
+            .collect();
+        matches.sort();
+        match matches.len() {
+            1 => Ok(funcs[matches[0]].clone()),
+            0 => Err(RuntimeError::Panic(format!("Unknown function: {}", func_name))),
+            _ => Err(RuntimeError::Panic(format!(
+                "Ambiguous call to {}: {} overloads match argument types ({})",
+                func_name,
+                matches.len(),
+                type_parts.join(", ")
+            ))),
+        }
+    }
+
     /// Create a new async process.
     pub fn new(pid: Pid, shared: Arc<AsyncSharedState>) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -10353,9 +10417,10 @@ impl AsyncProcess {
                         }
                         let overloaded_name = format!("{}/{}", func_name, type_parts.join(","));
                         let funcs = self.shared.functions.read().unwrap();
-                        funcs.get(&overloaded_name)
-                            .ok_or_else(|| RuntimeError::Panic(format!("Unknown function: {}", func_name)))?
-                            .clone()
+                        match funcs.get(&overloaded_name) {
+                            Some(f) => f.clone(),
+                            None => Self::dispatch_by_base_types(&funcs, &func_name, &type_parts)?,
+                        }
                     }
                 };
 
@@ -10418,9 +10483,10 @@ impl AsyncProcess {
                         }
                         let overloaded_name = format!("{}/{}", func_name, type_parts.join(","));
                         let funcs = self.shared.functions.read().unwrap();
-                        funcs.get(&overloaded_name)
-                            .ok_or_else(|| RuntimeError::Panic(format!("Unknown function: {}", func_name)))?
-                            .clone()
+                        match funcs.get(&overloaded_name) {
+                            Some(f) => f.clone(),
+                            None => Self::dispatch_by_base_types(&funcs, &func_name, &type_parts)?,
+                        }
                     }
                 };
 
