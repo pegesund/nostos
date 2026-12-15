@@ -446,15 +446,18 @@ myMap = %{"a": 1, "b": 2}
 myMap = {"a": 1, "b": 2}  # Error!
 ```
 
-### Indexing with `[]` vs `.get()`
+### Indexing with `[]` vs `.lookup()`
 ```nostos
-# Direct indexing (may panic)
-list[0]       # First element, panics if empty
-map["key"]    # Value for key, panics if missing
+# Direct indexing
+list[0]       # First element, THROWS if out of bounds
+map["key"]    # Value for key, returns () if missing (does NOT throw)
 
 # Safe access with Option
 list.lookup(0)    # Some(first) or None
 map.lookup("key") # Some(value) or None
+
+# Throwing access for maps
+Map.getOrThrow(map, "key")  # value, throws if missing
 ```
 
 ## Common Runtime Errors
@@ -638,14 +641,20 @@ Set.fromList(list)      # Set with unique elements
 map = %{"a": 1, "b": 2, "c": 3}
 
 # Access
-map["a"]                # 1 (panics if missing)
-map.get("a")            # Some(1) or None
-map.getOrElse("x", 0)   # 0 (default if missing)
+map["a"]                      # 1 (returns () if missing - does NOT throw)
+map.get("a")                  # 1 (returns () if missing; prefer lookup)
+map.lookup("a")               # Some(1) or None
+map.lookup("x").unwrapOr(0)   # 0 (default if missing)
+Map.getOrThrow(map, "a")      # 1 (throws if missing)
 
 # Modify (returns new map)
 map.insert("d", 4)      # %{"a": 1, "b": 2, "c": 3, "d": 4}
 map.remove("a")         # %{"b": 2, "c": 3}
-map.update("a", v => v + 10)  # %{"a": 11, "b": 2, "c": 3}
+# Update an existing key: lookup + insert
+match map.lookup("a") {
+    Some(v) -> map.insert("a", v + 10)
+    None -> map
+}                       # %{"a": 11, "b": 2, "c": 3}
 
 # Query
 map.contains("a")       # true
