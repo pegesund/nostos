@@ -6230,6 +6230,10 @@ impl AsyncProcess {
                         let is_interrupted = matches!(e, RuntimeError::Interrupted)
                             || matches!(&e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
                         if !is_interrupted {
+                            // A linked process must never die silently (see Spawn).
+                            if !shared_clone.interactive_mode.load(Ordering::SeqCst) {
+                                eprintln!("[process {}] crashed: {}", child_pid.0, e);
+                            }
                             let mut panic_guard = shared_clone.spawned_panic.lock().unwrap();
                             if panic_guard.is_none() {
                                 *panic_guard = Some(e.to_string());
@@ -6467,7 +6471,26 @@ impl AsyncProcess {
                     GcValue::Int64(n) => n as u64,
                     _ => return Err(RuntimeError::Panic("Sleep: expected Int64 for milliseconds".into())),
                 };
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+                // Sleep in slices and honor the interrupt flag, like Receive:
+                // a sleeping process must not outlive a Ctrl+C or a linked/
+                // spawned crash that interrupted the VM.
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+                loop {
+                    let interrupted = self.local_interrupt
+                        .as_ref()
+                        .map(|i| i.load(Ordering::SeqCst))
+                        .unwrap_or_else(|| self.shared.interrupt.load(Ordering::SeqCst));
+                    if interrupted {
+                        return Err(RuntimeError::Interrupted);
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline - now;
+                    let slice = remaining.min(Duration::from_millis(50));
+                    tokio::time::sleep(slice).await;
+                }
             }
 
             // === VM Stats ===

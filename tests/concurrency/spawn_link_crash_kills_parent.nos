@@ -1,0 +1,10 @@
+# expect_error: linked crash
+# A crash in a spawn_link'ed child must take down the parent, even
+# when the parent is sleeping: sleep honors the interrupt flag.
+
+main() = {
+    child = spawn_link(() => { sleep(50); throw("linked crash") })
+    sleep(5000)
+    println("parent must not survive a linked crash")
+    0
+}
