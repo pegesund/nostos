@@ -1,0 +1,12 @@
+# expect_error: error_result_used_twice_no_invented_error.nos:6:27
+# The result of the bad arithmetic on line 5 is used as a number and as a
+# condition. The error on line 5 is reported, and the uses do not turn into
+# errors about types the user never wrote (issue #69, bug 11).
+g() = {
+    a = String.toInt("1") * 2
+    b = a + 1
+    e = if a then 1 else 2
+    show(b) ++ show(e)
+}
+
+main() = g()

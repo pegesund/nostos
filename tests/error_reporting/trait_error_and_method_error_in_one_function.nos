@@ -1,0 +1,11 @@
+# expect_error: trait_error_and_method_error_in_one_function.nos:7:9
+# A missing Num and a wrong method result in one function, found in
+# different phases of solving. The second is reported too (issue #69,
+# bug 11).
+g(c: List[String]) = {
+    a = String.toInt("1") * 2
+    b = c[0].toInt() * 3
+    show(a) ++ show(b)
+}
+
+main() = g(["1"])
