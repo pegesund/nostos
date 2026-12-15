@@ -10216,15 +10216,18 @@ impl Compiler {
                     for (span, ty) in expr_types {
                         self.inferred_expr_types.insert(span, ty);
                     }
-                } else if let Some((_, e @ nostos_types::TypeError::ArityMismatch { .. })) = hm_err {
-                    // A wrong argument count to a method on a formerly-generic
-                    // parameter is only checkable once the variant has concrete
-                    // types; the base function's inference left the call pending
-                    // on a type-variable receiver. Without this the bad call
-                    // reaches the VM (issue #69, bug 9). Other variant inference
-                    // errors stay ignored: they can be false positives from
-                    // specialized function types.
-                    return Err(self.convert_type_error(e, def.name.span));
+                } else if let Some((_, e, span)) = hm_err.filter(|(_, e, _)| Self::definite_variant_error(e)) {
+                    // Some mistakes on a formerly-generic parameter are only
+                    // checkable once the variant has concrete types; the base
+                    // function's inference left the call pending on a
+                    // type-variable receiver. Without this the bad code
+                    // reaches the VM (issue #69, bug 9, and `s.toInt() * 2`
+                    // in a generic function of another module). Other variant
+                    // inference errors stay ignored: they can be false
+                    // positives from specialized function types.
+                    // The variant's body has the spans of the generic function,
+                    // so the error is shown in that function's file.
+                    return Err(self.convert_type_error(e, span.unwrap_or(def.name.span)));
                 }
             }
         } else {
@@ -20878,6 +20881,13 @@ impl Compiler {
         // Use extend (not replace) to keep caller's context available too.
         let saved_param_types = std::mem::take(&mut self.param_types);
         let saved_module_path = std::mem::replace(&mut self.module_path, original_module_path.clone());
+        // Inference finds operators in the source text, which is the generic
+        // function's own file, not the caller's.
+        let own_source = self.fn_sources.get(base_name).map(|(_, source)| source.clone());
+        let saved_source = match own_source {
+            Some(source) => std::mem::replace(&mut self.current_source, Some(source)),
+            None => self.current_source.clone(),
+        };
         let saved_imports = self.imports.clone();
         if let Some(original_imports) = self.fn_ast_imports.get(base_name) {
             self.imports.extend(original_imports.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -21025,6 +21035,7 @@ impl Compiler {
             // Restore context even on error to avoid corrupting caller's state
             self.param_types = saved_param_types;
             self.module_path = saved_module_path;
+            self.current_source = saved_source;
             self.imports = saved_imports;
             self.current_type_bindings = saved_type_bindings;
             self.inferred_expr_types = saved_inferred_expr_types;
@@ -21069,6 +21080,7 @@ impl Compiler {
         self.inferred_expr_types.extend(variant_expr_types);
         self.param_types = saved_param_types;
         self.module_path = saved_module_path;
+        self.current_source = saved_source;
         self.imports = saved_imports;
         self.current_type_bindings = saved_type_bindings;
 
@@ -21180,6 +21192,13 @@ impl Compiler {
         // Save current context and merge the original module's imports
         let saved_param_types = std::mem::take(&mut self.param_types);
         let saved_module_path = std::mem::replace(&mut self.module_path, original_module_path.clone());
+        // Inference finds operators in the source text, which is the generic
+        // function's own file, not the caller's.
+        let own_source = self.fn_sources.get(base_name).map(|(_, source)| source.clone());
+        let saved_source = match own_source {
+            Some(source) => std::mem::replace(&mut self.current_source, Some(source)),
+            None => self.current_source.clone(),
+        };
         let saved_imports = self.imports.clone();
         if let Some(original_imports) = self.fn_ast_imports.get(base_name) {
             self.imports.extend(original_imports.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -21243,6 +21262,7 @@ impl Compiler {
             // Restore context even on error to avoid corrupting caller's state
             self.param_types = saved_param_types;
             self.module_path = saved_module_path;
+            self.current_source = saved_source;
             self.imports = saved_imports;
             self.current_type_bindings = saved_type_bindings;
             self.inferred_expr_types = saved_inferred_expr_types;
@@ -21281,6 +21301,7 @@ impl Compiler {
         self.inferred_expr_types.extend(variant_expr_types);
         self.param_types = saved_param_types;
         self.module_path = saved_module_path;
+        self.current_source = saved_source;
         self.imports = saved_imports;
         self.current_type_bindings = saved_type_bindings;
 
@@ -24212,6 +24233,32 @@ scope_depth: self.block_depth,
             Stmt::Let(binding) => self.compile_binding(binding),
             Stmt::Assign(target, value, _) => self.compile_assign(target, value),
             Stmt::LocalFnDef(fn_def) => self.compile_local_fn_def(fn_def),
+        }
+    }
+
+    /// An error from the inference of a monomorphized variant that is
+    /// certain: a wrong argument count, or a missing trait implementation for
+    /// a fully known built-in type, whose implementations are all known.
+    /// A user-defined type may implement the trait in code not seen yet.
+    fn definite_variant_error(e: &nostos_types::TypeError) -> bool {
+        fn builtin(ty: &nostos_types::Type) -> bool {
+            use nostos_types::Type;
+            match ty {
+                Type::Var(_) | Type::TypeParam(_) | Type::Record(_) | Type::Variant(_) => false,
+                Type::List(t) | Type::Set(t) | Type::Array(t) | Type::IO(t) => builtin(t),
+                Type::Map(k, v) => builtin(k) && builtin(v),
+                Type::Tuple(items) => items.iter().all(builtin),
+                Type::Function(ft) => ft.params.iter().all(builtin) && builtin(&ft.ret),
+                Type::Named { name, args } => {
+                    matches!(name.as_str(), "Option" | "Result") && args.iter().all(builtin)
+                }
+                _ => true,
+            }
+        }
+        match e {
+            nostos_types::TypeError::ArityMismatch { .. } => true,
+            nostos_types::TypeError::MissingTraitImpl { resolved_type: Some(ty), .. } => builtin(ty),
+            _ => false,
         }
     }
 
@@ -27886,8 +27933,8 @@ scope_depth: self.block_depth,
         // Previously stdlib functions with annotations skipped HM inference, which meant
         // trait bounds were lost and couldn't propagate through generic wrapper functions.
         let (hm_result, hm_err) = self.try_hm_inference(def);
-        if let Some(err) = hm_err {
-            self.hm_inference_errors.push(err);
+        if let Some((name, err, _)) = hm_err {
+            self.hm_inference_errors.push((name, err));
         }
         if let Some((sig, expr_types)) = hm_result {
             // Store resolved expr types from per-function inference.

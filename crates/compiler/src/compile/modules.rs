@@ -126,6 +126,47 @@ impl Compiler {
     /// 1. First pass: compile all functions (some may get placeholder type 'a' for dependencies)
     /// 2. Second pass: re-run HM inference for functions with 'a' in their signatures
     pub fn compile_all_collecting_errors(&mut self) -> Vec<(String, CompileError, String, Arc<String>)> {
+        let mut errors = self.compile_all_collecting_errors_in_files();
+        // An error is shown in the file its span is in. A generic function of
+        // another module is specialized and checked while its caller is
+        // compiled, so an error in its body was shown with the caller's file.
+        for (_, error, source_name, source) in errors.iter_mut() {
+            let span = error.span();
+            if let Some((name, text)) = self.source_for_file_id(span.file_id) {
+                if name != *source_name && span.end <= text.len() {
+                    *source_name = name;
+                    *source = text;
+                }
+            }
+        }
+        errors
+    }
+
+    /// The source file whose functions have spans with this file id: the
+    /// one most of them name. Generated functions (`__` names) are left out,
+    /// as some are registered with the file that caused them.
+    fn source_for_file_id(&self, file_id: u32) -> Option<(String, Arc<String>)> {
+        if file_id == 0 {
+            return None;
+        }
+        let mut votes: HashMap<&str, (usize, &Arc<String>)> = HashMap::new();
+        for (name, def) in &self.fn_asts {
+            let generated = name.split('/').next().unwrap_or(name)
+                .rsplit('.').next().is_some_and(|local| local.starts_with("__"));
+            // A function's own spans carry no file id; those in its body do.
+            if generated || !def.clauses.first().is_some_and(|c| c.body.span().file_id == file_id) {
+                continue;
+            }
+            if let Some((source_name, source)) = self.fn_sources.get(name) {
+                votes.entry(source_name.as_str()).or_insert((0, source)).0 += 1;
+            }
+        }
+        votes.into_iter()
+            .max_by(|(a_name, (a, _)), (b_name, (b, _))| a.cmp(b).then_with(|| b_name.cmp(a_name)))
+            .map(|(name, (_, source))| (name.to_string(), source.clone()))
+    }
+
+    fn compile_all_collecting_errors_in_files(&mut self) -> Vec<(String, CompileError, String, Arc<String>)> {
         let pending = std::mem::take(&mut self.pending_functions);
         let mut errors: Vec<(String, CompileError, String, Arc<String>)> = Vec::new();
 
