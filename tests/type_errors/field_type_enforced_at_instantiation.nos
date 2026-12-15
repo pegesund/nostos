@@ -1,0 +1,14 @@
+# expect_error: type mismatch
+# sumAges' bound carries the field's concrete type (HasField(age:Int)).
+# Calling it with records whose age is String must fail at compile
+# time instead of crashing inside fold at runtime.
+
+type User = { name: String, age: Int }
+type Prod = { name: String, age: String }
+
+sumAges(xs) = xs.fold(0, (acc, r) => acc + r.age)
+
+main() = {
+    println(show(sumAges([User("a", 1), User("b", 2)])))
+    sumAges([Prod("c", "x")])
+}

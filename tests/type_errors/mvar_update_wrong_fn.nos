@@ -1,0 +1,11 @@
+# expect_error: type mismatch
+# counter.update(f) requires f: (Int) -> Int when the mvar holds Int.
+# A lambda using the value as a String must fail at compile time
+# (used to panic at runtime inside the atomic update).
+
+mvar counter: Int = 0
+
+main() = {
+    counter.update(c => c ++ "x")
+    0
+}

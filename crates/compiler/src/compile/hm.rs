@@ -1586,8 +1586,22 @@ impl Compiler {
                     };
                     bounds.push(format!("HasField({},{}) {}", field_name, field_letter, var_letter));
                 } else {
-                    // Field type is concrete - no need for result param
-                    bounds.push(format!("HasField({}) {}", field_name, var_letter));
+                    // Field type is concrete. For primitives, encode it in the
+                    // bound as HasField(name:Type) so instantiation constrains
+                    // the field at every call site: sumAges over List[Prod]
+                    // must fail when Prod.age is String and the fold adds Int.
+                    // Dropping the type (plain HasField(name)) let such calls
+                    // compile and crash at runtime.
+                    let concrete = match &resolved_field {
+                        nostos_types::Type::Int | nostos_types::Type::Float
+                        | nostos_types::Type::String | nostos_types::Type::Bool
+                        | nostos_types::Type::Char => Some(resolved_field.display()),
+                        _ => None,
+                    };
+                    match concrete {
+                        Some(t) => bounds.push(format!("HasField({}:{}) {}", field_name, t, var_letter)),
+                        None => bounds.push(format!("HasField({}) {}", field_name, var_letter)),
+                    }
                 }
             }
         }
@@ -1651,7 +1665,8 @@ impl Compiler {
                 if bound.starts_with("HasField(") {
                     if let Some(paren_end) = bound.find(')') {
                         let inner = &bound[9..paren_end]; // field name (and optional result param)
-                        let field_name = inner.split(',').next().unwrap_or(inner).trim();
+                        let field_name = inner.split(',').next().unwrap_or(inner)
+                            .split(':').next().unwrap_or(inner).trim();
                         let after_paren = bound[paren_end + 1..].trim();
                         // The variable letter is the last token
                         if let Some(var_letter) = after_paren.split_whitespace().last() {
@@ -1667,6 +1682,41 @@ impl Compiler {
             for (var_letter, required_fields) in &var_fields {
                 if let Some(concrete) = self.find_type_with_fields(required_fields) {
                     resolved_vars.insert(var_letter.clone(), concrete);
+                }
+            }
+
+            // Resolving `a` to a concrete type also pins each bound's RESULT
+            // letter to that type's field type: in "HasField(age,b) a" with a
+            // resolved to User, b IS User.age's type (Int). Without this, the
+            // bound is dropped below and b stays a free parameter, so
+            // setAge(u, n) = { u.age = n; u } accepts a String n and panics
+            // at runtime.
+            {
+                let mut extra: Vec<(String, String)> = Vec::new();
+                for bound in &bounds {
+                    if !bound.starts_with("HasField(") { continue; }
+                    let Some(paren_end) = bound.find(')') else { continue };
+                    let inner = &bound[9..paren_end];
+                    let Some((field_name, result_letter)) = inner.split_once(',') else { continue };
+                    let result_letter = result_letter.trim();
+                    let after_paren = bound[paren_end + 1..].trim();
+                    let Some(var_letter) = after_paren.split_whitespace().last() else { continue };
+                    let Some(concrete) = resolved_vars.get(var_letter) else { continue };
+                    if resolved_vars.contains_key(result_letter) { continue; }
+                    let td = self.type_defs.get(concrete).or_else(|| {
+                        let suffix = format!(".{}", concrete);
+                        self.type_defs.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v)
+                    });
+                    if let Some(td) = td {
+                        if let TypeBody::Record(fields) = &td.body {
+                            if let Some(f) = fields.iter().find(|f| f.name.node == field_name) {
+                                extra.push((result_letter.to_string(), self.type_expr_to_string(&f.ty)));
+                            }
+                        }
+                    }
+                }
+                for (letter, ty) in extra {
+                    resolved_vars.entry(letter).or_insert(ty);
                 }
             }
 
@@ -1695,6 +1745,15 @@ impl Compiler {
                     }
                     true
                 });
+                // The string signature was just concretized (e.g. (a) -> b
+                // with HasField(age) a became (User) -> Int), but the typed
+                // capture still holds the pre-resolution generic vars. Serving
+                // that stale capture lets a caller unify the parameter with
+                // anything — getAge(42) then compiles and panics at runtime
+                // on GetField. Clear it so the string path serves this
+                // function (the documented fallback when the capture cannot
+                // express the signature).
+                self.last_inferred_fn_type = None;
             }
         }
 

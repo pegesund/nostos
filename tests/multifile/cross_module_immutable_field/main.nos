@@ -1,0 +1,11 @@
+# expect_error: Field age is not mutable
+# Immutability is enforced across modules: a record constructed by an
+# imported function still rejects field assignment.
+
+use user.mkUser
+
+main() = {
+    u = mkUser()
+    u.age = 2
+    0
+}
