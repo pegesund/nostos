@@ -570,6 +570,11 @@ show(42)                # "42" (any value to string)
 # Concatenation
 "Hello" ++ " " ++ "World"  # "Hello World"
 
+# Interpolation: ${expr} embeds any expression (values are shown like show())
+name = "World"
+"Hello ${name}, ${1 + 1} things"   # "Hello World, 2 things"
+"literal \${not interpolated}"     # escape with \$ for a literal ${...}
+
 # Characters
 s.chars()                        # List of Char
 s.chars().map(c => c.toInt())    # List of Unicode code points

@@ -1,0 +1,6 @@
+# expect: "real 7 esc ${n} both ${a}14"
+# ${expr} interpolates; \${ gives a literal ${...} (the backslash is dropped).
+main() = {
+    n = 7
+    "real ${n} esc \${n} both \${a}${n * 2}"
+}

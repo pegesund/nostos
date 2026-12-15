@@ -389,6 +389,14 @@ fn parse_string_lit(s: &str) -> StringLit {
 
     while !remaining.is_empty() {
         if let Some(start) = remaining.find("${") {
+            // `\${` escapes interpolation: the lexer leaves the unknown escape
+            // `\$` untouched, so a backslash immediately before `${` means
+            // "literal ${...}": drop the backslash, keep the text, move on.
+            if start > 0 && remaining.as_bytes()[start - 1] == b'\\' {
+                parts.push(StringPart::Lit(format!("{}{}", &remaining[..start - 1], "${")));
+                remaining = &remaining[start + 2..];
+                continue;
+            }
             // Add literal part before ${
             if start > 0 {
                 parts.push(StringPart::Lit(remaining[..start].to_string()));
