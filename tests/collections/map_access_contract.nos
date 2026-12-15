@@ -1,0 +1,14 @@
+# expect: "7;-1;();();1"
+# Pins the map/list access contract the reference documents:
+# list[oob] throws; map[missing] and map.get(missing) return () without
+# throwing; lookup+unwrapOr gives defaults; getOrThrow throws.
+main() = {
+    m = %{"a": 1}
+    xs = [1, 2]
+    a = show(m.lookup("zz").unwrapOr(7))
+    b = show(try { xs[5] } catch { _ -> -1 })
+    c = show(m["zz"])
+    d = show(m.get("zz"))
+    e = show(try { Map.getOrThrow(m, "a") } catch { _ -> -1 })
+    a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e
+}

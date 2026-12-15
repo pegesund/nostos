@@ -1,0 +1,5 @@
+# expect: "hi-100"
+# Selective import of consts: use zcfg.{LIMIT, GREETING}
+use zcfg.{LIMIT, GREETING}
+
+main() = GREETING ++ "-" ++ show(LIMIT)

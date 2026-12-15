@@ -1,0 +1,3 @@
+pub const PI = 3.14159
+# The module itself references the const, matching the docs' math_utils example.
+pub circleArea(radius: Float) -> Float = PI * radius * radius
