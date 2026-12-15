@@ -1,0 +1,9 @@
+# A module's own function named like a prelude function (render) must win
+# for the entry module too: the entry function keeps its bare name, and its
+# module context used to be lost, resolving render to stdlib.html.render
+# expect: "s=eggs/n=12"
+use model.*
+
+render(item) = fmt(item.label) ++ "/" ++ fmt(item.qty)
+
+main() = render(Item("eggs", 12))

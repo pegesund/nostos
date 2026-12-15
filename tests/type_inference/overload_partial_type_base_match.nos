@@ -1,0 +1,10 @@
+# A partially resolved argument type (Result[Int, ?e]) matches only overloads
+# with the same base constructor; it used to accept every overload, tie, and
+# fall to runtime dispatch that cannot match parameterized keys
+# expect: 742
+unwrapIt(x: Option[Int]) = x.unwrapOr(0)
+unwrapIt(x: Result[Int, String]) = x.unwrapOr(-1)
+
+via(v) = unwrapIt(v)
+
+main() = via(Some(7)) * 100 + via(Ok(42))

@@ -8392,9 +8392,26 @@ impl Compiler {
                         // e.g., "Map k v" compatible with "Map[String, String]"
                         score += 1;
                     } else if arg_type.contains('?') {
-                        // Arg type has unresolved type variables (e.g., "(?) -> ?" for a lambda)
-                        // Treat as partially resolved - don't reject, but give lower score
-                        score += 1;
+                        // Arg type has unresolved type variables. Judge what IS
+                        // known: "Result[Int, ?31]" fits Result[...] but never
+                        // Option[Int]; accepting any candidate here sent the
+                        // call to runtime dispatch, which cannot match keys
+                        // with type parameters ("unwrapIt/Result" vs
+                        // "unwrapIt/Result[Int,String]").
+                        let arg_base = arg_type.split('[').next().unwrap_or(arg_type).trim();
+                        let cand_base = cand_type.split('[').next().unwrap_or(cand_type).trim();
+                        if arg_base.contains('?') || arg_base.contains("->") || arg_base.contains('(') {
+                            // Wholly unknown or a function type: no base to compare
+                            score += 1;
+                        } else if arg_base == cand_base
+                            || arg_base.ends_with(&format!(".{}", cand_base))
+                            || cand_base.ends_with(&format!(".{}", arg_base))
+                        {
+                            score += 1;
+                        } else {
+                            valid = false;
+                            break;
+                        }
                     } else if Self::types_structurally_compatible(arg_type, cand_type) {
                         // Structurally compatible types (e.g., List[Module.Item] vs List[Item])
                         // where the inner types differ only by module qualification

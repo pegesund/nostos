@@ -2323,6 +2323,12 @@ impl Compiler {
             let base_name = qualified_name.split('/').next().unwrap_or(qualified_name);
             if let Some(dot_pos) = base_name.rfind('.') {
                 Some(format!("{}.", &base_name[..dot_pos]))
+            } else if !self.module_path.is_empty() {
+                // An entry function keeps its bare name but still belongs to
+                // the module being compiled: without this fallback its own
+                // module's functions are invisible under their bare names,
+                // and `render(item)` resolved to stdlib.html.render.
+                Some(format!("{}.", self.module_path.join(".")))
             } else {
                 None
             }

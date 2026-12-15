@@ -1,0 +1,4 @@
+pub reactive Item = { label: String, qty: Int }
+
+pub fmt(x: Int) = "n=" ++ x.show()
+pub fmt(x: String) = "s=" ++ x
