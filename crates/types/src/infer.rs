@@ -4496,6 +4496,12 @@ impl<'a> InferCtx<'a> {
         let writes = std::mem::take(&mut self.field_writes);
         for (ty, field, span) in &writes {
             let resolved = self.env.apply_subst(ty);
+            // Tuples are always immutable: t.0 = v can never compile.
+            if matches!(&resolved, Type::Tuple(_)) {
+                self.field_writes = writes.clone();
+                self.mark_error_span(*span);
+                return Err(TypeError::ImmutableField { field: field.clone() });
+            }
             if let Type::Named { name, .. } = &resolved {
                 if let Some(crate::TypeDef::Record { is_mutable: false, fields, .. }) =
                     self.env.lookup_type(name)
