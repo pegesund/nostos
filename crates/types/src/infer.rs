@@ -5214,6 +5214,27 @@ impl<'a> InferCtx<'a> {
                 };
 
                 if let Some(type_name) = type_name_opt {
+                // Buffer's methods are compiled to dedicated instructions, so
+                // HM has no signature for them: without these rules
+                // buf.toString() + 1 stayed unconstrained and crashed at
+                // runtime. toString: () -> String; append returns the buffer.
+                if type_name == "Buffer" {
+                    match call.method_name.as_str() {
+                        "toString" if call.arg_types.len() == 1 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &Type::String)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        "append" if call.arg_types.len() == 2 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 // When the call would be resolved through the UNQUALIFIED
                 // overloads and those are still ambiguous for the current
                 // argument types, defer it so other pending calls can resolve
