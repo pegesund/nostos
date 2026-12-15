@@ -1,0 +1,24 @@
+# ==/!= and the equality-based list methods (contains/indexOf/remove/
+# unique/elem) must all dispatch through a user Eq impl: the methods used
+# structural equality while == used the impl, and != fell back to the
+# structural opcode because the Eq trait only declares eq (neq = !eq).
+# expect: 1
+type Ver = { major: Int, minor: Int }
+
+Ver: Eq
+    eq(self, other: Ver) = self.major == other.major
+end
+
+isEq(a, b) = a == b
+
+main() = {
+    ok1 = Ver(1, 0) == Ver(1, 9)
+    ok2 = (Ver(1, 0) != Ver(1, 5)) == false
+    ok3 = [Ver(1, 0)].contains(Ver(1, 5))
+    ok4 = [Ver(2, 0), Ver(1, 0)].indexOf(Ver(1, 7)) == Some(1)
+    ok5 = [Ver(1, 0), Ver(2, 0)].remove(Ver(1, 9)).length() == 1
+    ok6 = [Ver(1, 0), Ver(1, 5), Ver(2, 0)].unique().length() == 2
+    ok7 = isEq(Ver(3, 1), Ver(3, 2))
+    ok8 = ([1, 2, 2].unique().length() == 2) && "ab".contains("a")
+    if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 then 1 else 0
+}

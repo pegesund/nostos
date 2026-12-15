@@ -540,3 +540,28 @@ pub minimumOrd(xs: List[a]) -> a = match xs {
     [] -> throw("minimum: empty list")
     [h | t] -> t.fold(h, (acc, x) => if x.lt(acc) then x else acc)
 }
+
+# Eq-dispatching fallbacks, mirroring sumNum/sortOrd: the structural
+# contains/indexOf/remove/unique ignore user Eq impls, so the compiler
+# redirects here when the element type has one.
+pub containsEq(xs: List[a], x: a) -> Bool = match xs {
+    [] -> false
+    [y | ys] -> if x.eq(y) then true else containsEq(ys, x)
+}
+
+pub indexOfEq(xs: List[a], target: a) -> Option[Int] = indexOfEqAcc(xs, target, 0)
+
+indexOfEqAcc(xs: List[a], target: a, idx: Int) -> Option[Int] = match xs {
+    [] -> None()
+    [x | rest] -> if target.eq(x) then Some(idx) else indexOfEqAcc(rest, target, idx + 1)
+}
+
+pub removeEq(xs: List[a], x: a) -> List[a] = match xs {
+    [] -> []
+    [y | ys] -> if x.eq(y) then ys else [y | removeEq(ys, x)]
+}
+
+pub uniqueEq(xs: List[a]) -> List[a] = match xs {
+    [] -> []
+    [x | rest] -> [x | uniqueEq(rest.filter(y => if x.eq(y) then false else true))]
+}

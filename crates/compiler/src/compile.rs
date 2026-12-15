@@ -16643,7 +16643,7 @@ impl Compiler {
             // types: a Money variant dispatches to Money's Num impl, an Int
             // variant keeps the fast opcode. Eq/Ord/Concat stay on opcodes:
             // the VM handles those structurally for every value.
-            if matches!(trait_name, "Num" | "Ord")
+            if matches!(trait_name, "Num" | "Ord" | "Eq")
                 && left_type.as_ref().is_none_or(|t| t.contains('?'))
                 && !self.current_fn_is_variant
                 && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
@@ -16697,7 +16697,18 @@ impl Compiler {
                         // Find the actual function with signature
                         // Use lookup_type (base type name) for arg type to match registered function signatures
                         let method_arg_types = vec![Some(lookup_type.clone()), self.expr_type_info(right).display_name()];
-                        if let Some(resolved_method) = self.resolve_function_call(&qualified_method, &method_arg_types) {
+                        // The Eq trait only declares eq; a != on an implementing
+                        // type derives neq as !eq (an impl cannot provide neq, so
+                        // falling through to the structural opcode would make ==
+                        // and != disagree).
+                        let (effective_method, negate) = if method_name == "neq"
+                            && self.resolve_function_call(&qualified_method, &method_arg_types).is_none()
+                        {
+                            (format!("{}.{}.eq", lookup_type, actual_trait_name), true)
+                        } else {
+                            (qualified_method.clone(), false)
+                        };
+                        if let Some(resolved_method) = self.resolve_function_call(&effective_method, &method_arg_types) {
                             if self.functions.contains_key(&resolved_method) {
                                 // Compile as a function call to the trait method
                                 let left_reg = self.compile_expr_tail(left, false)?;
@@ -16711,6 +16722,9 @@ impl Compiler {
                                 self.current_fn_calls.insert(resolved_method.clone());
 
                                 self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![left_reg, right_reg].into()), line);
+                                if negate {
+                                    self.chunk.emit(Instruction::Not(dst, dst), line);
+                                }
                                 return Ok(dst);
                             }
                         }
@@ -17598,20 +17612,29 @@ impl Compiler {
         // concrete type. This runs BEFORE argument compilation: the synthetic
         // call compiles the receiver itself, and compiling it here too would
         // run its side effects twice.
-        if let (1, true, Some(qualified_name)) = (args.len(), type_args.is_empty(), maybe_qualified_name.as_deref()) {
-            let dispatch: Option<(&str, &str, &str)> = match qualified_name {
-                "sum" | "listSum" => Some(("Num", "sumNum", "add")),
-                "product" | "listProduct" => Some(("Num", "productNum", "mul")),
-                "maximum" | "listMax" => Some(("Ord", "maximumOrd", "lt")),
-                "minimum" | "listMin" => Some(("Ord", "minimumOrd", "lt")),
-                "sort" => Some(("Ord", "sortOrd", "lt")),
-                "isSorted" => Some(("Ord", "isSortedOrd", "lte")),
+        if let (true, Some(qualified_name)) = (type_args.is_empty(), maybe_qualified_name.as_deref()) {
+            // (trait, fallback fn, deferral method, index of the list argument,
+            //  argument order for the fallback call)
+            let dispatch: Option<(&str, &str, &str, usize, &[usize])> = match qualified_name {
+                "sum" | "listSum" => Some(("Num", "sumNum", "add", 0, &[0])),
+                "product" | "listProduct" => Some(("Num", "productNum", "mul", 0, &[0])),
+                "maximum" | "listMax" => Some(("Ord", "maximumOrd", "lt", 0, &[0])),
+                "minimum" | "listMin" => Some(("Ord", "minimumOrd", "lt", 0, &[0])),
+                "sort" => Some(("Ord", "sortOrd", "lt", 0, &[0])),
+                "isSorted" => Some(("Ord", "isSortedOrd", "lte", 0, &[0])),
+                "contains" => Some(("Eq", "containsEq", "eq", 0, &[0, 1])),
+                "indexOf" => Some(("Eq", "indexOfEq", "eq", 0, &[0, 1])),
+                "remove" => Some(("Eq", "removeEq", "eq", 0, &[0, 1])),
+                "unique" => Some(("Eq", "uniqueEq", "eq", 0, &[0])),
+                "elem" => Some(("Eq", "containsEq", "eq", 1, &[1, 0])),
                 _ => None,
             };
-            if let Some((trait_name, fallback_bare, defer_method)) = dispatch {
-                if !self.has_user_function(qualified_name, 1) {
+            if let Some((trait_name, fallback_bare, defer_method, list_idx, arg_order)) = dispatch {
+                if args.len() == arg_order.len()
+                    && !self.has_user_function(qualified_name, arg_order.len())
+                {
                     let fallback_qualified = format!("stdlib.list.{}", fallback_bare);
-                    let recv_ty = self.expr_type_info(Self::call_arg_expr(&args[0])).display_name();
+                    let recv_ty = self.expr_type_info(Self::call_arg_expr(&args[list_idx])).display_name();
                     let elem: Option<String> = recv_ty.as_ref().and_then(|t| {
                         t.strip_prefix("List[").and_then(|r| r.strip_suffix(']')).map(|e| e.to_string())
                     });
@@ -17647,7 +17670,7 @@ impl Compiler {
                                     span: func.span(),
                                 })),
                                 vec![],
-                                vec![args[0].clone()],
+                                arg_order.iter().map(|&i| args[i].clone()).collect(),
                                 func.span(),
                             );
                             return self.compile_expr_tail(&synthetic, is_tail);
