@@ -3169,6 +3169,11 @@ impl Compiler {
                 let error_span = ctx.last_error_span().unwrap_or(span);
                 return Err(self.convert_type_error(binding_err, error_span));
             }
+            // Check binding tuple-pattern arities (e.g. (a, b, c) = (1, 2))
+            if let Some(arity_err) = ctx.check_pattern_arity_mismatches() {
+                let error_span = ctx.last_error_span().unwrap_or(span);
+                return Err(self.convert_type_error(arity_err, error_span));
+            }
             // Check branch type mismatches (if-else/match with different container types)
             if let Some(branch_err) = ctx.check_branch_type_mismatches() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
@@ -3269,6 +3274,12 @@ impl Compiler {
 
             let error_span = ctx.last_error_span().unwrap_or(span);
             return Err(self.convert_type_error(binding_err, error_span));
+        }
+
+        // Check binding tuple-pattern arities (e.g. (a, b, c) = (1, 2))
+        if let Some(arity_err) = ctx.check_pattern_arity_mismatches() {
+            let error_span = ctx.last_error_span().unwrap_or(span);
+            return Err(self.convert_type_error(arity_err, error_span));
         }
 
         // Check branch type mismatches (if-else/match with different container types)

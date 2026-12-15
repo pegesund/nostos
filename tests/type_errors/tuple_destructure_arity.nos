@@ -1,0 +1,9 @@
+# expect_error: this binding can never match
+# Destructuring a 2-tuple into a 3-element pattern is statically known
+# to be impossible: it must be a compile-time error, not a runtime
+# "Pattern binding failed" panic.
+main() = {
+    (a, b, c) = (1, 2)
+    println(show(a))
+    0
+}

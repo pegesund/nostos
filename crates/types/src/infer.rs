@@ -396,6 +396,11 @@ pub struct InferCtx<'a> {
     /// When a binding has a type annotation (e.g., `b: Box[Int] = expr`), record
     /// both types. After solve(), verify the resolved types match.
     deferred_typed_binding_checks: Vec<(Type, Type, Span)>,
+    /// Binding tuple-pattern arity checks deferred to post-solve: a binding
+    /// like `(a, b, c) = (1, 2)` can never match, but the batch solver skips
+    /// tuple arity mismatches (match arms may legitimately mix arities), so
+    /// bindings are verified here once the value type is resolved.
+    deferred_pattern_arity_checks: Vec<(nostos_syntax::ast::Pattern, Type, Span)>,
     /// Deferred branch type checks: (branch_type, result_type, span).
     /// When if-else or match branches produce values, record each branch type
     /// paired with the shared result type variable. After solve(), check for
@@ -531,6 +536,7 @@ impl<'a> InferCtx<'a> {
             deferred_method_existence_checks: Vec::new(),
             deferred_indirect_call_checks: Vec::new(),
             deferred_typed_binding_checks: Vec::new(),
+            deferred_pattern_arity_checks: Vec::new(),
             deferred_branch_type_checks: Vec::new(),
             deferred_index_checks: Vec::new(),
             deferred_literal_index_on_var: Vec::new(),
@@ -2635,6 +2641,41 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
+        None
+    }
+
+    /// Check deferred binding tuple-pattern arities against the resolved
+    /// value types. Walks nested tuple patterns too.
+    pub fn check_pattern_arity_mismatches(&mut self) -> Option<TypeError> {
+        fn walk(pat: &nostos_syntax::ast::Pattern, ty: &Type) -> Option<(usize, usize)> {
+            if let (nostos_syntax::ast::Pattern::Tuple(elems, _), Type::Tuple(tys)) = (pat, ty) {
+                if elems.len() != tys.len() {
+                    return Some((elems.len(), tys.len()));
+                }
+                for (p, t) in elems.iter().zip(tys.iter()) {
+                    if let Some(found) = walk(p, t) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let checks = std::mem::take(&mut self.deferred_pattern_arity_checks);
+        for (pattern, value_ty, span) in &checks {
+            let resolved = self.apply_full_subst(value_ty);
+            if let Some((pat_n, val_n)) = walk(pattern, &resolved) {
+                self.mark_error_span(Some(*span));
+                self.deferred_pattern_arity_checks = checks.clone();
+                return Some(TypeError::Mismatch {
+                    expected: format!("a tuple pattern with {} elements", val_n),
+                    found: format!(
+                        "{} elements (the value is {}): this binding can never match",
+                        pat_n, resolved.display()
+                    ),
+                });
+            }
+        }
+        self.deferred_pattern_arity_checks = checks;
         None
     }
 
@@ -11222,6 +11263,13 @@ impl<'a> InferCtx<'a> {
         }
 
         // Bind pattern
+        if matches!(&binding.pattern, Pattern::Tuple(_, _)) {
+            self.deferred_pattern_arity_checks.push((
+                binding.pattern.clone(),
+                value_ty.clone(),
+                binding.span,
+            ));
+        }
         self.infer_pattern(&binding.pattern, &value_ty)?;
 
         // If this is a mutable binding (var x = ...), re-register as mutable
