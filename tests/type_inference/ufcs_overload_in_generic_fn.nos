@@ -1,0 +1,10 @@
+# A UFCS method call on a generic parameter with several free-function
+# overloads: the primitive-receiver fallback used a single arbitrary lookup
+# and reported "expected String, found Int" although describe(Int) existed
+# expect: "i1sa"
+describe(x: Int) = "i" ++ x.show()
+describe(x: String) = "s" ++ x
+
+go(v) = v.describe()
+
+main() = go(1) ++ go("a")

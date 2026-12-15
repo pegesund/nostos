@@ -5932,23 +5932,45 @@ impl<'a> InferCtx<'a> {
                             _ => return None,
                         })
                     }
-                    let fallback_fn = self
-                        .env
-                        .lookup_function_with_arity(&call.method_name, call.arg_types.len())
-                        .cloned()
-                        .or_else(|| self.env.functions.get(&call.method_name).cloned());
+                    // Overload-aware: a single arbitrary lookup here picked
+                    // describe(String) for an Int receiver when describe(Int)
+                    // also existed, and reported a false mismatch. The receiver
+                    // only mismatches when NO overload's first parameter has a
+                    // compatible builtin kind.
+                    let overloads = self.env.lookup_all_functions_with_arity(
+                        &call.method_name, call.arg_types.len());
+                    let fallback_fn = if overloads.is_empty() {
+                        self.env.functions.get(&call.method_name).cloned()
+                    } else {
+                        self.choose_unqualified_overload(&call.method_name, &call.arg_types)
+                    };
                     if let Some(fallback) = fallback_fn {
                         let receiver_kind = builtin_kind(&resolved_receiver);
-                        let param_kind = fallback.params.first().and_then(builtin_kind);
-                        if let (Some(receiver_kind), Some(param_kind)) = (receiver_kind, param_kind) {
-                            if receiver_kind != param_kind {
+                        if let Some(receiver_kind) = receiver_kind {
+                            let overloads = self.env.lookup_all_functions_with_arity(
+                                &call.method_name, call.arg_types.len());
+                            let candidates: Vec<&FunctionType> = if overloads.is_empty() {
+                                vec![&fallback]
+                            } else {
+                                overloads
+                            };
+                            let any_kind_compatible = candidates.iter().any(|ft| {
+                                match ft.params.first().and_then(builtin_kind) {
+                                    Some(param_kind) => param_kind == receiver_kind,
+                                    // A generic or non-builtin first parameter can
+                                    // accept this receiver: not a mismatch.
+                                    None => true,
+                                }
+                            });
+                            if !any_kind_compatible {
+                                let param_kind_display = fallback
+                                    .params
+                                    .first()
+                                    .map(|p| p.display())
+                                    .unwrap_or_default();
                                 self.mark_error_span(call.span);
                                 return Err(TypeError::Mismatch {
-                                    expected: fallback
-                                        .params
-                                        .first()
-                                        .map(|p| p.display())
-                                        .unwrap_or_default(),
+                                    expected: param_kind_display,
                                     found: resolved_receiver.display(),
                                 });
                             }
