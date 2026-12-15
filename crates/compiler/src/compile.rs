@@ -25675,6 +25675,25 @@ scope_depth: self.block_depth,
         self.function_visibility.insert(name.to_string(), visibility);
     }
 
+    /// Mark `target` as imported by module `importer`, as project loading does
+    /// for sibling modules: a scratch (editor check) compiler must accept the
+    /// same qualified `module.fn` calls the live compiler accepts.
+    pub fn register_module_import(&mut self, importer: &str, target: &str) {
+        let importer_path: Vec<String> = if importer.is_empty() {
+            vec![]
+        } else {
+            importer.split('.').map(|s| s.to_string()).collect()
+        };
+        self.imported_modules.insert((importer_path, target.to_string()));
+    }
+
+    /// All known function visibilities, for mirroring into a scratch compiler
+    /// (the editor check): without them `use module.*` imports nothing there,
+    /// and a local overload silently shadows the imported ones.
+    pub fn get_all_function_visibility(&self) -> impl Iterator<Item = (&str, Visibility)> {
+        self.function_visibility.iter().map(|(n, v)| (n.as_str(), *v))
+    }
+
     /// Register all external functions at once, preserving their indices.
     /// This is important for eval because compiled bytecode contains CallDirect
     /// instructions with hardcoded function indices that must be preserved.

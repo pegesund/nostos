@@ -8153,6 +8153,25 @@ impl ReplEngine {
         let func_list = self.compiler.get_function_list_names();
         check_compiler.register_external_functions_with_list(all_funcs, func_list);
 
+        // Mirror PROJECT function visibility, or `use module.*` imports nothing
+        // in the scratch compiler and a local overload silently shadows the
+        // imported ones. Stdlib visibility stays out: the scratch compiler's
+        // prelude handling is built around stdlib being external, and mirroring
+        // it changes how `use stdlib.*` conflicts resolve.
+        for (name, vis) in self.compiler.get_all_function_visibility() {
+            if !name.starts_with("stdlib.") {
+                check_compiler.register_function_visibility(name, vis);
+            }
+        }
+
+        // Project modules can call each other with qualified names without a
+        // `use` (the live compiler accepts that); the scratch compiler must too.
+        for other in self.module_sources.keys() {
+            if other != module_name {
+                check_compiler.register_module_import(module_name, other);
+            }
+        }
+
         // Register external types from the main compiler
         for (name, type_val) in self.compiler.get_all_types() {
             check_compiler.register_external_type(&name, &type_val);
@@ -20500,6 +20519,40 @@ mod lsp_integration_tests {
         );
         assert!(ok.is_empty(), "imported call must be clean, got {:?}", ok);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_recompile_with_local_and_imported_overload_set() {
+        // main defines tag(String) and imports lib's tag(Int): one overload
+        // set. After an edit, the recompile path must still accept calls to
+        // both overloads and reject a call matching neither.
+        let dir = create_temp_dir("local_imported_overload_set");
+        std::fs::write(dir.join("lib.nos"), "pub tag(x: Int) = \"LI\" ++ x.show()\n").unwrap();
+        std::fs::write(
+            dir.join("main.nos"),
+            "use lib.*\n\ntag(x: String) = \"MS\" ++ x\n\nmain() = tag(1) ++ tag(\"a\")\n",
+        ).unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "clean project reported errors: {:?}", status
+        );
+
+        // Edit: call with a type matching NO overload -> must be reported
+        let bad = "use lib.*\n\ntag(x: String) = \"MS\" ++ x\n\nmain() = tag(1.5) ++ tag(\"a\")\n";
+        let diags = engine.check_module_diagnostics("main", bad);
+        assert!(
+            !diags.is_empty(),
+            "call matching no overload passed the editor check"
+        );
+
+        // Edit back to a valid state -> clean again
+        let good = "use lib.*\n\ntag(x: String) = \"MS\" ++ x\n\nmain() = tag(2) ++ tag(\"b\")\n";
+        let diags = engine.check_module_diagnostics("main", good);
+        assert!(diags.is_empty(), "valid overload calls reported: {:?}", diags);
     }
 
     #[test]
