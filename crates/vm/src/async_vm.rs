@@ -12634,7 +12634,8 @@ impl AsyncProcess {
                 }
                 None => {
                     // Check if field type is Option - if so, use None as default
-                    if field_type.starts_with("Option") {
+                    // (handles module-qualified names like "stdlib.list.Option[Int]" too)
+                    if Self::option_inner_type(field_type).is_some() {
                         is_float.push(false);
                         // Create None variant for Option type
                         let var_ptr = self.heap.alloc_variant(
