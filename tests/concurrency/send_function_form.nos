@@ -1,0 +1,12 @@
+# send(pid, msg) works as a function, equivalent to pid <- msg (it was listed
+# as a builtin but had no compile arm, giving "unknown variable send").
+# expect: "Got: Hello"
+main() = {
+    parent = self()
+    child = spawn(() => {
+        msg = receive { m -> m }
+        send(parent, "Got: " ++ msg)
+    })
+    send(child, "Hello")
+    receive { r -> r }
+}

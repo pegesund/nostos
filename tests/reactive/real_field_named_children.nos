@@ -1,0 +1,10 @@
+# A reactive record field actually NAMED children/parents must read as the
+# real field: the parents/children introspection used to shadow it, silently
+# returning the (empty) reactive-link lists instead of the stored values.
+# expect: 6
+reactive Holder = { children: List[Int], parents: List[Int] }
+
+main() = {
+    h = Holder(children: [1, 2, 3], parents: [4, 5])
+    h.children.length() + h.parents.length() + 1
+}

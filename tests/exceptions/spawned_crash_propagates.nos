@@ -1,0 +1,8 @@
+# A spawned process that dies with an uncaught exception must not vanish
+# silently: the panic is reported and interrupts a main process that is
+# blocked in receive (instead of hanging forever).
+# expect_error: child-boom
+main() = {
+    spawn(() => throw("child-boom"))
+    receive { x -> x }
+}

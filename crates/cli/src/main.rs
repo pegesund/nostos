@@ -1180,7 +1180,7 @@ fn build_stdlib_cache_internal(stdlib_path: &std::path::Path, verbose: bool) -> 
     let mut parsed_modules: Vec<(nostos_syntax::ast::Module, Vec<String>, String, PathBuf, String, Vec<(String, String)>, std::collections::HashMap<String, bool>)> = Vec::new();
 
     // Pass 1: Parse and register forward declarations
-    for file_path in &stdlib_files {
+    for (file_idx, file_path) in stdlib_files.iter().enumerate() {
         let source = match fs::read_to_string(file_path) {
             Ok(s) => s,
             Err(e) => {
@@ -1193,10 +1193,15 @@ fn build_stdlib_cache_internal(stdlib_path: &std::path::Path, verbose: bool) -> 
             return Err(format!("Parse errors in {}", file_path.display()));
         }
 
-        let module = match module_opt {
+        let mut module = match module_opt {
             Some(m) => m,
             None => continue,
         };
+        // Give every file a distinct file_id, like the main execution path does:
+        // with the default 0 for all files, spans collide across files and
+        // poison span-keyed state (e.g. inferred expression types), producing
+        // phantom type errors in unrelated functions.
+        module.set_file_id((file_idx + 1) as u32);
 
         // Build module path
         let relative = file_path.strip_prefix(&stdlib_path).unwrap();

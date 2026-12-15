@@ -10752,15 +10752,24 @@ impl<'a> InferCtx<'a> {
             self.unify(Type::Bool, guard_ty);
         }
 
-        // Save whether a `return` was already seen before this arm, so we can detect
-        // if THIS arm body contains a `return` statement (making it diverge).
+        // Detect whether THIS arm body contains a `return` statement (making it
+        // diverge): clear the function's has-return flag for the duration of the
+        // arm and OR the previous value back afterwards. Merely comparing against
+        // the previous value misses arms in any match after the first `return` in
+        // the function, because the flag stays set.
         let had_return_before = self.fn_has_return_stack.last().copied().unwrap_or(false);
+        if let Some(flag) = self.fn_has_return_stack.last_mut() {
+            *flag = false;
+        }
 
         // Infer body
         let body_ty = self.infer_expr(&arm.body)?;
 
         // Check if this arm body introduced a `return` statement (i.e., the arm diverges).
-        let arm_has_return = self.fn_has_return_stack.last().copied().unwrap_or(false) && !had_return_before;
+        let arm_has_return = self.fn_has_return_stack.last().copied().unwrap_or(false);
+        if let Some(flag) = self.fn_has_return_stack.last_mut() {
+            *flag = arm_has_return || had_return_before;
+        }
 
         // If the arm body diverges via `return`, body_ty is Unit (the return stmt type),
         // but the arm is actually compatible with any result type (it never falls through).

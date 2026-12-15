@@ -1,0 +1,26 @@
+# toInt/toFloat on a value whose type is only known at runtime must dispatch
+# on the actual value: a String parses (like String.toInt -> Option), numbers
+# convert. It used to compile to a static FloatToInt, which panicked
+# "FloatToInt: expected numeric" on strings (found via a server handler whose
+# dynamically typed request path was parsed with toInt).
+# expect: 165
+main() = {
+    me = self()
+    me <- "42"
+    a = receive { s ->
+        match s.toInt() {
+            Some(v) -> v
+            None -> -1
+        }
+    }
+    me <- "3.5"
+    b = receive { s ->
+        match s.toFloat() {
+            Some(v) -> v.toInt()
+            None -> -1
+        }
+    }
+    me <- 120
+    c = receive { n -> n.toInt() }
+    a + b + c
+}

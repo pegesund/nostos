@@ -1,0 +1,24 @@
+# Early `return` in match arms must count as diverging for EVERY match in the
+# function, not only the first: the has-return flag used to stay set after the
+# first return, so later diverging arms were unified as Unit and the second
+# railway-style binding failed with "expected (), found Int".
+# expect: "ok"
+parse2(a: String, b: String) -> Result[Int, String] = {
+    x = match a.toInt() {
+        Some(n) -> n
+        None -> return Err("bad a: " ++ a)
+    }
+    y = match b.toInt() {
+        Some(n) -> n
+        None -> return Err("bad b: " ++ b)
+    }
+    Ok(x + y)
+}
+
+main() = {
+    r1 = parse2("20", "22")
+    r2 = parse2("x", "1")
+    r3 = parse2("1", "y")
+    ok = r1 == Ok(42) && r2 == Err("bad a: x") && r3 == Err("bad b: y")
+    if ok then "ok" else "fail ${show(r1)} ${show(r2)} ${show(r3)}"
+}

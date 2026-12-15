@@ -120,9 +120,8 @@ identity[T](x: T) -> T = x
 ## Program Structure
 
 ```nostos
-# Imports (optional)
-import json
-import http
+# Imports (optional) - builtin modules like File/Http/Json need no import
+use stdlib.json.{jsonParse, fromJsonValue}
 
 # Type definitions
 type User = { id: Int, name: String }
@@ -152,8 +151,8 @@ pub add(a: Int, b: Int) = a + b      # Public
 helper(x: Int) = x * 2               # Private (no pub)
 
 # main.nos
-import math
-main() = math.add(1, 2)              # Use qualified name
+use math.*
+main() = add(1, 2)                   # Or call math.add(1, 2) qualified
 ```
 
 ## Concurrency Model
@@ -161,17 +160,17 @@ main() = math.add(1, 2)              # Use qualified name
 Nostos uses lightweight tasks (green threads) with message passing:
 
 ```nostos
-import concurrent
-
 main() = {
-    # Spawn concurrent task
-    handle = spawn(() => {
+    # Spawn a concurrent task that sends its result back
+    me = self()
+    spawn(() => {
         sleep(100)
-        42
+        me <- 42
     })
 
-    # Wait for result
-    result = await(handle)  # 42
+    # Wait for the result
+    result = receive { r -> r }  # 42
+    result
 }
 ```
 
@@ -855,92 +854,78 @@ range(0, 10, 2)         # [0, 2, 4, 6, 8] (with step)
 
 ## File I/O
 
-```nostos
-import file
+File and Dir are builtins (no import). They throw on error - use try/catch.
 
+```nostos
 # Read
-content = file.read("path.txt")           # Result[String, String]
-lines = file.readLines("path.txt")        # Result[List[String], String]
-bytes = file.readBytes("path.bin")        # Result[List[Int], String]
+content = File.readAll("path.txt")        # String, throws on error
+bytes = File.readBytes("path.bin")        # List[Int], throws on error
+lines = File.readAll("path.txt").lines()  # List[String]
 
 # Write
-file.write("path.txt", "content")         # Result[(), String]
-file.writeLines("path.txt", ["a", "b"])   # Result[(), String]
-file.append("path.txt", "more")           # Result[(), String]
+File.writeAll("path.txt", "content")      # (), throws on error
+File.append("path.txt", "more")           # (), throws on error
 
 # Check
-file.exists("path.txt")                   # Bool
-file.isFile("path.txt")                   # Bool
-file.isDir("path")                        # Bool
+File.exists("path.txt")                   # Bool
+File.size("path.txt")                     # Int (bytes)
 
 # Directory
-file.listDir(".")                         # Result[List[String], String]
-file.createDir("newdir")                  # Result[(), String]
+Dir.list(".")                             # List[String], throws on error
+Dir.create("newdir")                      # (), throws on error
+Dir.exists("newdir")                      # Bool
 ```
 
 ## JSON
 
 ```nostos
-import json
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
 
-# Parse
-json.parse('{"name": "Alice", "age": 30}')  # Result[Json, String]
+# Parse to the Json variant (throws on malformed input)
+j = jsonParse('{"name": "Alice", "age": 30}')
 
-# Access Json values
-j = json.parse('{"items": [1, 2, 3]}').unwrap()
-j["items"]              # Json array
-j["items"][0]           # Json number
-
-# Convert to typed value
+# Convert to a typed value
 type Person = { name: String, age: Int }
-json.decode[Person]('{"name": "Alice", "age": 30}')  # Result[Person, String]
+p: Person = fromJsonValue("Person", jsonParse('{"name": "Alice", "age": 30}'))
 
-# Encode
-json.encode(Person("Alice", 30))  # '{"name":"Alice","age":30}'
+# Encode any value to a JSON string
+toJson(Person("Alice", 30))  # '{"name":"Alice","age":30}'
 ```
 
 ## HTTP
 
+Http is a builtin (no import). Requests throw on network errors - use try/catch.
+
 ```nostos
-import http
-
 # GET request
-response = http.get("https://api.example.com/data")  # Result[Response, String]
-body = response.unwrap().body                        # String
+response = Http.get("https://api.example.com/data")  # HttpResponse, throws
 
-# POST with JSON
-response = http.post("https://api.example.com/users",
-    body: '{"name": "Alice"}',
-    headers: %{"Content-Type": "application/json"}
-)
+# Any method: Http.request(method, url, headers, body)
+response = Http.request("POST", "https://api.example.com/users",
+    [("Content-Type", "application/json")],
+    '{"name": "Alice"}')
 
 # Response fields
 response.status         # Int (200, 404, etc.)
 response.body           # String
-response.headers        # Map[String, String]
+response.headers        # List[(String, String)]
 ```
 
 ## Concurrency
 
+Processes and message passing are built in (no import).
+
 ```nostos
-import concurrent
-
-# Spawn task
-handle = spawn(() => expensiveComputation())
-
-# Wait for result
-result = await(handle)
+# Spawn a process; get its result back as a message
+me = self()
+spawn(() => me <- expensiveComputation())
+result = receive { r -> r }
 
 # Sleep
 sleep(1000)             # Milliseconds
 
-# Parallel map
+# Parallel map (spawns one process per element, order preserved)
 results = [1, 2, 3].parMap(x => compute(x))
-
-# Channels
-ch = channel()
-spawn(() => ch.send(42))
-value = ch.receive()    # 42
 ```
 
 ---
@@ -952,27 +937,19 @@ Complete working examples for common tasks.
 ## Read JSON File and Extract Data
 
 ```nostos
-import file
-import json
+use stdlib.json.{jsonParse, fromJsonValue}
 
 type User = { id: Int, name: String, email: String }
 type UsersFile = { users: List[User] }
 
 main() = {
-    # Read and parse JSON file
-    content = match file.read("users.json") {
-        Ok(s) -> s,
-        Err(e) -> {
-            println("Failed to read file: " ++ e)
-            return ()
-        }
-    }
-
-    # Parse JSON into typed structure
-    data = match json.decode[UsersFile](content) {
-        Ok(d) -> d,
-        Err(e) -> {
-            println("Failed to parse JSON: " ++ e)
+    # Read and parse a JSON file (File.readAll throws on error)
+    data: UsersFile = try {
+        content = File.readAll("users.json")
+        fromJsonValue("UsersFile", jsonParse(content))
+    } catch {
+        e -> {
+            println("Failed to read or parse: ${e}")
             return ()
         }
     }
@@ -980,8 +957,8 @@ main() = {
     # Process the data
     activeUsers = data.users.filter(u => u.email.contains("@"))
 
-    println("Found " ++ show(activeUsers.length()) ++ " users:")
-    activeUsers.map(u => println("  - " ++ u.name ++ " <" ++ u.email ++ ">"))
+    println("Found ${activeUsers.length()} users:")
+    activeUsers.each(u => println("  - ${u.name} <${u.email}>"))
 }
 ```
 
@@ -998,82 +975,81 @@ main() = {
 ## HTTP Request and Parse Response
 
 ```nostos
-import http
-import json
+use stdlib.json.{jsonParse, fromJsonValue}
 
 type Post = { id: Int, title: String, body: String, userId: Int }
 
-# Fetch a single post
+# Fetch a single post (Http.get throws on network errors)
 fetchPost(id: Int) -> Result[Post, String] = {
-    response = http.get("https://jsonplaceholder.typicode.com/posts/" ++ show(id))
-    match response {
-        Ok(r) -> {
-            if r.status == 200 {
-                json.decode[Post](r.body)
-            } else {
-                Err("HTTP " ++ show(r.status))
-            }
-        },
-        Err(e) -> Err(e)
+    try {
+        r = Http.get("https://jsonplaceholder.typicode.com/posts/${id}")
+        if r.status == 200 then {
+            post: Post = fromJsonValue("Post", jsonParse(r.body))
+            Ok(post)
+        } else {
+            Err("HTTP ${r.status}")
+        }
+    } catch {
+        e -> Err("request failed: ${e}")
     }
 }
 
-# Fetch multiple posts concurrently
+# Fetch multiple posts concurrently: one process per id, gather in order
 fetchPosts(ids: List[Int]) -> List[Result[Post, String]] = {
-    ids.parMap(id => fetchPost(id))
+    me = self()
+    ids.each(id => { spawn(() => me <- (id, fetchPost(id))); () })
+    # Results arrive in completion order; pair them with their id if order matters
+    ids.map(_ => receive { (_, r) -> r })
 }
 
 main() = {
-    # Single request
     match fetchPost(1) {
-        Ok(post) -> println("Title: " ++ post.title),
+        Ok(post) -> println("Title: " ++ post.title)
         Err(e) -> println("Error: " ++ e)
     }
-
-    # Multiple concurrent requests
-    results = fetchPosts([1, 2, 3, 4, 5])
-    successes = results.filter(r => r.isOk()).map(r => r.unwrap())
-    println("Fetched " ++ show(successes.length()) ++ " posts")
+    results = fetchPosts([1, 2, 3])
+    oks = results.filter(r => match r { Ok(_) -> true  Err(_) -> false })
+    println("Fetched ${oks.length()} posts")
 }
 ```
 
 ## POST Request with JSON Body
 
 ```nostos
-import http
-import json
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
 
 type CreateUser = { name: String, email: String }
 type UserResponse = { id: Int, name: String, email: String }
 
-createUser(user: CreateUser) -> Result[UserResponse, String] = {
-    body = json.encode(user)
-    response = http.post(
-        "https://api.example.com/users",
-        body: body,
-        headers: %{
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " ++ getApiKey()
-        }
-    )
-    match response {
-        Ok(r) -> {
-            if r.status >= 200 && r.status < 300 {
-                json.decode[UserResponse](r.body)
-            } else {
-                Err("HTTP " ++ show(r.status) ++ ": " ++ r.body)
-            }
-        },
-        Err(e) -> Err(e)
-    }
+getApiKey() = match Env.get("API_KEY") {
+    Some(k) -> k
+    None -> "default-key"
 }
 
-getApiKey() = env("API_KEY").unwrapOr("default-key")
+createUser(user: CreateUser) -> Result[UserResponse, String] = {
+    try {
+        r = Http.request(
+            "POST",
+            "https://api.example.com/users",
+            [("Content-Type", "application/json"),
+             ("Authorization", "Bearer " ++ getApiKey())],
+            toJson(user)
+        )
+        if r.status >= 200 && r.status < 300 then {
+            created: UserResponse = fromJsonValue("UserResponse", jsonParse(r.body))
+            Ok(created)
+        } else {
+            Err("HTTP ${r.status}: ${r.body}")
+        }
+    } catch {
+        e -> Err("request failed: ${e}")
+    }
+}
 
 main() = {
     newUser = CreateUser(name: "Alice", email: "alice@example.com")
     match createUser(newUser) {
-        Ok(created) -> println("Created user with ID: " ++ show(created.id)),
+        Ok(created) -> println("Created user with ID: ${created.id}")
         Err(e) -> println("Failed: " ++ e)
     }
 }
@@ -1082,20 +1058,17 @@ main() = {
 ## Simple CLI Tool
 
 ```nostos
-import file
-import env
-
 # Word count tool: count lines, words, chars in files
 
 countFile(path: String) -> Result[(Int, Int, Int), String] = {
-    match file.read(path) {
-        Ok(content) -> {
-            lines = content.split("\n").length()
-            words = content.split(" ").flatMap(s => s.split("\n")).filter(s => s.length() > 0).length()
-            chars = content.length()
-            Ok((lines, words, chars))
-        },
-        Err(e) -> Err(e)
+    try {
+        content = File.readAll(path)
+        lineCount = content.lines().length()
+        wordCount = content.words().length()
+        charCount = content.length()
+        Ok((lineCount, wordCount, charCount))
+    } catch {
+        e -> Err("could not read ${path}: ${e}")
     }
 }
 
@@ -1105,46 +1078,45 @@ printUsage() = {
 }
 
 main() = {
-    args = env.args()  # Get command line arguments
+    # Env.args() = [interpreter, script, ...user args]
+    args = Env.args()
 
-    if args.length() < 2 {
+    if args.length() < 3 then {
         printUsage()
         return ()
     }
 
-    files = args.drop(1)  # Skip program name
+    files = args.drop(2)  # Skip interpreter and script path
 
     var totalLines = 0
     var totalWords = 0
     var totalChars = 0
 
-    files.map(path => {
+    files.each(path => {
         match countFile(path) {
-            Ok((lines, words, chars)) -> {
-                println(show(lines) ++ "\t" ++ show(words) ++ "\t" ++ show(chars) ++ "\t" ++ path)
-                totalLines = totalLines + lines
-                totalWords = totalWords + words
-                totalChars = totalChars + chars
-            },
-            Err(e) -> println("Error reading " ++ path ++ ": " ++ e)
+            Ok((lineCount, wordCount, charCount)) -> {
+                println("${lineCount}\t${wordCount}\t${charCount}\t${path}")
+                totalLines = totalLines + lineCount
+                totalWords = totalWords + wordCount
+                totalChars = totalChars + charCount
+            }
+            Err(e) -> println(e)
         }
     })
 
-    if files.length() > 1 {
-        println(show(totalLines) ++ "\t" ++ show(totalWords) ++ "\t" ++ show(totalChars) ++ "\ttotal")
-    } else {
-        ()
-    }
+    if files.length() > 1 then
+        println("${totalLines}\t${totalWords}\t${totalChars}\ttotal")
 }
 ```
 
 ## Simple HTTP Server
 
 ```nostos
-import http.server
-import json
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
+use stdlib.server.{respondJson, respondText, respond404, respond400}
 
 type Todo = { id: Int, title: String, done: Bool }
+type NewTodo = { title: String }
 
 mvar todos: List[Todo] = [
     Todo(1, "Learn Nostos", false),
@@ -1153,62 +1125,58 @@ mvar todos: List[Todo] = [
 
 mvar nextId: Int = 3
 
-handleRequest(req: Request) -> Response = {
+handleRequest(req) = {
     match (req.method, req.path) {
-        ("GET", "/todos") -> {
-            Response(
-                status: 200,
-                body: json.encode(todos),
-                headers: %{"Content-Type": "application/json"}
-            )
-        },
+        ("GET", "/todos") -> respondJson(req, toJson(todos))
 
         ("POST", "/todos") -> {
-            match json.decode[{title: String}](req.body) {
-                Ok(data) -> {
-                    newTodo = Todo(nextId, data.title, false)
-                    nextId = nextId + 1
-                    todos = todos.push(newTodo)
-                    Response(
-                        status: 201,
-                        body: json.encode(newTodo),
-                        headers: %{"Content-Type": "application/json"}
-                    )
-                },
-                Err(e) -> Response(status: 400, body: "Invalid JSON: " ++ e)
+            try {
+                data: NewTodo = fromJsonValue("NewTodo", jsonParse(req.body))
+                newTodo = Todo(nextId, data.title, false)
+                nextId = nextId + 1
+                todos = todos ++ [newTodo]
+                respondJson(req, toJson(newTodo))
+            } catch {
+                e -> respond400(req, "Invalid JSON: ${e}")
             }
-        },
+        }
 
         ("DELETE", path) -> {
-            if path.startsWith("/todos/") {
+            if path.startsWith("/todos/") then {
                 idStr = path.substring(7, path.length())
-                match idStr.parseInt() {
+                match idStr.toInt() {
                     Some(id) -> {
                         todos = todos.filter(t => t.id != id)
-                        Response(status: 204, body: "")
-                    },
-                    None -> Response(status: 400, body: "Invalid ID")
+                        respondText(req, "deleted")
+                    }
+                    None -> respond400(req, "Invalid ID")
                 }
             } else {
-                Response(status: 404, body: "Not found")
+                respond404(req)
             }
-        },
+        }
 
-        _ -> Response(status: 404, body: "Not found")
+        _ -> respond404(req)
     }
 }
 
+serveLoop(server) = {
+    req = Server.accept(server)
+    spawn(() => handleRequest(req))
+    serveLoop(server)
+}
+
 main() = {
+    server = Server.bind(8080)
     println("Server running on http://localhost:8080")
-    http.server.run(8080, handleRequest)
+    serveLoop(server)
 }
 ```
 
 ## Data Pipeline with Error Handling
 
 ```nostos
-import file
-import json
+use stdlib.json.{jsonParse, fromJsonValue}
 
 type RawRecord = { id: String, value: String, timestamp: String }
 type ProcessedRecord = { id: Int, value: Float, timestamp: Int }
@@ -1216,17 +1184,17 @@ type ProcessedRecord = { id: Int, value: Float, timestamp: Int }
 # Parse a raw record, returning errors for invalid data
 parseRecord(raw: RawRecord) -> Result[ProcessedRecord, String] = {
     id = match raw.id.parseInt() {
-        Some(n) -> n,
+        Some(n) -> n
         None -> return Err("Invalid id: " ++ raw.id)
     }
 
     value = match raw.value.parseFloat() {
-        Some(f) -> f,
+        Some(f) -> f
         None -> return Err("Invalid value: " ++ raw.value)
     }
 
     timestamp = match raw.timestamp.parseInt() {
-        Some(t) -> t,
+        Some(t) -> t
         None -> return Err("Invalid timestamp: " ++ raw.timestamp)
     }
 
@@ -1235,8 +1203,11 @@ parseRecord(raw: RawRecord) -> Result[ProcessedRecord, String] = {
 
 # Process a file, collecting successes and errors
 processFile(path: String) -> (List[ProcessedRecord], List[String]) = {
-    content = file.read(path).unwrapOr("[]")
-    records = json.decode[List[RawRecord]](content).unwrapOr([])
+    records: List[RawRecord] = try {
+        fromJsonValue("List[RawRecord]", jsonParse(File.readAll(path)))
+    } catch {
+        _ -> []
+    }
 
     results = records.map(r => parseRecord(r))
 
@@ -1249,22 +1220,18 @@ processFile(path: String) -> (List[ProcessedRecord], List[String]) = {
 main() = {
     (records, errors) = processFile("data.json")
 
-    println("Processed " ++ show(records.length()) ++ " records")
+    println("Processed ${records.length()} records")
 
-    if errors.nonEmpty() {
+    if !errors.isEmpty() then {
         println("Errors:")
-        errors.map(e => println("  - " ++ e))
-    } else {
-        ()
+        errors.each(e => println("  - " ++ e))
     }
 
     # Calculate statistics
-    if records.nonEmpty() {
+    if !records.isEmpty() then {
         values = records.map(r => r.value)
         avg = values.sum() / values.length().toFloat()
-        println("Average value: " ++ show(avg))
-    } else {
-        ()
+        println("Average value: ${avg}")
     }
 }
 ```
@@ -1272,32 +1239,32 @@ main() = {
 ## WebSocket Client
 
 ```nostos
-import websocket
-import json
+use stdlib.json.{toJson}
 
-type Message = { type: String, content: String }
+type Message = { kind: String, content: String }
 
 main() = {
-    ws = websocket.connect("wss://echo.websocket.org")
+    ws = WebSocket.connect("wss://echo.websocket.org")
+
+    # The echo service sends a greeting line first
+    _ = WebSocket.recv(ws)
 
     # Send a message
-    msg = Message(type: "greeting", content: "Hello!")
-    ws.send(json.encode(msg))
+    msg = Message(kind: "greeting", content: "Hello!")
+    WebSocket.send(ws, toJson(msg))
 
-    # Receive response
-    response = ws.receive()
+    # Receive the echoed response
+    response = WebSocket.recv(ws)
     println("Received: " ++ response)
 
     # Close connection
-    ws.close()
+    WebSocket.close(ws)
 }
 ```
 
 ## Concurrent Task Processing
 
 ```nostos
-import concurrent
-
 type Task = { id: Int, data: String }
 type TaskResult = { id: Int, result: String, success: Bool }
 
@@ -1306,7 +1273,7 @@ processTask(task: Task) -> TaskResult = {
     # Simulate work
     sleep(100)
 
-    if task.data.length() > 0 {
+    if task.data.length() > 0 then {
         TaskResult(task.id, "Processed: " ++ task.data.toUpper(), true)
     } else {
         TaskResult(task.id, "Empty data", false)
@@ -1333,16 +1300,14 @@ main() = {
     println("Completed: " ++ show(successes.length()) ++ " succeeded, " ++
             show(failures.length()) ++ " failed")
 
-    successes.map(r => println("  [" ++ show(r.id) ++ "] " ++ r.result))
+    successes.each(r => println("  [" ++ show(r.id) ++ "] " ++ r.result))
 }
 ```
 
 ## Configuration with Defaults
 
 ```nostos
-import file
-import json
-import env
+use stdlib.json.{jsonParse, fromJsonValue}
 
 type Config = {
     host: String,
@@ -1351,30 +1316,31 @@ type Config = {
     maxConnections: Int
 }
 
-defaultConfig = Config(
+defaultConfig() = Config(
     host: "localhost",
     port: 8080,
     debug: false,
     maxConnections: 100
 )
 
-# Load config from file, falling back to defaults
+# Load config from file, falling back to environment variables and defaults
 loadConfig(path: String) -> Config = {
-    # Try file first
-    fileConfig = match file.read(path) {
-        Ok(content) -> json.decode[Config](content).ok(),
-        Err(_) -> None
+    fileConfig: Option[Config] = try {
+        c: Config = fromJsonValue("Config", jsonParse(File.readAll(path)))
+        Some(c)
+    } catch {
+        _ -> None
     }
 
     match fileConfig {
-        Some(c) -> c,
+        Some(c) -> c
         None -> {
-            # Fall back to environment variables
+            dflt = defaultConfig()
             Config(
-                host: env("HOST").unwrapOr(defaultConfig.host),
-                port: env("PORT").flatMap(s => s.parseInt()).unwrapOr(defaultConfig.port),
-                debug: env("DEBUG").map(s => s == "true").unwrapOr(defaultConfig.debug),
-                maxConnections: env("MAX_CONN").flatMap(s => s.parseInt()).unwrapOr(defaultConfig.maxConnections)
+                host: Env.get("HOST").unwrapOr(dflt.host),
+                port: Env.get("PORT").flatMap(s => s.parseInt()).unwrapOr(dflt.port),
+                debug: Env.get("DEBUG").map(s => s == "true").unwrapOr(dflt.debug),
+                maxConnections: Env.get("MAX_CONN").flatMap(s => s.parseInt()).unwrapOr(dflt.maxConnections)
             )
         }
     }
@@ -1571,8 +1537,8 @@ pub add(a, b) = a + b             # Public
 helper(x) = x * 2                 # Private
 
 # main.nos
-import math
-math.add(1, 2)
+use math.*
+add(1, 2)                         # Or qualified: math.add(1, 2)
 ```
 
 ## Traits
@@ -1610,10 +1576,9 @@ gensym("prefix")                  # Unique identifier
 ## Concurrency
 
 ```nostos
-import concurrent
-
-handle = spawn(() => computation())
-result = await(handle)
+me = self()
+spawn(() => me <- computation())
+result = receive { r -> r }
 sleep(1000)                       # Milliseconds
 list.parMap(f)                    # Parallel map
 ```
@@ -1626,21 +1591,19 @@ print("no newline")
 println("with newline")
 show(42)                          # Any to String
 
-# Files
-import file
-file.read("path")                 # Result[String, String]
-file.write("path", content)       # Result[(), String]
+# Files (builtin, throw on error)
+File.readAll("path")              # String
+File.writeAll("path", content)    # ()
 
-# HTTP
-import http
-http.get(url)
-http.post(url, body: data, headers: %{...})
+# HTTP (builtin, throws on error)
+Http.get(url)                     # HttpResponse
+Http.request("POST", url, headers, body)
 
 # JSON
-import json
-json.parse(str)                   # Result[Json, String]
-json.decode[Type](str)            # Result[Type, String]
-json.encode(value)                # String
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
+jsonParse(str)                    # Json variant, throws on bad input
+fromJsonValue("Type", json)       # Typed value
+toJson(value)                     # String
 ```
 
 ## Common Patterns
@@ -1815,11 +1778,9 @@ main() = println(GREETING ++ ", PI is " ++ show(PI))
 
 ```nostos
 # assert_eq checks equality, panics on failure
-assert_eq(4, 2 + 2)
-assert_eq("hello", "hel" ++ "lo")
-
-# Useful in tests
 main() = {
+    assert_eq(4, 2 + 2)
+    assert_eq("hello", "hel" ++ "lo")
     assert_eq(42, 6 * 7)
     println("All assertions passed!")
 }
@@ -2204,25 +2165,19 @@ spawn(() => worker(2))
 
 ```nostos
 # Processes communicate via messages
-# self() returns current process ID
-
-# Send a message
-send(pid, "Hello!")
-
-# Receive a message (blocks until received)
-msg = receive()
+# self() returns the current process ID
 
 # Basic ping-pong
 main() = {
     parent = self()
 
     child = spawn(() => {
-        msg = receive()
+        msg = receive { m -> m }
         send(parent, "Got: " ++ msg)
     })
 
     send(child, "Hello")
-    reply = receive()
+    reply = receive { r -> r }
     println(reply)      # "Got: Hello"
 }
 ```
@@ -2284,14 +2239,17 @@ result = mv.tryPut(42)
 ```nostos
 # Process pool for parallel work
 
+type WorkerMsg = Task(Int, Pid) | Stop
+
+processData(data: Int) = data * 10
+
 workerLoop(id: Int) = {
-    match receive() {
-        ("task", data, replyTo) -> {
-            result = processData(data)
-            send(replyTo, ("result", id, result))
+    receive {
+        Task(data, replyTo) -> {
+            send(replyTo, (id, processData(data)))
             workerLoop(id)
-        },
-        "stop" -> ()
+        }
+        Stop -> ()
     }
 }
 
@@ -2303,18 +2261,19 @@ main() = {
     workers = createWorkers(4)
     me = self()
 
-    # Distribute work
+    # Distribute work round-robin
     tasks = [1, 2, 3, 4, 5, 6, 7, 8]
-    tasks.zip(cycle(workers)).forEach((task, worker) => {
-        send(worker, ("task", task, me))
+    tasks.enumerate().each(((i, task)) => {
+        worker = workers[i % workers.length()]
+        send(worker, Task(task, me))
     })
 
     # Collect results
-    results = tasks.map(_ => receive())
-    println(show(results))
+    results = tasks.map(_ => receive { (_, r) -> r })
+    println(show(results.sum()))
 
     # Stop workers
-    workers.forEach(w => send(w, "stop"))
+    workers.each(w => send(w, Stop))
 }
 ```
 
@@ -2381,8 +2340,8 @@ supervisor(childFn) = {
 # Classic concurrency benchmark: message ring
 
 ringNode(next: Pid) = {
-    match receive() {
-        0 -> send(next, 0),
+    receive {
+        0 -> send(next, 0)
         n -> {
             send(next, n - 1)
             ringNode(next)
@@ -2396,15 +2355,13 @@ main() = {
 
     # Create ring of processes
     first = self()
-    last = range(1, n).fold(first, (prev, _) => {
-        spawn(() => ringNode(prev))
-    })
+    last = range(1, n).fold(first, (prev, _) => spawn(() => ringNode(prev)))
 
-    # Connect last to first
+    # Send the counter into the ring
     send(last, m)
 
     # Wait for completion
-    receive()
+    receive { _ -> () }
     println("Ring complete!")
 }
 ```
@@ -2787,26 +2744,34 @@ Pg.execute(conn, "DELETE FROM users WHERE id = $1", [42])
 Map query results to typed records using the `stdlib.db` module:
 
 ```nostos
-use stdlib.db.{rowsToRecords, rowToRecord, queryAs}
+use stdlib.db.{rowsToRecords}
 
 type User = { id: Int, name: String, email: String }
 
 main() = {
     conn = Pg.connect("host=localhost user=postgres password=postgres")
 
+    # Set up a table for the example (so it runs as-is)
+    Pg.execute(conn, "CREATE TABLE IF NOT EXISTS doc_users (id INT, name TEXT, email TEXT)", [])
+    Pg.execute(conn, "DELETE FROM doc_users", [])
+    Pg.execute(conn, "INSERT INTO doc_users VALUES (1, 'Alice', 'alice@example.com'), (12, 'Bob', 'bob@example.com')", [])
+
     # Query and map to typed records
-    rows = Pg.query(conn, "SELECT id, name, email FROM users", [])
+    rows = Pg.query(conn, "SELECT id, name, email FROM doc_users ORDER BY id", [])
     users: List[User] = rowsToRecords("User", rows)
 
     # Now use field names instead of positional access
-    users.map(u => println(u.name ++ " <" ++ u.email ++ ">"))
+    users.each(u => println(u.name ++ " <" ++ u.email ++ ">"))
 
     # Filter by field
     active = users.filter(u => u.id > 10)
+    println("ids over 10: ${active.length()}")
 
     # Map by field
     emails = users.map(u => u.email)
+    println(show(emails))
 
+    Pg.execute(conn, "DROP TABLE doc_users", [])
     Pg.close(conn)
 }
 ```
@@ -2865,10 +2830,12 @@ pool.release(conn)
 main() = {
     result = try {
         conn = Pg.connect("host=localhost user=postgres password=wrong")
-        Pg.query(conn, "SELECT * FROM users", [])
-    } catch e {
-        println("Database error: " ++ e)
-        []  # Return empty list on error
+        Pg.query(conn, "SELECT 1", [])
+    } catch {
+        e -> {
+            println("Database error: ${e}")
+            []  # Return empty list on error
+        }
     }
     result
 }
@@ -3853,29 +3820,40 @@ handler(req) = match (req.method, req.path) {
 ## Middleware Pattern
 
 ```nostos
+use stdlib.server.{getParam, respondText, respond401}
+
 # Logging middleware
 withLogging(handler) = req => {
     println(req.method ++ " " ++ req.path)
-    start = currentTimeMillis()
+    start = Time.now()
     result = handler(req)
-    elapsed = currentTimeMillis() - start
-    println("Completed in " ++ show(elapsed) ++ "ms")
+    elapsed = Time.now() - start
+    println("Completed in ${elapsed}ms")
     result
 }
 
+isValidToken(t: String) = t == "Bearer secret"
+
 # Auth middleware
 withAuth(handler) = req => {
-    token = req.headers.get("Authorization")
-    match token {
-        Some(t) when isValidToken(t) -> handler(req)
-        _ -> respond(req, 401, %{}, "Unauthorized")
-    }
+    token = getParam(req.headers, "authorization")
+    if isValidToken(token) then handler(req)
+    else respond401(req, "Unauthorized")
+}
+
+apiHandler(req) = respondText(req, "ok")
+
+serveLoop(server, handler) = {
+    req = Server.accept(server)
+    spawn(() => handler(req))
+    serveLoop(server, handler)
 }
 
 # Compose middlewares
 main() = {
     handler = withLogging(withAuth(apiHandler))
-    serve(8080, handler)
+    server = Server.bind(8080)
+    serveLoop(server, handler)
 }
 ```
 
@@ -4484,36 +4462,22 @@ project/
 
 ## Importing Modules
 
-```nostos
-# Import a module (file in same directory)
-import utils
-
-# Use qualified names
-utils.helper()
-utils.Config
-
-# Import nested module
-import models.user
-
-models.user.createUser("Alice")
-```
-
-## Using Imports
+Run the project by passing its directory to the compiler (`nostos myproject/`);
+every `.nos` file in it is a module. `use` brings names in:
 
 ```nostos
-# Import and bring names into scope
-import utils
-use utils.*             # Import all public names
+# Bring all public names of a module into scope
+use utils.*
 
-helper()                # Can use directly now
-Config                  # Type is available
+helper()                # Direct
+utils.helper()          # Qualified also works after any use of the module
 
 # Selective import
 use utils.{helper, Config}
 
-# Alias imports
-import models.user as u
-u.createUser("Alice")
+# Nested module (models/user.nos)
+use models.user.{createUser}
+createUser("Alice")
 ```
 
 ## Public vs Private
@@ -4580,7 +4544,6 @@ pub clampedSquare(x: Float) = square(clamp(x, 0.0, 100.0))
 ```nostos
 # main.nos
 
-import math_utils
 use math_utils.*
 
 main() = {
@@ -4593,31 +4556,31 @@ main() = {
 ## Standard Library Imports
 
 ```nostos
-# The stdlib is auto-imported, but you can be explicit
-import json
-import io
-import url
-import logging
+# Core stdlib (list helpers, Option, Result) is auto-imported.
+# Other stdlib modules are brought in with use:
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
+use stdlib.server.{respondText, respond404}
+use stdlib.db.{rowsToRecords}
 
-# Using stdlib
-json.parse('{"key": "value"}')
-io.readFile("data.txt")
+# Builtin namespaces need no import at all:
+File.readAll("data.txt")
+Json.parse('{"key": "value"}')
 ```
 
 ## Circular Dependencies
 
 ```nostos
-# Nostos handles circular imports
+# Nostos handles circular use between modules
 # But prefer avoiding them for clarity
 
 # a.nos
-import b
-pub aFunc() = b.bFunc() + 1
+use b.{bFunc}
+pub aFunc() = bFunc() + 1
 
 # b.nos
-import a
+use a.{aFunc}
 pub bFunc() = 10
-# Avoid calling a.aFunc() here - would cause infinite loop
+# Avoid calling aFunc() here - would cause infinite recursion
 ```
 
 ## Project Configuration (nostos.toml)
@@ -4667,7 +4630,6 @@ pub validateEmail(email: String) -> Bool =
 
 ```nostos
 # main.nos
-import models.user
 use models.user.{User, createUser}
 
 main() = {
@@ -4676,41 +4638,14 @@ main() = {
 }
 ```
 
-## Re-exporting
+## Module State
 
 ```nostos
-# lib.nos - re-export from submodules
-
-import models.user
-import models.order
-import utils
-
-# Re-export for convenient access
-pub use models.user.User
-pub use models.order.Order
-pub use utils.helper
-```
-
-```nostos
-# main.nos
-import lib
-use lib.*
-
-# Can now use User, Order, helper directly
-user = User(1, "Alice")
-```
-
-## Module Initialization
-
-```nostos
-# Code at module level runs when imported
-# Use for initialization
-
 # config.nos
-println("Config module loaded")  # Runs on import
-
 pub const DEBUG = true
-pub var connectionCount = 0      # Module-level mutable state
+
+# Module-level mutable state uses mvar
+pub mvar connectionCount: Int = 0
 ```
 
 ## Best Practices
@@ -4721,20 +4656,15 @@ pub var connectionCount = 0      # Module-level mutable state
 # Bad: utils.nos with everything
 
 # 2. Explicit exports
-pub type User = ...     # Document public API
+pub type User = { id: Int, name: String }   # Document public API
 
-# 3. Use qualified names for clarity
-import json
-json.parse(data)        # Clear where parse comes from
+# 3. Prefer selective use for clarity
+use models.user.{User}
+use models.order.{Order}
+use models.product.{Product}
 
-# 4. Group related imports
-import models.user
-import models.order
-import models.product
-
-use models.user.User
-use models.order.Order
-use models.product.Product
+# 4. Qualified names work after any use of the module
+# models.user.createUser("Alice")
 ```
 
 ---
@@ -4750,16 +4680,16 @@ Reactive records automatically track changes to their fields:
 reactive Counter = { value: Int }
 
 main() = {
-    counter = Counter { value: 0 }
+    counter = Counter(value: 0)
 
-    # Register change listener
-    counter.onChange("value", (old, new) => {
-        println("Value changed: " ++ show(old) ++ " -> " ++ show(new))
+    # Register change listener (fires for every field change)
+    counter.onChange((field, old, new) => {
+        println("${field} changed: ${old} -> ${new}")
     })
 
     # Changes trigger the callback
-    counter.value = 1   # "Value changed: 0 -> 1"
-    counter.value = 5   # "Value changed: 1 -> 5"
+    counter.value = 1   # "value changed: 0 -> 1"
+    counter.value = 5   # "value changed: 1 -> 5"
 }
 ```
 
@@ -4768,18 +4698,19 @@ main() = {
 ```nostos
 reactive State = { count: Int, name: String }
 
+updateUI(n: Int) = println("UI shows: ${n}")
+
 main() = {
-    state = State { count: 0, name: "initial" }
+    state = State(count: 0, name: "initial")
 
-    # Multiple callbacks on same field
-    state.onChange("count", (_, new) => println("Logger: count = " ++ show(new)))
-    state.onChange("count", (_, new) => updateUI(new))
+    # Multiple callbacks can be registered; each sees every field change
+    state.onChange((field, _, new) => println("Logger: ${field} = ${new}"))
+    state.onChange((field, _, new) => {
+        if field == "count" then updateUI(new)
+    })
 
-    # Callbacks on different fields
-    state.onChange("name", (_, new) => println("Name changed to: " ++ new))
-
-    state.count = 42    # Both count callbacks fire
-    state.name = "updated"  # Name callback fires
+    state.count = 42        # Both callbacks fire
+    state.name = "updated"  # Logger fires
 }
 ```
 
@@ -4791,26 +4722,22 @@ reactive Document = { title: String, content: String }
 mvar history: List[(String, String, String)] = []
 
 trackChanges(doc: Document) = {
-    doc.onChange("title", (old, new) => {
-        history = history ++ [("title", old, new)]
-    })
-    doc.onChange("content", (old, new) => {
-        history = history ++ [("content", old, new)]
+    doc.onChange((field, old, new) => {
+        history = history ++ [(field, old, new)]
     })
 }
 
 main() = {
-    doc = Document { title: "Untitled", content: "" }
+    doc = Document(title: "Untitled", content: "")
     trackChanges(doc)
 
     doc.title = "My Document"
     doc.content = "Hello, world!"
     doc.title = "My Great Document"
 
-    # Print change history
-    history.each((field, old, new) => {
-        println(field ++ ": '" ++ old ++ "' -> '" ++ new ++ "'")
-    })
+    println("Change history:")
+    history.each(((field, old, new)) =>
+        println("  ${field}: '${old}' -> '${new}'"))
 }
 ```
 
@@ -4865,15 +4792,17 @@ handleConnection(state: ConnectionState) = {
 
 ```nostos
 use stdlib.rweb.*
+use stdlib.rhtml.*
 
 # Define reactive state for the page
 reactive AppState = { count: Int, message: String }
 
-# Session setup function
-sessionSetup(writerId) = {
-    state = AppState { count: 0, message: "Welcome!" }
+# Session setup - runs once per browser session,
+# returns (renderPage, onAction)
+sessionSetup(writerId, cookies) = {
+    state = AppState(count: 0, message: "Welcome!")
 
-    # Render function - called on state changes
+    # Render function - re-run on state changes
     renderPage = () => RHtml(div([
         h1(state.message),
         p("Count: " ++ show(state.count)),
@@ -4977,23 +4906,22 @@ sessionSetup(writerId) = {
 ## Parent/Child Introspection
 
 ```nostos
-reactive Parent = { children: List[Child] }
-reactive Child = { name: String, value: Int }
+reactive Point = { x: Int, y: Int }
+reactive Line = { p1: Point, p2: Point }
 
 main() = {
-    parent = Parent { children: [] }
-    child1 = Child { name: "first", value: 10 }
-    child2 = Child { name: "second", value: 20 }
+    start = Point(x: 0, y: 0)
+    finish = Point(x: 10, y: 10)
+    line = Line(p1: start, p2: finish)
 
-    parent.children = [child1, child2]
+    # .parents lists the reactive records that hold this one in a direct field,
+    # together with the field name
+    parents = start.parents
+    parents.each(((_, fieldName)) =>
+        println("start is held in field '${fieldName}'"))
 
-    # Check what holds a reference to child1
-    parents = child1.parents
-    println("child1 is held by " ++ show(parents.length()) ++ " parent(s)")
-
-    # Get all children
-    allChildren = parent.children
-    println("Parent has " ++ show(allChildren.length()) ++ " children")
+    # .children lists reactive records held in direct fields of this one
+    println("line has ${line.children.length()} reactive children")
 }
 ```
 
@@ -5022,36 +4950,41 @@ cart.onChange("items", (_, _) => {
 ```nostos
 reactive SearchState = { query: String, results: List[String] }
 
-# Debounce search to avoid too many API calls
-debounce(ms: Int, fn: () -> ()) = {
-    mvar timer: Option[Pid] = None
+# Module-level state for the debounce timer (mvar cannot live inside a function)
+mvar debounceTimer: Option[Pid] = None
 
-    () => {
-        # Cancel previous timer
-        match timer {
-            Some(pid) -> send(pid, "cancel")
-            None -> ()
-        }
+searchApi(q: String) -> List[String] = ["result for " ++ q]
 
-        # Start new timer
-        me = self()
-        newTimer = spawn(() => {
-            receive {
-                "cancel" -> ()             # Cancelled
-                after ms -> send(me, "fire")  # Timeout = execute
-            }
-        })
-        timer = Some(newTimer)
+# Debounce: run the search only after ms of quiet
+scheduleSearch(ms: Int, state: SearchState) = {
+    # Cancel previous timer
+    match debounceTimer {
+        Some(pid) -> send(pid, "cancel")
+        None -> ()
     }
+
+    # Start new timer
+    newTimer = spawn(() => {
+        receive {
+            "cancel" -> ()                 # Cancelled: a newer keystroke arrived
+            after ms -> { state.results = searchApi(state.query) }
+        }
+    })
+    debounceTimer = Some(newTimer)
 }
 
 main() = {
-    state = SearchState { query: "", results: [] }
-    debouncedSearch = debounce(300, () => {
-        state.results = searchApi(state.query)
+    state = SearchState(query: "", results: [])
+    state.onChange((field, _, _) => {
+        if field == "query" then scheduleSearch(300, state)
     })
 
-    state.onChange("query", (_, _) => debouncedSearch())
+    state.query = "no"
+    state.query = "nos"
+    state.query = "nostos"   # Only this search runs
+    sleep(500)
+    println(show(state.results))
+    0
 }
 ```
 
@@ -5282,14 +5215,11 @@ buildReport(items: List[String]) -> String =
 ## URL Encoding
 
 ```nostos
-import url
+# Url is a builtin (no import)
+Url.encode("hello world")   # "hello%20world"
 
-# Encode special characters
-url.encode("hello world")   # "hello%20world"
-url.encode("a=b&c=d")       # "a%3Db%26c%3Dd"
-
-# Decode
-url.decode("hello%20world") # "hello world"
+# Decode returns (status, decoded)
+Url.decode("hello%20world") # ("ok", "hello world")
 ```
 
 ## Common Patterns
@@ -5500,10 +5430,10 @@ template validatePositive(fn) = quote {
 }
 
 @validatePositive
-sqrt(n: Int) = n * n
+squarePos(n: Int) = n * n
 
-main() = sqrt(5)    # 25
-# sqrt(-1) would throw "sqrt: must be positive"
+main() = squarePos(5)    # 25
+# squarePos(-1) would throw "squarePos: must be positive"
 ```
 
 The `~param(n)` shorthand is equivalent to `~toVar(fn.params[n].name)`.
@@ -5664,10 +5594,10 @@ main() = {
 ## Testing with Setup/Teardown
 
 ```nostos
-# Setup helper
-withTestData(test: List[Int] -> T) -> T = {
+# Setup helper (note: `test` is a reserved keyword, use another name)
+withTestData(check: (List[Int]) -> Int) -> Int = {
     data = [1, 2, 3, 4, 5]  # Setup
-    result = test(data)
+    result = check(data)
     # Cleanup (if needed)
     result
 }
@@ -5677,8 +5607,8 @@ main() = {
     withTestData(data => {
         assert_eq(data.length(), 5)
         assert_eq(data.sum(), 15)
+        0
     })
-    0
 }
 ```
 
@@ -5738,24 +5668,26 @@ testErrorMessage() = {
 
 ```nostos
 # Test properties hold for many inputs
-testProperty(name: String, gen: () -> T, prop: T -> Bool, iterations: Int) = {
+testProperty(name: String, gen: (Int) -> T, prop: (T) -> Bool, iterations: Int) = {
     for i = 0 to iterations {
-        value = gen()
+        value = gen(i)
         if !prop(value) then {
             println("Property '" ++ name ++ "' failed for: " ++ show(value))
             assert(false)
         }
     }
-    println("Property '" ++ name ++ "' passed " ++ show(iterations) ++ " tests")
+    println("Property '" ++ name ++ "' passed ${iterations} tests")
 }
 
-# Usage
+# Simple pseudo-random list generator (seeded by the iteration)
+genList(seed: Int) -> List[Int] = range(0, 10).map(i => (seed * 31 + i * 17) % 100)
+
 main() = {
-    # Test that reversing a list twice gives original
+    # Test that reversing a list twice gives the original
     testProperty(
         "reverse-reverse",
-        () => randomList(10),
-        list => list.reverse().reverse() == list,
+        genList,
+        (list) => list.reverse().reverse() == list,
         100
     )
     0
@@ -5891,13 +5823,12 @@ testGetUsersEndpoint() = {
 
 ```nostos
 benchmark(name: String, iterations: Int, fn: () -> T) = {
-    start = currentTimeMillis()
+    start = Time.now()
     for i = 0 to iterations {
         fn()
     }
-    elapsed = currentTimeMillis() - start
-    perOp = elapsed / iterations
-    println(name ++ ": " ++ show(elapsed) ++ "ms total, " ++ show(perOp) ++ "ms/op")
+    elapsed = Time.now() - start
+    println("${name}: ${elapsed}ms total for ${iterations} iterations")
 }
 
 # Usage
@@ -5918,36 +5849,36 @@ main() = {
 ```nostos
 type TestResult = Pass(String) | Fail(String, String)
 
-runTest(name: String, test: () -> ()) -> TestResult = {
+runTest(name: String, body: () -> ()) -> TestResult = {
     try {
-        test()
+        body()
         Pass(name)
-    } catch e {
-        Fail(name, e)
+    } catch {
+        e -> Fail(name, show(e))
     }
 }
 
-runSuite(tests: List[(String, () -> ())]) = {
-    results = tests.map((name, test) => runTest(name, test))
-
-    passed = results.filter(r => match r { Pass(_) -> true, _ -> false }).length()
-    failed = results.filter(r => match r { Fail(_, _) -> true, _ -> false }).length()
+runSuite(tests: List[(String, () -> ())]) -> Bool = {
+    results = tests.map(((name, body)) => runTest(name, body))
 
     results.each(r => match r {
         Pass(name) -> println("[PASS] " ++ name)
         Fail(name, err) -> println("[FAIL] " ++ name ++ ": " ++ err)
     })
 
-    println("\n" ++ show(passed) ++ " passed, " ++ show(failed) ++ " failed")
+    failed = results.filter(r => match r { Fail(_, _) -> true  _ -> false }).length()
     failed == 0
 }
 
-# Usage
+testArithmetic() = assert_eq(4, 2 + 2)
+testStrings() = assert_eq("ab", "a" ++ "b")
+testFailing() = assert_eq(1, 2)
+
 main() = {
     success = runSuite([
         ("arithmetic", testArithmetic),
         ("strings", testStrings),
-        ("options", testOption)
+        ("failing", testFailing)
     ])
     if success then 0 else 1
 }
@@ -6463,7 +6394,7 @@ s2 = Inactive("vacation")
 use stdlib.server.*
 
 handler(req) = {
-    if WebSocket.isUpgrade(req) then {
+    if req.isWebSocket then {
         ws = WebSocket.accept(req.id)
         handleWebSocket(ws)
     } else {
@@ -6539,36 +6470,38 @@ msgType = received["type"]
 ## Chat Server Pattern
 
 ```nostos
+use stdlib.server.*
+
 mvar clients: List[WebSocket] = []
 
 broadcast(message: String) = {
     clients.each(ws => {
         try { WebSocket.send(ws, message) }
-        catch _ { () }  # Ignore send errors
+        catch { _ -> () }  # Ignore send errors
     })
 }
 
-handleClient(ws) = {
-    # Add to client list
-    clients = clients ++ [ws]
-
-    loop() = {
-        try {
-            msg = WebSocket.recv(ws)
-            broadcast(msg)
-            loop()
-        } catch _ {
-            # Remove on disconnect
-            clients = clients.filter(c => c != ws)
-        }
+clientLoop(ws) = {
+    ok = try {
+        msg = WebSocket.recv(ws)
+        broadcast(msg)
+        true
+    } catch {
+        _ -> false
     }
-    loop()
+    if ok then clientLoop(ws)
+    else { clients = clients.filter(c => c != ws) }  # Remove on disconnect
+}
+
+handleClient(ws) = {
+    clients = clients ++ [ws]   # Add to client list
+    clientLoop(ws)
 }
 
 handler(req) = {
-    if WebSocket.isUpgrade(req) then {
+    if req.isWebSocket then {
         ws = WebSocket.accept(req.id)
-        spawn(() => handleClient(ws))
+        handleClient(ws)
     } else {
         respondText(req, "Chat server")
     }

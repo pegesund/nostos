@@ -1375,6 +1375,17 @@ impl AsyncProcess {
             // Run the process
             let result = process.run().await;
 
+            // A spawned process that dies with an uncaught error must not die
+            // silently: print a crash report (Erlang-style) so the failure is
+            // visible even though no one is waiting on the result.
+            if let Err(e) = &result {
+                let is_interrupted = matches!(e, RuntimeError::Interrupted)
+                    || matches!(e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
+                if !is_interrupted && !shared_clone.interactive_mode.load(Ordering::SeqCst) {
+                    eprintln!("[process {}] crashed: {}", pid.0, e);
+                }
+            }
+
             // Unregister on exit
             shared_clone.unregister_process(pid).await;
 
@@ -4460,8 +4471,10 @@ impl AsyncProcess {
                             Value::String(s) => (*s).clone(),
                             _ => return Err(RuntimeError::Panic("GetField: field name must be string".into())),
                         };
-                        // Handle special introspection fields
-                        if field_name == "parents" {
+                        // Handle special introspection fields: only when the record has no
+                        // real field of that name (a real `parents`/`children` field wins).
+                        let is_real_field = rec.field_names.iter().any(|n| n == &field_name);
+                        if !is_real_field && field_name == "parents" {
                             // Return List[(ReactiveRecord, String)] of parent references
                             let parents = rec.get_parents();
                             let mut items = Vec::new();
@@ -4473,7 +4486,7 @@ impl AsyncProcess {
                             }
                             let list = self.heap.make_list(items);
                             set_reg!(dst, GcValue::List(list));
-                        } else if field_name == "children" {
+                        } else if !is_real_field && field_name == "children" {
                             // Return List[ReactiveRecord] of child reactive records
                             let children = rec.get_children();
                             let items: Vec<GcValue> = children.into_iter()
@@ -6006,13 +6019,28 @@ impl AsyncProcess {
                     _ => return Err(RuntimeError::Panic("Spawn: expected function or closure".into())),
                 };
 
-                // Convert args and captures to thread-safe values (deep copy)
-                let safe_args: Vec<ThreadSafeValue> = arg_values.iter()
-                    .filter_map(|v| ThreadSafeValue::from_gc_value(v, &self.heap))
-                    .collect();
-                let safe_captures: Vec<ThreadSafeValue> = captures.iter()
-                    .filter_map(|v| ThreadSafeValue::from_gc_value(v, &self.heap))
-                    .collect();
+                // Convert args and captures to thread-safe values (deep copy).
+                // A value that cannot cross the process boundary must be an error:
+                // silently dropping it shifts the capture indices and the child
+                // later crashes with a confusing out-of-bounds capture access.
+                let mut safe_args: Vec<ThreadSafeValue> = Vec::with_capacity(arg_values.len());
+                for v in arg_values.iter() {
+                    match ThreadSafeValue::from_gc_value(v, &self.heap) {
+                        Some(sv) => safe_args.push(sv),
+                        None => return Err(RuntimeError::Panic(format!(
+                            "spawn: argument of type {} cannot be sent to another process",
+                            v.type_name(&self.heap)))),
+                    }
+                }
+                let mut safe_captures: Vec<ThreadSafeValue> = Vec::with_capacity(captures.len());
+                for v in captures.iter() {
+                    match ThreadSafeValue::from_gc_value(v, &self.heap) {
+                        Some(sv) => safe_captures.push(sv),
+                        None => return Err(RuntimeError::Panic(format!(
+                            "spawn: captured value of type {} cannot be sent to another process",
+                            v.type_name(&self.heap)))),
+                    }
+                }
 
                 // Allocate new PID
                 let child_pid = self.shared.alloc_pid();
@@ -6076,6 +6104,14 @@ impl AsyncProcess {
                         let is_interrupted = matches!(e, RuntimeError::Interrupted)
                             || matches!(&e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
                         if !is_interrupted {
+                            // A crashed process must never die silently: the interrupt
+                            // below is only noticed if the main process still executes
+                            // instructions (a main blocked in accept/receive never sees
+                            // it), so print a crash report to stderr first. Skip it in
+                            // interactive mode, where stderr would corrupt the TUI.
+                            if !shared_clone.interactive_mode.load(Ordering::SeqCst) {
+                                eprintln!("[process {}] crashed: {}", child_pid.0, e);
+                            }
                             // Only store the first panic (don't overwrite if already set)
                             let mut panic_guard = shared_clone.spawned_panic.lock().unwrap();
                             if panic_guard.is_none() {
@@ -13561,7 +13597,7 @@ impl AsyncVM {
         self.register_native("toInt", Arc::new(GcNativeFn {
             name: "toInt".to_string(),
             arity: 1,
-            func: Box::new(|args, _heap| {
+            func: Box::new(|args, heap| {
                 match &args[0] {
                     GcValue::Int64(i) => Ok(GcValue::Int64(*i)),
                     GcValue::Float64(f) => Ok(GcValue::Int64(*f as i64)),
@@ -13572,6 +13608,25 @@ impl AsyncVM {
                     GcValue::UInt16(i) => Ok(GcValue::Int64(*i as i64)),
                     GcValue::UInt32(i) => Ok(GcValue::Int64(*i as i64)),
                     GcValue::Char(c) => Ok(GcValue::Int64(*c as i64)),
+                    // A String receiver means parsing, same as String.toInt:
+                    // reached when the receiver's type is only known at runtime.
+                    GcValue::String(s) => {
+                        let option_type = Arc::new("stdlib.list.Option".to_string());
+                        if let Some(str_val) = heap.get_string(*s) {
+                            match str_val.data.trim().parse::<i64>() {
+                                Ok(n) => {
+                                    let ptr = heap.alloc_variant(option_type, Arc::new("Some".to_string()), vec![GcValue::Int64(n)]);
+                                    Ok(GcValue::Variant(ptr))
+                                }
+                                Err(_) => {
+                                    let ptr = heap.alloc_variant(option_type, Arc::new("None".to_string()), vec![]);
+                                    Ok(GcValue::Variant(ptr))
+                                }
+                            }
+                        } else {
+                            Err(RuntimeError::Panic("Invalid string pointer".to_string()))
+                        }
+                    }
                     _ => Err(RuntimeError::TypeError {
                         expected: "numeric type".to_string(),
                         found: "other".to_string(),
@@ -13634,7 +13689,7 @@ impl AsyncVM {
         self.register_native("toFloat", Arc::new(GcNativeFn {
             name: "toFloat".to_string(),
             arity: 1,
-            func: Box::new(|args, _heap| {
+            func: Box::new(|args, heap| {
                 match &args[0] {
                     GcValue::Int64(i) => Ok(GcValue::Float64(*i as f64)),
                     GcValue::Float64(f) => Ok(GcValue::Float64(*f)),
@@ -13645,6 +13700,25 @@ impl AsyncVM {
                     GcValue::UInt16(i) => Ok(GcValue::Float64(*i as f64)),
                     GcValue::UInt32(i) => Ok(GcValue::Float64(*i as f64)),
                     GcValue::Decimal(d) => Ok(GcValue::Float64(rust_decimal::prelude::ToPrimitive::to_f64(d).unwrap_or(f64::NAN))),
+                    // A String receiver means parsing, same as String.toFloat:
+                    // reached when the receiver's type is only known at runtime.
+                    GcValue::String(s) => {
+                        let option_type = Arc::new("stdlib.list.Option".to_string());
+                        if let Some(str_val) = heap.get_string(*s) {
+                            match str_val.data.trim().parse::<f64>() {
+                                Ok(n) => {
+                                    let ptr = heap.alloc_variant(option_type, Arc::new("Some".to_string()), vec![GcValue::Float64(n)]);
+                                    Ok(GcValue::Variant(ptr))
+                                }
+                                Err(_) => {
+                                    let ptr = heap.alloc_variant(option_type, Arc::new("None".to_string()), vec![]);
+                                    Ok(GcValue::Variant(ptr))
+                                }
+                            }
+                        } else {
+                            Err(RuntimeError::Panic("Invalid string pointer".to_string()))
+                        }
+                    }
                     _ => Err(RuntimeError::TypeError {
                         expected: "numeric type".to_string(),
                         found: "other".to_string(),
@@ -14793,9 +14867,17 @@ impl AsyncVM {
                 };
                 match key {
                     Some(key) => {
+                        let option_type = Arc::new("stdlib.list.Option".to_string());
                         match std::env::var(&key) {
-                            Ok(val) => Ok(GcValue::String(heap.alloc_string(val))),
-                            Err(_) => Ok(GcValue::Unit) // Return None/Unit if not found
+                            Ok(val) => {
+                                let s = GcValue::String(heap.alloc_string(val));
+                                let ptr = heap.alloc_variant(option_type, Arc::new("Some".to_string()), vec![s]);
+                                Ok(GcValue::Variant(ptr))
+                            }
+                            Err(_) => {
+                                let ptr = heap.alloc_variant(option_type, Arc::new("None".to_string()), vec![]);
+                                Ok(GcValue::Variant(ptr))
+                            }
                         }
                     },
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))

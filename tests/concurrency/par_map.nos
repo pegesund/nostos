@@ -1,0 +1,6 @@
+# parMap: parallel map over a list, order preserved (stdlib/list.nos)
+# expect: 100
+main() = {
+    r = [1, 2, 3, 4].parMap(x => x * 10)
+    if r == [10, 20, 30, 40] then r.sum() else -1
+}

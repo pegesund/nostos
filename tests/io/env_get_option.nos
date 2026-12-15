@@ -1,0 +1,16 @@
+# Env.get returns Option[String]: Some(value) when set, None when unset.
+# It used to return a bare String or Unit, which made Some/None matches panic
+# with "Non-exhaustive match".
+# expect: ok
+main() = {
+    a = match Env.get("NOSTOS_TEST_ENV_NOT_SET_XYZ") {
+        Some(_) -> "unexpected"
+        None -> "ok-none"
+    }
+    Env.set("NOSTOS_TEST_ENV_SET_XYZ", "val42")
+    b = match Env.get("NOSTOS_TEST_ENV_SET_XYZ") {
+        Some(v) -> v
+        None -> "missing"
+    }
+    if a == "ok-none" && b == "val42" then "ok" else "fail: ${a} ${b}"
+}

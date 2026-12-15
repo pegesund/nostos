@@ -1,0 +1,17 @@
+# A reactive record captured by a spawned process is SHARED, not copied:
+# the child's mutation is visible in the parent. Captures that could not
+# cross the boundary used to be silently dropped, shifting capture indices
+# and crashing the child with "Capture index out of bounds".
+# expect: 42
+reactive Box = { value: Int }
+
+main() = {
+    b = Box(value: 0)
+    me = self()
+    spawn(() => {
+        b.value = 42
+        me <- "done"
+    })
+    receive { _ -> () }
+    b.value
+}

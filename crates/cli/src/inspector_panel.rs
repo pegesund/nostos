@@ -442,6 +442,7 @@ impl InspectorTab {
 
     fn type_name(&self, value: &ThreadSafeValue) -> String {
         match value {
+            ThreadSafeValue::ReactiveRecord(r) => format!("reactive {}", r.0.type_name),
             ThreadSafeValue::Unit => "Unit".to_string(),
             ThreadSafeValue::Bool(_) => "Bool".to_string(),
             ThreadSafeValue::Int64(_) => "Int64".to_string(),
@@ -466,6 +467,7 @@ impl InspectorTab {
 
     fn preview(&self, value: &ThreadSafeValue) -> String {
         match value {
+            ThreadSafeValue::ReactiveRecord(r) => format!("<reactive {}>", r.0.type_name),
             ThreadSafeValue::Unit => "()".to_string(),
             ThreadSafeValue::Bool(b) => b.to_string(),
             ThreadSafeValue::Int64(n) => n.to_string(),
@@ -545,6 +547,7 @@ impl InspectorTab {
 
     fn is_leaf(&self, value: &ThreadSafeValue) -> bool {
         match value {
+            ThreadSafeValue::ReactiveRecord(_) => true,
             ThreadSafeValue::Unit | ThreadSafeValue::Bool(_) | ThreadSafeValue::Int64(_) |
             ThreadSafeValue::Float64(_) | ThreadSafeValue::Pid(_) | ThreadSafeValue::Char(_) |
             ThreadSafeValue::Function(_) | ThreadSafeValue::NativeFunction(_) => true,
@@ -604,6 +607,7 @@ impl InspectorTab {
     /// formatting for clipboard copy - full view
     fn full_format(&self, value: &ThreadSafeValue) -> String {
         match value {
+            ThreadSafeValue::ReactiveRecord(r) => format!("<reactive {}>", r.0.type_name),
             ThreadSafeValue::Unit => "()".to_string(),
             ThreadSafeValue::Bool(b) => b.to_string(),
             ThreadSafeValue::Int64(n) => n.to_string(),

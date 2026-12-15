@@ -54,6 +54,12 @@ resIsErr[T, E](result: Result[T, E]) -> Bool = match result {
     Err(_) -> true
 }
 
+# Get the error or throw if Ok
+resUnwrapErr[T, E](result: Result[T, E]) -> E = match result {
+    Ok(x) -> throw("resUnwrapErr called on Ok: " ++ show(x))
+    Err(e) -> e
+}
+
 # Convert Result to Option (discards error)
 resToOption[T, E](result: Result[T, E]) -> Option[T] = match result {
     Ok(x) -> Some(x)
@@ -579,4 +585,20 @@ pub sumDyn(xs) = match xs {
 pub productDyn(xs) = match xs {
     [] -> 1
     [h | t] -> t.fold(h, (acc, x) => acc * x)
+}
+
+# Parallel map: run f on each element in its own process, preserving order.
+# Results are gathered by index, so the output order matches the input.
+pub parMap[T, U](list: List[T], f: (T) -> U) -> List[U] = {
+    me = self()
+    spawnAll = (pairs) => match pairs {
+        [] -> ()
+        [(i, x) | rest] -> {
+            spawn(() => me <- (i, f(x)))
+            spawnAll(rest)
+        }
+    }
+    spawnAll(enumerate(list))
+    gathered = list.map(_ => receive { (i, r) -> (i, r) })
+    sortBy(gathered, ((ia, _), (ib, _)) => if ia < ib then -1 else 1).map(((_, r)) => r)
 }

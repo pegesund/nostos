@@ -14,7 +14,7 @@ use stdlib.rhtml.*
 
 reactive FormState = { name: String, email: String, message: String }
 
-session() = {
+session(writerId, cookies) = {
     state = FormState(name: "", email: "", message: "")
 
     # JavaScript params that read form values dynamically

@@ -953,11 +953,15 @@ impl ReplEngine {
             // Track stdlib function names for prelude imports (only core modules)
             let mut stdlib_functions: Vec<(String, String)> = Vec::new();
 
-            for file_path in &stdlib_files {
+            for (file_idx, file_path) in stdlib_files.iter().enumerate() {
                 let source = fs::read_to_string(file_path)
                     .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
                 let (module_opt, _) = parse(&source);
-                if let Some(module) = module_opt {
+                if let Some(mut module) = module_opt {
+                    // Distinct file_id per stdlib file: with the default 0 for all
+                    // files, spans collide across files and poison span-keyed
+                    // compiler state (phantom type errors in unrelated functions).
+                    module.set_file_id((file_idx + 1) as u32);
                     // Build module path: stdlib.list, stdlib.json, etc.
                     let relative = file_path.strip_prefix(path).unwrap();
                     let mut components: Vec<String> = vec!["stdlib".to_string()];

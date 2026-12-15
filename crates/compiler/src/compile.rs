@@ -170,6 +170,7 @@ static RESULT_METHODS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("unwrapOr", "resUnwrapOr"),
         ("isOk", "resIsOk"),
         ("isErr", "resIsErr"),
+        ("unwrapErr", "resUnwrapErr"),
         ("toOption", "resToOption"),
     ])
 });
@@ -15386,6 +15387,23 @@ impl Compiler {
                                 span: method.span,
                             });
                         }
+                        // Non-generic caller with an unknown receiver (e.g. a receive binding
+                        // or a dynamically typed record field): for methods that exist both as
+                        // String parsing and as a generic numeric conversion, dispatch to the
+                        // generic native, which decides on the runtime value (String parses to
+                        // an Option, numbers convert). Dispatching to String.toInt here would
+                        // panic on numeric receivers.
+                        if Self::has_generic_builtin_version(&method.node) {
+                            let generic_native = match method.node.as_str() {
+                                "toFloat" | "toFloat64" => "toFloat",
+                                "toInt" | "toInt64" => "toInt",
+                                other => other,
+                            };
+                            let obj_reg = self.compile_expr_tail(obj, false)?;
+                            let dst = self.alloc_reg();
+                            self.emit_call_native(dst, generic_native, vec![obj_reg].into(), line);
+                            return Ok(dst);
+                        }
                         if true {
                             let obj_reg = self.compile_expr_tail(obj, false)?;
                             let mut arg_regs = vec![obj_reg];
@@ -17818,14 +17836,14 @@ impl Compiler {
                         .map(|q| self.fn_asts_by_base.contains_key(q.as_str()))
                         .unwrap_or(false);
 
-                let first_arg_is_numeric = if arg_regs.len() == 1 {
-                    arg_exprs.first()
-                        .and_then(|e| self.expr_type_info(e).display_name())
-                        .map(|t| {
-                            // If a user-defined function exists, only treat as numeric when
-                            // the type is definitively numeric (not an unresolved variable).
-                            // This prevents the builtin from overriding user functions with
-                            // unknown-typed arguments (e.g., polymorphic church numerals).
+                // (definitely_numeric, unresolved): the first drives static conversion
+                // instructions, the second runtime-dispatching natives. A conversion on an
+                // unresolved receiver must dispatch at runtime: the value may turn out to be
+                // a String (e.g. a field of a dynamically typed server request), and a static
+                // FloatToInt would panic on it.
+                let (first_arg_definitely_numeric, first_arg_unresolved) = if arg_regs.len() == 1 {
+                    match arg_exprs.first().and_then(|e| self.expr_type_info(e).display_name()) {
+                        Some(t) => {
                             let is_unresolved = t.starts_with('?')
                                 || t.contains("polymorphic")
                                 || (t.len() == 1 && t.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false));
@@ -17834,20 +17852,27 @@ impl Compiler {
                                 "UInt8" | "UInt16" | "UInt32" | "UInt64" |
                                 "Float" | "Float32" | "Float64" | "BigInt" | "Decimal"
                             );
-                            if has_user_defined_fn {
-                                // Only use builtin for definitively numeric types; not for unresolved/polymorphic
-                                is_numeric && !is_unresolved
-                            } else {
-                                is_unresolved || is_numeric
-                            }
-                        })
-                        .unwrap_or(!has_user_defined_fn) // Unknown type: assume numeric only if no user fn
+                            (is_numeric && !is_unresolved, is_unresolved)
+                        }
+                        None => (false, true),
+                    }
                 } else {
-                    false
+                    (false, false)
                 };
+                // A user-defined overload takes the call when the type is not definitively
+                // numeric, so the builtin only fires for unresolved types with no user fn.
+                let first_arg_is_numeric = first_arg_definitely_numeric
+                    || (first_arg_unresolved && !has_user_defined_fn);
 
                 match qualified_name.as_str() {
                     // === Type-agnostic builtins (no runtime dispatch needed) ===
+                    // send(pid, msg): same as `pid <- msg`
+                    "send" if arg_regs.len() == 2 => {
+                        self.chunk.emit(Instruction::Send(arg_regs[0], arg_regs[1]), line);
+                        let dst = self.alloc_reg();
+                        self.chunk.emit(Instruction::LoadUnit(dst), line);
+                        return Ok(dst);
+                    }
                     "println" if arg_regs.len() == 1 => {
                         self.chunk.emit(Instruction::Println(arg_regs[0]), line);
                         let dst = self.alloc_reg();
@@ -18323,12 +18348,24 @@ impl Compiler {
                     // Guard: only use builtin when arg is numeric (allows user-defined overloads for custom types)
                     "asFloat64" | "asFloat" | "toFloat" | "toFloat64" if arg_regs.len() == 1 && first_arg_is_numeric => {
                         let dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::IntToFloat(dst, arg_regs[0]), line);
+                        if first_arg_definitely_numeric {
+                            self.chunk.emit(Instruction::IntToFloat(dst, arg_regs[0]), line);
+                        } else {
+                            // Unresolved receiver: dispatch on the runtime value (it may be a
+                            // String, where toFloat means parsing and returns an Option).
+                            self.emit_call_native(dst, "toFloat", arg_regs.into(), line);
+                        }
                         return Ok(dst);
                     }
                     "asInt64" | "asInt" | "toInt" | "toInt64" if arg_regs.len() == 1 && first_arg_is_numeric => {
                         let dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::FloatToInt(dst, arg_regs[0]), line);
+                        if first_arg_definitely_numeric {
+                            self.chunk.emit(Instruction::FloatToInt(dst, arg_regs[0]), line);
+                        } else {
+                            // Unresolved receiver: dispatch on the runtime value (it may be a
+                            // String, where toInt means parsing and returns an Option).
+                            self.emit_call_native(dst, "toInt", arg_regs.into(), line);
+                        }
                         return Ok(dst);
                     }
                     "asInt8" | "toInt8" if arg_regs.len() == 1 && first_arg_is_numeric => {

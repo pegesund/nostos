@@ -234,7 +234,6 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "Server.matchPath", signature: "String -> String -> [(String, String)]", doc: "Match path against pattern with :params, returns params list or empty if no match" },
 
     // === WebSocket ===
-    BuiltinInfo { name: "WebSocket.isUpgrade", signature: "HttpRequest -> Bool", doc: "Check if request is a WebSocket upgrade request" },
     BuiltinInfo { name: "WebSocket.accept", signature: "Int -> WebSocket", doc: "Accept WebSocket upgrade for request ID, returns WebSocket handle" },
     BuiltinInfo { name: "WebSocket.connect", signature: "String -> WebSocket", doc: "Connect to WebSocket server at URL, returns WebSocket handle" },
     BuiltinInfo { name: "WebSocket.connectWithHeaders", signature: "String -> [(String, String)] -> WebSocket", doc: "Connect to WebSocket server with custom HTTP headers on the upgrade request (e.g. for X-API-Key or Authorization)" },

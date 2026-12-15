@@ -14,7 +14,7 @@
 #
 #   reactive Counter = { value: Int }
 #
-#   session() = {
+#   session(writerId, cookies) = {
 #       counter = Counter(0)
 #       (
 #           () => RHtml(div([
@@ -455,7 +455,7 @@ pub rwebHandleRequest(req, title, sessionSetup) = {
 # --- Main Entry Point ---
 
 # Start the reactive web server
-# sessionSetup: (writerId: Int) -> (renderPage, onAction) - creates fresh state per session
+# sessionSetup: (writerId: Int, cookies) -> (renderPage, onAction) - creates fresh state per session
 #   writerId is the WebSocket writer ID for this session (use for targeted push messages)
 #   Returns a tuple of:
 #   - renderPage: () -> RHtmlResult - renders the page

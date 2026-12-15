@@ -616,6 +616,19 @@ pub enum ThreadSafeValue {
     Float64Array(Vec<f64>),
     /// Float32 typed array (for vectors/pgvector)
     Float32Array(Vec<f32>),
+    /// A reactive record: shared (not copied) across processes, so a spawned
+    /// process can read and mutate the same state (Arc + RwLock inside).
+    ReactiveRecord(DebuglessReactive),
+}
+
+/// Newtype so ThreadSafeValue can keep deriving Debug (ReactiveRecordValue has no Debug impl).
+#[derive(Clone)]
+pub struct DebuglessReactive(pub Arc<crate::value::ReactiveRecordValue>);
+
+impl std::fmt::Debug for DebuglessReactive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<ReactiveRecord {}>", self.0.type_name)
+    }
 }
 
 // ThreadSafeValue is explicitly Send + Sync:
@@ -689,6 +702,8 @@ impl ThreadSafeValue {
     pub fn from_gc_value(value: &GcValue, heap: &Heap) -> Option<Self> {
         Some(match value {
             GcValue::Unit => ThreadSafeValue::Unit,
+            // Shared, not copied: both processes see and mutate the same record.
+            GcValue::ReactiveRecord(r) => ThreadSafeValue::ReactiveRecord(DebuglessReactive(r.clone())),
             GcValue::Bool(b) => ThreadSafeValue::Bool(*b),
             GcValue::Int64(i) => ThreadSafeValue::Int64(*i),
             GcValue::Float64(f) => ThreadSafeValue::Float64(*f),
@@ -797,6 +812,7 @@ impl ThreadSafeValue {
     pub fn to_gc_value(&self, heap: &mut Heap) -> GcValue {
         match self {
             ThreadSafeValue::Unit => GcValue::Unit,
+            ThreadSafeValue::ReactiveRecord(r) => GcValue::ReactiveRecord(r.0.clone()),
             ThreadSafeValue::Bool(b) => GcValue::Bool(*b),
             ThreadSafeValue::Int64(i) => GcValue::Int64(*i),
             ThreadSafeValue::Float64(f) => GcValue::Float64(*f),

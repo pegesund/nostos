@@ -110,7 +110,7 @@ backgroundPusher(n: Int) = {
 }
 
 # Session now receives writerId as parameter!
-session(writerId) = {
+session(writerId, cookies) = {
     state = State(myWriterId: writerId, room: "", lastMessage: "Join a room to receive messages...")
 
     renderPage = () => RHtml(div([
