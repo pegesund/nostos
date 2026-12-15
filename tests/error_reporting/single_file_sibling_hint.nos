@@ -1,0 +1,10 @@
+# expect_error: Run the directory instead
+# Compiling a single file next to a sibling module must explain that
+# single-file mode does not include siblings and suggest project mode.
+
+use hintworker.*
+
+main() = {
+    println(greet())
+    0
+}

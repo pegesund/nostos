@@ -1,0 +1,7 @@
+# expect: 0
+# Companion module for single_file_sibling_hint.nos: also a valid
+# standalone test so the runner can execute it on its own.
+
+pub greet() -> String = "hi"
+
+main() = 0

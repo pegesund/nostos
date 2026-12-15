@@ -3015,6 +3015,16 @@ fn main() -> ExitCode {
 
     // Initialize empty compiler
     let mut compiler = Compiler::new_empty();
+    if !input_path.is_dir() {
+        // Single-file mode: remember the file's directory so "module not
+        // found" can point at sibling .nos files (project mode would load them).
+        compiler.single_file_dir = input_path.parent()
+            .map(|p| if p.as_os_str().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            });
+    }
 
     // Load extensions once - used for both getting indices AND execution
     // We keep the runtime alive for the duration of the program

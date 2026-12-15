@@ -1373,6 +1373,11 @@ pub struct Compiler {
     #[allow(dead_code)]
     file_path_to_id: HashMap<String, u32>,
 
+    /// When compiling a single file: the directory it lives in, used only
+    /// to improve "module not found" errors by pointing at sibling .nos
+    /// files that would be picked up in project (directory) mode.
+    pub single_file_dir: Option<std::path::PathBuf>,
+
     // === Performance indexes (O(1) lookups instead of O(n) iterations) ===
     /// Base function name -> all function keys with that base name
     /// E.g., "map" -> ["map/_", "map/Int,Int", "stdlib.list.map/_,_"]
@@ -1748,6 +1753,7 @@ impl Compiler {
             inferred_expr_types: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
+            single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
             function_prefixes: HashSet::new(),
@@ -2506,6 +2512,7 @@ impl Compiler {
             inferred_expr_types: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
+            single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
             function_prefixes: HashSet::new(),
@@ -29585,6 +29592,23 @@ impl Compiler {
             let has_functions = self.function_visibility.keys().any(|k| k.starts_with(&prefix));
             let has_types = self.type_visibility.keys().any(|k| k.starts_with(&prefix));
             if !has_functions && !has_types {
+                // Single-file mode: if a sibling file matches the module name,
+                // the user almost certainly meant to compile the project
+                // directory, so say so instead of a bare "not found".
+                let first_segment = use_stmt.path.first()
+                    .map(|id| id.node.as_str())
+                    .unwrap_or(module_path.as_str());
+                if let Some(dir) = &self.single_file_dir {
+                    let sibling = dir.join(format!("{}.nos", first_segment));
+                    if sibling.is_file() {
+                        return Err(CompileError::TypeError {
+                            message: format!(
+                                "module `{}` not found: `{}.nos` exists in the same directory, but compiling a single file does not include sibling files. Run the directory instead: nostos {}",
+                                module_path, first_segment, dir.display()),
+                            span: use_stmt.span,
+                        });
+                    }
+                }
                 return Err(CompileError::TypeError {
                     message: format!("module `{}` not found", module_path),
                     span: use_stmt.span,
