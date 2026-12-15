@@ -1,0 +1,10 @@
+# expect_error: main.nos:7:9
+# Constructing another module's private type must error AT the
+# construction site (line 7), not with a whole-function span: the
+# expected text above pins the rendered error header's position.
+
+main() = {
+    t = secret.Token(5)
+    println(show(t))
+    0
+}
