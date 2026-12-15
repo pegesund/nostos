@@ -2891,7 +2891,9 @@ impl Compiler {
             Expr::Try(body, catch_arms, finally, _) => AstKind::Try {
                 body: Box::new(self.expr_to_ast_value(body)),
                 catch_arms: catch_arms.iter().map(|arm| {
-                    (self.pattern_to_ast_value(&arm.pattern), self.expr_to_ast_value(&arm.body))
+                    (self.pattern_to_ast_value(&arm.pattern),
+                     arm.guard.as_ref().map(|g| self.expr_to_ast_value(g)),
+                     self.expr_to_ast_value(&arm.body))
                 }).collect(),
                 finally: finally.as_ref().map(|f| Box::new(self.expr_to_ast_value(f))),
             },
@@ -3510,13 +3512,15 @@ impl Compiler {
             },
             AstKind::Try { body, catch_arms, finally } => AstKind::Try {
                 body: Box::new(self.hygienize_ast(body, def_module, locals)),
-                catch_arms: catch_arms.iter().map(|(pattern, body)| {
+                catch_arms: catch_arms.iter().map(|(pattern, guard, body)| {
                     let mut bound = HashSet::new();
                     Self::collect_ast_pattern_locals(pattern, &mut bound);
                     locals.push(bound);
+                    let guard = guard.as_ref()
+                        .map(|g| self.hygienize_ast(g, def_module, locals));
                     let body = self.hygienize_ast(body, def_module, locals);
                     locals.pop();
-                    (pattern.clone(), body)
+                    (pattern.clone(), guard, body)
                 }).collect(),
                 finally: finally.as_ref()
                     .map(|f| Box::new(self.hygienize_ast(f, def_module, locals))),
@@ -4591,8 +4595,9 @@ impl Compiler {
             // Try/catch - recursively process body, arms, and finally
             AstKind::Try { body, catch_arms, finally } => AstKind::Try {
                 body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
-                catch_arms: catch_arms.iter().map(|(pat, arm_body)| {
+                catch_arms: catch_arms.iter().map(|(pat, guard, arm_body)| {
                     (self.substitute_splices_in_ast(pat, substitutions),
+                     guard.as_ref().map(|g| self.substitute_splices_in_ast(g, substitutions)),
                      self.substitute_splices_in_ast(arm_body, substitutions))
                 }).collect(),
                 finally: finally.as_ref().map(|f| Box::new(self.substitute_splices_in_ast(f, substitutions))),
@@ -5723,12 +5728,16 @@ impl Compiler {
             AstKind::Try { body, catch_arms, finally } => {
                 let body_expr = self.ast_value_to_expr(body)?;
                 let arms: Result<Vec<_>, _> = catch_arms.iter()
-                    .map(|(pat, arm_body)| {
+                    .map(|(pat, guard, arm_body)| {
                         let pattern = self.ast_value_to_pattern(pat)?;
+                        let guard = match guard {
+                            Some(g) => Some(self.ast_value_to_expr(g)?),
+                            None => None,
+                        };
                         let body = self.ast_value_to_expr(arm_body)?;
                         Ok(MatchArm {
                             pattern,
-                            guard: None,
+                            guard,
                             body,
                             span,
                         })

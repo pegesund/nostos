@@ -1,0 +1,12 @@
+# expect: "-1;-2"
+# catch-arm guards inside quote bodies must survive the quote -> AST -> expr
+# roundtrip (regression: the guard was silently dropped, so the first catch
+# arm always won).
+template safe(fn) = quote {
+    try { ~fn.body } catch { e when e > 100 -> 0 - 1, e -> 0 - 2 }
+}
+
+@safe
+boom(x: Int) -> Int = throw(x)
+
+main() = "${boom(500)};${boom(5)}"

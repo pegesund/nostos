@@ -325,7 +325,7 @@ pub enum AstKind {
     /// Try/catch expression: try { body } catch { pattern -> expr }
     Try {
         body: Box<AstValue>,
-        catch_arms: Vec<(AstValue, AstValue)>,  // (pattern, body)
+        catch_arms: Vec<(AstValue, Option<AstValue>, AstValue)>,  // (pattern, guard, body)
         finally: Option<Box<AstValue>>,
     },
     /// Throw expression: throw expr
@@ -535,9 +535,12 @@ impl fmt::Display for AstValue {
             AstKind::Splice(inner) => write!(f, "~{}", inner),
             AstKind::Try { body, catch_arms, finally } => {
                 write!(f, "try {{ {} }} catch {{ ", body)?;
-                for (i, (pat, arm_body)) in catch_arms.iter().enumerate() {
+                for (i, (pat, guard, arm_body)) in catch_arms.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
-                    write!(f, "{} -> {}", pat, arm_body)?;
+                    match guard {
+                        Some(g) => write!(f, "{} when {} -> {}", pat, g, arm_body)?,
+                        None => write!(f, "{} -> {}", pat, arm_body)?,
+                    }
                 }
                 write!(f, " }}")?;
                 if let Some(fin) = finally {
