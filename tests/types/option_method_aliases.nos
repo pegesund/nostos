@@ -1,0 +1,16 @@
+# expect: "0;42;None;Some(84);[42];Ok(42);Err("e")"
+# Doc-promised Option methods: getOrElse, filter, toList, okOr
+# (backed by optGetOrElse/optFilter/optToList/optOkOr in stdlib).
+
+main() = {
+    some = Some(42)
+    none: Option[Int] = None
+    a = none.getOrElse(0)
+    b = some.getOrElse(0)
+    c = some.filter(x => x > 50)
+    d = some.filter(x => x > 10).map(x => x * 2)
+    e = some.toList()
+    f = some.okOr("e")
+    g = none.okOr("e")
+    show(a) ++ ";" ++ show(b) ++ ";" ++ show(c) ++ ";" ++ show(d) ++ ";" ++ show(e) ++ ";" ++ show(f) ++ ";" ++ show(g)
+}

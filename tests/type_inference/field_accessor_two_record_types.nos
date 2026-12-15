@@ -1,0 +1,14 @@
+# expect: "olax"
+# A generic field accessor stays generic when several types carry the
+# field, and works for each of them.
+
+type User = { name: String, age: Int }
+type Tag = { name: String }
+
+getName(r) = r.name
+
+main() = {
+    u = User("ola", 30)
+    t = Tag("x")
+    getName(u) ++ getName(t)
+}

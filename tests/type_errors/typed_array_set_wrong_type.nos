@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# Float64Array.set takes a Float value.
+
+main() = {
+    a = Float64Array.new(3)
+    a.set(0, "x")
+    0
+}

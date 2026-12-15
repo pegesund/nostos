@@ -1,0 +1,9 @@
+# expect: "truefalsetruefalsetruefalse;aA;65;A"
+# Char classification and case conversion from the prelude.
+
+main() = {
+    c = 'A'
+    a = show(c.isAlpha()) ++ show(c.isDigit()) ++ show(c.isAlphanumeric()) ++ show(c.isWhitespace()) ++ show(c.isUpper()) ++ show(c.isLower())
+    b = show(charToLower(c)) ++ show(charToUpper('a'))
+    a ++ ";" ++ b ++ ";" ++ show(c.toInt()) ++ ";" ++ show(65.toChar())
+}

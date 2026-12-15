@@ -1,0 +1,11 @@
+# expect_error: type mismatch
+# Buffer.toString() returns String; using the result as a number must
+# fail at compile time (the Buffer methods compile to dedicated
+# instructions and previously had no inference rule at all).
+
+main() = {
+    var buf = Buffer.new()
+    buf = buf.append("a")
+    x = buf.toString() + 1
+    x
+}

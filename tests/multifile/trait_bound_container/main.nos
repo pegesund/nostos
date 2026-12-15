@@ -1,0 +1,14 @@
+# expect_error: does not implement Pretty
+# Cross-module: the bound on fmt.prettyAll must be enforced at THIS
+# call even though T only appears as List[T], and even though the
+# trait method is dispatched from a lambda inside fmt.
+
+use show2.Pretty
+use fmt.prettyAll
+
+type Pt = { x: Int, y: Int }
+
+main() = {
+    println(prettyAll([Pt(1, 2)]))
+    0
+}

@@ -132,6 +132,9 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "newFloat32Array", signature: "Int -> Float32Array", doc: "Create a new Float32 array of given size (for vectors)" },
 
     // Float64Array methods
+    BuiltinInfo { name: "Float64Array.new", signature: "Int -> Float64Array", doc: "Create a zero-filled Float64Array of given size" },
+    BuiltinInfo { name: "Int64Array.new", signature: "Int -> Int64Array", doc: "Create a zero-filled Int64Array of given size" },
+    BuiltinInfo { name: "Float32Array.new", signature: "Int -> Float32Array", doc: "Create a zero-filled Float32Array of given size" },
     BuiltinInfo { name: "Float64Array.fromList", signature: "[Float] -> Float64Array", doc: "Create Float64Array from a list of floats" },
     BuiltinInfo { name: "Float64Array.length", signature: "Float64Array -> Int", doc: "Get the number of elements" },
     BuiltinInfo { name: "Float64Array.get", signature: "Float64Array -> Int -> Float", doc: "Get element at index" },
@@ -391,6 +394,7 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "Map.isEmpty", signature: "Map k v -> Bool", doc: "Check if map is empty" },
     BuiltinInfo { name: "Map.empty", signature: "() -> Map k v", doc: "Create an empty map (alias for %{})" },
     BuiltinInfo { name: "Map.union", signature: "Map k v -> Map k v -> Map k v", doc: "Union of two maps (second wins on conflict)" },
+    BuiltinInfo { name: "Map.merge", signature: "Map k v -> Map k v -> Map k v", doc: "Alias for Map.union (second wins on conflict)" },
     BuiltinInfo { name: "Map.intersection", signature: "Map k v -> Map k v -> Map k v", doc: "Intersection of two maps (keys in both)" },
     BuiltinInfo { name: "Map.difference", signature: "Map k v -> Map k v -> Map k v", doc: "Keys in first map but not second" },
     BuiltinInfo { name: "Map.toList", signature: "Map k v -> [(k, v)]", doc: "Convert map to list of key-value pairs" },

@@ -453,8 +453,8 @@ list[0]       # First element, panics if empty
 map["key"]    # Value for key, panics if missing
 
 # Safe access with Option
-list.get(0)   # Some(first) or None
-map.get("key") # Some(value) or None
+list.lookup(0)    # Some(first) or None
+map.lookup("key") # Some(value) or None
 ```
 
 ## Common Runtime Errors
@@ -465,7 +465,7 @@ map.get("key") # Some(value) or None
 first = list[0]
 
 # Safe alternative
-first = match list.get(0) {
+first = match list.lookup(0) {
     Some(x) -> x,
     None -> defaultValue
 }
@@ -534,7 +534,7 @@ s = "Hello, World!"
 
 # Length and access
 s.length()              # 13
-s.charAt(0)             # 'H'
+s[0]                    # 'H' (index access)
 s.substring(0, 5)       # "Hello"
 
 # Case conversion
@@ -545,8 +545,8 @@ s.toUpper()             # "HELLO, WORLD!"
 s.contains("World")     # true
 s.startsWith("Hello")   # true
 s.endsWith("!")         # true
-s.indexOf("o")          # Some(4)
-s.lastIndexOf("o")      # Some(8)
+s.indexOf("o")          # 4 (-1 if not found)
+s.lastIndexOf("o")      # 8 (-1 if not found)
 
 # Manipulation
 s.trim()                # Remove whitespace from ends
@@ -568,8 +568,8 @@ show(42)                # "42" (any value to string)
 "Hello" ++ " " ++ "World"  # "Hello World"
 
 # Characters
-s.chars()               # List of Char
-s.bytes()               # List of Int (UTF-8 bytes)
+s.chars()                        # List of Char
+s.chars().map(c => c.toInt())    # List of Unicode code points
 ```
 
 ## List[T]
@@ -580,9 +580,10 @@ list = [1, 2, 3, 4, 5]
 # Length and access
 list.length()           # 5
 list[0]                 # 1 (panics if out of bounds)
-list.get(0)             # Some(1) or None
+list.get(0)             # 1 (throws if out of bounds)
+list.lookup(0)          # Some(1) or None
 list.first()            # Some(1) or None
-list.last()             # Some(5) or None
+list.last()             # 5 (throws if empty)
 
 # Add/remove
 list.push(6)            # [1, 2, 3, 4, 5, 6]
@@ -626,10 +627,9 @@ list.zip([10, 20, 30])  # [(1, 10), (2, 20), (3, 30)]
 
 # Check
 list.isEmpty()          # false
-list.nonEmpty()         # true
 
 # Convert
-list.toSet()            # Set with unique elements
+Set.fromList(list)      # Set with unique elements
 ```
 
 ## Map[K, V]
@@ -655,12 +655,13 @@ map.isEmpty()           # false
 # Iterate
 map.keys()              # ["a", "b", "c"]
 map.values()            # [1, 2, 3]
-map.entries()           # [("a", 1), ("b", 2), ("c", 3)]
+map.toList()            # [("a", 1), ("b", 2), ("c", 3)]
 
-# Transform
-map.map((k, v) => (k, v * 2))     # %{"a": 2, "b": 4, "c": 6}
-map.filter((k, v) => v > 1)       # %{"b": 2, "c": 3}
-map.mapValues(v => v * 2)         # %{"a": 2, "b": 4, "c": 6}
+# Transform: go through a list of pairs and back
+Map.fromList(map.toList().map(kv => { (k, v) = kv; (k, v * 2) }))
+                                  # %{"a": 2, "b": 4, "c": 6}
+Map.fromList(map.toList().filter(kv => { (_, v) = kv; v > 1 }))
+                                  # %{"b": 2, "c": 3}
 
 # Merge
 map.merge(%{"c": 30, "d": 4})     # %{"a": 1, "b": 2, "c": 30, "d": 4}
@@ -774,9 +775,9 @@ match result {
 2.pow(10)               # 1024
 
 # Float operations
-3.14.floor()            # 3.0
-3.14.ceil()             # 4.0
-3.14.round()            # 3.0
+3.14.floor()            # 3 (returns Int)
+3.14.ceil()             # 4 (returns Int)
+3.14.round()            # 3 (returns Int)
 3.14.abs()              # 3.14
 (-1.5).abs()            # 1.5
 4.0.sqrt()              # 2.0
@@ -790,6 +791,9 @@ match result {
 # Ranges
 (1..5)                  # [1, 2, 3, 4] (exclusive end)
 (1..=5)                 # [1, 2, 3, 4, 5] (inclusive end)
+
+# Int is a 64-bit signed integer; arithmetic wraps on overflow.
+# Use BigInt for arbitrary precision.
 ```
 
 ## Char
@@ -803,10 +807,10 @@ c.isAlphanumeric()      # true
 c.isWhitespace()        # false
 c.isUpper()             # true
 c.isLower()             # false
-c.toLower()             # 'a'
-c.toUpper()             # 'A'
+charToLower(c)          # 'a'
+charToUpper('a')        # 'A'
 c.toInt()               # 65 (ASCII/Unicode value)
-Char.fromInt(65)        # 'A'
+65.toChar()             # 'A'
 ```
 
 ## Tuple
@@ -840,8 +844,8 @@ assert_eq(4, 2 + 2)
 
 # Type conversion
 show(anyValue)          # Convert to String
-"42".parseInt()         # String to Int
-"3.14".parseFloat()     # String to Float
+"42".parseInt()         # Some(42) — returns Option[Int]
+"3.14".parseFloat()     # Some(3.14) — returns Option[Float]
 
 # Comparison
 min(a, b)               # Smaller of two
@@ -1869,16 +1873,16 @@ m.keys()                # ["a", "b", "c"]
 m.values()              # [1, 2, 3]
 
 # Get entries as list of tuples
-m.entries()             # [("a", 1), ("b", 2), ("c", 3)]
+m.toList()              # [("a", 1), ("b", 2), ("c", 3)]
 
-# Map over values
-m.mapValues(v => v * 2) # %{"a": 2, "b": 4, "c": 6}
+# Map over values (via the entry list)
+Map.fromList(m.toList().map(kv => { (k, v) = kv; (k, v * 2) }))
 
 # Filter entries
-m.filter((k, v) => v > 1)  # %{"b": 2, "c": 3}
+Map.fromList(m.toList().filter(kv => { (_, v) = kv; v > 1 }))
 
-# Fold
-m.fold(0, (acc, k, v) => acc + v)  # 6
+# Fold over values
+m.values().fold(0, (acc, v) => acc + v)  # 6
 ```
 
 ## Merging Maps
@@ -1996,29 +2000,28 @@ f32 = Float32Array.new(100)
 ## Typed Array Operations
 
 ```nostos
-arr = Float64Array.fromList([1.0, 2.0, 3.0, 4.0, 5.0])
+var arr = Float64Array.fromList([1.0, 2.0, 3.0, 4.0, 5.0])
 
 # Index access
 arr[0]                  # 1.0
 arr[2]                  # 3.0
 
-# Index assignment (returns new array in immutable mode)
-arr[0] = 10.0           # [10.0, 2.0, 3.0, 4.0, 5.0]
+# Index assignment mutates in place
+arr[0] = 10.0
+arr.get(0)              # 10.0
+
+# set returns a NEW array (the original is unchanged)
+arr2 = arr.set(1, 20.0)
+arr2.get(1)             # 20.0
+arr.get(1)              # 2.0
 
 # Length
 arr.length()            # 5
 
-# Map (returns new typed array)
-arr.map(x => x * 2)     # [2.0, 4.0, 6.0, 8.0, 10.0]
-
-# Fold/reduce
-arr.fold(0.0, (acc, x) => acc + x)  # 15.0
-
-# Sum (optimized)
-arr.sum()               # 15.0
-
-# Slice
-arr.slice(1, 4)         # [2.0, 3.0, 4.0]
+# Typed arrays expose a deliberately small, low-level API. For bulk
+# transformations, go through a list and back:
+doubled = Float64Array.fromList(arr.toList().map(x => x * 2.0))
+total = arr.toList().sum()
 ```
 
 ## Buffer Type
@@ -2026,15 +2029,15 @@ arr.slice(1, 4)         # [2.0, 3.0, 4.0]
 ```nostos
 # Growable byte buffer
 
-buf = Buffer.new()
+var buf = Buffer.new()
 buf = buf.append("Hello")
 buf = buf.append(" World")
 buf.toString()          # "Hello World"
 
 # Useful for building strings or binary data
 buildCsv(rows: List[List[String]]) -> String = {
-    buf = Buffer.new()
-    rows.forEach(row => {
+    var buf = Buffer.new()
+    rows.each(row => {
         buf = buf.append(row.join(","))
         buf = buf.append("\n")
     })
@@ -2066,21 +2069,18 @@ nested = ((1, 2), (3, 4))
 
 ```nostos
 # List to Set (removes duplicates)
-[1, 2, 2, 3, 3, 3].toSet()      # #{1, 2, 3}
+Set.fromList([1, 2, 2, 3, 3, 3])     # #{1, 2, 3}
 
 # Set to List
-#{1, 2, 3}.toList()             # [1, 2, 3]
+#{1, 2, 3}.toList()                  # [1, 2, 3]
 
 # List of pairs to Map
-[("a", 1), ("b", 2)].toMap()    # %{"a": 1, "b": 2}
+Map.fromList([("a", 1), ("b", 2)])   # %{"a": 1, "b": 2}
 
 # Map to list of pairs
-%{"a": 1, "b": 2}.entries()     # [("a", 1), ("b", 2)]
+%{"a": 1, "b": 2}.toList()           # [("a", 1), ("b", 2)]
 
-# List to typed array
-[1.0, 2.0, 3.0].toFloat64Array()
-
-# Typed array to list
+# List to typed array and back
 Float64Array.fromList([1.0, 2.0]).toList()
 ```
 
@@ -2626,8 +2626,8 @@ sum = [1, 2, 3].fold(0, (acc, x) => acc + x)
 range(1, 5).map(x => x * x)     # [1, 4, 9, 16]
 range(1, 10).filter(x => x % 2 == 0)  # [2, 4, 6, 8]
 
-# forEach for side effects
-[1, 2, 3].forEach(x => println(show(x)))
+# each for side effects
+[1, 2, 3].each(x => println(show(x)))
 ```
 
 ## Early Return
@@ -4472,7 +4472,7 @@ range(0, n).fold(1, (acc, _) => acc * base)  # Power
 
 ```nostos
 # When you need side effects
-[1, 2, 3].forEach(x => println(show(x)))
+[1, 2, 3].each(x => println(show(x)))
 
 # vs map which returns values
 results = [1, 2, 3].map(x => {
@@ -6713,7 +6713,8 @@ addClient(ws: WebSocket) -> Int = {
 }
 
 broadcastExcept(senderId: Int, message: String) = {
-    clientMap.entries().each((id, ws) => {
+    clientMap.toList().each(kv => {
+        (id, ws) = kv
         if id != senderId then {
             try { WebSocket.send(ws, message) }
             catch _ { clientMap = clientMap.remove(id) }

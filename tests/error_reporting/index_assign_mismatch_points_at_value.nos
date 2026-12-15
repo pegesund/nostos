@@ -1,0 +1,10 @@
+# expect_error: index_assign_mismatch_points_at_value.nos:8:14
+# Assigning the wrong value type into a map must blame the assignment
+# (the map literal established the element type), with the span on
+# the assigned value.
+
+main() = {
+    var m = %{"a": 1}
+    m["a"] = "s"
+    0
+}

@@ -41,7 +41,7 @@ test12() = processOpt(Some(10), 5) == 15
 test13() = processOpt(Some(10), def: 20) == 30
 
 # Tuple operations
-first(pair, mul = 1) = {
+myFirst(pair, mul = 1) = {
     (a, _) = pair
     a * mul
 }
@@ -50,8 +50,8 @@ second(pair, mul = 1) = {
     b * mul
 }
 
-test14() = first((5, 10)) == 5
-test15() = first((5, 10), 2) == 10
+test14() = myFirst((5, 10)) == 5
+test15() = myFirst((5, 10), 2) == 10
 test16() = second((5, 10)) == 10
 test17() = second((5, 10), mul: 3) == 30
 

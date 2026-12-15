@@ -1,0 +1,11 @@
+# expect_error: expected Int, found String
+# Applying elements of List[(Int) -> Int] to a String must fail at
+# compile time. The conflict sits one level inside the lambda's
+# function type (its result var still open), which the old
+# fully-concrete-only check skipped - it crashed at runtime instead.
+
+main() = {
+    fs = [(x) => x + 1, (x) => x * 2]
+    r = fs.map(f => f("oops"))
+    r.length()
+}

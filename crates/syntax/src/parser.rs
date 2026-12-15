@@ -1513,13 +1513,30 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
         // Try expression: try { stmts } catch? { pattern -> expr } finally? { expr }
         // catch and finally are both optional, but at least one must be present
         // The body is parsed as a block expression (handles multiple statements)
-        let catch_block = nl.clone()
+        // Binder sugar: `catch e { body }` / `catch _ { body }` is a
+        // single-arm catch equivalent to `catch { e -> body }`.
+        let catch_binder = choice((
+            just(Token::Underscore).map_with_span(|_, span| Pattern::Wildcard(to_span(span))),
+            ident().map(Pattern::Var),
+        ));
+        let catch_binder_block = nl.clone()
             .ignore_then(just(Token::Catch))
-            .ignore_then(nl.clone())
-            .ignore_then(just(Token::LBrace))
-            .ignore_then(match_arm.clone().repeated())
-            .then_ignore(nl.clone())
-            .then_ignore(just(Token::RBrace))
+            .ignore_then(catch_binder)
+            .then(expr.clone())
+            .map_with_span(|(pat, body), span| {
+                vec![MatchArm { pattern: pat, guard: None, body, span: to_span(span) }]
+            });
+
+        let catch_block = choice((
+            nl.clone()
+                .ignore_then(just(Token::Catch))
+                .ignore_then(nl.clone())
+                .ignore_then(just(Token::LBrace))
+                .ignore_then(match_arm.clone().repeated())
+                .then_ignore(nl.clone())
+                .then_ignore(just(Token::RBrace)),
+            catch_binder_block,
+        ))
             .or_not();
 
         let finally_block = nl.clone()

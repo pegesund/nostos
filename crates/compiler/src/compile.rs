@@ -156,6 +156,10 @@ static OPTION_METHODS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("unwrapOr", "optUnwrapOr"),
         ("isSome", "optIsSome"),
         ("isNone", "optIsNone"),
+        ("getOrElse", "optGetOrElse"),
+        ("filter", "optFilter"),
+        ("toList", "optToList"),
+        ("okOr", "optOkOr"),
     ])
 });
 
@@ -172,6 +176,8 @@ static RESULT_METHODS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("isErr", "resIsErr"),
         ("unwrapErr", "resUnwrapErr"),
         ("toOption", "resToOption"),
+        ("ok", "resOk"),
+        ("err", "resErr"),
     ])
 });
 
@@ -1416,6 +1422,13 @@ pub struct Compiler {
     /// Allows looking up types by file path instead of file_id.
     #[allow(dead_code)]
     file_path_to_id: HashMap<String, u32>,
+    /// file_id -> (source_name, source) for every module added to this
+    /// compiler. Used to attribute an error to the file its SPAN points
+    /// into: a cross-module failure (e.g. monomorphizing lib.f at a call in
+    /// main.nos) is recorded against the callee's module, but its span
+    /// belongs to the caller's file; rendering it against the wrong source
+    /// drops the location entirely.
+    pub file_id_sources: HashMap<u32, (String, std::sync::Arc<String>)>,
 
     /// When compiling a single file: the directory it lives in, used only
     /// to improve "module not found" errors by pointing at sibling .nos
@@ -1797,6 +1810,7 @@ impl Compiler {
             inferred_expr_types: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
+            file_id_sources: HashMap::new(),
             single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
@@ -2556,6 +2570,7 @@ impl Compiler {
             inferred_expr_types: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
+            file_id_sources: HashMap::new(),
             single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
@@ -9987,19 +10002,66 @@ impl Compiler {
         // Build a map from type param name to the concrete type it's bound to
         let mut type_bindings: HashMap<String, String> = HashMap::new();
 
-        for (i, param) in params.iter().enumerate() {
-            if let Some(ref type_expr) = param.ty {
-                // If the parameter has a type annotation like `x: T`, extract the type param name
-                if let TypeExpr::Name(ident) = type_expr {
-                    let type_param_name = &ident.node;
-                    // Check if this is one of our type parameters
-                    if type_params.iter().any(|tp| &tp.name.node == type_param_name) {
-                        // We found a type parameter - map it to the concrete arg type
-                        if i < arg_types.len() {
-                            if let Some(ref concrete_type) = arg_types[i] {
-                                type_bindings.insert(type_param_name.clone(), concrete_type.clone());
+        // Structurally match each declared parameter type against the caller's
+        // concrete argument type, binding type parameters at ANY nesting depth:
+        // `x: T` binds T directly, and `xs: List[T]` with argument type
+        // "List[main.Pt]" binds T -> "main.Pt". Without the recursion, bounds
+        // on container parameters were silently never enforced.
+        fn bind_structural(
+            type_expr: &TypeExpr,
+            concrete: &str,
+            is_type_param: &dyn Fn(&str) -> bool,
+            bindings: &mut HashMap<String, String>,
+        ) {
+            let concrete = concrete.trim();
+            match type_expr {
+                TypeExpr::Name(ident) => {
+                    if is_type_param(&ident.node) && !concrete.is_empty() {
+                        bindings.entry(ident.node.clone()).or_insert_with(|| concrete.to_string());
+                    }
+                }
+                TypeExpr::Generic(name, args) => {
+                    // Concrete must look like Ctor[a1, a2, ...] with a matching
+                    // constructor name (module qualifiers ignored).
+                    if let Some(open) = concrete.find('[') {
+                        if !concrete.ends_with(']') {
+                            return;
+                        }
+                        let ctor = &concrete[..open];
+                        let ctor_short = ctor.rsplit('.').next().unwrap_or(ctor);
+                        let name_short = name.node.rsplit('.').next().unwrap_or(&name.node);
+                        if ctor_short != name_short {
+                            return;
+                        }
+                        let inner = &concrete[open + 1..concrete.len() - 1];
+                        let parts = Compiler::split_type_args(inner);
+                        if parts.len() == args.len() {
+                            for (a, p) in args.iter().zip(parts.iter()) {
+                                bind_structural(a, p, is_type_param, bindings);
                             }
                         }
+                    }
+                }
+                TypeExpr::Tuple(elems) => {
+                    if concrete.starts_with('(') && concrete.ends_with(')') {
+                        let inner = &concrete[1..concrete.len() - 1];
+                        let parts = Compiler::split_type_args(inner);
+                        if parts.len() == elems.len() {
+                            for (e, p) in elems.iter().zip(parts.iter()) {
+                                bind_structural(e, p, is_type_param, bindings);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_tp = |n: &str| type_params.iter().any(|tp| tp.name.node == n);
+        for (i, param) in params.iter().enumerate() {
+            if let Some(ref type_expr) = param.ty {
+                if i < arg_types.len() {
+                    if let Some(ref concrete_type) = arg_types[i] {
+                        bind_structural(type_expr, concrete_type, &is_tp, &mut type_bindings);
                     }
                 }
             }
@@ -13065,6 +13127,26 @@ impl Compiler {
                             self.chunk.emit(Instruction::Utf8Decode(dst, bytes_reg), line);
                             return Ok(dst);
                         }
+                        // Typed-array constructors, as the reference spells them
+                        // (aliases of newInt64Array/newFloat64Array/newFloat32Array).
+                        "Int64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeInt64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeFloat64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float32Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.emit_call_native(dst, "newFloat32Array", vec![n_reg].into(), line);
+                            return Ok(dst);
+                        }
                         // === Buffer operations (for efficient HTML rendering) ===
                         "Buffer.new" if args.is_empty() => {
                             let dst = self.alloc_reg();
@@ -13573,6 +13655,26 @@ impl Compiler {
                             let bytes_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
                             let dst = self.alloc_reg();
                             self.chunk.emit(Instruction::Utf8Decode(dst, bytes_reg), line);
+                            return Ok(dst);
+                        }
+                        // Typed-array constructors, as the reference spells them
+                        // (aliases of newInt64Array/newFloat64Array/newFloat32Array).
+                        "Int64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeInt64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float64Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.chunk.emit(Instruction::MakeFloat64Array(dst, n_reg), line);
+                            return Ok(dst);
+                        }
+                        "Float32Array.new" if args.len() == 1 => {
+                            let n_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.emit_call_native(dst, "newFloat32Array", vec![n_reg].into(), line);
                             return Ok(dst);
                         }
                         // === Buffer operations (for efficient HTML rendering) ===
@@ -24860,6 +24962,21 @@ scope_depth: self.block_depth,
                 let base_type = self.expr_type_info(obj).base_name().map(|s| s.to_string());
                 if let Some(ref base_type) = base_type {
                     if let Some(type_def) = self.lookup_type_def(base_type) {
+                        // Assigning a field of an immutable record is a compile
+                        // error, not a runtime panic: only `var type` records
+                        // (and reactive ones) have mutable fields.
+                        if !type_def.mutable
+                            && !type_def.reactive
+                            && matches!(&type_def.body, nostos_syntax::ast::TypeBody::Record(_))
+                        {
+                            return Err(CompileError::TypeError {
+                                message: format!(
+                                    "cannot assign to field `{}` of immutable type `{}`; declare it as `var type {}` to allow field assignment",
+                                    field.node, base_type, base_type.rsplit('.').next().unwrap_or(base_type)
+                                ),
+                                span: field.span,
+                            });
+                        }
                         // Skip for reactive records (they use Arc-based storage with callbacks)
                         if !type_def.reactive {
                             if let nostos_syntax::ast::TypeBody::Record(fields) = &type_def.body {
@@ -29913,6 +30030,21 @@ impl Compiler {
                                 span: use_stmt.span,
                             });
                         }
+                        // Templates are module items too: `use mac.logged` must see a
+                        // template defined (pub) in mac. They are stored under their
+                        // qualified name during module compilation.
+                        let exists_as_template = match self.templates.get(&qualified_name) {
+                            Some(t) => {
+                                if t.visibility != Visibility::Public {
+                                    return Err(CompileError::TypeError {
+                                        message: format!("`{}` is private in module `{}`", item.name.node, module_path),
+                                        span: use_stmt.span,
+                                    });
+                                }
+                                true
+                            }
+                            None => false,
+                        };
                         let exists_as_constructor = self.known_constructors.contains(&qualified_name);
                         // Also check if this is a known sub-module (e.g., `use stdlib.server` parses as
                         // a named import of "server" from "stdlib", but "server" is a sub-module)
@@ -29962,7 +30094,8 @@ impl Compiler {
 
                         if !exists_as_function && !exists_as_type && !exists_as_trait
                             && !exists_as_constant && !exists_as_binding && !exists_as_constructor
-                            && !exists_as_module && !exists_as_mvar && trait_method_key.is_none()
+                            && !exists_as_module && !exists_as_mvar && !exists_as_template
+                            && trait_method_key.is_none()
                             && !is_trait_method_in_defs
                         {
                             return Err(CompileError::TypeError {

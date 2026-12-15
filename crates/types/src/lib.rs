@@ -594,8 +594,21 @@ impl TypeError {
             TypeError::NoSuchField { ty, field, ref resolved_type } => {
                 // Use structural Type when available for more reliable checks
                 if let Some(ref resolved) = resolved_type {
-                    // Unresolved type variables - suppress
-                    if matches!(resolved, Type::Var(_)) || resolved.has_any_type_var() {
+                    // Only a bare variable / type param can still BECOME a
+                    // field-carrying type. When the OUTER constructor is known
+                    // (List, Map, a primitive, ...), inner type vars cannot add
+                    // fields, so the error is real: getAge(xs) with xs:
+                    // List[Int] must fail at compile time even while the
+                    // element type is an open var (List[?a] has no fields
+                    // whatever ?a becomes).
+                    if matches!(resolved, Type::Var(_) | Type::TypeParam(_)) {
+                        return true;
+                    }
+                    // A Named head with open args keeps the old conservative
+                    // suppression: batch HM cross-pollination produces bogus
+                    // Named types, and the compiler-level registry check
+                    // (should_suppress_field_error) is the reliable judge.
+                    if matches!(resolved, Type::Named { .. }) && resolved.has_any_type_var() {
                         return true;
                     }
                 } else {

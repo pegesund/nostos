@@ -1,0 +1,13 @@
+# expect: "(20, 10);("x", 1);10;15;5;[0, 2, 4, 6, 8];[5, 3, 1]"
+# Prelude utilities promised by the reference: swap, clamp, 3-arg range.
+
+main() = {
+    a = swap((10, 20))
+    b = (1, "x").swap()
+    c = 10.clamp(5, 15)
+    d = 20.clamp(5, 15)
+    e = 2.clamp(5, 15)
+    f = range(0, 10, 2)
+    g = range(5, 0, -2)
+    show(a) ++ ";" ++ show(b) ++ ";" ++ show(c) ++ ";" ++ show(d) ++ ";" ++ show(e) ++ ";" ++ show(f) ++ ";" ++ show(g)
+}

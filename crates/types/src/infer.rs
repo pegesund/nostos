@@ -165,6 +165,10 @@ static OPTION_METHOD_ALIASES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("unwrapOr", "optUnwrapOr"), ("optUnwrapOr", "optUnwrapOr"),
         ("isSome", "optIsSome"), ("optIsSome", "optIsSome"),
         ("isNone", "optIsNone"), ("optIsNone", "optIsNone"),
+        ("getOrElse", "optGetOrElse"), ("optGetOrElse", "optGetOrElse"),
+        ("filter", "optFilter"), ("optFilter", "optFilter"),
+        ("toList", "optToList"), ("optToList", "optToList"),
+        ("okOr", "optOkOr"), ("optOkOr", "optOkOr"),
     ])
 });
 
@@ -180,6 +184,9 @@ static RESULT_METHOD_ALIASES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("isOk", "resIsOk"), ("resIsOk", "resIsOk"),
         ("isErr", "resIsErr"), ("resIsErr", "resIsErr"),
         ("toOption", "resToOption"), ("resToOption", "resToOption"),
+        ("unwrapErr", "resUnwrapErr"), ("resUnwrapErr", "resUnwrapErr"),
+        ("ok", "resOk"), ("resOk", "resOk"),
+        ("err", "resErr"), ("resErr", "resErr"),
     ])
 });
 
@@ -302,6 +309,12 @@ pub struct InferCtx<'a> {
     erroring: bool,
     /// Current span being processed (for propagating to nested unifications)
     current_constraint_span: Option<Span>,
+    /// Span of the expression currently being inferred. Used as the fallback
+    /// span for constraints emitted during function-type instantiation (e.g.
+    /// HasTrait bounds re-emitted when a generic function is referenced at a
+    /// call site), so "Missing trait implementation" errors point at the call
+    /// instead of the top of the file.
+    instantiation_span: Option<Span>,
     /// Source text that the spans of the function being inferred point into.
     /// Used to locate a binary operator between its operands. None is fine:
     /// operator errors then cover the whole expression.
@@ -339,6 +352,10 @@ pub struct InferCtx<'a> {
     /// These are saved when the type is still unresolved (Var) so they can be
     /// re-checked after check_pending_method_calls resolves more types.
     deferred_has_field: Vec<(Type, String, Type, Option<Span>)>,
+    /// Field ASSIGNMENTS (writes): checked post-solve so writing a field of an
+    /// immutable (non-`var type`) record is a compile error even through a
+    /// generic function whose parameter got seeded/resolved to the record type.
+    field_writes: Vec<(Type, String, Option<Span>)>,
     /// Deferred length/len checks: the argument type and call span.
     /// length() only works on collections (List, String, Map, Set, arrays).
     deferred_length_checks: Vec<(Type, Span)>,
@@ -353,6 +370,11 @@ pub struct InferCtx<'a> {
     /// In BinOp::Add, we avoid eagerly unifying field-result Vars with Int,
     /// so the Num trait bound can be checked after HasField resolves the actual type.
     field_result_vars: HashSet<u32>,
+    /// Result Vars of pending method calls. Arithmetic with a Float operand
+    /// must not eagerly unify these to Float: the method may resolve to an
+    /// Int-returning builtin (e.g. round), and mixed Int/Float arithmetic is
+    /// legal via coercion with a Float result.
+    method_ret_vars: HashSet<u32>,
     /// Deferred Set/Map return type checks: function call return types that may
     /// resolve to Set[X] or Map[K, V], requiring Hash+Eq on element/key type.
     deferred_collection_ret_checks: Vec<(Type, Span)>,
@@ -513,6 +535,7 @@ impl<'a> InferCtx<'a> {
             last_error_span: None,
             erroring: false,
             current_constraint_span: None,
+            instantiation_span: None,
             source: None,
             expr_types: HashMap::new(),
             type_param_mappings: HashMap::new(),
@@ -523,10 +546,12 @@ impl<'a> InferCtx<'a> {
             solve_completed: false,
             deferred_has_trait: Vec::new(),
             deferred_has_field: Vec::new(),
+            field_writes: Vec::new(),
             deferred_length_checks: Vec::new(),
             deferred_concat_checks: Vec::new(),
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
+            method_ret_vars: HashSet::new(),
             deferred_collection_ret_checks: Vec::new(),
             deferred_fn_call_checks: Vec::new(),
             deferred_generic_trait_checks: Vec::new(),
@@ -839,6 +864,16 @@ impl<'a> InferCtx<'a> {
         let t1 = if self.contains_type_param(&t1) { self.instantiate_type_params(&t1) } else { t1 };
         let t2 = if self.contains_type_param(&t2) { self.instantiate_type_params(&t2) } else { t2 };
         self.constraints.push(Constraint::Equal(t1, t2, Some(span)));
+    }
+
+    /// Like unify_at, but queued to be solved LAST (solve pops from the end).
+    /// Use when THIS constraint should take the blame on conflict: e.g. an
+    /// index-assignment's value must lose against the map literal that
+    /// established the element type, so the error points at the assignment.
+    pub fn unify_at_last(&mut self, t1: Type, t2: Type, span: Span) {
+        let t1 = if self.contains_type_param(&t1) { self.instantiate_type_params(&t1) } else { t1 };
+        let t2 = if self.contains_type_param(&t2) { self.instantiate_type_params(&t2) } else { t2 };
+        self.constraints.insert(0, Constraint::Equal(t1, t2, Some(span)));
     }
 
     /// Set the source text of the function that is inferred next, so that
@@ -1406,7 +1441,7 @@ impl<'a> InferCtx<'a> {
                 self.constraints.push(Constraint::HasTrait(
                     Type::Var(*new_id),
                     bound.clone(),
-                    None,
+                    self.instantiation_span,
                 ));
             }
         }
@@ -1571,7 +1606,15 @@ impl<'a> InferCtx<'a> {
                         self.push_has_index_bound(fresh_var.clone(), inner, &param_subst, &var_subst);
                         self.add_trait_bound(*var_id, constraint.clone());
                     } else if let Some(inner) = constraint.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                        let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                        let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                             let fname = &inner[..comma_pos];
                             let result_param = inner[comma_pos + 1..].trim();
                             // Look up the result type param's fresh var.
@@ -1618,7 +1661,7 @@ impl<'a> InferCtx<'a> {
                             self.constraints.push(Constraint::HasTrait(
                                 fresh_var.clone(),
                                 constraint.clone(),
-                                None,
+                                self.instantiation_span,
                             ));
                         }
                     }
@@ -1714,7 +1757,15 @@ impl<'a> InferCtx<'a> {
                                 } else if let Some(inner) = bound.strip_prefix("HasIndex(").and_then(|s| s.strip_suffix(')')) {
                                     self.push_has_index_bound(var_subst_var.clone(), inner, &param_subst, &var_subst);
                                 } else if let Some(inner) = bound.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                                    let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                                    let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                                         let fname = &inner[..comma_pos];
                                         let result_param = inner[comma_pos + 1..].trim();
                                         let result_ty = param_subst.get(result_param)
@@ -1749,7 +1800,7 @@ impl<'a> InferCtx<'a> {
                                         self.constraints.push(Constraint::HasTrait(
                                             var_subst_var.clone(),
                                             bound.clone(),
-                                            None,
+                                            self.instantiation_span,
                                         ));
                                     }
                                 }
@@ -2315,6 +2366,79 @@ impl<'a> InferCtx<'a> {
     }
 
     /// Freshen a type by replacing Var IDs and TypeParams with fresh variables
+    #[allow(clippy::only_used_in_recursion)]
+    /// Find a DEFINITE conflict between two types, ignoring unresolved type
+    /// variables: returns the innermost pair (found, expected) of concrete
+    /// components that can never unify, or None when the types might still
+    /// unify once vars resolve. Numeric-vs-numeric pairs are never conflicts
+    /// (the VM coerces mixed numeric arithmetic). Conservative by design.
+    fn find_concrete_conflict(a: &Type, b: &Type) -> Option<(Type, Type)> {
+        fn is_numeric(t: &Type) -> bool {
+            matches!(t,
+                Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 |
+                Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 |
+                Type::Float | Type::Float32 | Type::Float64 |
+                Type::BigInt | Type::Decimal)
+        }
+        fn is_simple(t: &Type) -> bool {
+            matches!(t, Type::String | Type::Bool | Type::Char | Type::Unit) || is_numeric(t)
+        }
+        match (a, b) {
+            (Type::Var(_), _) | (_, Type::Var(_)) => None,
+            (Type::TypeParam(_), _) | (_, Type::TypeParam(_)) => None,
+            (Type::List(x), Type::List(y))
+            | (Type::Set(x), Type::Set(y))
+            | (Type::Array(x), Type::Array(y))
+            | (Type::IO(x), Type::IO(y)) => Self::find_concrete_conflict(x, y),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+                Self::find_concrete_conflict(k1, k2)
+                    .or_else(|| Self::find_concrete_conflict(v1, v2))
+            }
+            (Type::Tuple(xs), Type::Tuple(ys)) => {
+                if xs.len() != ys.len() {
+                    return Some((a.clone(), b.clone()));
+                }
+                xs.iter().zip(ys.iter()).find_map(|(x, y)| Self::find_concrete_conflict(x, y))
+            }
+            (Type::Function(f1), Type::Function(f2)) => {
+                if f1.params.len() != f2.params.len() {
+                    return Some((a.clone(), b.clone()));
+                }
+                f1.params.iter().zip(f2.params.iter())
+                    .find_map(|(x, y)| Self::find_concrete_conflict(x, y))
+                    .or_else(|| Self::find_concrete_conflict(&f1.ret, &f2.ret))
+            }
+            (Type::Named { name: n1, args: a1 }, Type::Named { name: n2, args: a2 }) => {
+                let s1 = n1.rsplit('.').next().unwrap_or(n1);
+                let s2 = n2.rsplit('.').next().unwrap_or(n2);
+                if s1 != s2 {
+                    // Could be an alias; be conservative and report no conflict.
+                    return None;
+                }
+                if a1.len() == a2.len() {
+                    a1.iter().zip(a2.iter()).find_map(|(x, y)| Self::find_concrete_conflict(x, y))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if is_simple(a) && is_simple(b) {
+                    if is_numeric(a) && is_numeric(b) {
+                        None // numeric coercion
+                    } else if std::mem::discriminant(a) != std::mem::discriminant(b) {
+                        Some((a.clone(), b.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    // &self is kept for call-site symmetry with the other instantiation
+    // helpers even though the body only recurses.
     #[allow(clippy::only_used_in_recursion)]
     fn freshen_type(&self, ty: &Type, var_subst: &HashMap<u32, Type>, param_subst: &HashMap<String, Type>) -> Type {
         match ty {
@@ -4373,6 +4497,34 @@ impl<'a> InferCtx<'a> {
             return Err(err);
         }
 
+        // Field writes into immutable records are compile errors. Checked here,
+        // after every substitution source has run, so a generic writer whose
+        // parameter was seeded to the concrete record type is caught too.
+        let writes = std::mem::take(&mut self.field_writes);
+        for (ty, field, span) in &writes {
+            let resolved = self.env.apply_subst(ty);
+            // Tuples are always immutable: t.0 = v can never compile.
+            if matches!(&resolved, Type::Tuple(_)) {
+                self.field_writes = writes.clone();
+                self.mark_error_span(*span);
+                return Err(TypeError::ImmutableField { field: field.clone() });
+            }
+            if let Type::Named { name, .. } = &resolved {
+                if let Some(crate::TypeDef::Record { is_mutable: false, fields, .. }) =
+                    self.env.lookup_type(name)
+                {
+                    // Only flag fields the record actually has: a missing field
+                    // is reported by the HasField constraint with a better message.
+                    if fields.iter().any(|(n, _, _)| n == field) {
+                        self.field_writes = writes.clone();
+                        self.mark_error_span(*span);
+                        return Err(TypeError::ImmutableField { field: field.clone() });
+                    }
+                }
+            }
+        }
+        self.field_writes = writes;
+
         Ok(())
     }
 
@@ -4952,6 +5104,32 @@ impl<'a> InferCtx<'a> {
                 // Try to get the type name
                 let type_name_opt = self.get_type_name(&resolved_receiver);
 
+                // mvar atomic update: counter.update(f) requires f: (T) -> T
+                // where T is the mvar's content type (the receiver's type -
+                // mvars are bound as their content type). Without this the
+                // lambda stayed unconstrained and a wrong body (c ++ "x" on
+                // an Int mvar) crashed at runtime inside the update.
+                if call.method_name == "update"
+                    && call.arg_types.len() == 2
+                    && !matches!(&resolved_receiver, Type::Var(_))
+                {
+                    // arg_types holds the receiver first, then the update fn.
+                    let expected_fn = Type::Function(FunctionType {
+                        params: vec![resolved_receiver.clone()],
+                        ret: Box::new(resolved_receiver.clone()),
+                        type_params: vec![],
+                        required_params: None,
+                        var_bounds: vec![],
+                    });
+                    if let Some(s) = call.span {
+                        self.mark_error_span(Some(s));
+                    }
+                    self.unify_types(&call.arg_types[1], &expected_fn)?;
+                    self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                    made_progress = true;
+                    continue;
+                }
+
                 // If receiver is still a type variable, defer for later iteration
                 // (but not on the final iteration - let it fall through to fallback handling).
                 // Exception: if the method is a known list method, don't defer - we can
@@ -5043,6 +5221,27 @@ impl<'a> InferCtx<'a> {
                 };
 
                 if let Some(type_name) = type_name_opt {
+                // Buffer's methods are compiled to dedicated instructions, so
+                // HM has no signature for them: without these rules
+                // buf.toString() + 1 stayed unconstrained and crashed at
+                // runtime. toString: () -> String; append returns the buffer.
+                if type_name == "Buffer" {
+                    match call.method_name.as_str() {
+                        "toString" if call.arg_types.len() == 1 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &Type::String)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        "append" if call.arg_types.len() == 2 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 // When the call would be resolved through the UNQUALIFIED
                 // overloads and those are still ambiguous for the current
                 // argument types, defer it so other pending calls can resolve
@@ -5142,7 +5341,7 @@ impl<'a> InferCtx<'a> {
                         "Float" | "Float32" | "Float64" |
                         "Int" | "Int8" | "Int16" | "Int32" | "Int64" |
                         "UInt8" | "UInt16" | "UInt32" | "UInt64" |
-                        "BigInt" | "Decimal" => {
+                        "BigInt" | "Decimal" | "Char" => {
                             // Numeric types don't support list-only or string-only methods.
                             // Don't look them up — let the error branch below catch these.
                             let list_and_string_methods = [
@@ -5161,9 +5360,19 @@ impl<'a> InferCtx<'a> {
                             if list_and_string_methods.contains(&call.method_name.as_str()) {
                                 None
                             } else {
-                                // Look up generic unqualified builtin (accepts any type via Var param)
+                                // Look up the unqualified builtin: either generic (Var
+                                // first param accepts any receiver) or one whose first
+                                // param is the same primitive as the receiver (e.g.
+                                // floor: Float -> Int on a Float receiver). The latter
+                                // ensures the builtin's RETURN type is unified too, so
+                                // `x: Float = 3.14.floor()` is caught as a mismatch.
+                                let recv = self.env.apply_subst(&call.receiver_ty);
                                 self.env.functions.get(&call.method_name).cloned().filter(|ft| {
-                                    matches!(ft.params.first(), Some(Type::Var(_)))
+                                    match ft.params.first() {
+                                        Some(Type::Var(_)) => true,
+                                        Some(p) => std::mem::discriminant(p) == std::mem::discriminant(&recv),
+                                        None => false,
+                                    }
                                 })
                             }
                         }
@@ -5788,7 +5997,25 @@ impl<'a> InferCtx<'a> {
                                     if let (Type::Function(arg_fn), Type::Function(param_fn)) =
                                         (&resolved_arg, &resolved_param)
                                     {
-                                        // Check if any parameter types conflict (both resolved to concrete types)
+                                        // A conflict between CONCRETE sub-components is definite
+                                        // even when other parts still hold type vars: a lambda
+                                        // (f) => f("oops") mapped over List[(Int) -> Int] has arg
+                                        // type ((String) -> ?r) -> ?s — the String/Int clash is
+                                        // real although ?r is open. Walk both types in parallel,
+                                        // ignoring vars, and report the innermost concrete clash.
+                                        for (arg_p, param_p) in arg_fn.params.iter().zip(param_fn.params.iter()) {
+                                            let ap = self.env.apply_subst(arg_p);
+                                            let pp = self.env.apply_subst(param_p);
+                                            if let Some((found, expected)) = Self::find_concrete_conflict(&ap, &pp) {
+                                                self.mark_error_span(call.span);
+                                                return Err(TypeError::Mismatch {
+                                                    expected: expected.display(),
+                                                    found: found.display(),
+                                                });
+                                            }
+                                        }
+                                        // Legacy check retained for fully concrete params (covers
+                                        // cases find_concrete_conflict is conservative about).
                                         for (arg_p, param_p) in arg_fn.params.iter().zip(param_fn.params.iter()) {
                                             if !arg_p.has_any_type_var() && !param_p.has_any_type_var()
                                                 && self.unify_types(arg_p, param_p).is_err() {
@@ -7519,6 +7746,7 @@ impl<'a> InferCtx<'a> {
 
     /// Infer the type of an expression and store it for later retrieval.
     pub fn infer_expr(&mut self, expr: &Expr) -> Result<Type, TypeError> {
+        self.instantiation_span = Some(expr.span());
         let ty = match self.infer_expr_inner(expr) {
             Ok(ty) => {
                 // A successful inference means any earlier error was caught and
@@ -9035,8 +9263,12 @@ impl<'a> InferCtx<'a> {
                                 self.infer_binding(binding)?;
                             }
                         }
-                        Stmt::Assign(target, expr, _) => {
+                        Stmt::Assign(target, expr, assign_span) => {
+                            // Attach the assignment's span to every unification so a
+                            // mismatch points at this statement, not the whole function.
                             let expr_ty = self.infer_expr(expr)?;
+                            let value_span = expr.span();
+                            let _ = assign_span;
                             match target {
                                 nostos_syntax::ast::AssignTarget::Var(ident) => {
                                     if let Some((var_ty, mutable)) = self.env.lookup(&ident.node) {
@@ -9045,14 +9277,15 @@ impl<'a> InferCtx<'a> {
                                                 ident.node.clone(),
                                             ));
                                         }
-                                        self.unify(expr_ty, var_ty.clone());
+                                        self.unify_at(var_ty.clone(), expr_ty, value_span);
                                     } else {
                                         return Err(TypeError::UnknownIdent(ident.node.clone()));
                                     }
                                 }
                                 nostos_syntax::ast::AssignTarget::Field(obj, field) => {
                                     let obj_ty = self.infer_expr(obj)?;
-                                    self.require_field(obj_ty, &field.node, expr_ty);
+                                    self.field_writes.push((obj_ty.clone(), field.node.clone(), Some(value_span)));
+                                    self.require_field_at(obj_ty, &field.node, expr_ty, Some(value_span));
                                 }
                                 nostos_syntax::ast::AssignTarget::Index(obj, idx) => {
                                     let obj_ty = self.infer_expr(obj)?;
@@ -9061,12 +9294,12 @@ impl<'a> InferCtx<'a> {
                                     let resolved_obj = self.env.apply_subst(&obj_ty);
                                     match &resolved_obj {
                                         Type::Map(key_ty, val_ty) => {
-                                            self.unify(idx_ty, (**key_ty).clone());
-                                            self.unify(expr_ty, (**val_ty).clone());
+                                            self.unify_at_last((**key_ty).clone(), idx_ty, idx.span());
+                                            self.unify_at_last((**val_ty).clone(), expr_ty, value_span);
                                         }
                                         Type::List(elem_ty) => {
-                                            self.unify(idx_ty, Type::Int);
-                                            self.unify(expr_ty, (**elem_ty).clone());
+                                            self.unify_at_last(Type::Int, idx_ty, idx.span());
+                                            self.unify_at_last((**elem_ty).clone(), expr_ty, value_span);
                                         }
                                         _ => {
                                             // Unknown container type - no constraint
@@ -9420,6 +9653,9 @@ impl<'a> InferCtx<'a> {
 
                 // Record method call for post-solve UFCS type checking
                 // This handles cases where receiver type is not yet resolved
+                if let Type::Var(id) = &ret_ty {
+                    self.method_ret_vars.insert(*id);
+                }
                 self.pending_method_calls.push(PendingMethodCall {
                     receiver_ty: receiver_ty.clone(),
                     method_name: method.node.clone(),
@@ -9749,6 +9985,23 @@ impl<'a> InferCtx<'a> {
                         // The compiler will dispatch to {typeLower}{Op}Scalar function
                         self.require_trait_at(left_ty.clone(), "Num", op_span);
                         Ok(left_ty)
+                    }
+                    // Method-call result variable + Float operand: the call may
+                    // resolve to an Int-returning builtin (round, floor, length...),
+                    // and Int/Float mixing coerces to Float, so the result is Float
+                    // either way. Eagerly unifying the var with Float here would
+                    // make the later pending-method return unification fail.
+                    (Type::Var(id), Type::Float | Type::Float64)
+                        if self.method_ret_vars.contains(id) =>
+                    {
+                        self.require_trait_at(left_ty.clone(), "Num", op_span);
+                        Ok(Type::Float)
+                    }
+                    (Type::Float | Type::Float64, Type::Var(id))
+                        if self.method_ret_vars.contains(id) =>
+                    {
+                        self.require_trait_at(right_ty.clone(), "Num", op_span);
+                        Ok(Type::Float)
                     }
                     // Type variable + concrete numeric
                     (Type::Var(id), Type::Float | Type::Int | Type::Float64 | Type::Int64) => {
@@ -10202,6 +10455,9 @@ impl<'a> InferCtx<'a> {
                                 if let Some(field_types) = concrete_field_types {
                                     // Validate pattern arity matches constructor field count
                                     if pats.len() != field_types.len() {
+                                        // Point the error at the constructor pattern itself,
+                                        // not the whole enclosing match/function.
+                                        self.mark_error_span(Some(name.span));
                                         return Err(TypeError::ArityMismatch {
                                             expected: field_types.len(),
                                             found: pats.len(),
@@ -10216,6 +10472,7 @@ impl<'a> InferCtx<'a> {
                                 } else {
                                     // Validate pattern arity matches constructor param count
                                     if pats.len() != f.params.len() {
+                                        self.mark_error_span(Some(name.span));
                                         return Err(TypeError::ArityMismatch {
                                             expected: f.params.len(),
                                             found: pats.len(),
