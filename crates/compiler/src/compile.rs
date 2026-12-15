@@ -1475,6 +1475,11 @@ pub struct Compiler {
     /// Template definitions: qualified name -> FnDef
     /// Templates are compile-time functions for metaprogramming
     templates: HashMap<String, FnDef>,
+    /// Defining module for each template (same keys as `templates`).
+    /// Used to resolve unqualified names in a template's quote body against
+    /// the module the template was defined in (hygiene), so a template can
+    /// call its own module's helpers when expanded in another module.
+    template_modules: HashMap<String, String>,
     /// Current decorator expansion context (for error messages)
     /// Contains (decorator_name, decorator_span, template_span) when inside apply_decorators
     current_decorator_context: Option<(String, Span, Span)>,
@@ -1830,6 +1835,7 @@ impl Compiler {
             checked_bindings: HashMap::new(),
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
+            template_modules: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -2590,6 +2596,7 @@ impl Compiler {
             checked_bindings: HashMap::new(),
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
+            template_modules: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -3087,10 +3094,11 @@ impl Compiler {
             let template_body = &template.clauses[0].body;
 
             let expanded_ast = if let Expr::Quote(inner, _) = template_body {
-                self.substitute_splices_in_ast(
+                let quote_ast = self.hygienize_template_ast(
                     &self.expr_to_ast_value(inner),
-                    &substitutions
-                )
+                    &template_name,
+                );
+                self.substitute_splices_in_ast(&quote_ast, &substitutions)
             } else {
                 // For non-quote bodies, try to evaluate as AST
                 self.expr_to_ast_value(template_body)
@@ -3337,7 +3345,241 @@ impl Compiler {
 
     /// Expand a template call by substituting parameters and compiling the result.
     /// Returns the expanded expression ready to be compiled.
-    fn expand_template(&self, template: &FnDef, args: &[CallArg]) -> Result<Expr, CompileError> {
+    /// Resolve unqualified global references in a template's quoted AST against
+    /// the template's defining module (hygiene). A template defined in module A
+    /// may call A's own helpers or constants; when it expands inside another
+    /// module those unqualified names would otherwise resolve in the target
+    /// module's scope and fail (or bind to a different function). Names bound
+    /// locally inside the quote (let bindings, lambda/fn params, match/catch
+    /// patterns) stay untouched, and spliced fragments are caller code, so the
+    /// walk never descends into AstKind::Splice.
+    fn hygienize_template_ast(&self, ast: &AstValue, template_key: &str) -> AstValue {
+        let Some(def_module) = self.template_modules.get(template_key) else {
+            return ast.clone();
+        };
+        if def_module.is_empty() || *def_module == self.module_path.join(".") {
+            return ast.clone();
+        }
+        let mut locals: Vec<HashSet<String>> = vec![HashSet::new()];
+        self.hygienize_ast(ast, def_module, &mut locals)
+    }
+
+    /// Does `module` define an item named `name` (function, type or constant)?
+    fn template_module_defines(&self, module: &str, name: &str) -> bool {
+        let qualified = format!("{}.{}", module, name);
+        self.function_visibility.contains_key(&qualified)
+            || self.constants.contains_key(&qualified)
+    }
+
+    /// Build the AST for `module.name` as a nested field-access chain.
+    fn qualified_name_ast(&self, module: &str, name: &str, like: &AstValue) -> AstValue {
+        use value::{AstKind, AstValue};
+        let mut segments = module.split('.');
+        let first = segments.next().unwrap_or(module);
+        let mut expr = AstValue::with_span(
+            AstKind::Var(first.to_string()), like.file_id, like.start, like.end,
+        );
+        for seg in segments {
+            expr = AstValue::with_span(
+                AstKind::FieldAccess { expr: Box::new(expr), field: seg.to_string() },
+                like.file_id, like.start, like.end,
+            );
+        }
+        AstValue::with_span(
+            AstKind::FieldAccess { expr: Box::new(expr), field: name.to_string() },
+            like.file_id, like.start, like.end,
+        )
+    }
+
+    /// Collect the variable names a pattern AST binds.
+    fn collect_ast_pattern_locals(ast: &AstValue, out: &mut HashSet<String>) {
+        use value::AstKind;
+        match &ast.kind {
+            AstKind::PatternVar(name) => { out.insert(name.clone()); }
+            AstKind::PatternTuple(items) => {
+                for item in items { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternList { elements, rest } => {
+                for item in elements { Self::collect_ast_pattern_locals(item, out); }
+                if let Some(rest) = rest { Self::collect_ast_pattern_locals(rest, out); }
+            }
+            AstKind::PatternConstructor { args, .. } => {
+                for item in args { Self::collect_ast_pattern_locals(item, out); }
+            }
+            _ => {}
+        }
+    }
+
+    fn hygienize_ast(
+        &self,
+        ast: &AstValue,
+        def_module: &str,
+        locals: &mut Vec<HashSet<String>>,
+    ) -> AstValue {
+        use value::{AstKind, AstValue};
+
+        let is_local = |locals: &Vec<HashSet<String>>, name: &str| {
+            locals.iter().any(|scope| scope.contains(name))
+        };
+
+        let kind = match &ast.kind {
+            AstKind::Var(name) => {
+                if !name.contains('.')
+                    && !is_local(locals, name)
+                    && self.template_module_defines(def_module, name)
+                {
+                    return self.qualified_name_ast(def_module, name, ast);
+                }
+                ast.kind.clone()
+            }
+            AstKind::BinOp { op, left, right } => AstKind::BinOp {
+                op: op.clone(),
+                left: Box::new(self.hygienize_ast(left, def_module, locals)),
+                right: Box::new(self.hygienize_ast(right, def_module, locals)),
+            },
+            AstKind::UnaryOp { op, operand } => AstKind::UnaryOp {
+                op: op.clone(),
+                operand: Box::new(self.hygienize_ast(operand, def_module, locals)),
+            },
+            AstKind::Call { func, args } => AstKind::Call {
+                func: Box::new(self.hygienize_ast(func, def_module, locals)),
+                args: args.iter()
+                    .map(|(n, a)| (n.clone(), self.hygienize_ast(a, def_module, locals)))
+                    .collect(),
+            },
+            AstKind::MethodCall { receiver, method, args } => AstKind::MethodCall {
+                receiver: Box::new(self.hygienize_ast(receiver, def_module, locals)),
+                method: method.clone(),
+                args: args.iter().map(|a| self.hygienize_ast(a, def_module, locals)).collect(),
+            },
+            AstKind::FieldAccess { expr, field } => AstKind::FieldAccess {
+                expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
+                field: field.clone(),
+            },
+            AstKind::Index { expr, index } => AstKind::Index {
+                expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
+                index: Box::new(self.hygienize_ast(index, def_module, locals)),
+            },
+            AstKind::Lambda { params, body } => {
+                locals.push(params.iter().cloned().collect());
+                let body = Box::new(self.hygienize_ast(body, def_module, locals));
+                locals.pop();
+                AstKind::Lambda { params: params.clone(), body }
+            }
+            AstKind::Block { stmts, result } => {
+                locals.push(HashSet::new());
+                let stmts = stmts.iter()
+                    .map(|s| self.hygienize_ast(s, def_module, locals))
+                    .collect();
+                let result = Box::new(self.hygienize_ast(result, def_module, locals));
+                locals.pop();
+                AstKind::Block { stmts, result }
+            }
+            AstKind::Let { pattern, value } => {
+                // Hygienize the value first: the binding is not visible in its
+                // own initializer, and rebinding (`sum = sum + 1`) refers to
+                // the existing local, which an earlier Let already recorded.
+                let value = Box::new(self.hygienize_ast(value, def_module, locals));
+                let mut bound = HashSet::new();
+                Self::collect_ast_pattern_locals(pattern, &mut bound);
+                if let Some(scope) = locals.last_mut() {
+                    scope.extend(bound);
+                }
+                AstKind::Let { pattern: pattern.clone(), value }
+            }
+            AstKind::If { cond, then_branch, else_branch } => AstKind::If {
+                cond: Box::new(self.hygienize_ast(cond, def_module, locals)),
+                then_branch: Box::new(self.hygienize_ast(then_branch, def_module, locals)),
+                else_branch: else_branch.as_ref()
+                    .map(|e| Box::new(self.hygienize_ast(e, def_module, locals))),
+            },
+            AstKind::Match { expr, arms } => AstKind::Match {
+                expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
+                arms: arms.iter().map(|(pattern, body)| {
+                    let mut bound = HashSet::new();
+                    Self::collect_ast_pattern_locals(pattern, &mut bound);
+                    locals.push(bound);
+                    let body = self.hygienize_ast(body, def_module, locals);
+                    locals.pop();
+                    (pattern.clone(), body)
+                }).collect(),
+            },
+            AstKind::Try { body, catch_arms, finally } => AstKind::Try {
+                body: Box::new(self.hygienize_ast(body, def_module, locals)),
+                catch_arms: catch_arms.iter().map(|(pattern, body)| {
+                    let mut bound = HashSet::new();
+                    Self::collect_ast_pattern_locals(pattern, &mut bound);
+                    locals.push(bound);
+                    let body = self.hygienize_ast(body, def_module, locals);
+                    locals.pop();
+                    (pattern.clone(), body)
+                }).collect(),
+                finally: finally.as_ref()
+                    .map(|f| Box::new(self.hygienize_ast(f, def_module, locals))),
+            },
+            AstKind::Throw(inner) => AstKind::Throw(
+                Box::new(self.hygienize_ast(inner, def_module, locals))
+            ),
+            AstKind::List(items) => AstKind::List(
+                items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
+            ),
+            AstKind::Tuple(items) => AstKind::Tuple(
+                items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
+            ),
+            AstKind::Record { type_name, fields } => AstKind::Record {
+                type_name: type_name.as_ref().map(|n| {
+                    if !n.contains('.') && self.template_module_defines(def_module, n) {
+                        format!("{}.{}", def_module, n)
+                    } else {
+                        n.clone()
+                    }
+                }),
+                fields: fields.iter()
+                    .map(|(n, v)| (n.clone(), self.hygienize_ast(v, def_module, locals)))
+                    .collect(),
+            },
+            AstKind::Map { entries } => AstKind::Map {
+                entries: entries.iter()
+                    .map(|(k, v)| (
+                        self.hygienize_ast(k, def_module, locals),
+                        self.hygienize_ast(v, def_module, locals),
+                    ))
+                    .collect(),
+            },
+            AstKind::FnDef { name, params, body, return_type } => {
+                let mut scope: HashSet<String> =
+                    params.iter().map(|(n, _)| n.clone()).collect();
+                scope.insert(name.clone());
+                locals.push(scope);
+                let body = Box::new(self.hygienize_ast(body, def_module, locals));
+                locals.pop();
+                AstKind::FnDef {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body,
+                    return_type: return_type.clone(),
+                }
+            }
+            AstKind::TraitImpl { trait_name, type_name, methods } => AstKind::TraitImpl {
+                trait_name: trait_name.clone(),
+                type_name: type_name.clone(),
+                methods: methods.iter()
+                    .map(|m| self.hygienize_ast(m, def_module, locals))
+                    .collect(),
+            },
+            AstKind::Items(items) => AstKind::Items(
+                items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
+            ),
+            // Splices are caller code: they must resolve in the caller's scope.
+            AstKind::Splice(_) => ast.kind.clone(),
+            // Literals, patterns and type definitions carry no expression names.
+            _ => ast.kind.clone(),
+        };
+
+        AstValue::with_span(kind, ast.file_id, ast.start, ast.end)
+    }
+
+    fn expand_template(&self, template: &FnDef, template_key: &str, args: &[CallArg]) -> Result<Expr, CompileError> {
         // Get template parameters
         let params: Vec<String> = template.clauses[0].params.iter()
             .filter_map(|p| match &p.pattern {
@@ -3369,11 +3611,13 @@ impl Compiler {
 
         // If the body is a quote expression, extract and expand its content
         if let Expr::Quote(inner, _) = body {
-            // Substitute splices in the quoted expression
-            let expanded_ast = self.substitute_splices_in_ast(
+            // Resolve the template's own global references against its
+            // defining module, then substitute splices (caller code).
+            let quote_ast = self.hygienize_template_ast(
                 &self.expr_to_ast_value(inner),
-                &substitutions
+                template_key,
             );
+            let expanded_ast = self.substitute_splices_in_ast(&quote_ast, &substitutions);
             // Convert back to Expr
             self.ast_value_to_expr(&expanded_ast)
         } else {
@@ -3484,11 +3728,13 @@ impl Compiler {
 
                 // Expand the template body for this clause
                 let (new_body, mut clause_generated_fns) = if let Expr::Quote(inner, _) = template_body {
-                    // Substitute splices in the quoted expression
-                    let expanded_ast = self.substitute_splices_in_ast(
+                    // Resolve the template's own global references against its
+                    // defining module, then substitute splices (caller code).
+                    let quote_ast = self.hygienize_template_ast(
                         &self.expr_to_ast_value(inner),
-                        &substitutions
+                        &template_name,
                     );
+                    let expanded_ast = self.substitute_splices_in_ast(&quote_ast, &substitutions);
                     // Extract body expression and any generated functions
                     self.extract_body_and_generated_fns(&expanded_ast, decorator)?
                 } else {
@@ -10247,6 +10493,7 @@ impl Compiler {
         if def.is_template {
             // Store template for later expansion
             let qualified_name = self.qualify_name(&def.name.node);
+            self.template_modules.insert(qualified_name.clone(), self.module_path.join("."));
             self.templates.insert(qualified_name, def.clone());
             return Ok(());
         }
@@ -17422,12 +17669,12 @@ impl Compiler {
             let qualified_name = self.resolve_name(name);
             if let Some(template) = self.templates.get(&qualified_name).cloned() {
                 // Expand the template and compile the result
-                let expanded_expr = self.expand_template(&template, args)?;
+                let expanded_expr = self.expand_template(&template, &qualified_name, args)?;
                 return self.compile_expr_tail(&expanded_expr, is_tail);
             }
             // Also check unqualified name
             if let Some(template) = self.templates.get(name).cloned() {
-                let expanded_expr = self.expand_template(&template, args)?;
+                let expanded_expr = self.expand_template(&template, name, args)?;
                 return self.compile_expr_tail(&expanded_expr, is_tail);
             }
         }
@@ -29178,6 +29425,34 @@ fn load_stdlib_into_compiler(compiler: &mut Compiler, stdlib_path: &std::path::P
 impl Compiler {
     /// Compile a list of items (can be called recursively for nested modules).
     fn compile_items(&mut self, items: &[Item]) -> Result<(), CompileError> {
+        // Pre-pass: reject capitalized plain bindings up front. Capitalized
+        // identifiers are types/constructors in expression position, so such a
+        // binding could never be referenced; without this check the first USE
+        // of the name fails with a misleading "unknown type" instead.
+        for item in items {
+            if let Item::Binding(binding) = item {
+                // A capitalized name parses as a constructor pattern, so check
+                // both pattern shapes.
+                let bound_name = match &binding.pattern {
+                    Pattern::Var(ident) => Some(&ident.node),
+                    Pattern::Variant(ident, VariantPatternFields::Unit, _) => Some(&ident.node),
+                    _ => None,
+                };
+                if let Some(name) = bound_name {
+                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                        return Err(CompileError::TypeError {
+                            message: format!(
+                                "top-level binding `{}` must start with a lowercase letter; \
+                                 for a capitalized constant use `const {} = ...`",
+                                name, name
+                            ),
+                            span: binding.span,
+                        });
+                    }
+                }
+            }
+        }
+
         // Pre-pass: collect names of local (inline) modules defined in this scope
         // This allows us to defer use statements that reference them
         let local_module_names: std::collections::HashSet<String> = items.iter()

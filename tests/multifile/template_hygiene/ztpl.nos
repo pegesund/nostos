@@ -1,0 +1,21 @@
+# Helpers and constant live in the template's own module: expansions in other
+# modules must still resolve them (template hygiene).
+pub bump(n: Int) -> Int = n + 7
+pub const FACTOR = 100
+
+pub template logged(fn) = quote {
+    bump(~fn.body)
+}
+
+pub template scaled(fn) = quote {
+    ~fn.body * FACTOR
+}
+
+pub template shadowtest(fn) = quote {
+    bump = 1000
+    bump + ~fn.body
+}
+
+pub template astpl(x) = quote {
+    bump(~x) * 2
+}

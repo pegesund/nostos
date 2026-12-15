@@ -3654,6 +3654,9 @@ impl Compiler {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
                     let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                     self.templates.insert(qualified_name, fn_def.clone());
                 }
@@ -3699,6 +3702,9 @@ impl Compiler {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
                     let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                     self.templates.insert(qualified_name, fn_def.clone());
                 }
@@ -3814,6 +3820,7 @@ impl Compiler {
         for item in &module.items {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
+                    self.template_modules.insert(fn_def.name.node.clone(), self.module_path.join("."));
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                 }
             }
@@ -3986,6 +3993,7 @@ impl Compiler {
         for item in items {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
+                    self.template_modules.insert(fn_def.name.node.clone(), self.module_path.join("."));
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                 }
             }
