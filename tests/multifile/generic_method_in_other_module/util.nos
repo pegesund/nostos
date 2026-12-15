@@ -1,0 +1,4 @@
+# Generic helpers for main.nos.
+pub twice(s) = s.toInt() * 2
+
+pub doubled(x) = x + x

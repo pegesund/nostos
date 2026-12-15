@@ -1,0 +1,5 @@
+# expect: 15
+# Generic functions of another module, specialized for the argument types
+# of each call (Float.toInt gives Int).
+use util.{twice, doubled}
+main() = twice(2.5) + doubled(2) + doubled(1.5).toInt() + 4
