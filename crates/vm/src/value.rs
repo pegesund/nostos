@@ -274,7 +274,7 @@ pub enum AstKind {
     /// Match expression: match expr { arms }
     Match {
         expr: Box<AstValue>,
-        arms: Vec<(AstValue, AstValue)>, // (pattern, body)
+        arms: Vec<(AstValue, Option<AstValue>, AstValue)>, // (pattern, guard, body)
     },
     /// Let binding: let pattern = value
     Let {
@@ -449,8 +449,11 @@ impl fmt::Display for AstValue {
             }
             AstKind::Match { expr, arms } => {
                 write!(f, "match {} {{ ", expr)?;
-                for (pat, body) in arms {
-                    write!(f, "{} -> {}, ", pat, body)?;
+                for (pat, guard, body) in arms {
+                    match guard {
+                        Some(g) => write!(f, "{} when {} -> {}, ", pat, g, body)?,
+                        None => write!(f, "{} -> {}, ", pat, body)?,
+                    }
                 }
                 write!(f, "}}")
             }

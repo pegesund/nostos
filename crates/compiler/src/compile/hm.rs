@@ -218,6 +218,7 @@ impl Compiler {
         for (mvar_name, mvar_info) in &self.mvars {
             let mvar_type = self.type_name_to_type(&mvar_info.type_name);
             env.bindings.insert(mvar_name.clone(), (mvar_type.clone(), true));
+            env.nonlocal_bindings.insert(mvar_name.clone());
         }
 
         // Register top-level bindings (expensive: involves InferCtx)
@@ -232,8 +233,10 @@ impl Compiler {
                         let type_str = self.type_expr_to_string(ty_expr);
                         let binding_type = self.type_name_to_type(&type_str);
                         env.bind(bind_name.to_string(), binding_type.clone(), false);
+                        env.nonlocal_bindings.insert(bind_name.to_string());
                         if binding_name.as_str() != bind_name {
                             env.bind(binding_name.clone(), binding_type, false);
+                            env.nonlocal_bindings.insert(binding_name.clone());
                         }
                     } else if !matches!(&binding.value, nostos_syntax::Expr::Lambda(_, _, _)) {
                         // Skip lambda bindings - registered via ctx.infer_binding() later
@@ -254,8 +257,10 @@ impl Compiler {
                 for (name, qualified, ty) in inferred {
                     let resolved = tmp_ctx.apply_full_subst(&ty);
                     env.bind(name.clone(), resolved.clone(), false);
+                    env.nonlocal_bindings.insert(name.clone());
                     if qualified != name {
-                        env.bind(qualified, resolved, false);
+                        env.bind(qualified.clone(), resolved.clone(), false);
+                        env.nonlocal_bindings.insert(qualified);
                     }
                 }
                 // Advance the main env's var counter past all vars used in tmp_env
@@ -454,6 +459,7 @@ impl Compiler {
                         if !env.bindings.contains_key(local_name) {
                             let mvar_type = self.type_name_to_type(&mvar_info.type_name);
                             env.bindings.insert(local_name.to_string(), (mvar_type, true));
+                            env.nonlocal_bindings.insert(local_name.to_string());
                         }
                     } else {
                         // mvar with no dots - it's a top-level mvar, already registered with full name
@@ -470,6 +476,7 @@ impl Compiler {
                 if !env.bindings.contains_key(local_name) {
                     let mvar_type = self.type_name_to_type(&mvar_info.type_name);
                     env.bindings.insert(local_name.clone(), (mvar_type, true));
+                    env.nonlocal_bindings.insert(local_name.clone());
                 }
             }
         }
@@ -907,8 +914,10 @@ impl Compiler {
                 for (name, qualified, ty) in inferred {
                     let resolved = tmp_ctx.apply_full_subst(&ty);
                     env.bind(name.clone(), resolved.clone(), false);
+                    env.nonlocal_bindings.insert(name.clone());
                     if qualified != name {
-                        env.bind(qualified, resolved, false);
+                        env.bind(qualified.clone(), resolved.clone(), false);
+                        env.nonlocal_bindings.insert(qualified);
                     }
                 }
                 if tmp_env.next_var > env.next_var {

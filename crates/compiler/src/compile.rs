@@ -2846,7 +2846,9 @@ impl Compiler {
             Expr::Match(scrutinee, arms, _) => AstKind::Match {
                 expr: Box::new(self.expr_to_ast_value(scrutinee)),
                 arms: arms.iter().map(|arm| {
-                    (self.pattern_to_ast_value(&arm.pattern), self.expr_to_ast_value(&arm.body))
+                    (self.pattern_to_ast_value(&arm.pattern),
+                     arm.guard.as_ref().map(|g| self.expr_to_ast_value(g)),
+                     self.expr_to_ast_value(&arm.body))
                 }).collect(),
             },
 
@@ -3495,13 +3497,15 @@ impl Compiler {
             },
             AstKind::Match { expr, arms } => AstKind::Match {
                 expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
-                arms: arms.iter().map(|(pattern, body)| {
+                arms: arms.iter().map(|(pattern, guard, body)| {
                     let mut bound = HashSet::new();
                     Self::collect_ast_pattern_locals(pattern, &mut bound);
                     locals.push(bound);
+                    let guard = guard.as_ref()
+                        .map(|g| self.hygienize_ast(g, def_module, locals));
                     let body = self.hygienize_ast(body, def_module, locals);
                     locals.pop();
-                    (pattern.clone(), body)
+                    (pattern.clone(), guard, body)
                 }).collect(),
             },
             AstKind::Try { body, catch_arms, finally } => AstKind::Try {
@@ -4523,8 +4527,9 @@ impl Compiler {
             }
             AstKind::Match { expr, arms } => AstKind::Match {
                 expr: Box::new(self.substitute_splices_in_ast(expr, substitutions)),
-                arms: arms.iter().map(|(p, e)| {
+                arms: arms.iter().map(|(p, g, e)| {
                     (self.substitute_splices_in_ast(p, substitutions),
+                     g.as_ref().map(|g| self.substitute_splices_in_ast(g, substitutions)),
                      self.substitute_splices_in_ast(e, substitutions))
                 }).collect(),
             },
@@ -5736,6 +5741,27 @@ impl Compiler {
                 Expr::Try(Box::new(body_expr), arms?, finally_expr, span)
             }
 
+            AstKind::Match { expr, arms } => {
+                let scrutinee = self.ast_value_to_expr(expr)?;
+                let match_arms: Result<Vec<_>, _> = arms.iter()
+                    .map(|(pat, guard, arm_body)| {
+                        let pattern = self.ast_value_to_pattern(pat)?;
+                        let guard = match guard {
+                            Some(g) => Some(self.ast_value_to_expr(g)?),
+                            None => None,
+                        };
+                        let body = self.ast_value_to_expr(arm_body)?;
+                        Ok(MatchArm {
+                            pattern,
+                            guard,
+                            body,
+                            span,
+                        })
+                    })
+                    .collect();
+                Expr::Match(Box::new(scrutinee), match_arms?, span)
+            }
+
             AstKind::Throw(inner) => {
                 // Throw is compiled as a function call to panic or throw builtin
                 // For now, represent it as a call to throw()
@@ -5825,6 +5851,36 @@ impl Compiler {
             }
             // For variable AST nodes used as patterns, treat as pattern var
             AstKind::Var(name) => Ok(Pattern::Var(Ident { node: name.clone(), span })),
+            AstKind::PatternConstructor { name, args } => {
+                let fields = if args.is_empty() {
+                    VariantPatternFields::Unit
+                } else {
+                    let pats: Result<Vec<_>, _> = args.iter()
+                        .map(|a| self.ast_value_to_pattern(a))
+                        .collect();
+                    VariantPatternFields::Positional(pats?)
+                };
+                Ok(Pattern::Variant(Ident { node: name.clone(), span }, fields, span))
+            }
+            AstKind::PatternTuple(items) => {
+                let pats: Result<Vec<_>, _> = items.iter()
+                    .map(|i| self.ast_value_to_pattern(i))
+                    .collect();
+                Ok(Pattern::Tuple(pats?, span))
+            }
+            AstKind::PatternList { elements, rest } => {
+                if elements.is_empty() && rest.is_none() {
+                    return Ok(Pattern::List(ListPattern::Empty, span));
+                }
+                let pats: Result<Vec<_>, _> = elements.iter()
+                    .map(|e| self.ast_value_to_pattern(e))
+                    .collect();
+                let rest_pat = match rest {
+                    Some(r) => Some(Box::new(self.ast_value_to_pattern(r)?)),
+                    None => None,
+                };
+                Ok(Pattern::List(ListPattern::Cons(pats?, rest_pat), span))
+            }
             _ => Err(CompileError::TypeError {
                 message: format!("cannot convert AST node to pattern: {:?}", ast.kind),
                 span,

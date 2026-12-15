@@ -1493,6 +1493,20 @@ match n {
     x when x < 0 -> "negative",
     _ -> "zero"
 }
+
+# Variable pinning (Erlang-style): a pattern variable that names an existing
+# IMMUTABLE local is an equality test against that local, not a new binding.
+v = 5
+match 10 { v -> "same", _ -> "different" }   # "different" (10 != 5)
+match (3, 3) { (x, x) -> "eq", _ -> "ne" }   # "eq": second x pins the first
+
+# A MUTABLE local is rebound by the match (the assignment persists after it):
+var m = 5
+match 10 { m -> m }   # matches, m is now 10
+
+# Because pins and guards can fail, neither counts as a catch-all:
+# a match needs an unguarded wildcard/fresh-variable arm (or full
+# constructor coverage) to be exhaustive.
 ```
 
 ## Collections

@@ -499,6 +499,15 @@ pub struct InferCtx<'a> {
     /// E.g., if both IntTree and StrTree have a `Node` constructor, and the function returns
     /// `StrTree`, prefer `StrTree.Node` over `IntTree.Node`.
     current_declared_return_type: Option<String>,
+    /// True while inferring a match/catch-arm pattern: a pattern variable that
+    /// names an existing immutable function-local is a PIN (equality test), so
+    /// its type must unify with the scrutinee instead of binding fresh.
+    in_match_pattern: bool,
+    /// Names bound by the CURRENT function clause's own inference (params,
+    /// lets, arm bindings). Pinning applies only to these: env.bindings also
+    /// holds module-level values and residue from earlier inference passes,
+    /// which are not locals at the VM level and must never pin.
+    fn_local_names: std::collections::HashSet<String>,
     /// Ambiguous bare unit constructors (several types share the name, no
     /// expected-type hint at collection time): each gets a fresh var that
     /// ordinary unification resolves (annotation, parameter, scrutinee);
@@ -577,6 +586,8 @@ impl<'a> InferCtx<'a> {
             polymorphic_body_deferred_overloads: Vec::new(),
             freshened_binding_vars: Vec::new(),
             current_declared_return_type: None,
+            in_match_pattern: false,
+            fn_local_names: std::collections::HashSet::new(),
             deferred_unit_ctors: Vec::new(),
             loop_break_type_stack: Vec::new(),
             fn_return_type_stack: Vec::new(),
@@ -10170,6 +10181,22 @@ impl<'a> InferCtx<'a> {
             Pattern::Wildcard(_) => Ok(()),
 
             Pattern::Var(ident) => {
+                // Pattern-variable pinning (match/catch arms only): a name that
+                // is already an immutable function-local compiles to an equality
+                // test against that local, so the scrutinee's type must unify
+                // with the local's instead of a fresh binding. A mutable local
+                // is REBOUND by the match (assigned the scrutinee), which is the
+                // same unification. Module-level bindings and mvars are not
+                // locals at the VM level and never pin.
+                if self.in_match_pattern
+                    && self.fn_local_names.contains(&ident.node)
+                {
+                    if let Some((existing_ty, _mutable)) = self.env.lookup(&ident.node).cloned() {
+                        self.unify_at(expected.clone(), existing_ty, ident.span);
+                        return Ok(());
+                    }
+                }
+                self.fn_local_names.insert(ident.node.clone());
                 self.env.bind(ident.node.clone(), expected.clone(), false);
                 Ok(())
             }
@@ -11050,8 +11077,13 @@ impl<'a> InferCtx<'a> {
     ) -> Result<(), TypeError> {
         let saved_bindings = self.env.bindings.clone();
 
-        // Infer pattern against scrutinee
-        self.infer_pattern(&arm.pattern, scrutinee_ty)?;
+        // Infer pattern against scrutinee (with pinning semantics for
+        // pattern variables that name existing immutable locals).
+        let saved_in_match_pattern = self.in_match_pattern;
+        self.in_match_pattern = true;
+        let pattern_result = self.infer_pattern(&arm.pattern, scrutinee_ty);
+        self.in_match_pattern = saved_in_match_pattern;
+        pattern_result?;
 
         // After pattern inference, set current_declared_return_type so that constructor
         // expressions in the arm body can be disambiguated when multiple variant types
@@ -12158,6 +12190,10 @@ impl<'a> InferCtx<'a> {
     /// Infer types for a function clause.
     fn infer_clause(&mut self, clause: &FnClause) -> Result<(Vec<Type>, Type), TypeError> {
         let saved_bindings = self.env.bindings.clone();
+        // Fresh set of function-local names for this clause (pattern pinning):
+        // env.bindings may hold module-level values and residue from earlier
+        // inference, which must never pin.
+        self.fn_local_names.clear();
         let func_name = self.current_function.clone().unwrap_or_default();
 
         let mut param_types = Vec::new();

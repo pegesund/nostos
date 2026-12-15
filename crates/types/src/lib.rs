@@ -706,6 +706,10 @@ impl std::error::Error for TypeErrorWithSpan {}
 pub struct TypeEnv {
     /// Variable bindings: name -> (type, is_mutable)
     pub bindings: HashMap<String, (Type, bool)>,
+    /// Names in `bindings` that are NOT function-local (module-level bindings,
+    /// mvars). Pattern-variable pinning only applies to function-local
+    /// bindings, mirroring the VM's scoping.
+    pub nonlocal_bindings: std::collections::HashSet<String>,
     /// Type definitions: name -> TypeDef
     pub types: HashMap<String, TypeDef>,
     /// Type aliases: short name -> qualified name (e.g., "Option" -> "stdlib.list.Option")
