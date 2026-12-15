@@ -790,6 +790,9 @@ match result {
 # Ranges
 (1..5)                  # [1, 2, 3, 4] (exclusive end)
 (1..=5)                 # [1, 2, 3, 4, 5] (inclusive end)
+
+# Int is a 64-bit signed integer; arithmetic wraps on overflow.
+# Use BigInt for arbitrary precision.
 ```
 
 ## Char
