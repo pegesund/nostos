@@ -511,3 +511,32 @@ pub productNum(xs: List[a]) -> a = match xs {
     [] -> throw("product: empty list of non-numeric elements")
     [h | t] -> t.fold(h, (acc, x) => acc.mul(x))
 }
+
+# Ord-dispatching fallbacks, mirroring sumNum/productNum: the structural
+# sort/isSorted/maximum/minimum ignore user Ord impls, so the compiler
+# redirects here when the element type has one. Dispatch goes through the
+# trait methods, which monomorphize per element type at the call site.
+pub sortOrd(xs: List[a]) -> List[a] = match xs {
+    [] -> []
+    [pivot | rest] -> {
+        lesser = rest.filter(x => x.lt(pivot))
+        greater = rest.filter(x => x.gte(pivot))
+        concat(sortOrd(lesser), [pivot | sortOrd(greater)])
+    }
+}
+
+pub isSortedOrd(xs: List[a]) -> Bool = match xs {
+    [] -> true
+    [_] -> true
+    [x, y | rest] -> x.lte(y) && isSortedOrd([y | rest])
+}
+
+pub maximumOrd(xs: List[a]) -> a = match xs {
+    [] -> throw("maximum: empty list")
+    [h | t] -> t.fold(h, (acc, x) => if acc.lt(x) then x else acc)
+}
+
+pub minimumOrd(xs: List[a]) -> a = match xs {
+    [] -> throw("minimum: empty list")
+    [h | t] -> t.fold(h, (acc, x) => if x.lt(acc) then x else acc)
+}

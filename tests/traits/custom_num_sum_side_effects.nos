@@ -1,0 +1,24 @@
+# The sum()-to-sumNum redirect is synthesized BEFORE argument compilation;
+# an earlier version compiled the receiver twice and ran its side effects
+# twice.
+# expect: 1
+type Money = { cents: Int }
+
+Money: Num
+    add(self, other: Money) = Money(self.cents + other.cents)
+    sub(self, other: Money) = Money(self.cents - other.cents)
+    mul(self, other: Money) = Money(self.cents * other.cents)
+    div(self, other: Money) = Money(self.cents / other.cents)
+end
+
+mvar calls: Int = 0
+
+mk(c: Int) -> Money = {
+    calls = calls + 1
+    Money(c)
+}
+
+main() = {
+    total = [mk(5), mk(7)].sum()
+    if total.cents == 12 && calls == 2 then 1 else 0
+}

@@ -1,0 +1,22 @@
+# sort()/maximum()/minimum()/isSorted() must dispatch through a user Ord
+# impl exactly like the comparison operators do: they used the structural
+# builtin and ignored the impl. With this reversed Ord, 3 sorts first.
+# expect: 1
+type Task = { pri: Int }
+
+Task: Ord
+    lt(self, other: Task) = self.pri > other.pri
+    lte(self, other: Task) = self.pri >= other.pri
+    gt(self, other: Task) = self.pri < other.pri
+    gte(self, other: Task) = self.pri <= other.pri
+end
+
+main() = {
+    sorted = [Task(1), Task(3), Task(2)].sort()
+    ok1 = sorted.head().pri == 3                       # reversed order
+    ok2 = (Task(1) < Task(3)) == false                 # operator agrees
+    ok3 = [Task(1), Task(3)].maximum().pri == 1        # "max" per impl
+    ok4 = [Task(1), Task(3)].minimum().pri == 3
+    ok5 = [Task(3), Task(2), Task(1)].isSorted()
+    if ok1 && ok2 && ok3 && ok4 && ok5 then 1 else 0
+}
