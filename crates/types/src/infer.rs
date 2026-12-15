@@ -8394,10 +8394,12 @@ impl<'a> InferCtx<'a> {
                 // reverse so the first element fixes the type when nothing else does.
                 let mut elem_tys = Vec::with_capacity(elems.len());
                 for elem in elems {
-                    elem_tys.push(self.infer_expr(elem)?);
+                    elem_tys.push((self.infer_expr(elem)?, elem.span()));
                 }
-                for ty in elem_tys.into_iter().rev() {
-                    self.unify(elem_ty.clone(), ty);
+                for (ty, span) in elem_tys.into_iter().rev() {
+                    // Carry each element's span so a mismatching element is
+                    // pointed at directly, not at a later use of the set.
+                    self.unify_at(elem_ty.clone(), ty, span);
                 }
 
                 self.require_trait(elem_ty.clone(), "Hash");

@@ -1,0 +1,11 @@
+# expect: "3 3 2"
+# fromList constructors, and `from`/`to` usable as method/field names
+# (soft keywords): Set.from(...) must parse (and fail with "unknown
+# function", not "unexpected `from`") - here we only pin the working API.
+
+main() = {
+    s = Set.fromList([1, 2, 3, 2, 1])
+    f = Float64Array.fromList([1.0, 2.0, 3.0])
+    i32 = Float32Array.fromList([1.0, 2.0])
+    show(s.size()) ++ " " ++ show(f.length()) ++ " " ++ show(i32.length())
+}

@@ -369,6 +369,11 @@ fn any_ident() -> impl Parser<Token, Ident, Error = Simple<Token>> + Clone {
         Token::UpperIdent(s) => Ok(make_ident(s, to_span(span))),
         Token::SelfKw => Ok(make_ident("self".to_string(), to_span(span))),
         Token::SelfType => Ok(make_ident("Self".to_string(), to_span(span))),
+        // Soft keywords: `to` (for-loop separator) and `from` (extern decls)
+        // are valid identifiers elsewhere, exactly as ident() treats them, so
+        // method/field names like Set.from(...) parse.
+        Token::To => Ok(make_ident("to".to_string(), to_span(span))),
+        Token::From => Ok(make_ident("from".to_string(), to_span(span))),
         _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
     })
 }

@@ -669,7 +669,7 @@ map.merge(%{"c": 30, "d": 4})     # %{"a": 1, "b": 2, "c": 30, "d": 4}
 ## Set[T]
 
 ```nostos
-set = Set.from([1, 2, 3, 2, 1])  # {1, 2, 3}
+set = Set.fromList([1, 2, 3, 2, 1])  # {1, 2, 3}
 
 # Modify (returns new set)
 set.insert(4)           # {1, 2, 3, 4}
@@ -681,8 +681,8 @@ set.size()              # 3
 set.isEmpty()           # false
 
 # Set operations
-a = Set.from([1, 2, 3])
-b = Set.from([2, 3, 4])
+a = Set.fromList([1, 2, 3])
+b = Set.fromList([2, 3, 4])
 a.union(b)              # {1, 2, 3, 4}
 a.intersection(b)       # {2, 3}
 a.difference(b)         # {1}
@@ -1490,7 +1490,7 @@ map.insert("c", 3)
 map.keys()  map.values()
 
 # Set
-Set.from([1, 2, 2, 3])            # {1, 2, 3}
+Set.fromList([1, 2, 2, 3])            # {1, 2, 3}
 set.contains(x)  set.insert(x)
 a.union(b)  a.intersection(b)
 ```
@@ -1983,11 +1983,11 @@ a.isSuperset(#{1, 2})   # true
 
 # Float64Array
 floats = Float64Array.new(100)          # 100 zeros
-floats = Float64Array.from([1.0, 2.0, 3.0])
+floats = Float64Array.fromList([1.0, 2.0, 3.0])
 
 # Int64Array
 ints = Int64Array.new(100)
-ints = Int64Array.from([1, 2, 3, 4, 5])
+ints = Int64Array.fromList([1, 2, 3, 4, 5])
 
 # Float32Array (for GPU compatibility)
 f32 = Float32Array.new(100)
@@ -1996,7 +1996,7 @@ f32 = Float32Array.new(100)
 ## Typed Array Operations
 
 ```nostos
-arr = Float64Array.from([1.0, 2.0, 3.0, 4.0, 5.0])
+arr = Float64Array.fromList([1.0, 2.0, 3.0, 4.0, 5.0])
 
 # Index access
 arr[0]                  # 1.0
@@ -2081,7 +2081,7 @@ nested = ((1, 2), (3, 4))
 [1.0, 2.0, 3.0].toFloat64Array()
 
 # Typed array to list
-Float64Array.from([1.0, 2.0]).toList()
+Float64Array.fromList([1.0, 2.0]).toList()
 ```
 
 ## Common Patterns
@@ -3321,7 +3321,7 @@ bytes = File.readBytes("image.png")
 File.writeBytes("output.bin", bytes)
 
 # Work with typed arrays for efficiency
-data = Float64Array.from([1.0, 2.0, 3.0])
+data = Float64Array.fromList([1.0, 2.0, 3.0])
 File.writeBytes("floats.bin", data.toBytes())
 ```
 
