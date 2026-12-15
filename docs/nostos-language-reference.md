@@ -4581,14 +4581,14 @@ pub cube(x: Float) = x * x * x
 
 pub circleArea(radius: Float) = PI * square(radius)
 
-# Private helper
-clamp(x, min, max) = {
-    if x < min then min
-    else if x > max then max
+# Private helper (clampTo: a bare `clamp` would shadow stdlib.list.clamp)
+clampTo(x, lo, hi) = {
+    if x < lo then lo
+    else if x > hi then hi
     else x
 }
 
-pub clampedSquare(x: Float) = square(clamp(x, 0.0, 100.0))
+pub clampedSquare(x: Float) = square(clampTo(x, 0.0, 100.0))
 ```
 
 ```nostos
