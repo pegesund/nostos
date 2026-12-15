@@ -3068,6 +3068,97 @@ impl Compiler {
             ));
         }
 
+        // Stale-stub repair pass: a compiled (non-empty) function must not hold a
+        // CallDirect/TailCallDirect to a function that ended up as an empty stub
+        // (abandoned to monomorphization). This happens when a concrete caller is
+        // compiled early and its callee is abandoned later: the earlier passes skip
+        // stdlib callers, so a cached stdlib function could keep a direct call to a
+        // stub and panic at runtime with "failed to compile (empty bytecode)".
+        // Repair is damage-scoped: only functions that actually reference an empty
+        // stub are recompiled, and a recompile is never allowed to make things
+        // worse (if it yields an empty stub itself, the original is restored).
+        for _repair_round in 0..3 {
+            let mut violators: Vec<String> = Vec::new();
+            for (fn_name, func) in self.functions.iter() {
+                if func.code.code.is_empty() {
+                    continue;
+                }
+                let mut chunks: Vec<&Chunk> = vec![&func.code];
+                let mut found = false;
+                while let Some(chunk) = chunks.pop() {
+                    for instr in &chunk.code {
+                        let idx = match instr {
+                            Instruction::CallDirect(_, idx, _) => Some(*idx),
+                            Instruction::TailCallDirect(idx, _) => Some(*idx),
+                            _ => None,
+                        };
+                        if let Some(idx) = idx {
+                            if let Some(callee_name) = self.function_list.get(idx as usize) {
+                                if self.functions.get(callee_name)
+                                    .map(|f| f.code.code.is_empty())
+                                    .unwrap_or(false)
+                                {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if found { break; }
+                    for constant in &chunk.constants {
+                        if let Value::Function(fv) = constant {
+                            chunks.push(&fv.code);
+                        }
+                    }
+                }
+                if found {
+                    violators.push(fn_name.clone());
+                }
+            }
+            if violators.is_empty() {
+                break;
+            }
+            let mut progress = false;
+            for fn_name in violators {
+                // Monomorphized variants have no AST entry of their own; use the base.
+                let Some(fn_def) = self.fn_asts.get(&fn_name).cloned() else { continue };
+                let Some((source_name, source)) = self.fn_sources.get(&fn_name).cloned() else { continue };
+                let fn_base = fn_name.split('/').next().unwrap_or(&fn_name);
+                let module_path: Vec<String> = fn_base.split('.')
+                    .take(fn_base.matches('.').count())
+                    .map(|s| s.to_string())
+                    .collect();
+                let prev = self.functions.get(&fn_name).cloned();
+                let was_poly = self.polymorphic_fns.contains(&fn_name);
+
+                let saved_path = std::mem::replace(&mut self.module_path, module_path);
+                let saved_source = std::mem::replace(&mut self.current_source, Some(source));
+                let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name));
+                let compile_result = self.compile_fn_def(&fn_def);
+                self.module_path = saved_path;
+                self.current_source = saved_source;
+                self.current_source_name = saved_source_name;
+
+                // Never-worse guard: restore the original if the recompile failed
+                // or abandoned the function to an empty stub.
+                let now = self.functions.get(&fn_name);
+                let now_empty = now.map(|f| f.code.code.is_empty()).unwrap_or(true);
+                if compile_result.is_err() || now_empty {
+                    if let Some(prev) = prev {
+                        self.functions.insert(fn_name.clone(), prev);
+                        if !was_poly {
+                            self.polymorphic_fns.remove(&fn_name);
+                        }
+                    }
+                } else {
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
         // Rebuild UFCS index after compilation
         self.build_ufcs_index();
 
