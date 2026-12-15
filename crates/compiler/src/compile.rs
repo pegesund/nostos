@@ -1247,6 +1247,11 @@ pub struct Compiler {
     /// Used to detect polymorphic functions that need monomorphization even without explicit
     /// type params. For example, process(xs) where xs: List[a] has type vars but no trait bounds.
     current_fn_generic_hm: bool,
+    /// Whether the function currently being compiled is a monomorphized
+    /// ('$') variant. Survives into lambda compilation (which clears
+    /// current_function_name), so deferral decisions can tell a generic base
+    /// function from a specialized variant.
+    current_fn_is_variant: bool,
     /// Set to true during the stranded polymorphic function pass (compile/modules.rs).
     /// When true, functions that were never monomorphized are compiled with best-effort types,
     /// using the generic numeric toFloat/toInt dispatch instead of triggering monomorphization.
@@ -1692,6 +1697,7 @@ impl Compiler {
             inferred_fn_types: HashMap::new(),
             last_inferred_fn_type: None,
             current_fn_generic_hm: false,
+            current_fn_is_variant: false,
             compiling_stranded_fn: false,
             local_fn_internal_names: HashMap::new(),
             local_var_fn_refs: HashMap::new(),
@@ -2447,6 +2453,7 @@ impl Compiler {
             inferred_fn_types: HashMap::new(),
             last_inferred_fn_type: None,
             current_fn_generic_hm: false,
+            current_fn_is_variant: false,
             compiling_stranded_fn: false,
             local_fn_internal_names: HashMap::new(),
             local_var_fn_refs: HashMap::new(),
@@ -10419,6 +10426,7 @@ impl Compiler {
         };
         let saved_fn_type_params = std::mem::replace(&mut self.current_fn_type_params, def.type_params.clone());
         let saved_fn_generic_hm = std::mem::replace(&mut self.current_fn_generic_hm, has_generic_hm_signature);
+        let saved_fn_is_variant = std::mem::replace(&mut self.current_fn_is_variant, name.contains('$'));
 
         // Check if we need pattern matching dispatch
         let needs_dispatch = def.clauses.len() > 1 || def.clauses.iter().any(|clause| {
@@ -10562,6 +10570,7 @@ impl Compiler {
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
                             self.current_fn_generic_hm = saved_fn_generic_hm;
+                            self.current_fn_is_variant = saved_fn_is_variant;
                             return Ok(());
                         } else {
                             return Err(CompileError::UnresolvedTraitMethod { method, span });
@@ -10606,6 +10615,7 @@ impl Compiler {
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
                             self.current_fn_generic_hm = saved_fn_generic_hm;
+                            self.current_fn_is_variant = saved_fn_is_variant;
                             return Ok(());
                         } else {
                             return Err(CompileError::UnresolvedTraitMethod { method, span });
@@ -10763,6 +10773,7 @@ impl Compiler {
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
                             self.current_fn_generic_hm = saved_fn_generic_hm;
+                            self.current_fn_is_variant = saved_fn_is_variant;
                             return Ok(());
                         } else {
                             // Non-polymorphic function with unresolved trait method - real error
@@ -10776,6 +10787,7 @@ impl Compiler {
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
                             self.current_fn_generic_hm = saved_fn_generic_hm;
+                            self.current_fn_is_variant = saved_fn_is_variant;
                             self.current_fn_mvar_reads = saved_mvar_reads;
                             self.current_fn_mvar_writes = saved_mvar_writes;
                             self.current_fn_calls = saved_fn_calls;
@@ -10794,6 +10806,7 @@ impl Compiler {
                         self.param_types = saved_param_types;
                         self.current_fn_type_params = saved_fn_type_params;
                         self.current_fn_generic_hm = saved_fn_generic_hm;
+                        self.current_fn_is_variant = saved_fn_is_variant;
                         self.current_fn_mvar_reads = saved_mvar_reads;
                         self.current_fn_mvar_writes = saved_mvar_writes;
                         self.current_fn_calls = saved_fn_calls;
@@ -10917,6 +10930,7 @@ impl Compiler {
                         self.param_types = saved_param_types;
                         self.current_fn_type_params = saved_fn_type_params;
                         self.current_fn_generic_hm = saved_fn_generic_hm;
+                        self.current_fn_is_variant = saved_fn_is_variant;
                         self.current_fn_mvar_reads = saved_mvar_reads;
                         self.current_fn_mvar_writes = saved_mvar_writes;
                         self.current_fn_calls = saved_fn_calls;
@@ -10932,6 +10946,7 @@ impl Compiler {
                         self.param_types = saved_param_types;
                         self.current_fn_type_params = saved_fn_type_params;
                         self.current_fn_generic_hm = saved_fn_generic_hm;
+                        self.current_fn_is_variant = saved_fn_is_variant;
                         self.current_fn_mvar_reads = saved_mvar_reads;
                         self.current_fn_mvar_writes = saved_mvar_writes;
                         self.current_fn_calls = saved_fn_calls;
@@ -10949,6 +10964,7 @@ impl Compiler {
                     self.param_types = saved_param_types;
                     self.current_fn_type_params = saved_fn_type_params;
                     self.current_fn_generic_hm = saved_fn_generic_hm;
+                    self.current_fn_is_variant = saved_fn_is_variant;
                     self.current_fn_mvar_reads = saved_mvar_reads;
                     self.current_fn_mvar_writes = saved_mvar_writes;
                     self.current_fn_calls = saved_fn_calls;
@@ -11120,6 +11136,7 @@ impl Compiler {
         self.param_types = saved_param_types;
         self.current_fn_type_params = saved_fn_type_params;
         self.current_fn_generic_hm = saved_fn_generic_hm;
+        self.current_fn_is_variant = saved_fn_is_variant;
         self.current_fn_mvar_reads = saved_mvar_reads;
         self.current_fn_mvar_writes = saved_mvar_writes;
         self.current_fn_calls = saved_fn_calls;
@@ -18501,6 +18518,9 @@ impl Compiler {
                 if any_arg_unknown {
                     let overload_count = self.count_overloads_with_arity(&resolved_name, call_arity);
                     if overload_count > 1 {
+                        if std::env::var("NOSTOS_DBG_P").is_ok() && resolved_name.contains("pick") {
+                            eprintln!("DBG_P-CBN {} args={:?} in={:?}", resolved_name, arg_types, self.current_function_name);
+                        }
                         // Inside a generic function that call sites
                         // monomorphize, defer the body instead of emitting
                         // runtime dispatch: the monomorphized variant has
@@ -18512,12 +18532,7 @@ impl Compiler {
                         // "Unknown function: store". A specialized variant
                         // ('$') and a lambda (no enclosing function name)
                         // compile once, so for them dispatch stays.
-                        let in_mono_variant = self
-                            .current_function_name
-                            .as_deref()
-                            .is_some_and(|n| n.contains('$'));
-                        if self.current_function_name.is_some()
-                            && !in_mono_variant
+                        if !self.current_fn_is_variant
                             && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
                         {
                             return Err(CompileError::UnresolvedTraitMethod {
@@ -18605,6 +18620,9 @@ impl Compiler {
                 }
             };
 
+            if std::env::var("NOSTOS_DBG_P").is_ok() && resolved_name.contains("pick") {
+                eprintln!("DBG_P {} -> {} args={:?} in={:?}", resolved_name, call_name, arg_types, self.current_function_name);
+            }
             // Check trait bounds for the overload the call actually resolved
             // to. Checking bounds BEFORE resolution enforced the first
             // matching fn_type_params entry (hash order), so a call that

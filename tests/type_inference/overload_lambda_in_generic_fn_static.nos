@@ -1,0 +1,11 @@
+# An ambiguous overload call from a lambda INSIDE a generic function defers
+# the whole function, so monomorphization recompiles the lambda with concrete
+# types and picks the overload statically (same-base overloads cannot be
+# told apart at runtime)
+# expect: 1
+pick(m: Map[String, Int]) = 1
+pick(m: Map[Int, String]) = 2
+
+apply(xs) = xs.map(m => pick(m)).sum()
+
+main() = apply([%{"a": 1}])
