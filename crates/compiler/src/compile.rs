@@ -156,6 +156,10 @@ static OPTION_METHODS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("unwrapOr", "optUnwrapOr"),
         ("isSome", "optIsSome"),
         ("isNone", "optIsNone"),
+        ("getOrElse", "optGetOrElse"),
+        ("filter", "optFilter"),
+        ("toList", "optToList"),
+        ("okOr", "optOkOr"),
     ])
 });
 
@@ -172,6 +176,8 @@ static RESULT_METHODS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("isErr", "resIsErr"),
         ("unwrapErr", "resUnwrapErr"),
         ("toOption", "resToOption"),
+        ("ok", "resOk"),
+        ("err", "resErr"),
     ])
 });
 

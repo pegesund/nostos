@@ -165,6 +165,10 @@ static OPTION_METHOD_ALIASES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("unwrapOr", "optUnwrapOr"), ("optUnwrapOr", "optUnwrapOr"),
         ("isSome", "optIsSome"), ("optIsSome", "optIsSome"),
         ("isNone", "optIsNone"), ("optIsNone", "optIsNone"),
+        ("getOrElse", "optGetOrElse"), ("optGetOrElse", "optGetOrElse"),
+        ("filter", "optFilter"), ("optFilter", "optFilter"),
+        ("toList", "optToList"), ("optToList", "optToList"),
+        ("okOr", "optOkOr"), ("optOkOr", "optOkOr"),
     ])
 });
 
@@ -180,6 +184,9 @@ static RESULT_METHOD_ALIASES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
         ("isOk", "resIsOk"), ("resIsOk", "resIsOk"),
         ("isErr", "resIsErr"), ("resIsErr", "resIsErr"),
         ("toOption", "resToOption"), ("resToOption", "resToOption"),
+        ("unwrapErr", "resUnwrapErr"), ("resUnwrapErr", "resUnwrapErr"),
+        ("ok", "resOk"), ("resOk", "resOk"),
+        ("err", "resErr"), ("resErr", "resErr"),
     ])
 });
 

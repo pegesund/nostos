@@ -66,6 +66,18 @@ resToOption[T, E](result: Result[T, E]) -> Option[T] = match result {
     Err(_) -> None()
 }
 
+# Convert Result to Option of the success value (alias: .ok())
+resOk[T, E](result: Result[T, E]) -> Option[T] = match result {
+    Ok(x) -> Some(x)
+    Err(_) -> None()
+}
+
+# Convert Result to Option of the error value (alias: .err())
+resErr[T, E](result: Result[T, E]) -> Option[E] = match result {
+    Ok(_) -> None()
+    Err(e) -> Some(e)
+}
+
 # Option helpers - prefixed with 'opt' to avoid conflicts with List methods
 
 # Transform the value inside Some, or return None
@@ -90,6 +102,30 @@ optUnwrap[T](opt: Option[T]) -> T = match opt {
 optUnwrapOr[T](opt: Option[T], default: T) -> T = match opt {
     Some(x) -> x
     None() -> default
+}
+
+# Get the value or a default (alias: .getOrElse())
+optGetOrElse[T](opt: Option[T], default: T) -> T = match opt {
+    Some(x) -> x
+    None() -> default
+}
+
+# Keep the value only if it satisfies the predicate (alias: .filter())
+optFilter[T](opt: Option[T], pred: (T) -> Bool) -> Option[T] = match opt {
+    Some(x) -> if pred(x) then Some(x) else None()
+    None() -> None()
+}
+
+# Convert Option to a list of zero or one elements (alias: .toList())
+optToList[T](opt: Option[T]) -> List[T] = match opt {
+    Some(x) -> [x]
+    None() -> []
+}
+
+# Convert Option to Result with the given error for None (alias: .okOr())
+optOkOr[T, E](opt: Option[T], err: E) -> Result[T, E] = match opt {
+    Some(x) -> Ok(x)
+    None() -> Err(err)
 }
 
 # Check if Option is Some

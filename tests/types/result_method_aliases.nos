@@ -1,0 +1,14 @@
+# expect: "failed;Some(42);None;None;Some("failed")"
+# Doc-promised Result methods: unwrapErr, ok, err
+# (resUnwrapErr existed but had no inference alias; resOk/resErr are new).
+
+main() = {
+    ok: Result[Int, String] = Ok(42)
+    err: Result[Int, String] = Err("failed")
+    a = err.unwrapErr()
+    b = ok.ok()
+    c = err.ok()
+    d = ok.err()
+    e = err.err()
+    a ++ ";" ++ show(b) ++ ";" ++ show(c) ++ ";" ++ show(d) ++ ";" ++ show(e)
+}
