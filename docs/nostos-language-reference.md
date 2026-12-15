@@ -1458,8 +1458,9 @@ match value {
 }
 
 # Loops
-while condition { body }
-for item in list { body }
+while condition { body }          # `break value` exits with a value
+for i = 1 to 10 { body }          # numeric, end-exclusive (i = 1..9); no `for x in list`
+list.each(x => process(x))        # iterate a list
 [1..10].map(i => process(i))      # Prefer this (inclusive range)
 ```
 
