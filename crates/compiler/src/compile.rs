@@ -24524,8 +24524,22 @@ scope_depth: self.block_depth,
                 }
             }
         } else {
-            // For complex patterns, we need to deconstruct
-            let (_, bindings) = self.compile_pattern_test(&binding.pattern, value_reg)?;
+            // For complex patterns, we need to deconstruct. A pattern binding
+            // that does not match must fail loudly: `A(x) = B(5)` used to
+            // leave x holding Unit and keep running. Irrefutable patterns
+            // (tuples, records, single-constructor variants) always pass the
+            // test, so the panic costs one jump.
+            let (success_reg, bindings) = self.compile_pattern_test(&binding.pattern, value_reg)?;
+            let line = self.span_line(binding.span);
+            let ok_jump = self.chunk.emit(Instruction::JumpIfTrue(success_reg, 0), line);
+            let msg_idx = self.chunk.add_constant(Value::String(Arc::new(
+                "Pattern binding failed: value does not match the pattern".to_string(),
+            )));
+            let msg_reg = self.alloc_reg();
+            self.chunk.emit(Instruction::LoadConst(msg_reg, msg_idx), line);
+            self.chunk.emit(Instruction::Panic(msg_reg), line);
+            let after_panic = self.chunk.code.len();
+            self.chunk.patch_jump(ok_jump, after_panic);
             for (name, reg, is_float) in bindings {
                 self.locals.insert(name.clone(), LocalInfo { reg, is_float, mutable: false, is_cell: false, scope_depth: self.block_depth });
                 // Record debug symbol for pattern binding

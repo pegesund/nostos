@@ -1,0 +1,12 @@
+# Irrefutable destructuring bindings (single-ctor variant, tuple, record with
+# named fields) keep working after the refutable-binding panic was added.
+# expect: 7127
+type W = Wrap(Int)
+type P = { a: Int, b: Int }
+
+main() = {
+    Wrap(x) = Wrap(7)
+    (u, v) = (1, 2)
+    P(a: aa, b: bb) = P(3, 4)
+    x * 1000 + u * 100 + v * 10 + aa + bb
+}

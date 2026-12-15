@@ -1,0 +1,10 @@
+# A pattern binding that does not match must fail loudly, not bind Unit and
+# keep running: A(x) = B(5) used to leave x = () and the program continued
+# with garbage.
+# expect_error: Pattern binding failed
+type V = A(Int) | B(Int)
+
+main() = {
+    A(x) = B(5)
+    x
+}
