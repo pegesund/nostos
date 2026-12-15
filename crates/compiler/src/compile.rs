@@ -17801,24 +17801,76 @@ impl Compiler {
                         return Ok(dst);
                     }
                     // listSum is the canonical name, sum is only used if no user function exists
-                    "listSum" if arg_regs.len() == 1 && !self.has_user_function("listSum", 1) => {
+                    "listSum" | "sum" | "listProduct" | "product"
+                        if arg_regs.len() == 1
+                            && !self.has_user_function(qualified_name.as_str(), 1)
+                            && args.len() == 1 =>
+                    {
+                        // The ListSum/ListProduct builtins only handle numbers. An
+                        // element type that dispatches through a user Num impl
+                        // (Money) goes to the generic stdlib fallback instead; an
+                        // UNKNOWN element type inside a generic function defers the
+                        // function so each variant decides with a concrete type.
+                        let is_sum = matches!(qualified_name.as_str(), "sum" | "listSum");
+                        {
+                            let recv_ty = self.expr_type_info(Self::call_arg_expr(&args[0])).display_name();
+                            let elem: Option<String> = recv_ty.as_ref().and_then(|t| {
+                                t.strip_prefix("List[").and_then(|r| r.strip_suffix(']')).map(|e| e.to_string())
+                            });
+                            let elem_unknown = recv_ty.as_ref().is_none_or(|t| t.contains('?'));
+                            if let Some(elem) = elem.filter(|e| !e.contains('?')) {
+                                let elem_base = elem.split('[').next().unwrap_or(&elem).to_string();
+                                // Resolve aliases BEFORE the primitive test:
+                                // `type Score = Int` must keep the fast builtin.
+                                // find_implemented_trait then resolves
+                                // import-qualified names (money.Money vs Money)
+                                // itself; a raw self.types lookup does not.
+                                let resolved_elem_base = self.resolve_type_alias_name(&elem_base);
+                                if !Self::is_primitive_type(&resolved_elem_base)
+                                    && self.find_implemented_trait(&resolved_elem_base, "Num").is_some()
+                                {
+                                    // Resolve through the prelude alias so the
+                                    // module-import check accepts the call the
+                                    // compiler itself synthesizes.
+                                    let fallback_bare = if is_sum { "sumNum" } else { "productNum" };
+                                    let resolved_fb = self.resolve_name(fallback_bare);
+                                    let fallback = if resolved_fb.contains('.') {
+                                        resolved_fb
+                                    } else if is_sum {
+                                        "stdlib.list.sumNum".to_string()
+                                    } else {
+                                        "stdlib.list.productNum".to_string()
+                                    };
+                                    let synthetic = Expr::Call(
+                                        Box::new(Expr::Var(nostos_syntax::Ident {
+                                            node: fallback,
+                                            span: func.span(),
+                                        })),
+                                        vec![],
+                                        vec![args[0].clone()],
+                                        func.span(),
+                                    );
+                                    return self.compile_expr_tail(&synthetic, false);
+                                }
+                            } else if elem_unknown
+                                && !self.current_fn_is_variant
+                                && (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
+                                && self.trait_impls.keys().any(|(ty, tr)| {
+                                    (tr == "Num" || tr.ends_with(".Num")) && !Self::is_primitive_type(ty)
+                                })
+                            {
+                                return Err(CompileError::UnresolvedTraitMethod {
+                                    method: format!("Num.{}", if is_sum { "add" } else { "mul" }),
+                                    span: func.span(),
+                                });
+                            }
+                        }
                         let dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::ListSum(dst, arg_regs[0]), line);
-                        return Ok(dst);
-                    }
-                    "sum" if arg_regs.len() == 1 && !self.has_user_function("sum", 1) => {
-                        let dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::ListSum(dst, arg_regs[0]), line);
-                        return Ok(dst);
-                    }
-                    "listProduct" if arg_regs.len() == 1 && !self.has_user_function("listProduct", 1) => {
-                        let dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::ListProduct(dst, arg_regs[0]), line);
-                        return Ok(dst);
-                    }
-                    "product" if arg_regs.len() == 1 && !self.has_user_function("product", 1) => {
-                        let dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::ListProduct(dst, arg_regs[0]), line);
+                        if is_sum {
+                            self.chunk.emit(Instruction::ListSum(dst, arg_regs[0]), line);
+                        } else {
+                            self.chunk.emit(Instruction::ListProduct(dst, arg_regs[0]), line);
+                        }
                         return Ok(dst);
                     }
                     "listMax" if arg_regs.len() == 1 && !self.has_user_function("listMax", 1) => {
@@ -23000,6 +23052,11 @@ impl Compiler {
         // Prelude functions (stdlib) bypass visibility checks
         // Strip signature suffix (e.g., "stdlib.list.reverse/_" -> "stdlib.list.reverse")
         let base_name = qualified_name.split('/').next().unwrap_or(qualified_name);
+        // A monomorphized variant (name$TypeArgs) has the access rights of its
+        // base function: the prelude and import checks must see the base name,
+        // or a specialized prelude function (stdlib.list.sumNum$Money) is
+        // refused although sumNum itself is prelude-imported.
+        let base_name = base_name.split('$').next().unwrap_or(base_name);
         if self.prelude_functions.contains(base_name) {
             return Ok(());
         }

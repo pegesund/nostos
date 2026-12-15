@@ -5233,17 +5233,14 @@ impl<'a> InferCtx<'a> {
                                 // Check if element type is definitely non-numeric.
                                 // Numeric types: Int*, UInt*, Float*, BigInt, Decimal
                                 // Type variables (Var/TypeParam) might be numeric, so allow them.
+                                // A leaked type param (single lowercase letter via the
+                                // apply_subst path) might be numeric; everything else is
+                                // judged by the trait environment, so a user type with a
+                                // Num impl (Money) is summable.
                                 let is_non_numeric = match &resolved_elem {
-                                    Type::String | Type::Bool | Type::Char | Type::Unit | Type::Never |
-                                    Type::Tuple(_) | Type::List(_) | Type::Map(_, _) | Type::Set(_) |
-                                    Type::Array(_) | Type::Record(_) | Type::Function(_) => true,
-                                    // Named types are non-numeric unless they're leaked type params
-                                    // (single lowercase letter via apply_subst path)
-                                    Type::Named { name, args } => {
-                                        !(args.is_empty() && name.len() == 1
-                                          && name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
-                                    }
-                                    _ => false,
+                                    Type::Named { name, args } if args.is_empty() && name.len() == 1
+                                        && name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false) => false,
+                                    _ => self.env.definitely_not_implements(&resolved_elem, "Num"),
                                 };
                                 if is_non_numeric {
                                     self.mark_error_span(call.span);

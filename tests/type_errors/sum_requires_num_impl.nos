@@ -1,0 +1,6 @@
+# .sum() on a list whose element type has no Num impl must be a compile
+# error, not a runtime panic, also after the user-Num redirect was added.
+# expect_error: does not implement Num
+type Pt = { x: Int }
+
+main() = [Pt(1), Pt(2)].sum().x

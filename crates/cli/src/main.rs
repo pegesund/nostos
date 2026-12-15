@@ -1075,8 +1075,20 @@ fn try_load_stdlib_from_cache(
     // Parse stdlib files that have default parameters or generic functions in parallel using threads
     // Generic functions need ASTs for monomorphization at call sites
     let modules_with_defaults = ["stdlib.html", "stdlib.rhtml", "stdlib.rweb", "stdlib.server", "stdlib.html_parser", "stdlib.db"];
+    // A module holding a DEFERRED function (cached with empty code) must have
+    // its ASTs too: such a function is compiled per call site, which is
+    // impossible without the AST. The fixed list above had left stdlib.list
+    // out, so a deferred function there could never monomorphize and every
+    // call hit "failed to compile (empty bytecode)" at runtime.
+    let modules_with_deferred: std::collections::HashSet<String> = all_cached_functions.iter()
+        .filter(|f| f.code.code.is_empty())
+        .filter_map(|f| f.module.clone())
+        .collect();
     let modules_to_parse: Vec<_> = modules_to_load.iter()
-        .filter(|(name, _)| modules_with_defaults.iter().any(|m| name.starts_with(m)))
+        .filter(|(name, _)| {
+            modules_with_defaults.iter().any(|m| name.starts_with(m))
+                || modules_with_deferred.contains(name.as_str())
+        })
         .map(|(name, path)| (name.clone(), path.clone()))
         .collect();
 

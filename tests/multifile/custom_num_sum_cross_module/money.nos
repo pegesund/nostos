@@ -1,0 +1,8 @@
+pub type Money = { cents: Int }
+
+Money: Num
+    add(self, other: Money) = Money(self.cents + other.cents)
+    sub(self, other: Money) = Money(self.cents - other.cents)
+    mul(self, other: Money) = Money(self.cents * other.cents)
+    div(self, other: Money) = Money(self.cents / other.cents)
+end

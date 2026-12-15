@@ -1,0 +1,10 @@
+use money.*
+
+pub mvar balance: Money = Money(0)
+
+pub deposit(m: Money) = {
+    balance = balance + m
+    balance
+}
+
+pub depositAll(ms) = deposit(ms.sum())

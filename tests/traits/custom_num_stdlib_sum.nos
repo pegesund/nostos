@@ -1,0 +1,24 @@
+# .sum()/.product() on a list of a user Num type must dispatch through the
+# trait impl: the ListSum builtin only handles numbers and panicked with
+# "listSum: expected Int64, got Money". The compiler now redirects to the
+# generic stdlib fallback (sumNum/productNum), and numeric lists keep the
+# fast builtin.
+# expect: 54
+type Money = { cents: Int }
+
+Money: Num
+    add(self, other: Money) = Money(self.cents + other.cents)
+    sub(self, other: Money) = Money(self.cents - other.cents)
+    mul(self, other: Money) = Money(self.cents * other.cents)
+    div(self, other: Money) = Money(self.cents / other.cents)
+end
+
+main() = {
+    s = [Money(5), Money(7)].sum().cents       # 12
+    p = [Money(3), Money(4)].product().cents   # 12
+    n = [1, 2, 3].sum() + [2, 3].product()     # 12
+    g = mySum([Money(10), Money(14)]).cents    # 24
+    s + p + n + g - mySum([1, 2, 3])           # 54
+}
+
+mySum(xs) = xs.sum()

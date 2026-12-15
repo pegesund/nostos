@@ -1,0 +1,13 @@
+# .sum() inside a generic fn in a module other than the one defining the Num
+# type: the element type arrives import-qualified (money.Money), which a raw
+# self.types lookup missed, so the ListSum builtin ran and panicked with
+# "listSum: expected Int64, got money.Money".
+# expect: 112
+use money.*
+use ledger.*
+
+main() = {
+    deposit(Money(100))
+    depositAll([Money(5), Money(7)])
+    balance.cents
+}

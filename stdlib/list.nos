@@ -497,3 +497,17 @@ isSortedBy[T](list: List[T], cmp: (T, T) -> Int) -> Bool = match list {
     [_] -> true
     [x, y | rest] -> cmp(x, y) <= 0 && isSortedBy([y | rest], cmp)
 }
+
+# sum/product for element types with a user Num implementation (e.g., Money):
+# the ListSum/ListProduct builtins only handle numbers, so the compiler
+# redirects .sum()/.product() here when the element type dispatches through
+# a Num trait impl. Empty lists have no zero/one for such types.
+pub sumNum(xs: List[a]) -> a = match xs {
+    [] -> throw("sum: empty list of non-numeric elements")
+    [h | t] -> t.fold(h, (acc, x) => acc.add(x))
+}
+
+pub productNum(xs: List[a]) -> a = match xs {
+    [] -> throw("product: empty list of non-numeric elements")
+    [h | t] -> t.fold(h, (acc, x) => acc.mul(x))
+}
