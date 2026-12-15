@@ -16073,6 +16073,24 @@ mod check_module_tests {
     use super::*;
 
     #[test]
+    fn test_option_method_on_local_bound_to_some_is_known() {
+        // `f = Some(k)` makes f an Option, whose methods are known. The
+        // editor check used to report "unknown function `Some.isSome`".
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().expect("load stdlib");
+        let code = "g(k) = {\n    f = Some(k)\n    if f.isSome() { 1 } else { 0 }\n}\n\nmain() = g(1)\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(diags.is_empty(), "expected no diagnostics, got {:?}", diags);
+        let diags = engine.check_module_diagnostics("opts", code);
+        assert!(diags.is_empty(), "expected no diagnostics in a module, got {:?}", diags);
+        // An Option has no method optBogus.
+        let bad = code.replace("isSome", "optBogus");
+        let diags = engine.check_module_diagnostics("", &bad);
+        assert!(diags.iter().any(|d| d.message.contains("optBogus") && d.line == Some(3)),
+            "expected an unknown-method error, got {:?}", diags);
+    }
+
+    #[test]
     fn test_unknown_name_in_interpolation_marked_at_the_name() {
         // The editor marks an unknown name inside `${...}` where it is, not
         // at the start of the file.
