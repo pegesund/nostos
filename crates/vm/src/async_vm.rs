@@ -262,6 +262,15 @@ pub struct AsyncSharedState {
     /// Process abort handles: Pid -> tokio AbortHandle.
     /// Used to actually stop tasks when Process.kill is called.
     pub process_abort_handles: TokioRwLock<HashMap<Pid, tokio::task::AbortHandle>>,
+    /// Pids deliberately terminated via Process.kill. A kill first closes the
+    /// target's servers and then aborts its task; in that window a blocking
+    /// accept/receive inside the target can fail and the process would report
+    /// a spurious crash. The crash handlers treat pids in this set as silent
+    /// terminations (like Interrupted) instead. Entries are removed when the
+    /// crash handler consumes them; a kill whose abort lands first leaves its
+    /// entry behind (a few bytes per kill - pids are never reused, so a stale
+    /// entry can never silence a real crash).
+    pub killed_pids: TokioRwLock<std::collections::HashSet<Pid>>,
 
     /// Process server handles: Pid -> Vec<server_handle>.
     /// Used to close servers when a process is killed.
@@ -1407,7 +1416,8 @@ impl AsyncProcess {
             if let Err(e) = &result {
                 let is_interrupted = matches!(e, RuntimeError::Interrupted)
                     || matches!(e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
-                if !is_interrupted && !shared_clone.interactive_mode.load(Ordering::SeqCst) {
+                let was_killed = shared_clone.killed_pids.write().await.remove(&pid);
+                if !is_interrupted && !was_killed && !shared_clone.interactive_mode.load(Ordering::SeqCst) {
                     eprintln!("[process {}] crashed: {}", pid.0, e);
                 }
             }
@@ -3310,6 +3320,10 @@ impl AsyncProcess {
                 let killed = if target_pid == self.pid {
                     false
                 } else {
+                    // Mark as deliberately killed FIRST: closing its servers below can
+                    // make a blocking accept in the target fail before the abort lands,
+                    // and that failure must not be reported as a crash.
+                    self.shared.killed_pids.write().await.insert(target_pid);
                     // First close any servers owned by this process to release ports
                     let servers = self.shared.process_servers.write().await.remove(&target_pid);
                     if let Some(server_handles) = servers {
@@ -6129,7 +6143,8 @@ impl AsyncProcess {
                         // Check both plain Interrupted and Interrupted wrapped in WithStackTrace.
                         let is_interrupted = matches!(e, RuntimeError::Interrupted)
                             || matches!(&e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
-                        if !is_interrupted {
+                        let was_killed = shared_clone.killed_pids.write().await.remove(&child_pid);
+                        if !is_interrupted && !was_killed {
                             // A crashed process must never die silently: the interrupt
                             // below is only noticed if the main process still executes
                             // instructions (a main blocked in accept/receive never sees
@@ -6247,7 +6262,8 @@ impl AsyncProcess {
                         // Don't propagate normal interrupts (Ctrl+C already handled globally).
                         let is_interrupted = matches!(e, RuntimeError::Interrupted)
                             || matches!(&e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
-                        if !is_interrupted {
+                        let was_killed = shared_clone.killed_pids.write().await.remove(&child_pid);
+                        if !is_interrupted && !was_killed {
                             // A linked process must never die silently (see Spawn).
                             if !shared_clone.interactive_mode.load(Ordering::SeqCst) {
                                 eprintln!("[process {}] crashed: {}", child_pid.0, e);
@@ -12874,6 +12890,7 @@ impl AsyncVM {
             spawn_runtime_handle: Some(spawn_runtime_handle),
             process_registry: TokioRwLock::new(HashMap::new()),
             process_abort_handles: TokioRwLock::new(HashMap::new()),
+            killed_pids: TokioRwLock::new(std::collections::HashSet::new()),
             process_servers: TokioRwLock::new(HashMap::new()),
             spawned_count: AtomicU64::new(0),
             exited_count: AtomicU64::new(0),

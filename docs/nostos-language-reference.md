@@ -788,9 +788,11 @@ match result {
 3.14.toInt()            # 3
 42.toString()           # "42"
 
-# Ranges
-(1..5)                  # [1, 2, 3, 4] (exclusive end)
-(1..=5)                 # [1, 2, 3, 4, 5] (inclusive end)
+# Ranges (bracket syntax, INCLUSIVE both ends)
+[1..5]                  # [1, 2, 3, 4, 5]
+[a..b]                  # endpoints can be expressions
+range(0, 5)             # [0, 1, 2, 3, 4] (exclusive end)
+range(0, 10, 2)         # [0, 2, 4, 6, 8] (with step)
 
 # Int is a 64-bit signed integer; arithmetic wraps on overflow.
 # Use BigInt for arbitrary precision.
@@ -1449,7 +1451,7 @@ match value {
 # Loops
 while condition { body }
 for item in list { body }
-(1..10).map(i => process(i))      # Prefer this
+[1..10].map(i => process(i))      # Prefer this (inclusive range)
 ```
 
 ## Pattern Matching
