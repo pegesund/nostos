@@ -1,0 +1,4 @@
+template logged(fn) = quote {
+    println(">>> " ++ ~fn.name)
+    ~fn.body
+}

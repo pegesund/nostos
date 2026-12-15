@@ -29987,6 +29987,21 @@ impl Compiler {
                                 span: use_stmt.span,
                             });
                         }
+                        // Templates are module items too: `use mac.logged` must see a
+                        // template defined (pub) in mac. They are stored under their
+                        // qualified name during module compilation.
+                        let exists_as_template = match self.templates.get(&qualified_name) {
+                            Some(t) => {
+                                if t.visibility != Visibility::Public {
+                                    return Err(CompileError::TypeError {
+                                        message: format!("`{}` is private in module `{}`", item.name.node, module_path),
+                                        span: use_stmt.span,
+                                    });
+                                }
+                                true
+                            }
+                            None => false,
+                        };
                         let exists_as_constructor = self.known_constructors.contains(&qualified_name);
                         // Also check if this is a known sub-module (e.g., `use stdlib.server` parses as
                         // a named import of "server" from "stdlib", but "server" is a sub-module)
@@ -30036,7 +30051,8 @@ impl Compiler {
 
                         if !exists_as_function && !exists_as_type && !exists_as_trait
                             && !exists_as_constant && !exists_as_binding && !exists_as_constructor
-                            && !exists_as_module && !exists_as_mvar && trait_method_key.is_none()
+                            && !exists_as_module && !exists_as_mvar && !exists_as_template
+                            && trait_method_key.is_none()
                             && !is_trait_method_in_defs
                         {
                             return Err(CompileError::TypeError {

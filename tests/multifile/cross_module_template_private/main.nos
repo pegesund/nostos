@@ -1,0 +1,11 @@
+# expect_error: `logged` is private in module `mac`
+# A template without pub is private to its module.
+
+use mac.logged
+
+@logged
+compute() = 41
+
+main() = {
+    compute() + 1
+}
