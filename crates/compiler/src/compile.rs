@@ -17418,12 +17418,21 @@ impl Compiler {
             }
         }
 
+        // A bare name bound in this scope (a parameter, a pattern or let
+        // binding, a local function, or a variable the lambda being compiled
+        // captures) is not the global function of the same name: its
+        // parameter types and argument checks are not that function's.
+        let callee_is_local = maybe_qualified_name.as_ref().is_some_and(|qname| {
+            !qname.contains('.')
+                && (self.locals.contains_key(qname.as_str())
+                    || self.capture_indices.contains_key(qname.as_str()))
+        });
+
         // Get expected parameter types from the called function (if known)
         // This is needed to monomorphize polymorphic function arguments
-        let expected_param_types: Vec<Option<TypeExpr>> = if let Some(ref qname) = maybe_qualified_name {
-            self.get_function_param_types(qname)
-        } else {
-            vec![]
+        let expected_param_types: Vec<Option<TypeExpr>> = match maybe_qualified_name {
+            Some(ref qname) if !callee_is_local => self.get_function_param_types(qname),
+            _ => vec![],
         };
 
         // If the callee is a bare name bound to a LOCAL VALUE (parameter, pattern
@@ -17432,8 +17441,7 @@ impl Compiler {
         // function. Without this, `p(h)` inside a function with parameter `p` filled
         // in stdlib.rhtml.p's five defaults and called the local value with 6 args.
         let callee_is_local_value = if let Some(ref qname) = maybe_qualified_name {
-            !qname.contains('.')
-                && self.locals.contains_key(qname.as_str())
+            callee_is_local
                 && !self.local_fn_params.contains_key(qname.as_str())
                 && !self.local_var_fn_refs.contains_key(qname.as_str())
         } else {
@@ -17553,7 +17561,7 @@ impl Compiler {
 
         // Validate argument types against expected parameter types (overload-aware)
         // For overloaded functions, check if ANY clause matches the argument types
-        if let Some(ref qname) = maybe_qualified_name {
+        if let Some(qname) = maybe_qualified_name.as_ref().filter(|_| !callee_is_local) {
             let all_clause_types = self.get_all_function_param_types(qname);
             if !all_clause_types.is_empty() {
                 // Get inferred types for all arguments
@@ -17847,7 +17855,7 @@ impl Compiler {
             // Check for implicit conversion: if the argument expression has a different type
             // than expected, wrap it in a conversion function call.
             let reg = if let Some(conv_fn_name) = self.check_implicit_conversion_for_call(
-                expr, maybe_qualified_name.as_deref(), i
+                expr, maybe_qualified_name.as_deref().filter(|_| !callee_is_local), i
             ) {
                 self.emit_implicit_conversion(reg, &conv_fn_name, line)?
             } else {
@@ -17857,7 +17865,9 @@ impl Compiler {
             arg_regs.push(reg);
         }
 
-        if let Some(qualified_name) = maybe_qualified_name {
+        // A local callee takes the generic call path below: a builtin or
+        // global function of the same name is not the one called.
+        if let Some(qualified_name) = maybe_qualified_name.filter(|_| !callee_is_local) {
             // Compile-time resolved builtins - no string lookup, no HashMap, no runtime dispatch!
             if !qualified_name.contains('.') {
                 // Check if first arg is a numeric type (for numeric conversion builtin guards).
@@ -18651,13 +18661,8 @@ impl Compiler {
 
             }
 
-            // CRITICAL: If this is a local variable (function parameter or let binding),
-            // do NOT resolve it as a global function. Fall through to generic call path.
-            // This ensures local variables shadow global/stdlib functions when called.
-            if !qualified_name.contains('.') && self.locals.contains_key(&qualified_name) {
-                // Skip function resolution - this is a local variable being called as a function
-                // Fall through to generic call path at the end of compile_call
-            } else {
+            // A local callee does not reach this block (see callee_is_local).
+            {
 
             // Resolve the name (handles imports and module path) with ambiguity checking
             let resolved_name = self.resolve_name_checked(&qualified_name, func.span())?;
@@ -19562,7 +19567,7 @@ impl Compiler {
                 }
                 // Fall through to generic call path for simple identifiers
             }
-            } // Close the else block for local variable check
+            } // Close the block of the global name resolution
         }
 
         // Generic function call (lambdas, higher-order functions)
