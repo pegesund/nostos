@@ -5097,6 +5097,32 @@ impl<'a> InferCtx<'a> {
                 // Try to get the type name
                 let type_name_opt = self.get_type_name(&resolved_receiver);
 
+                // mvar atomic update: counter.update(f) requires f: (T) -> T
+                // where T is the mvar's content type (the receiver's type -
+                // mvars are bound as their content type). Without this the
+                // lambda stayed unconstrained and a wrong body (c ++ "x" on
+                // an Int mvar) crashed at runtime inside the update.
+                if call.method_name == "update"
+                    && call.arg_types.len() == 2
+                    && !matches!(&resolved_receiver, Type::Var(_))
+                {
+                    // arg_types holds the receiver first, then the update fn.
+                    let expected_fn = Type::Function(FunctionType {
+                        params: vec![resolved_receiver.clone()],
+                        ret: Box::new(resolved_receiver.clone()),
+                        type_params: vec![],
+                        required_params: None,
+                        var_bounds: vec![],
+                    });
+                    if let Some(s) = call.span {
+                        self.mark_error_span(Some(s));
+                    }
+                    self.unify_types(&call.arg_types[1], &expected_fn)?;
+                    self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                    made_progress = true;
+                    continue;
+                }
+
                 // If receiver is still a type variable, defer for later iteration
                 // (but not on the final iteration - let it fall through to fallback handling).
                 // Exception: if the method is a known list method, don't defer - we can
