@@ -26558,6 +26558,22 @@ scope_depth: self.block_depth,
         self.constants.insert(name, info);
     }
 
+    /// Get the registered templates together with each one's defining module
+    /// (key -> (FnDef, defining module path, possibly empty)).
+    pub fn get_templates(&self) -> impl Iterator<Item = (&String, &FnDef, Option<&String>)> {
+        self.templates.iter().map(|(name, def)| {
+            (name, def, self.template_modules.get(name))
+        })
+    }
+
+    /// Register a template (used by scratch compilers to mirror project state).
+    pub fn register_template(&mut self, name: String, def: FnDef, def_module: Option<String>) {
+        if let Some(def_module) = def_module {
+            self.template_modules.insert(name.clone(), def_module);
+        }
+        self.templates.insert(name, def);
+    }
+
     /// Get the list of module init functions that need to be called at module load time.
     pub fn get_module_init_functions(&self) -> &[String] {
         &self.module_init_functions

@@ -3509,6 +3509,24 @@ impl Compiler {
             }
         }
 
+        // Also pre-register templates, for the same reason: `use module.{tmpl}`
+        // validates existence during metadata pre-registration, and pipelines
+        // that skip compile_module_type_defs_only (e.g. the LSP engine's
+        // load_directory) would otherwise only register a module's templates
+        // in its OWN metadata pass, which can run after the importing module's.
+        for item in &module.items {
+            if let Item::FnDef(fn_def) = item {
+                if fn_def.is_template {
+                    let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
+                    self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
+                    self.templates.insert(qualified_name, fn_def.clone());
+                }
+            }
+        }
+
         self.module_path = old_module_path;
     }
 

@@ -8197,6 +8197,17 @@ impl ReplEngine {
             }
         }
 
+        // Mirror project templates (with their defining modules, so template
+        // hygiene resolves their helpers correctly): decorators in the edited
+        // module must expand against templates from other modules.
+        let mirrored_templates: Vec<_> = self.compiler.get_templates()
+            .filter(|(name, _, _)| !name.starts_with("stdlib."))
+            .map(|(name, def, mo)| (name.clone(), def.clone(), mo.cloned()))
+            .collect();
+        for (name, def, def_module) in mirrored_templates {
+            check_compiler.register_template(name, def, def_module);
+        }
+
         // Register external types from the main compiler
         for (name, type_val) in self.compiler.get_all_types() {
             check_compiler.register_external_type(&name, &type_val);
@@ -20538,6 +20549,34 @@ mod lsp_integration_tests {
         let edited = "use zcfg.*\n\nmain() = LIMIT + 2\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "wildcard const import must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cross_module_template_hygiene_in_editor() {
+        // A template calling its own module's helper/constant must expand
+        // correctly in the editor paths too (load, live check, recompile),
+        // under selective import and with a name collision in the target.
+        let dir = create_temp_dir("template_hygiene");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub bump(n: Int) -> Int = n + 7\npub const FACTOR = 100\n\npub template logged(fn) = quote {\n    bump(~fn.body) * FACTOR\n}\n",
+        ).unwrap();
+        let main_src = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 10\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "template hygiene project reported errors: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "decorated fn must be clean in live check, got {:?}", diags);
+        // Edit path: change the decorated function, template must still expand.
+        let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
+        let recompile = engine.recompile_module_with_content("main", edited);
+        assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
