@@ -7231,6 +7231,16 @@ impl ReplEngine {
             }
         }
 
+        // Constructors of other modules' and the stdlib's types (Some is an
+        // Option). Without them the constructor's name was taken for the
+        // type, and `f = Some(k); f.isSome()` reported `Some.isSome`.
+        for (type_name, type_val) in self.compiler.get_all_types() {
+            let local_type = type_name.rsplit('.').next().unwrap_or(&type_name).to_string();
+            for ctor in &type_val.constructors {
+                variant_constructors.entry(ctor.name.clone()).or_insert_with(|| local_type.clone());
+            }
+        }
+
         // Helper to infer type from an expression (for method call validation)
         fn infer_expr_type(
             expr: &Expr,
@@ -7540,6 +7550,11 @@ impl ReplEngine {
                     // Pid has no methods, so any method call is invalid
                     false
                 }
+                // The compiler maps these to stdlib functions (isSome is optIsSome).
+                "Option" => nostos_compiler::resolve_option_method(method).is_some()
+                    || known_functions.contains(&format!("Option.{}", method)),
+                "Result" => nostos_compiler::resolve_result_method(method).is_some()
+                    || known_functions.contains(&format!("Result.{}", method)),
                 _ => {
                     // For other types (like Server, String, Int, etc.), check Type.method
                     let qualified = format!("{}.{}", base_type, method);

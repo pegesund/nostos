@@ -187,12 +187,12 @@ fn resolve_builtin_method(base_type: &str, method_name: &str) -> Option<&'static
 }
 
 /// Look up an Option method alias.
-fn resolve_option_method(method_name: &str) -> Option<&'static str> {
+pub fn resolve_option_method(method_name: &str) -> Option<&'static str> {
     OPTION_METHODS.get(method_name).copied()
 }
 
 /// Look up a Result method alias.
-fn resolve_result_method(method_name: &str) -> Option<&'static str> {
+pub fn resolve_result_method(method_name: &str) -> Option<&'static str> {
     RESULT_METHODS.get(method_name).copied()
 }
 
