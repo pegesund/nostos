@@ -1,0 +1,15 @@
+# expect_error: Field age is not mutable
+# The write happens inside a generic function whose parameter resolves
+# to the immutable record type - still a compile error.
+
+type User = { name: String, age: Int }
+
+setAge(u, n) = {
+    u.age = n
+    u
+}
+
+main() = {
+    setAge(User("a", 1), 2)
+    0
+}

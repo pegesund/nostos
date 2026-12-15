@@ -346,6 +346,10 @@ pub struct InferCtx<'a> {
     /// These are saved when the type is still unresolved (Var) so they can be
     /// re-checked after check_pending_method_calls resolves more types.
     deferred_has_field: Vec<(Type, String, Type, Option<Span>)>,
+    /// Field ASSIGNMENTS (writes): checked post-solve so writing a field of an
+    /// immutable (non-`var type`) record is a compile error even through a
+    /// generic function whose parameter got seeded/resolved to the record type.
+    field_writes: Vec<(Type, String, Option<Span>)>,
     /// Deferred length/len checks: the argument type and call span.
     /// length() only works on collections (List, String, Map, Set, arrays).
     deferred_length_checks: Vec<(Type, Span)>,
@@ -541,6 +545,7 @@ impl<'a> InferCtx<'a> {
             solve_completed: false,
             deferred_has_trait: Vec::new(),
             deferred_has_field: Vec::new(),
+            field_writes: Vec::new(),
             deferred_length_checks: Vec::new(),
             deferred_concat_checks: Vec::new(),
             param_seeds: Vec::new(),
@@ -1601,7 +1606,15 @@ impl<'a> InferCtx<'a> {
                         self.push_has_index_bound(fresh_var.clone(), inner, &param_subst, &var_subst);
                         self.add_trait_bound(*var_id, constraint.clone());
                     } else if let Some(inner) = constraint.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                        let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                        let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                             let fname = &inner[..comma_pos];
                             let result_param = inner[comma_pos + 1..].trim();
                             // Look up the result type param's fresh var.
@@ -1744,7 +1757,15 @@ impl<'a> InferCtx<'a> {
                                 } else if let Some(inner) = bound.strip_prefix("HasIndex(").and_then(|s| s.strip_suffix(')')) {
                                     self.push_has_index_bound(var_subst_var.clone(), inner, &param_subst, &var_subst);
                                 } else if let Some(inner) = bound.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                                    let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                                    let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                                         let fname = &inner[..comma_pos];
                                         let result_param = inner[comma_pos + 1..].trim();
                                         let result_ty = param_subst.get(result_param)
@@ -4476,6 +4497,34 @@ impl<'a> InferCtx<'a> {
             return Err(err);
         }
 
+        // Field writes into immutable records are compile errors. Checked here,
+        // after every substitution source has run, so a generic writer whose
+        // parameter was seeded to the concrete record type is caught too.
+        let writes = std::mem::take(&mut self.field_writes);
+        for (ty, field, span) in &writes {
+            let resolved = self.env.apply_subst(ty);
+            // Tuples are always immutable: t.0 = v can never compile.
+            if matches!(&resolved, Type::Tuple(_)) {
+                self.field_writes = writes.clone();
+                self.mark_error_span(*span);
+                return Err(TypeError::ImmutableField { field: field.clone() });
+            }
+            if let Type::Named { name, .. } = &resolved {
+                if let Some(crate::TypeDef::Record { is_mutable: false, fields, .. }) =
+                    self.env.lookup_type(name)
+                {
+                    // Only flag fields the record actually has: a missing field
+                    // is reported by the HasField constraint with a better message.
+                    if fields.iter().any(|(n, _, _)| n == field) {
+                        self.field_writes = writes.clone();
+                        self.mark_error_span(*span);
+                        return Err(TypeError::ImmutableField { field: field.clone() });
+                    }
+                }
+            }
+        }
+        self.field_writes = writes;
+
         Ok(())
     }
 
@@ -5144,6 +5193,32 @@ impl<'a> InferCtx<'a> {
                 // Try to get the type name
                 let type_name_opt = self.get_type_name(&resolved_receiver);
 
+                // mvar atomic update: counter.update(f) requires f: (T) -> T
+                // where T is the mvar's content type (the receiver's type -
+                // mvars are bound as their content type). Without this the
+                // lambda stayed unconstrained and a wrong body (c ++ "x" on
+                // an Int mvar) crashed at runtime inside the update.
+                if call.method_name == "update"
+                    && call.arg_types.len() == 2
+                    && !matches!(&resolved_receiver, Type::Var(_))
+                {
+                    // arg_types holds the receiver first, then the update fn.
+                    let expected_fn = Type::Function(FunctionType {
+                        params: vec![resolved_receiver.clone()],
+                        ret: Box::new(resolved_receiver.clone()),
+                        type_params: vec![],
+                        required_params: None,
+                        var_bounds: vec![],
+                    });
+                    if let Some(s) = call.span {
+                        self.mark_error_span(Some(s));
+                    }
+                    self.unify_types(&call.arg_types[1], &expected_fn)?;
+                    self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                    made_progress = true;
+                    continue;
+                }
+
                 // If receiver is still a type variable, defer for later iteration
                 // (but not on the final iteration - let it fall through to fallback handling).
                 // Exception: if the method is a known list method, don't defer - we can
@@ -5235,6 +5310,27 @@ impl<'a> InferCtx<'a> {
                 };
 
                 if let Some(type_name) = type_name_opt {
+                // Buffer's methods are compiled to dedicated instructions, so
+                // HM has no signature for them: without these rules
+                // buf.toString() + 1 stayed unconstrained and crashed at
+                // runtime. toString: () -> String; append returns the buffer.
+                if type_name == "Buffer" {
+                    match call.method_name.as_str() {
+                        "toString" if call.arg_types.len() == 1 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &Type::String)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        "append" if call.arg_types.len() == 2 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 // When the call would be resolved through the UNQUALIFIED
                 // overloads and those are still ambiguous for the current
                 // argument types, defer it so other pending calls can resolve
@@ -9274,6 +9370,7 @@ impl<'a> InferCtx<'a> {
                                 }
                                 nostos_syntax::ast::AssignTarget::Field(obj, field) => {
                                     let obj_ty = self.infer_expr(obj)?;
+                                    self.field_writes.push((obj_ty.clone(), field.node.clone(), Some(value_span)));
                                     self.require_field_at(obj_ty, &field.node, expr_ty, Some(value_span));
                                 }
                                 nostos_syntax::ast::AssignTarget::Index(obj, idx) => {

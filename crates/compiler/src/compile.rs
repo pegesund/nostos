@@ -24942,6 +24942,21 @@ scope_depth: self.block_depth,
                 let base_type = self.expr_type_info(obj).base_name().map(|s| s.to_string());
                 if let Some(ref base_type) = base_type {
                     if let Some(type_def) = self.lookup_type_def(base_type) {
+                        // Assigning a field of an immutable record is a compile
+                        // error, not a runtime panic: only `var type` records
+                        // (and reactive ones) have mutable fields.
+                        if !type_def.mutable
+                            && !type_def.reactive
+                            && matches!(&type_def.body, nostos_syntax::ast::TypeBody::Record(_))
+                        {
+                            return Err(CompileError::TypeError {
+                                message: format!(
+                                    "cannot assign to field `{}` of immutable type `{}`; declare it as `var type {}` to allow field assignment",
+                                    field.node, base_type, base_type.rsplit('.').next().unwrap_or(base_type)
+                                ),
+                                span: field.span,
+                            });
+                        }
                         // Skip for reactive records (they use Arc-based storage with callbacks)
                         if !type_def.reactive {
                             if let nostos_syntax::ast::TypeBody::Record(fields) = &type_def.body {
