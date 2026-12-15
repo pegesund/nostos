@@ -3411,7 +3411,9 @@ main() = 0
     // Type Checking Tests - Ensuring type errors are caught at compile time
     // =========================================================================
 
-    /// Helper to check that source code fails with a type error (compile-time or runtime)
+    /// Helper to check that source code fails with a type error (compile-time or runtime).
+    /// A "Cannot unify types: X and Y" message names the expected type first
+    /// and the found type second.
     fn expect_type_error(source: &str, expected_substring: &str) {
         let result = compile_and_run(source);
         match result {
@@ -3545,7 +3547,7 @@ main() = 0
     #[test]
     fn test_type_015_return_used_as_wrong_type() {
         // Function returns string, but caller uses it as Int
-        expect_type_error("f(x: Int) = \"hello\"\ng(x: Int) = f(x) + 1\nmain() = g(1)", "String and Int");
+        expect_type_error("f(x: Int) = \"hello\"\ng(x: Int) = f(x) + 1\nmain() = g(1)", "Int and String");
     }
 
     #[test]
@@ -3557,7 +3559,7 @@ main() = 0
     #[test]
     fn test_type_017_return_used_in_arithmetic() {
         // Function returns bool, caller uses in arithmetic
-        expect_type_error("f(x: Int) = x > 0\ng(x: Int) = f(x) + 1\nmain() = g(1)", "Bool and Int");
+        expect_type_error("f(x: Int) = x > 0\ng(x: Int) = f(x) + 1\nmain() = g(1)", "Int and Bool");
     }
 
     // -------------------------------------------------------------------------
@@ -3582,13 +3584,13 @@ main() = 0
     #[test]
     fn test_type_021_if_condition_requires_bool_not_int() {
         // If conditions require Bool, not truthy values
-        expect_type_error("f(x: Int) = if x then 1 else 2\nmain() = f(1)", "Int and Bool");
+        expect_type_error("f(x: Int) = if x then 1 else 2\nmain() = f(1)", "Bool and Int");
     }
 
     #[test]
     fn test_type_022_if_condition_requires_bool_not_string() {
         // If conditions require Bool, not truthy values
-        expect_type_error("f(x: String) = if x then 1 else 2\nmain() = f(\"hi\")", "String and Bool");
+        expect_type_error("f(x: String) = if x then 1 else 2\nmain() = f(\"hi\")", "Bool and String");
     }
 
     // -------------------------------------------------------------------------
@@ -3597,14 +3599,14 @@ main() = 0
 
     #[test]
     fn test_type_023_list_mixed_types() {
-        // Type checker reports second type first: "String and Int"
-        expect_type_error("f() = [1, \"hello\", 3]\nmain() = f()", "String and Int");
+        // The first element sets the expected type: expected Int, found String
+        expect_type_error("f() = [1, \"hello\", 3]\nmain() = f()", "Int and String");
     }
 
     #[test]
     fn test_type_024_list_mixed_int_bool() {
-        // Type checker reports second type first: "Bool and Int"
-        expect_type_error("f() = [1, true, 3]\nmain() = f()", "Bool and Int");
+        // The first element sets the expected type: expected Int, found Bool
+        expect_type_error("f() = [1, true, 3]\nmain() = f()", "Int and Bool");
     }
 
     #[test]
@@ -3632,13 +3634,13 @@ main() = 0
     #[test]
     fn test_type_027_and_requires_bool() {
         // && requires Bool operands, not truthy values
-        expect_type_error("f(x: Int) = x && true\nmain() = f(1)", "Int and Bool");
+        expect_type_error("f(x: Int) = x && true\nmain() = f(1)", "Bool and Int");
     }
 
     #[test]
     fn test_type_028_or_requires_bool() {
         // || requires Bool operands, not truthy values
-        expect_type_error("f(x: String) = x || false\nmain() = f(\"hi\")", "String and Bool");
+        expect_type_error("f(x: String) = x || false\nmain() = f(\"hi\")", "Bool and String");
     }
 
     #[test]
