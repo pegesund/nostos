@@ -2329,6 +2329,79 @@ impl<'a> InferCtx<'a> {
 
     /// Freshen a type by replacing Var IDs and TypeParams with fresh variables
     #[allow(clippy::only_used_in_recursion)]
+    /// Find a DEFINITE conflict between two types, ignoring unresolved type
+    /// variables: returns the innermost pair (found, expected) of concrete
+    /// components that can never unify, or None when the types might still
+    /// unify once vars resolve. Numeric-vs-numeric pairs are never conflicts
+    /// (the VM coerces mixed numeric arithmetic). Conservative by design.
+    fn find_concrete_conflict(a: &Type, b: &Type) -> Option<(Type, Type)> {
+        fn is_numeric(t: &Type) -> bool {
+            matches!(t,
+                Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 |
+                Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 |
+                Type::Float | Type::Float32 | Type::Float64 |
+                Type::BigInt | Type::Decimal)
+        }
+        fn is_simple(t: &Type) -> bool {
+            matches!(t, Type::String | Type::Bool | Type::Char | Type::Unit) || is_numeric(t)
+        }
+        match (a, b) {
+            (Type::Var(_), _) | (_, Type::Var(_)) => None,
+            (Type::TypeParam(_), _) | (_, Type::TypeParam(_)) => None,
+            (Type::List(x), Type::List(y))
+            | (Type::Set(x), Type::Set(y))
+            | (Type::Array(x), Type::Array(y))
+            | (Type::IO(x), Type::IO(y)) => Self::find_concrete_conflict(x, y),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+                Self::find_concrete_conflict(k1, k2)
+                    .or_else(|| Self::find_concrete_conflict(v1, v2))
+            }
+            (Type::Tuple(xs), Type::Tuple(ys)) => {
+                if xs.len() != ys.len() {
+                    return Some((a.clone(), b.clone()));
+                }
+                xs.iter().zip(ys.iter()).find_map(|(x, y)| Self::find_concrete_conflict(x, y))
+            }
+            (Type::Function(f1), Type::Function(f2)) => {
+                if f1.params.len() != f2.params.len() {
+                    return Some((a.clone(), b.clone()));
+                }
+                f1.params.iter().zip(f2.params.iter())
+                    .find_map(|(x, y)| Self::find_concrete_conflict(x, y))
+                    .or_else(|| Self::find_concrete_conflict(&f1.ret, &f2.ret))
+            }
+            (Type::Named { name: n1, args: a1 }, Type::Named { name: n2, args: a2 }) => {
+                let s1 = n1.rsplit('.').next().unwrap_or(n1);
+                let s2 = n2.rsplit('.').next().unwrap_or(n2);
+                if s1 != s2 {
+                    // Could be an alias; be conservative and report no conflict.
+                    return None;
+                }
+                if a1.len() == a2.len() {
+                    a1.iter().zip(a2.iter()).find_map(|(x, y)| Self::find_concrete_conflict(x, y))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if is_simple(a) && is_simple(b) {
+                    if is_numeric(a) && is_numeric(b) {
+                        None // numeric coercion
+                    } else if std::mem::discriminant(a) != std::mem::discriminant(b) {
+                        Some((a.clone(), b.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    // &self is kept for call-site symmetry with the other instantiation
+    // helpers even though the body only recurses.
+    #[allow(clippy::only_used_in_recursion)]
     fn freshen_type(&self, ty: &Type, var_subst: &HashMap<u32, Type>, param_subst: &HashMap<String, Type>) -> Type {
         match ty {
             Type::Var(id) => var_subst.get(id).cloned().unwrap_or_else(|| ty.clone()),
@@ -5811,7 +5884,25 @@ impl<'a> InferCtx<'a> {
                                     if let (Type::Function(arg_fn), Type::Function(param_fn)) =
                                         (&resolved_arg, &resolved_param)
                                     {
-                                        // Check if any parameter types conflict (both resolved to concrete types)
+                                        // A conflict between CONCRETE sub-components is definite
+                                        // even when other parts still hold type vars: a lambda
+                                        // (f) => f("oops") mapped over List[(Int) -> Int] has arg
+                                        // type ((String) -> ?r) -> ?s — the String/Int clash is
+                                        // real although ?r is open. Walk both types in parallel,
+                                        // ignoring vars, and report the innermost concrete clash.
+                                        for (arg_p, param_p) in arg_fn.params.iter().zip(param_fn.params.iter()) {
+                                            let ap = self.env.apply_subst(arg_p);
+                                            let pp = self.env.apply_subst(param_p);
+                                            if let Some((found, expected)) = Self::find_concrete_conflict(&ap, &pp) {
+                                                self.mark_error_span(call.span);
+                                                return Err(TypeError::Mismatch {
+                                                    expected: expected.display(),
+                                                    found: found.display(),
+                                                });
+                                            }
+                                        }
+                                        // Legacy check retained for fully concrete params (covers
+                                        // cases find_concrete_conflict is conservative about).
                                         for (arg_p, param_p) in arg_fn.params.iter().zip(param_fn.params.iter()) {
                                             if !arg_p.has_any_type_var() && !param_p.has_any_type_var()
                                                 && self.unify_types(arg_p, param_p).is_err() {
