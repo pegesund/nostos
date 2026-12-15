@@ -6175,15 +6175,18 @@ end
 ## Deriving Traits
 
 ```nostos
-# Automatically derive common traits
+# Show, Eq, Ord and Hash work AUTOMATICALLY for every user type -
+# there is no `deriving (...)` clause in Nostos.
 type Point = { x: Int, y: Int }
-    deriving (Show, Eq, Hash, Copy)
+type Color = Red | Green | Blue
 
-# Now these work automatically
-p = Point(1, 2)
-p.show()            # "Point { x: 1, y: 2 }"
-p.eq(Point(1, 2))   # true
-p.hash()            # some hash value
+p = Point(x: 1, y: 2)
+p.show()                    # "Point{x: 1, y: 2}"
+p == Point(x: 1, y: 2)      # true (structural equality)
+p.hash()                    # some hash value
+Red < Blue                  # true (variant declaration order)
+[Blue, Red].sort()          # [Red, Blue]
+Set.fromList([p, p])        # one element (Hash + Eq)
 ```
 
 ---
