@@ -1809,6 +1809,26 @@ impl Heap {
         GcPtr::from_raw(self.alloc(data))
     }
 
+    /// Allocate a variant with an explicit declaration-order tag index
+    /// (used when reconstructing a variant that crossed a process boundary).
+    pub fn alloc_variant_with_tag(
+        &mut self,
+        type_name: Arc<String>,
+        constructor: Arc<String>,
+        fields: Vec<GcValue>,
+        tag_index: u16,
+    ) -> GcPtr<GcVariant> {
+        let discriminant = constructor_discriminant(constructor.as_ref());
+        let data = HeapData::Variant(GcVariant {
+            type_name: Arc::from(type_name.as_str()),
+            constructor: Arc::from(constructor.as_str()),
+            fields,
+            discriminant,
+            tag_index,
+        });
+        GcPtr::from_raw(self.alloc(data))
+    }
+
     /// Allocate a variant reusing shared Arc metadata (avoids Arc<String>→Arc<str> conversion).
     pub fn alloc_variant_shared(
         &mut self,

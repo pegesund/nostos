@@ -397,6 +397,12 @@ pub struct AsyncProcess {
     /// Exception handlers stack.
     pub handlers: Vec<ExceptionHandler>,
 
+    /// Memoized trait-impl lookups for operator dispatch on user types:
+    /// (type name, "Trait.method") -> impl function (None = no impl, use
+    /// the structural/numeric path). Scanning the function table per
+    /// comparison would be O(#functions) in sort loops.
+    pub binop_dispatch_cache: HashMap<(String, &'static str), Option<Arc<FunctionValue>>>,
+
     /// Current exception.
     pub current_exception: Option<GcValue>,
 
@@ -495,7 +501,23 @@ impl AsyncProcess {
     /// monomorphize instead and never get here for user types.
     fn try_numeric_trait_dispatch(
         &mut self,
-        method: &str,
+        method: &'static str,
+        dst: crate::value::Reg,
+        va: GcValue,
+        vb: GcValue,
+    ) -> Option<StepResult> {
+        self.try_binop_trait_dispatch("Num", method, dst, va, vb)
+    }
+
+    /// A structural/numeric opcode hit user-typed operands (Record/Variant):
+    /// dispatch to the type's trait impl function by pushing an ordinary
+    /// call frame, exactly like CallByName. Returns None when the type has
+    /// no impl, so the caller keeps its structural/numeric behavior.
+    /// Lookups are memoized per (type, Trait.method).
+    fn try_binop_trait_dispatch(
+        &mut self,
+        trait_name: &'static str,
+        method: &'static str,
         dst: crate::value::Reg,
         va: GcValue,
         vb: GcValue,
@@ -505,22 +527,30 @@ impl AsyncProcess {
             GcValue::Variant(ptr) => self.heap.get_variant(*ptr)?.type_name.to_string(),
             _ => return None,
         };
-        let f = {
-            let funcs = self.shared.functions.read().unwrap();
-            let ty_prefix = format!("{}.", ty);
-            let method_end = format!(".{}", method);
-            let mut keys: Vec<&String> = funcs
-                .keys()
-                .filter(|k| {
-                    let base = k.split('/').next().unwrap_or(k);
-                    !base.contains('$')
-                        && base.starts_with(&ty_prefix)
-                        && base.ends_with(&method_end)
-                        && base.contains(".Num.")
-                })
-                .collect();
-            keys.sort();
-            funcs.get(keys.first()?.as_str())?.clone()
+        let cache_key = (ty.clone(), method);
+        let f = if let Some(cached) = self.binop_dispatch_cache.get(&cache_key) {
+            cached.clone()?
+        } else {
+            let found = {
+                let funcs = self.shared.functions.read().unwrap();
+                let ty_prefix = format!("{}.", ty);
+                let method_end = format!(".{}", method);
+                let trait_mid = format!(".{}.", trait_name);
+                let mut keys: Vec<&String> = funcs
+                    .keys()
+                    .filter(|k| {
+                        let base = k.split('/').next().unwrap_or(k);
+                        !base.contains('$')
+                            && base.starts_with(&ty_prefix)
+                            && base.ends_with(&method_end)
+                            && base.contains(trait_mid.as_str())
+                    })
+                    .collect();
+                keys.sort();
+                keys.first().and_then(|k| funcs.get(k.as_str()).cloned())
+            };
+            self.binop_dispatch_cache.insert(cache_key, found.clone());
+            found?
         };
         let mut registers = self.alloc_registers(f.code.register_count);
         if !registers.is_empty() {
@@ -615,6 +645,7 @@ impl AsyncProcess {
             monitors: HashMap::new(),
             monitored_by: HashMap::new(),
             handlers: Vec::new(),
+            binop_dispatch_cache: HashMap::new(),
             current_exception: None,
             exit_value: None,
             output: Vec::new(),
@@ -653,6 +684,7 @@ impl AsyncProcess {
             monitors: HashMap::new(),
             monitored_by: HashMap::new(),
             handlers: Vec::new(),
+            binop_dispatch_cache: HashMap::new(),
             current_exception: None,
             exit_value: None,
             output: Vec::new(),
@@ -3772,30 +3804,62 @@ impl AsyncProcess {
 
             // === Generic equality ===
             Eq(dst, a, b) => {
+                // A user Eq impl overrides structural equality, exactly as it
+                // does on the static path (== on known types dispatches to it).
+                if let (GcValue::Record(_) | GcValue::Variant(_), GcValue::Record(_) | GcValue::Variant(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(step) = self.try_binop_trait_dispatch("Eq", "eq", *dst, ca, cb) {
+                        return Ok(step);
+                    }
+                }
                 let equal = self.heap.gc_values_equal(reg_ref!(a), reg_ref!(b));
                 set_reg!(dst, GcValue::Bool(equal));
             }
 
             // === Generic ordering comparisons ===
             Lt(dst, a, b) => {
+                if let (GcValue::Record(_) | GcValue::Variant(_), GcValue::Record(_) | GcValue::Variant(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(step) = self.try_binop_trait_dispatch("Ord", "lt", *dst, ca, cb) {
+                        return Ok(step);
+                    }
+                }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
                     Some(ord) => set_reg!(dst, GcValue::Bool(ord == std::cmp::Ordering::Less)),
                     None => return Err(RuntimeError::Panic("Lt: values are not comparable".into())),
                 }
             }
             Le(dst, a, b) => {
+                if let (GcValue::Record(_) | GcValue::Variant(_), GcValue::Record(_) | GcValue::Variant(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(step) = self.try_binop_trait_dispatch("Ord", "lte", *dst, ca, cb) {
+                        return Ok(step);
+                    }
+                }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
                     Some(ord) => set_reg!(dst, GcValue::Bool(ord != std::cmp::Ordering::Greater)),
                     None => return Err(RuntimeError::Panic("Le: values are not comparable".into())),
                 }
             }
             Gt(dst, a, b) => {
+                if let (GcValue::Record(_) | GcValue::Variant(_), GcValue::Record(_) | GcValue::Variant(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(step) = self.try_binop_trait_dispatch("Ord", "gt", *dst, ca, cb) {
+                        return Ok(step);
+                    }
+                }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
                     Some(ord) => set_reg!(dst, GcValue::Bool(ord == std::cmp::Ordering::Greater)),
                     None => return Err(RuntimeError::Panic("Gt: values are not comparable".into())),
                 }
             }
             Ge(dst, a, b) => {
+                if let (GcValue::Record(_) | GcValue::Variant(_), GcValue::Record(_) | GcValue::Variant(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(step) = self.try_binop_trait_dispatch("Ord", "gte", *dst, ca, cb) {
+                        return Ok(step);
+                    }
+                }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
                     Some(ord) => set_reg!(dst, GcValue::Bool(ord != std::cmp::Ordering::Less)),
                     None => return Err(RuntimeError::Panic("Ge: values are not comparable".into())),

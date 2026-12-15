@@ -1,0 +1,46 @@
+# Dynamic (receive-bound) values must follow user Ord/Eq impls exactly as
+# static values do: the generic Lt/Le/Gt/Ge/Eq opcodes dispatched
+# structurally and disagreed with the static path. Variants and records
+# without impls keep structural ordering/equality.
+# expect: 1
+type Task = { pri: Int }
+type Ver = { major: Int, minor: Int }
+type Color = Red | Green | Blue
+
+Task: Ord
+    lt(self, other: Task) = self.pri > other.pri
+    lte(self, other: Task) = self.pri >= other.pri
+    gt(self, other: Task) = self.pri < other.pri
+    gte(self, other: Task) = self.pri <= other.pri
+end
+
+Ver: Eq
+    eq(self, other: Ver) = self.major == other.major
+end
+
+sortWorker(parent) = {
+    receive {
+        xs -> parent <- xs.sort().head()
+    }
+}
+
+eqWorker(parent) = {
+    receive {
+        (xs, v) -> parent <- xs.contains(v)
+    }
+}
+
+main() = {
+    me = self()
+    s = spawn(() => sortWorker(me))
+    s <- [Task(1), Task(3), Task(2)]
+    first = receive { t -> t }
+    e = spawn(() => eqWorker(me))
+    e <- ([Ver(1, 0)], Ver(1, 7))
+    hasv = receive { t -> t }
+    s2 = spawn(() => sortWorker(me))
+    s2 <- [Blue, Red, Green]
+    c = receive { t -> t }
+    structural = match c { Red -> true _ -> false }
+    if first.pri == 3 && hasv && structural then 1 else 0
+}

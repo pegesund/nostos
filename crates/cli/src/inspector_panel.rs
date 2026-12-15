@@ -119,6 +119,7 @@ impl InspectorTab {
                 mutable_fields: vec![false; fields.len()],
             },
             ThreadSafeMapKey::Variant { type_name, constructor, fields } => ThreadSafeValue::Variant {
+                tag_index: 0,
                 type_name: std::sync::Arc::new(type_name.clone()),
                 constructor: std::sync::Arc::new(constructor.clone()),
                 fields: fields.iter().map(|f| self.key_to_value(f)).collect(),
@@ -159,6 +160,7 @@ impl InspectorTab {
                     type_name: std::sync::Arc::new(type_name.clone()),
                     constructor: std::sync::Arc::new(constructor.clone()),
                     fields: fields.iter().map(|v| self.shared_value_to_thread_safe(v)).collect(),
+                    tag_index: 0,
                 }
             }
             SharedMapValue::Map(map) => ThreadSafeValue::Map(map.clone()),
@@ -624,7 +626,7 @@ impl InspectorTab {
                 format!("{} {{ {} }}", type_name, fields_str.join(", "))
             }
             ThreadSafeValue::Closure { function, .. } => format!("<closure {}>", function.name),
-            ThreadSafeValue::Variant { type_name, constructor, fields } => {
+            ThreadSafeValue::Variant { type_name, constructor, fields, .. } => {
                 if fields.is_empty() {
                     format!("{}::{}", type_name, constructor)
                 } else {

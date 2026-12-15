@@ -598,6 +598,9 @@ pub enum ThreadSafeValue {
         type_name: Arc<String>,
         constructor: Arc<String>,
         fields: Vec<ThreadSafeValue>,
+        /// Declaration-order constructor index: ordering of variants that
+        /// cross a process boundary must match in-process ordering.
+        tag_index: u16,
     },
     /// A function (already thread-safe via Arc)
     Function(Arc<FunctionValue>),
@@ -741,6 +744,7 @@ impl ThreadSafeValue {
                     type_name: Arc::new(variant.type_name.to_string()),
                     constructor: Arc::new(variant.constructor.to_string()),
                     fields: fields?,
+                    tag_index: variant.tag_index,
                 }
             }
             // Functions are already thread-safe (Arc<FunctionValue>)
@@ -841,14 +845,15 @@ impl ThreadSafeValue {
                 );
                 GcValue::Closure(ptr, inline_op)
             }
-            ThreadSafeValue::Variant { type_name, constructor, fields } => {
+            ThreadSafeValue::Variant { type_name, constructor, fields, tag_index } => {
                 let gc_fields: Vec<GcValue> = fields.iter()
                     .map(|v| v.to_gc_value(heap))
                     .collect();
-                let ptr = heap.alloc_variant(
+                let ptr = heap.alloc_variant_with_tag(
                     type_name.clone(),
                     constructor.clone(),
                     gc_fields,
+                    *tag_index,
                 );
                 GcValue::Variant(ptr)
             }

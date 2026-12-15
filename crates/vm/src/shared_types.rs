@@ -291,6 +291,9 @@ pub struct SendableVariant {
     pub type_name: String,
     pub constructor: String,
     pub fields: Vec<SendableValue>,
+    /// Declaration-order constructor index: ordering of variants crossing a
+    /// process boundary must match in-process ordering (0 = unknown).
+    pub tag_index: u16,
 }
 
 /// Thread-safe sendable map key.
@@ -519,6 +522,7 @@ impl SendableValue {
                         type_name: variant.type_name.to_string(),
                         constructor: variant.constructor.to_string(),
                         fields,
+                        tag_index: variant.tag_index,
                     })
                 } else {
                     SendableValue::String("<variant>".to_string())
@@ -687,6 +691,7 @@ impl SendableValue {
                     type_name: type_name.clone(),
                     constructor: constructor.clone(),
                     fields: fields.iter().map(|v| Self::shared_value_to_sendable(v, heap)).collect(),
+                    tag_index: 0,
                 })
             }
             SharedMapValue::Map(map) => {
@@ -782,6 +787,7 @@ impl SendableValue {
                 type_name: Arc::new(var.type_name.clone()),
                 constructor: Arc::new(var.constructor.clone()),
                 fields: var.fields.iter().map(|v| v.to_thread_safe()).collect(),
+                tag_index: var.tag_index,
             },
             SendableValue::Map(_) => ThreadSafeValue::String(self.display()),
             SendableValue::Set(_) => ThreadSafeValue::String(self.display()),
