@@ -1453,7 +1453,7 @@ if x > 0 then "positive" else "non-positive"
 # Match
 match value {
     0 -> "zero",
-    n if n > 0 -> "positive",
+    n when n > 0 -> "positive",
     _ -> "negative"
 }
 
@@ -1483,8 +1483,8 @@ match opt {
 
 # Guards
 match n {
-    x if x > 0 -> "positive",
-    x if x < 0 -> "negative",
+    x when x > 0 -> "positive",
+    x when x < 0 -> "negative",
     _ -> "zero"
 }
 ```
@@ -2549,9 +2549,9 @@ getValue(opt: Option[Int]) = match opt {
 
 # Match with guards
 classify(n: Int) = match n {
-    x if x < 0 -> "negative",
+    x when x < 0 -> "negative",
     0 -> "zero",
-    x if x > 100 -> "large",
+    x when x > 100 -> "large",
     _ -> "positive"
 }
 
@@ -2576,7 +2576,7 @@ type Person = { name: String, age: Int }
 
 greet(p: Person) = match p {
     { name: "Alice", age } -> "Hi Alice, you're " ++ show(age),
-    { name, age } if age < 18 -> "Hello young " ++ name,
+    { name, age } when age < 18 -> "Hello young " ++ name,
     { name, _ } -> "Hello " ++ name
 }
 ```
@@ -2729,9 +2729,9 @@ processItems(items: List[Int]) -> String = {
     while i < items.length() {
         item = items[i]
         category = match item {
-            x if x < 0 -> "negative",
+            x when x < 0 -> "negative",
             0 -> "zero",
-            x if x > 100 -> "large",
+            x when x > 100 -> "large",
             _ -> "normal"
         }
         result = result ++ category ++ " "
