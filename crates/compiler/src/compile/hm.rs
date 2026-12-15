@@ -1586,8 +1586,22 @@ impl Compiler {
                     };
                     bounds.push(format!("HasField({},{}) {}", field_name, field_letter, var_letter));
                 } else {
-                    // Field type is concrete - no need for result param
-                    bounds.push(format!("HasField({}) {}", field_name, var_letter));
+                    // Field type is concrete. For primitives, encode it in the
+                    // bound as HasField(name:Type) so instantiation constrains
+                    // the field at every call site: sumAges over List[Prod]
+                    // must fail when Prod.age is String and the fold adds Int.
+                    // Dropping the type (plain HasField(name)) let such calls
+                    // compile and crash at runtime.
+                    let concrete = match &resolved_field {
+                        nostos_types::Type::Int | nostos_types::Type::Float
+                        | nostos_types::Type::String | nostos_types::Type::Bool
+                        | nostos_types::Type::Char => Some(resolved_field.display()),
+                        _ => None,
+                    };
+                    match concrete {
+                        Some(t) => bounds.push(format!("HasField({}:{}) {}", field_name, t, var_letter)),
+                        None => bounds.push(format!("HasField({}) {}", field_name, var_letter)),
+                    }
                 }
             }
         }
@@ -1651,7 +1665,8 @@ impl Compiler {
                 if bound.starts_with("HasField(") {
                     if let Some(paren_end) = bound.find(')') {
                         let inner = &bound[9..paren_end]; // field name (and optional result param)
-                        let field_name = inner.split(',').next().unwrap_or(inner).trim();
+                        let field_name = inner.split(',').next().unwrap_or(inner)
+                            .split(':').next().unwrap_or(inner).trim();
                         let after_paren = bound[paren_end + 1..].trim();
                         // The variable letter is the last token
                         if let Some(var_letter) = after_paren.split_whitespace().last() {
@@ -1695,6 +1710,15 @@ impl Compiler {
                     }
                     true
                 });
+                // The string signature was just concretized (e.g. (a) -> b
+                // with HasField(age) a became (User) -> Int), but the typed
+                // capture still holds the pre-resolution generic vars. Serving
+                // that stale capture lets a caller unify the parameter with
+                // anything — getAge(42) then compiles and panics at runtime
+                // on GetField. Clear it so the string path serves this
+                // function (the documented fallback when the capture cannot
+                // express the signature).
+                self.last_inferred_fn_type = None;
             }
         }
 

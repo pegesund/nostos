@@ -1594,7 +1594,15 @@ impl<'a> InferCtx<'a> {
                         self.push_has_index_bound(fresh_var.clone(), inner, &param_subst, &var_subst);
                         self.add_trait_bound(*var_id, constraint.clone());
                     } else if let Some(inner) = constraint.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                        let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                        let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                             let fname = &inner[..comma_pos];
                             let result_param = inner[comma_pos + 1..].trim();
                             // Look up the result type param's fresh var.
@@ -1737,7 +1745,15 @@ impl<'a> InferCtx<'a> {
                                 } else if let Some(inner) = bound.strip_prefix("HasIndex(").and_then(|s| s.strip_suffix(')')) {
                                     self.push_has_index_bound(var_subst_var.clone(), inner, &param_subst, &var_subst);
                                 } else if let Some(inner) = bound.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                                    let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                                    let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                                         let fname = &inner[..comma_pos];
                                         let result_param = inner[comma_pos + 1..].trim();
                                         let result_ty = param_subst.get(result_param)
