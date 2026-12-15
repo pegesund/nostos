@@ -453,8 +453,8 @@ list[0]       # First element, panics if empty
 map["key"]    # Value for key, panics if missing
 
 # Safe access with Option
-list.get(0)   # Some(first) or None
-map.get("key") # Some(value) or None
+list.lookup(0)    # Some(first) or None
+map.lookup("key") # Some(value) or None
 ```
 
 ## Common Runtime Errors
@@ -465,7 +465,7 @@ map.get("key") # Some(value) or None
 first = list[0]
 
 # Safe alternative
-first = match list.get(0) {
+first = match list.lookup(0) {
     Some(x) -> x,
     None -> defaultValue
 }
@@ -534,7 +534,7 @@ s = "Hello, World!"
 
 # Length and access
 s.length()              # 13
-s.charAt(0)             # 'H'
+s[0]                    # 'H' (index access)
 s.substring(0, 5)       # "Hello"
 
 # Case conversion
@@ -545,8 +545,8 @@ s.toUpper()             # "HELLO, WORLD!"
 s.contains("World")     # true
 s.startsWith("Hello")   # true
 s.endsWith("!")         # true
-s.indexOf("o")          # Some(4)
-s.lastIndexOf("o")      # Some(8)
+s.indexOf("o")          # 4 (-1 if not found)
+s.lastIndexOf("o")      # 8 (-1 if not found)
 
 # Manipulation
 s.trim()                # Remove whitespace from ends
@@ -568,8 +568,8 @@ show(42)                # "42" (any value to string)
 "Hello" ++ " " ++ "World"  # "Hello World"
 
 # Characters
-s.chars()               # List of Char
-s.bytes()               # List of Int (UTF-8 bytes)
+s.chars()                        # List of Char
+s.chars().map(c => c.toInt())    # List of Unicode code points
 ```
 
 ## List[T]
@@ -580,9 +580,10 @@ list = [1, 2, 3, 4, 5]
 # Length and access
 list.length()           # 5
 list[0]                 # 1 (panics if out of bounds)
-list.get(0)             # Some(1) or None
+list.get(0)             # 1 (throws if out of bounds)
+list.lookup(0)          # Some(1) or None
 list.first()            # Some(1) or None
-list.last()             # Some(5) or None
+list.last()             # 5 (throws if empty)
 
 # Add/remove
 list.push(6)            # [1, 2, 3, 4, 5, 6]

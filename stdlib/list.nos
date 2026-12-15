@@ -117,6 +117,16 @@ swap[A, B](pair: (A, B)) -> (B, A) = {
     (y, x)
 }
 
+# Safe list element access: Some(elem) or None (mirrors Map.lookup)
+lookup[T](xs: List[T], i: Int) -> Option[T] =
+    if i < 0 || i >= length(xs) then None else Some(nth(xs, i))
+
+# First element as an Option (head throws on empty)
+first[T](xs: List[T]) -> Option[T] = match xs {
+    [] -> None
+    [h | _] -> Some(h)
+}
+
 # Clamp a value into the inclusive range [lo, hi]
 clamp(x: a, lo: a, hi: a) -> a = if x < lo then lo else if x > hi then hi else x
 
