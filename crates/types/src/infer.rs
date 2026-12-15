@@ -876,6 +876,22 @@ impl<'a> InferCtx<'a> {
         self.constraints.insert(0, Constraint::Equal(t1, t2, Some(span)));
     }
 
+    /// The function type of the field `name` of the record type `receiver`,
+    /// when that field holds a function.
+    fn record_function_field(&self, receiver: &Type, name: &str) -> Option<FunctionType> {
+        let Type::Named { name: type_name, .. } = receiver else { return None };
+        let resolved_name = self.env.resolve_type_name(type_name);
+        match self.env.types.get(&resolved_name) {
+            Some(TypeDef::Record { fields, .. }) => fields.iter()
+                .find(|(fname, _, _)| fname == name)
+                .and_then(|(_, fty, _)| match fty {
+                    Type::Function(ft) => Some(ft.clone()),
+                    _ => None,
+                }),
+            _ => None,
+        }
+    }
+
     /// Set the source text of the function that is inferred next, so that
     /// errors about a binary operator can point at the operator itself.
     pub fn set_source(&mut self, source: Option<std::sync::Arc<String>>) {
@@ -6198,7 +6214,11 @@ impl<'a> InferCtx<'a> {
                     let is_tuple_length = type_name == "Tuple"
                         && matches!(call.method_name.as_str(), "length" | "len");
 
-                    if (is_list_only || is_string_method) && !is_tuple_length {
+                    // A record field holding a function is called like a method,
+                    // and may have the name of a List or String method.
+                    let field_fn = self.record_function_field(&resolved_receiver, &call.method_name);
+
+                    if (is_list_only || is_string_method) && !is_tuple_length && field_fn.is_none() {
                         self.mark_error_span(call.span);
                         return Err(TypeError::UndefinedMethod {
                             method: call.method_name.clone(),
@@ -6282,18 +6302,7 @@ impl<'a> InferCtx<'a> {
                     // function. Type-check the call against the field's function type
                     // (only when it is fully concrete; generic fields still need the
                     // receiver's type arguments linked and are left to the compiler).
-                    if let Type::Named { name, .. } = &resolved_receiver {
-                        let resolved_name = self.env.resolve_type_name(name);
-                        let field_fn = self.env.types.get(&resolved_name).and_then(|td| {
-                            if let TypeDef::Record { fields, .. } = td {
-                                fields.iter().find(|(fname, _, _)| fname == &call.method_name)
-                                    .and_then(|(_, fty, _)| {
-                                        if let Type::Function(ft) = fty { Some(ft.clone()) } else { None }
-                                    })
-                            } else {
-                                None
-                            }
-                        });
+                    {
                         if let Some(ft) = field_fn {
                             let fully_concrete = ft.params.iter().all(|p| !p.has_any_type_var() && !p.has_type_params())
                                 && !ft.ret.has_any_type_var() && !ft.ret.has_type_params();
