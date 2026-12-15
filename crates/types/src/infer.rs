@@ -11102,7 +11102,10 @@ impl<'a> InferCtx<'a> {
         // Skip the unification to avoid false type mismatches with non-Unit arms.
         if !arm_has_return || body_ty != Type::Unit {
             // Point a mismatching arm at its own body, not the whole function.
-            self.unify_at(body_ty.clone(), result_ty.clone(), arm.body.span());
+            // Convention is unify(expected, found): the match's result type is
+            // what the context demands, the arm body is what was found, so a
+            // mismatching arm reads "expected <return type>, found <arm type>".
+            self.unify_at(result_ty.clone(), body_ty.clone(), arm.body.span());
         }
 
         // Restore the declared return type after body inference.
