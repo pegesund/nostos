@@ -20503,6 +20503,26 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_check_clean_on_deferred_overload_caller() {
+        // A generic function whose body calls an overloaded function is
+        // deferred to monomorphization; the editor check must not report
+        // anything for it (probe batch 34).
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "store(m: Map[String, Int], v: Int) = m.insert(\"i\", v)\n\
+                    store(m: Map[String, Int], v: String) = m.insert(\"s\", v.length())\n\
+                    \n\
+                    put(m, v) = store(m, v)\n\
+                    \n\
+                    main() = {\n\
+                        var m = %{}\n\
+                        m = put(m, 7)\n\
+                        m.size()\n\
+                    }\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(diags.is_empty(), "expected no diagnostics, got {:?}", diags);
+    }
+
+    #[test]
     fn test_list_method_arities_match_stdlib() {
         // Issue #69, bug 4: group takes 0 args after the list; zip, partition,
         // span and findIndices take 1. The editor check must accept what the
