@@ -1300,6 +1300,11 @@ pub struct Compiler {
     /// The typed signature produced by the most recent try_hm_inference call,
     /// for the signature-string storage sites to pick up (take()).
     last_inferred_fn_type: Option<nostos_types::FunctionType>,
+    /// Where the error returned by the most recent try_hm_inference was
+    /// found (the type checker's error span), from inference or from solving.
+    /// None when that call returned no error. Callers that report the error
+    /// take() it.
+    last_hm_error_span: Option<Span>,
     /// Whether the current function has a generic HM-inferred signature (unresolved type vars).
     /// Used to detect polymorphic functions that need monomorphization even without explicit
     /// type params. For example, process(xs) where xs: List[a] has type vars but no trait bounds.
@@ -1760,6 +1765,7 @@ impl Compiler {
             current_fn_type_params: Vec::new(),
             inferred_fn_types: HashMap::new(),
             last_inferred_fn_type: None,
+            last_hm_error_span: None,
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
@@ -2519,6 +2525,7 @@ impl Compiler {
             current_fn_type_params: Vec::new(),
             inferred_fn_types: HashMap::new(),
             last_inferred_fn_type: None,
+            last_hm_error_span: None,
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
@@ -10276,7 +10283,8 @@ impl Compiler {
                     // reaches the VM (issue #69, bug 9). Other variant inference
                     // errors stay ignored: they can be false positives from
                     // specialized function types.
-                    return Err(self.convert_type_error(e, def.name.span));
+                    let span = self.last_hm_error_span.take().unwrap_or(def.name.span);
+                    return Err(self.convert_type_error(e, span));
                 }
             }
         } else {
