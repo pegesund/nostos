@@ -463,6 +463,17 @@ impl Compiler {
             }
         }
 
+        // Mvars imported with `use module.*` or `use module.{name}` are usable
+        // under their short names; bind them like the module's own mvars.
+        for (local_name, qualified) in &self.imports {
+            if let Some(mvar_info) = self.mvars.get(qualified) {
+                if !env.bindings.contains_key(local_name) {
+                    let mvar_type = self.type_name_to_type(&mvar_info.type_name);
+                    env.bindings.insert(local_name.clone(), (mvar_type, true));
+                }
+            }
+        }
+
         // Set current module so resolve_type_name prefers this module's types.
         // E.g., inside module "linked", `List` resolves to `linked.List` if defined there.
         if !self.module_path.is_empty() {

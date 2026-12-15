@@ -1,0 +1,14 @@
+# A pub mvar is importable: `use state.*` makes `total` readable and writable
+# under its short name (it used to be reachable only as state.total), while a
+# private mvar stays invisible. The overloaded addIt is called via a generic fn
+# expect: 50
+use state.*
+
+bump(v) = addIt(v)
+
+main() = {
+    bump(5)
+    bump("abc")
+    total = total + 42
+    total
+}

@@ -978,13 +978,24 @@ impl Compiler {
                     let mvar_prefix = format!("{}.", module_key);
                     let mut added_short_mvars = Vec::new();
                     let mut shadowed_short_mvars = Vec::new();
-                    let short_mvars: Vec<(String, String)> = self.mvars.keys()
+                    let mut short_mvars: Vec<(String, String)> = self.mvars.keys()
                         .filter_map(|mvar_name| {
                             let rest = mvar_name.strip_prefix(&mvar_prefix)?;
                             if rest.contains('.') { return None; }
                             Some((rest.to_string(), mvar_name.clone()))
                         })
                         .collect();
+                    // Mvars imported from other modules are usable under their
+                    // short names too (use state.* with a pub mvar).
+                    if let Some(mod_imports) = self.module_imports.get(&module_key) {
+                        for (short, qualified) in mod_imports {
+                            if self.mvars.contains_key(qualified)
+                                && !short_mvars.iter().any(|(s, _)| s == short)
+                            {
+                                short_mvars.push((short.clone(), qualified.clone()));
+                            }
+                        }
+                    }
                     for (short, full) in &short_mvars {
                         if let Some(binding) = ctx.env.bindings.get(full).cloned() {
                             match ctx.env.bindings.insert(short.clone(), binding) {
@@ -3145,6 +3156,11 @@ impl Compiler {
                 if matches!(type_def.visibility, Visibility::Public) {
                     self.function_visibility.insert(qualified_name, type_def.visibility.clone());
                 }
+            }
+            // Register mvar visibility so `use module.*` can import public mvars
+            if let Item::MvarDef(mvar_def) = item {
+                let qualified_name = self.qualify_name(&mvar_def.name.node);
+                self.mvar_visibility.insert(qualified_name, mvar_def.visibility.clone());
             }
             // Register public trait definitions so cross-file `use module.*` can find them
             if let Item::TraitDef(trait_def) = item {

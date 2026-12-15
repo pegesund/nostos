@@ -1,0 +1,5 @@
+pub mvar total: Int = 0
+mvar hidden: Int = 99
+
+pub addIt(x: Int) = { total = total + x; total }
+pub addIt(x: String) = { total = total + x.length(); total }

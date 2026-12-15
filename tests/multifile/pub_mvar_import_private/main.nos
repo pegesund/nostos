@@ -1,0 +1,5 @@
+# A private mvar is NOT imported by `use state.*`
+# expect_error: unknown variable `hidden`
+use state.*
+
+main() = hidden

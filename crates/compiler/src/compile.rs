@@ -1182,6 +1182,9 @@ pub struct Compiler {
     import_sources: HashMap<String, String>,
     /// Function visibility: qualified name -> Visibility
     function_visibility: HashMap<String, Visibility>,
+    /// Visibility of mvars (qualified name -> visibility), for `use module.*`
+    /// to import public mvars under their short names.
+    mvar_visibility: HashMap<String, Visibility>,
     /// Type visibility: qualified name -> Visibility
     type_visibility: HashMap<String, Visibility>,
     /// Trait definitions: trait name -> TraitInfo
@@ -1676,6 +1679,7 @@ impl Compiler {
             imports: HashMap::new(),
             import_sources: HashMap::new(),
             function_visibility: HashMap::new(),
+            mvar_visibility: HashMap::new(),
             type_visibility: HashMap::new(),
             trait_defs: HashMap::new(),
             trait_impls: HashMap::new(),
@@ -2432,6 +2436,7 @@ impl Compiler {
             imports: HashMap::new(),
             import_sources: HashMap::new(),
             function_visibility: HashMap::new(),
+            mvar_visibility: HashMap::new(),
             type_visibility: HashMap::new(),
             trait_defs: HashMap::new(),
             trait_impls: HashMap::new(),
@@ -7502,6 +7507,7 @@ impl Compiler {
     fn compile_mvar_def(&mut self, def: &MvarDef) -> Result<(), CompileError> {
         let qualified_name = self.qualify_name(&def.name.node);
         let type_name = self.type_expr_name(&def.ty);
+        self.mvar_visibility.insert(qualified_name.clone(), def.visibility.clone());
 
         // Try to evaluate as compile-time constant first
         if let Some(initial_value) = self.eval_const_expr(&def.value) {
@@ -29374,6 +29380,23 @@ impl Compiler {
                     self.add_import_checked(local_name, qualified_base, &module_path, use_stmt.span)?;
                 }
 
+                // Also import public mvars from the module, under their short
+                // names: a `pub mvar` is shared state, and `use state.*` should
+                // make `total` readable and writable like in its own module.
+                let public_mvars: Vec<String> = self.mvar_visibility.iter()
+                    .filter(|(name, vis)| name.starts_with(&prefix) && **vis == Visibility::Public)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for qualified_name in public_mvars {
+                    let local_name = qualified_name.strip_prefix(&prefix)
+                        .unwrap_or(&qualified_name)
+                        .to_string();
+                    if local_name.contains('.') { continue; }
+                    if !self.imports.contains_key(&local_name) {
+                        self.add_import_checked(local_name, qualified_name, &module_path, use_stmt.span)?;
+                    }
+                }
+
                 // Also import public traits from the module
                 let public_traits: Vec<String> = self.trait_defs.iter()
                     .filter(|(name, info)| {
@@ -29540,6 +29563,16 @@ impl Compiler {
                         let exists_as_trait = self.trait_defs.contains_key(&qualified_name);
                         let exists_as_constant = self.constants.contains_key(&qualified_name);
                         let exists_as_binding = self.top_level_bindings.contains_key(&qualified_name);
+                        let exists_as_mvar = self.mvar_visibility.contains_key(&qualified_name);
+                        if exists_as_mvar
+                            && !is_stdlib_module
+                            && self.mvar_visibility.get(&qualified_name) != Some(&Visibility::Public)
+                        {
+                            return Err(CompileError::TypeError {
+                                message: format!("`{}` is private in module `{}`", item.name.node, module_path),
+                                span: use_stmt.span,
+                            });
+                        }
                         let exists_as_constructor = self.known_constructors.contains(&qualified_name);
                         // Also check if this is a known sub-module (e.g., `use stdlib.server` parses as
                         // a named import of "server" from "stdlib", but "server" is a sub-module)
@@ -29589,7 +29622,7 @@ impl Compiler {
 
                         if !exists_as_function && !exists_as_type && !exists_as_trait
                             && !exists_as_constant && !exists_as_binding && !exists_as_constructor
-                            && !exists_as_module && trait_method_key.is_none()
+                            && !exists_as_module && !exists_as_mvar && trait_method_key.is_none()
                             && !is_trait_method_in_defs
                         {
                             return Err(CompileError::TypeError {
