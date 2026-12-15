@@ -185,11 +185,15 @@ pub struct CheckDiagnostic {
     /// to. `None` when only the line is known.
     pub range: Option<(usize, usize)>,
     pub message: String,
+    /// Places that belong to the same error, such as the opener of an
+    /// unclosed delimiter. Editors show them as related information, not
+    /// as errors of their own.
+    pub related: Vec<CheckDiagnostic>,
 }
 
 impl CheckDiagnostic {
     fn without_location(message: &str) -> Self {
-        Self { line: None, range: None, message: message.to_string() }
+        Self { line: None, range: None, message: message.to_string(), related: Vec::new() }
     }
 }
 
@@ -210,7 +214,7 @@ struct CheckLocation {
 
 impl CheckLocation {
     fn error(&self, message: String) -> CheckDiagnostic {
-        CheckDiagnostic { line: Some(self.line), range: self.range, message }
+        CheckDiagnostic { line: Some(self.line), range: self.range, message, related: Vec::new() }
     }
 }
 
@@ -6878,8 +6882,16 @@ impl ReplEngine {
             // Convert raw parse errors to SourceErrors and return ALL of them
             let source_errors = parse_errors_to_source_errors(&errors);
             if !source_errors.is_empty() {
+                // A secondary label (such as the opener of an unclosed
+                // delimiter) goes with its error as related information.
                 return (source_errors.iter()
-                    .map(|err| locate(err.span).error(err.message.clone()))
+                    .map(|err| {
+                        let mut diagnostic = locate(err.span).error(err.message.clone());
+                        diagnostic.related = err.labels.iter()
+                            .map(|(span, label)| locate(*span).error(label.clone()))
+                            .collect();
+                        diagnostic
+                    })
                     .collect(), None);
             }
             return (vec![CheckDiagnostic::without_location("Parse error")], None);

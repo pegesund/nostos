@@ -2953,7 +2953,7 @@ pub fn parse(source: &str) -> (Option<Module>, Vec<Simple<Token>>) {
     // the grammar's own error usually blames correct code far from the mistake
     // (newlines are skipped inside parentheses). Report the unclosed opener instead.
     if !errors.is_empty() {
-        if let Some(unclosed) = unclosed_delimiter_error(&tokens, len) {
+        if let Some(unclosed) = unclosed_delimiter_error(&tokens, source) {
             return (result, vec![unclosed]);
         }
     }
@@ -2989,44 +2989,179 @@ pub fn parse(source: &str) -> (Option<Module>, Vec<Simple<Token>>) {
     (result, errors)
 }
 
-/// Scan the token stream with a delimiter stack and report the innermost
-/// unmatched opener, if any. Strings (including interpolations) are single
-/// tokens, so delimiters inside them never reach this check.
-fn unclosed_delimiter_error(
-    tokens: &[(Token, std::ops::Range<usize>)],
-    eof: usize,
-) -> Option<Simple<Token>> {
-    let mut stack: Vec<(Token, Token, std::ops::Range<usize>)> = Vec::new();
-    for (tok, span) in tokens {
-        match tok {
-            Token::LParen => stack.push((Token::LParen, Token::RParen, span.clone())),
-            Token::LBracket => stack.push((Token::LBracket, Token::RBracket, span.clone())),
-            Token::LBrace => stack.push((Token::LBrace, Token::RBrace, span.clone())),
-            Token::RParen | Token::RBracket | Token::RBrace => match stack.pop() {
-                Some((_, ref close, _)) if close == tok => {}
-                Some((open, close, open_span)) => {
-                    // Mismatched closer: the innermost opener was never closed.
-                    return Some(Simple::unclosed_delimiter(
-                        open_span,
-                        open,
-                        span.clone(),
-                        close,
-                        Some(tok.clone()),
-                    ));
-                }
-                // A stray closer is not an unclosed opener: let the parser's
-                // own error stand.
-                None => return None,
-            },
-            _ => {}
+/// A delimiter that has been opened but not yet closed, for
+/// `unclosed_delimiter_error`.
+struct OpenDelimiter {
+    tok: Token,
+    close: Token,
+    span: std::ops::Range<usize>,
+    line: usize,
+    indent: usize,
+}
+
+fn closing_delimiter(open: &Token) -> Option<Token> {
+    match open {
+        Token::LParen => Some(Token::RParen),
+        Token::LBracket => Some(Token::RBracket),
+        Token::LBrace => Some(Token::RBrace),
+        _ => None,
+    }
+}
+
+fn is_closing_delimiter(tok: &Token) -> bool {
+    matches!(tok, Token::RParen | Token::RBracket | Token::RBrace)
+}
+
+/// Indentation of the line containing `pos`, in columns. A tab advances to
+/// the next multiple of four, so a body indented with tabs under a line
+/// indented with spaces still counts as deeper.
+fn indent_at(source: &str, pos: usize) -> usize {
+    let start = source[..pos.min(source.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut columns = 0;
+    for c in source[start..].chars() {
+        match c {
+            ' ' => columns += 1,
+            '\t' => columns = (columns / 4 + 1) * 4,
+            _ => break,
         }
     }
-    stack.pop().map(|(open, close, open_span)| {
-        // Clamp the "expected here" span inside the source so renderers
-        // (ariadne) can slice it.
-        let end = eof.max(1);
-        Simple::unclosed_delimiter(open_span, open, end - 1..end, close, None)
-    })
+    columns
+}
+
+/// The span just after the token that ends at `end`, where a missing closing
+/// delimiter belongs. It covers the next character (usually the line break)
+/// so that renderers and editors have something to underline, and is empty
+/// at the end of the input.
+fn missing_closer_span(end: usize, source: &str) -> std::ops::Range<usize> {
+    match source.get(end..).and_then(|rest| rest.chars().next()) {
+        Some(c) => end..end + c.len_utf8(),
+        None => source.len()..source.len(),
+    }
+}
+
+/// When a `(`, `[` or `{` is never closed, the parser skips newlines inside
+/// the delimiter and fails much later, often at a token far from the mistake
+/// and without mentioning the delimiter (issue #64). This walks the tokens
+/// with a stack of open delimiters and, if they do not balance, returns an
+/// error placed where the closing delimiter is missing, with the opener as a
+/// secondary label.
+///
+/// A closing delimiter of the wrong kind closes the nearest opener of its
+/// kind, so only the openers above that one are unclosed. Indentation tells
+/// which of them and where. A delimiter that is still open when a later line
+/// starts at the same or a smaller indentation than the line it was opened
+/// on, with something other than a closing delimiter, was most likely meant
+/// to be closed at the end of the line before. When several delimiters are
+/// open, the earliest such one is blamed. Without that hint, the closer is
+/// missing just before the closing delimiter of the wrong kind (when that is
+/// on a later line) or at the end of the input.
+///
+/// Returns `None` when the delimiters balance, or when the first problem is
+/// a closing delimiter that matches nothing open (a stray closer, which the
+/// parser reports at the right place). Strings (including interpolations) are single tokens, so
+/// delimiters inside them never reach this check.
+fn unclosed_delimiter_error(
+    tokens: &[(Token, std::ops::Range<usize>)],
+    source: &str,
+) -> Option<Simple<Token>> {
+    let mut stack: Vec<OpenDelimiter> = Vec::new();
+    // Openers that the indentation suggests were never closed, with the end
+    // offset of the last token before the line that gave them away. Earliest
+    // first.
+    let mut suspects: Vec<(usize, usize)> = Vec::new();
+    let mut line = 1usize;
+    let mut scanned = 0usize;
+    let mut prev_line = 0usize;
+    // End offset of the previous (non-newline) token.
+    let mut prev_end = 0usize;
+
+    let error_at = |open: &OpenDelimiter, at: std::ops::Range<usize>, found: Option<Token>| {
+        Simple::unclosed_delimiter(open.span.clone(), open.tok.clone(), at, open.close.clone(), found)
+    };
+    // The earliest suspect that is still open, if any.
+    let suspect = |stack: &[OpenDelimiter], suspects: &[(usize, usize)]| -> Option<(usize, usize)> {
+        suspects.iter().find_map(|(start, missing_at)| {
+            stack.iter().position(|o| o.span.start == *start).map(|idx| (idx, *missing_at))
+        })
+    };
+
+    for (tok, span) in tokens {
+        if *tok == Token::Newline {
+            continue;
+        }
+        if span.start >= scanned {
+            line += source[scanned..span.start].matches('\n').count();
+            scanned = span.start;
+        }
+        if line != prev_line {
+            if !is_closing_delimiter(tok) {
+                let indent = indent_at(source, span.start);
+                let newly_suspect = stack.iter().rev().find(|o| {
+                    o.line < line
+                        && o.indent >= indent
+                        && !suspects.iter().any(|(start, _)| *start == o.span.start)
+                });
+                if let Some(o) = newly_suspect {
+                    suspects.push((o.span.start, prev_end));
+                }
+            }
+            prev_line = line;
+        }
+
+        if let Some(close) = closing_delimiter(tok) {
+            stack.push(OpenDelimiter {
+                tok: tok.clone(),
+                close,
+                span: span.clone(),
+                line,
+                indent: indent_at(source, span.start),
+            });
+        } else if is_closing_delimiter(tok) {
+            match stack.last() {
+                None => return None,
+                Some(open) if open.close == *tok => {
+                    stack.pop();
+                }
+                Some(innermost) => {
+                    // The closer belongs to the nearest opener of its kind.
+                    // Only the openers above that one can be unclosed. With
+                    // no opener of its kind, a closer on the innermost
+                    // opener's line is the wrong closer for it. On a later
+                    // line it is stray, and the parser reports it at the
+                    // right place.
+                    let Some(matching) = stack.iter().rposition(|o| o.close == *tok) else {
+                        if innermost.line == line {
+                            return Some(error_at(innermost, span.clone(), Some(tok.clone())));
+                        }
+                        return None;
+                    };
+                    if let Some((idx, missing_at)) = suspect(&stack[matching + 1..], &suspects) {
+                        let at = missing_closer_span(missing_at, source);
+                        return Some(error_at(&stack[matching + 1 + idx], at, None));
+                    }
+                    // A closer of the wrong kind on the opener's own line is
+                    // the mistake itself. On a later line, the missing closer
+                    // belongs at the end of the line before it.
+                    if innermost.line == line {
+                        return Some(error_at(innermost, span.clone(), Some(tok.clone())));
+                    }
+                    let at = missing_closer_span(prev_end, source);
+                    return Some(error_at(innermost, at, None));
+                }
+            }
+        }
+        prev_end = span.end;
+    }
+
+    if stack.is_empty() {
+        return None;
+    }
+    if let Some((idx, missing_at)) = suspect(&stack, &suspects) {
+        let at = missing_closer_span(missing_at, source);
+        return Some(error_at(&stack[idx], at, None));
+    }
+    let innermost = stack.last().unwrap();
+    Some(error_at(innermost, missing_closer_span(prev_end, source), None))
 }
 
 /// Parse a single expression (useful for REPL).
@@ -3048,7 +3183,13 @@ pub fn parse_expr(source: &str) -> (Option<Expr>, Vec<Simple<Token>>) {
 
     let (result, errors) = expr()
         .then_ignore(end())
-        .parse_recovery(chumsky::Stream::from_iter(len..len + 1, tokens.into_iter()));
+        .parse_recovery(chumsky::Stream::from_iter(len..len + 1, tokens.clone().into_iter()));
+
+    if !errors.is_empty() {
+        if let Some(unclosed) = unclosed_delimiter_error(&tokens, source) {
+            return (result, vec![unclosed]);
+        }
+    }
 
     (result, errors)
 }

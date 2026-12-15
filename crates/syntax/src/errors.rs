@@ -536,6 +536,29 @@ pub fn parse_error_to_source_error<T: std::fmt::Display + std::hash::Hash + Eq>(
         return err;
     }
 
+    // An unclosed delimiter (see `unclosed_delimiter_error` in the parser) is
+    // reported where the closing delimiter is missing, with the opener as a
+    // secondary label.
+    if let chumsky::error::SimpleReason::Unclosed { span: unclosed_span, delimiter } = error.reason() {
+        let close = error
+            .expected()
+            .filter_map(|e| e.as_ref().map(|t| format!("`{}`", t)))
+            .next()
+            .unwrap_or_else(|| "closing delimiter".to_string());
+        // `found` is only set when a closing delimiter of the wrong kind is the
+        // mistake itself. Otherwise the span marks where the closer is missing.
+        let message = match error.found() {
+            Some(found) => format!("expected {}, found `{}`", close, found),
+            None => format!("missing {}", close),
+        };
+        return SourceError::parse(message, span)
+            .with_label(
+                Span::new(unclosed_span.start, unclosed_span.end),
+                format!("unclosed `{}`", delimiter),
+            )
+            .with_hint(format!("add {} to close the `{}`", close, delimiter));
+    }
+
     let message = if let Some(label) = error.label() {
         format!("expected {}", label)
     } else {
@@ -558,24 +581,7 @@ pub fn parse_error_to_source_error<T: std::fmt::Display + std::hash::Hash + Eq>(
         }
     };
 
-    let mut err = SourceError::parse(message, span);
-
-    // Add hint based on error reason if available
-    match error.reason() {
-        chumsky::error::SimpleReason::Unclosed { span: unclosed_span, delimiter } => {
-            err = err.with_label(
-                Span::new(unclosed_span.start, unclosed_span.end),
-                format!("unclosed `{}`", delimiter),
-            );
-            err = err.with_hint("make sure all brackets and delimiters are properly closed");
-        }
-        chumsky::error::SimpleReason::Custom(_) => {
-            // Already handled above
-        }
-        _ => {}
-    }
-
-    err
+    SourceError::parse(message, span)
 }
 
 /// Convert multiple chumsky parse errors to SourceErrors.
