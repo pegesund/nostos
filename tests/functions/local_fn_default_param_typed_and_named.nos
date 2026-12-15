@@ -1,0 +1,7 @@
+# expect: 20
+# A typed parameter, a default, and calls that leave it out, give it, or
+# name both arguments.
+main() = {
+    helper(a: Int, b = 2) = a + b
+    helper(1) + helper(1, 5) + helper(b = 10, a = 1)
+}

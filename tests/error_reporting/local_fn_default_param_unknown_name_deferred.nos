@@ -1,0 +1,10 @@
+# expect_error: unknown variable `localMissing`
+# The same inside a generic function that is never called, whose body is
+# only type checked. The error in the local function used to be dropped.
+f(x) = {
+    y = x.isSome()
+    helper(a, b = 2) = a + b + localMissing
+    helper(1)
+}
+
+main() = 0
