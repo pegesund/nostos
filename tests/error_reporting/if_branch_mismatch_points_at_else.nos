@@ -1,0 +1,11 @@
+# expect_error: if_branch_mismatch_points_at_else.nos:8:31
+# When then/else branches disagree, the error must point at the else
+# branch (where the conflict is introduced), not at a later use of the
+# value. The expected text above pins the rendered span header to the
+# else expression's position.
+
+main() = {
+    x = if 1 < 2 then 42 else "nope"
+    println(show(x))
+    0
+}

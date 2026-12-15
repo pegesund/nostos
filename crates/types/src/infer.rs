@@ -8179,11 +8179,14 @@ impl<'a> InferCtx<'a> {
             // If expression
             Expr::If(cond, then_branch, else_branch, span) => {
                 let cond_ty = self.infer_expr(cond)?;
-                self.unify(Type::Bool, cond_ty);
+                // Point a non-Bool condition at the condition itself.
+                self.unify_at(Type::Bool, cond_ty, cond.span());
 
                 let then_ty = self.infer_expr(then_branch)?;
                 let else_ty = self.infer_expr(else_branch)?;
-                self.unify(then_ty.clone(), else_ty.clone());
+                // Point a branch mismatch at the else branch (the then branch
+                // established the type first), not at a later use of the value.
+                self.unify_at(then_ty.clone(), else_ty.clone(), else_branch.span());
 
                 // Record branch types for post-solve structural container mismatch check
                 self.deferred_branch_type_checks.push((then_ty.clone(), else_ty, *span));
