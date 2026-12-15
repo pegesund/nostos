@@ -1012,6 +1012,89 @@ impl<'a> InferCtx<'a> {
     /// Returns (index, is_ambiguous): the INDEX of the best-matching overload,
     /// and whether the match was ambiguous (multiple overloads tied at a low score,
     /// typically because arg types are unresolved Vars).
+    /// Resolve deferred overload calls iteratively: if an overload's arg types
+    /// are still unresolved Vars, re-queue it. This handles cascading
+    /// deferrals (e.g., magnitude deferred because map hadn't resolved the
+    /// lambda param type yet). Returns the calls that are still undecidable.
+    #[allow(clippy::type_complexity)]
+    fn run_deferred_overload_passes(
+        &mut self,
+    ) -> Result<Vec<(Vec<FunctionType>, Vec<Type>, Type, Span)>, TypeError> {
+        let mut deferred_overloads = std::mem::take(&mut self.deferred_overload_calls);
+        for _pass in 0..3 {
+            if deferred_overloads.is_empty() { break; }
+            let mut still_deferred = Vec::new();
+            for (overloads, arg_types, ret_ty, span) in deferred_overloads {
+                let overload_refs: Vec<&FunctionType> = overloads.iter().collect();
+                let resolved_args: Vec<Type> = arg_types.iter().map(|t| self.env.apply_subst(t)).collect();
+                let (best_idx, is_ambiguous) = self.find_best_overload_idx(&overload_refs, &resolved_args);
+                if is_ambiguous || self.overload_pick_premature(&overload_refs, &resolved_args) {
+                    // Still ambiguous or resting on unresolved Vars - re-queue for next pass
+                    still_deferred.push((overloads, arg_types, ret_ty, span));
+                    continue;
+                }
+                if let Some(idx) = best_idx {
+                    let sig = overloads[idx].clone();
+                    let func_ty = self.instantiate_function(&sig);
+                    if let Type::Function(ft) = func_ty {
+                        // A unification failure against the overload that WON
+                        // is a real error about this call, not batch-inference
+                        // noise: report it as a concrete mismatch at the call
+                        // span, or the suppression rules for Var-carrying
+                        // types hide it (flatMap's Unit-returning lambda).
+                        self.mark_error_span(Some(span));
+                        for (arg_ty, param_ty) in arg_types.iter().zip(ft.params.iter()) {
+                            self.unify_types(arg_ty, param_ty).map_err(|e| {
+                                self.overload_unify_mismatch(e, param_ty, arg_ty)
+                            })?;
+                        }
+                        self.unify_types(&ret_ty, &ft.ret).map_err(|e| {
+                            self.overload_unify_mismatch(e, &ret_ty, &ft.ret)
+                        })?;
+                    }
+                }
+            }
+            deferred_overloads = still_deferred;
+        }
+        Ok(deferred_overloads)
+    }
+
+    /// Turn a raw unification failure from deferred-overload resolution into a
+    /// reportable mismatch (expected = what the context needs, found = what
+    /// the overload gives). Errors that already carry context pass through.
+    fn overload_unify_mismatch(&self, e: TypeError, expected: &Type, found: &Type) -> TypeError {
+        match e {
+            TypeError::UnificationFailed(..) | TypeError::StructuralMismatch(..) => {
+                TypeError::Mismatch {
+                    expected: self.env.apply_subst(expected).display(),
+                    found: self.env.apply_subst(found).display(),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether an overload pick should wait for more type information: more
+    /// than one overload is compatible with the arguments and at least one
+    /// argument is still an unresolved Var. A "best" pick made on a Var says
+    /// nothing (any overload matches a Var) but unifying with it pins the
+    /// caller's type: route(v) = noise(v) froze v to the List overload's
+    /// param, making route non-generic.
+    fn overload_pick_premature(&self, overloads: &[&FunctionType], arg_types: &[Type]) -> bool {
+        let resolved: Vec<Type> = arg_types.iter().map(|t| self.env.apply_subst(t)).collect();
+        if !resolved.iter().any(|t| matches!(t, Type::Var(_))) {
+            return false;
+        }
+        let compatible = overloads.iter().filter(|o| {
+            let min_required = o.required_params.unwrap_or(o.params.len());
+            resolved.len() >= min_required
+                && resolved.len() <= o.params.len()
+                && o.params.iter().take(resolved.len()).zip(resolved.iter())
+                    .all(|(p, a)| self.types_compatible(p, a).is_some())
+        }).count();
+        compatible > 1
+    }
+
     fn find_best_overload_idx(&self, overloads: &[&FunctionType], arg_types: &[Type]) -> (Option<usize>, bool) {
         // Resolve argument types through current substitution
         let resolved_args: Vec<Type> = arg_types.iter()
@@ -3376,35 +3459,7 @@ impl<'a> InferCtx<'a> {
 
         // Post-solve: resolve deferred overload calls now that type variables
         // (e.g., lambda params from map/filter) may be resolved.
-        // Process iteratively: if an overload's arg types are still unresolved Vars,
-        // re-queue it. This handles cascading deferrals (e.g., magnitude deferred
-        // because map hadn't resolved the lambda param type yet).
-        let mut deferred_overloads = std::mem::take(&mut self.deferred_overload_calls);
-        for _pass in 0..3 {
-            if deferred_overloads.is_empty() { break; }
-            let mut still_deferred = Vec::new();
-            for (overloads, arg_types, ret_ty, span) in deferred_overloads {
-                let overload_refs: Vec<&FunctionType> = overloads.iter().collect();
-                let resolved_args: Vec<Type> = arg_types.iter().map(|t| self.env.apply_subst(t)).collect();
-                let (best_idx, is_ambiguous) = self.find_best_overload_idx(&overload_refs, &resolved_args);
-                if is_ambiguous {
-                    // Still ambiguous - re-queue for next pass
-                    still_deferred.push((overloads, arg_types, ret_ty, span));
-                    continue;
-                }
-                if let Some(idx) = best_idx {
-                    let sig = overloads[idx].clone();
-                    let func_ty = self.instantiate_function(&sig);
-                    if let Type::Function(ft) = func_ty {
-                        for (arg_ty, param_ty) in arg_types.iter().zip(ft.params.iter()) {
-                            self.unify_types(arg_ty, param_ty)?;
-                        }
-                        self.unify_types(&ret_ty, &ft.ret)?;
-                    }
-                }
-            }
-            deferred_overloads = still_deferred;
-        }
+        let mut deferred_overloads = self.run_deferred_overload_passes()?;
 
         // Sequential deferred overload resolution: when chained calls have all-Var args
         // (e.g., filter(pred, map(f, xs))), try committing overloads sequentially so
@@ -3436,7 +3491,10 @@ impl<'a> InferCtx<'a> {
                         p1 != p2
                     })
                 };
-                if all_args_unresolved && has_conflicting_overloads {
+                let overload_refs_seq: Vec<&FunctionType> = overloads.iter().collect();
+                if (all_args_unresolved && has_conflicting_overloads)
+                    || self.overload_pick_premature(&overload_refs_seq, &resolved_args)
+                {
                     continue; // Skip — cannot determine correct overload with unresolved args
                 }
 
@@ -3510,6 +3568,15 @@ impl<'a> InferCtx<'a> {
 
         // Post-solve: check pending method calls now that types are resolved
         self.check_pending_method_calls()?;
+
+        // Method-call resolution may have pinned lambda parameter types that
+        // the deferred overload passes above were still missing (e.g., the
+        // flatMap receiver fixing `n` in `n => print(show(n))`): give the
+        // undecided overload calls another round with the new information.
+        if !deferred_overloads.is_empty() {
+            self.deferred_overload_calls = std::mem::take(&mut deferred_overloads);
+            let _ = self.run_deferred_overload_passes()?;
+        }
 
         // Post-method-call: re-check deferred HasTrait constraints.
         // Method call resolution (above) may have resolved type variables that were
@@ -7594,9 +7661,11 @@ impl<'a> InferCtx<'a> {
                             let (best_idx, is_ambiguous) = self.find_best_overload_idx(&overload_refs, &types_for_overload);
 
                             // If ambiguous (multiple overloads tied because args are Vars),
+                            // or the pick would rest on unresolved argument types,
                             // defer overload selection until after constraint solving.
                             // Return early to skip normal func_ty unification.
-                            if is_ambiguous && overloads.len() > 1 && !is_recursive {
+                            if (is_ambiguous || self.overload_pick_premature(&overload_refs, &types_for_overload))
+                                && overloads.len() > 1 && !is_recursive {
                                 let ret_ty = self.fresh();
                                 // When named args are present, store only the positional arg types
                                 // in the deferred entry. This matches how find_best_overload_idx
@@ -7694,7 +7763,8 @@ impl<'a> InferCtx<'a> {
                             let overload_refs: Vec<&FunctionType> = overloads.iter().collect();
                             let (best_idx, is_ambiguous) = self.find_best_overload_idx(&overload_refs, &types_for_overload2);
 
-                            if is_ambiguous && overloads.len() > 1 {
+                            if (is_ambiguous || self.overload_pick_premature(&overload_refs, &types_for_overload2))
+                                && overloads.len() > 1 {
                                 let ret_ty = self.fresh();
                                 // When named args are present, store only the positional arg types
                                 // (same reasoning as in the Expr::Var branch above).

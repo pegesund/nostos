@@ -1,0 +1,18 @@
+# A recursive generic function calling an overloaded function must resolve
+# the overload per instantiation; an argument type of "?N" (unresolved var)
+# must count as unknown, not break ties alphabetically
+# expect: "iiiss"
+fmt(x: Int) = "i"
+fmt(x: String) = "s"
+
+ping(xs, acc) = match xs {
+    [] -> acc
+    [h | t] -> pong(t, acc ++ fmt(h))
+}
+
+pong(xs, acc) = match xs {
+    [] -> acc
+    [h | t] -> ping(t, acc ++ fmt(h))
+}
+
+main() = ping([1, 2, 3], "") ++ ping(["a", "b"], "")

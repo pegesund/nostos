@@ -1,0 +1,22 @@
+# A generic caller of overloads where one overload is itself generic must not
+# pin the caller's parameter to the concrete overload while the argument is
+# an unresolved variable; each instantiation picks its own overload
+# expect: "listINTSTR"
+trait Loud
+    yell(self) -> String
+end
+
+Int: Loud
+    yell(self) = "INT"
+end
+
+String: Loud
+    yell(self) = "STR"
+end
+
+noise(x: List[Int]) = "list"
+noise[T: Loud](x: T) = x.yell()
+
+route(v) = noise(v)
+
+main() = route([1, 2]) ++ route(5) ++ route("a")

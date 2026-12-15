@@ -8446,7 +8446,14 @@ impl Compiler {
 
         // If multiple candidates tied at the best score and any arg type is unknown,
         // the resolution is ambiguous. Return None to let the caller emit runtime dispatch.
-        let any_arg_unknown = arg_types.iter().any(|t| t.is_none());
+        // A type string with unresolved variables ("?113") is unknown too: it says
+        // nothing that could break the tie, and picking the alphabetically first
+        // overload bound walk's fmt(h) to fmt/Int for a List[String].
+        // A type string with unresolved variables ("?113") is unknown too: it
+        // says nothing that could break the tie, and picking the
+        // alphabetically first overload bound walk's fmt(h) to fmt/Int for a
+        // List[String].
+        let any_arg_unknown = arg_types.iter().any(|t| t.as_ref().is_none_or(|ty| ty.contains('?')));
         if tie_count > 1 && any_arg_unknown {
             return None;
         }
@@ -8810,25 +8817,34 @@ impl Compiler {
     fn find_function_by_arity(&self, base_name: &str, arity: usize) -> Option<String> {
         let prefix = format!("{}/", base_name);
 
-        // Check compiled functions first (exact match) using O(1) index lookup
+        // Check compiled functions first (exact match) using O(1) index lookup.
+        // functions_by_base is a hash set: collect every match and pick the
+        // smallest key, or the winner changes from run to run (the rhtml h2
+        // call flipped between the String and List overloads).
         if let Some(keys) = self.functions_by_base.get(base_name) {
-            for key in keys {
-                if let Some(suffix) = key.strip_prefix(&prefix) {
-                    let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
-                    if param_count == arity {
-                        return Some(key.clone());
-                    }
-                }
+            let mut matches: Vec<&String> = keys.iter()
+                .filter(|key| {
+                    key.strip_prefix(&prefix).is_some_and(|suffix| {
+                        let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
+                        param_count == arity
+                    })
+                })
+                .collect();
+            if !matches.is_empty() {
+                matches.sort();
+                return Some(matches[0].clone());
             }
         }
 
-        // Check fn_asts - also consider functions with optional params
-        // Note: fn_asts doesn't have an index, but it's typically small during compilation
+        // Check fn_asts - also consider functions with optional params.
+        // fn_asts is a hash map: same deterministic-pick rule as above.
+        let mut ast_matches: Vec<&String> = Vec::new();
         for (key, def) in &self.fn_asts {
             if let Some(suffix) = key.strip_prefix(&prefix) {
                 let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
                 if param_count == arity {
-                    return Some(key.clone());
+                    ast_matches.push(key);
+                    continue;
                 }
                 // Check if this function accepts our arity via optional params
                 if param_count > arity && !def.clauses.is_empty() {
@@ -8836,10 +8852,14 @@ impl Compiler {
                         .filter(|p| p.default.is_none())
                         .count();
                     if arity >= required_count && arity <= param_count {
-                        return Some(key.clone());
+                        ast_matches.push(key);
                     }
                 }
             }
+        }
+        if !ast_matches.is_empty() {
+            ast_matches.sort();
+            return Some(ast_matches[0].clone());
         }
 
         // Check current function
@@ -18450,24 +18470,6 @@ impl Compiler {
                 })
                 .collect();
 
-            // Check trait bounds if the function has type parameters with constraints
-            // Note: fn_type_params keys now include signature, so we need to find the right one
-            for (fn_name, type_params) in &self.fn_type_params {
-                if fn_name.starts_with(&format!("{}/", resolved_name)) && !type_params.is_empty() {
-                    // Named arguments can appear in any order at the call site; map each
-                    // arg type to its parameter position before checking bounds.
-                    let arg_names: Vec<Option<String>> = args.iter()
-                        .map(|a| match a {
-                            CallArg::Named(name, _) => Some(name.node.clone()),
-                            CallArg::Positional(_) => None,
-                        })
-                        .collect();
-                    let ordered_arg_types = self.order_arg_types_by_params(fn_name, &arg_types, &arg_names);
-                    self.check_trait_bounds(fn_name, type_params, &ordered_arg_types, func.span())?;
-                    break;
-                }
-            }
-
             // Resolve the function call using signature-based overloading
             let call_name = if let Some(resolved) = self.resolve_function_call(&resolved_name, &arg_types) {
                 resolved
@@ -18478,7 +18480,7 @@ impl Compiler {
                 // When arg types are unknown (inside generic functions/lambdas),
                 // resolve_function_call returns None because multiple overloads tie.
                 // Emit CallByName to dispatch at runtime based on actual arg types.
-                let any_arg_unknown = arg_types.iter().any(|t| t.is_none());
+                let any_arg_unknown = arg_types.iter().any(|t| t.as_ref().is_none_or(|ty| ty.contains('?')));
                 if any_arg_unknown {
                     let overload_count = self.count_overloads_with_arity(&resolved_name, call_arity);
                     if overload_count > 1 {
@@ -18585,6 +18587,27 @@ impl Compiler {
                     format!("{}/{}", resolved_name, wildcard_sig)
                 }
             };
+
+            // Check trait bounds for the overload the call actually resolved
+            // to. Checking bounds BEFORE resolution enforced the first
+            // matching fn_type_params entry (hash order), so a call that
+            // resolves to noise(List[Int]) was rejected against the bounds of
+            // noise[T: Loud](T).
+            if let Some(type_params) = self.fn_type_params.get(&call_name) {
+                if !type_params.is_empty() {
+                    let type_params = type_params.clone();
+                    // Named arguments can appear in any order at the call site; map each
+                    // arg type to its parameter position before checking bounds.
+                    let arg_names: Vec<Option<String>> = args.iter()
+                        .map(|a| match a {
+                            CallArg::Named(name, _) => Some(name.node.clone()),
+                            CallArg::Positional(_) => None,
+                        })
+                        .collect();
+                    let ordered_arg_types = self.order_arg_types_by_params(&call_name, &arg_types, &arg_names);
+                    self.check_trait_bounds(&call_name, &type_params, &ordered_arg_types, func.span())?;
+                }
+            }
 
             // Check if this is a polymorphic function that needs monomorphization
             // polymorphic_fns stores names like "hashable/_" or "module.func/_,_"
@@ -19994,9 +20017,10 @@ impl Compiler {
                         &obj_type[..]
                     };
 
-                    // Look up in simplified type info first (works for records)
+                    // Look up in simplified type info first (works for records,
+                    // reactive records included)
                     if let Some(type_info) = self.types.get(&obj_type) {
-                        if let TypeInfoKind::Record { fields, .. } = &type_info.kind {
+                        if let TypeInfoKind::Record { fields, .. } | TypeInfoKind::Reactive { fields } = &type_info.kind {
                             // Find the field and return its type
                             for (fname, ftype) in fields {
                                 if fname == &field.node {

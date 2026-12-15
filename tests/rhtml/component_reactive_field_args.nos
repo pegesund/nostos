@@ -1,0 +1,14 @@
+# Reactive record fields passed to rhtml tag helpers resolve to the field's
+# declared type, so the String overload of h2/span is picked
+# deterministically (a hash-order fallback used to pick List[RNode] at random)
+# expect: <div><div id="t" data-component="true"><h2>Bob</h2></div></div>
+use stdlib.rhtml.*
+
+reactive Person = { name: String }
+
+main() = {
+    p = Person("Bob")
+    title = () => RHtml(h2(p.name))
+    result = RHtml(div([component("t", title)]))
+    renderRHtml(result)
+}
