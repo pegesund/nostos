@@ -1,0 +1,8 @@
+# An unknown name inside `${...}` is reported where it is, not at the start of the file.
+# expect_error: unknown_name_in_interpolation_position.nos:6:19
+# The expectation is not on line 1, since an error at 1:1 shows line 1 in its source excerpt.
+main() = {
+    n = 1
+    s = "value: ${interpMissing} end"
+    s
+}

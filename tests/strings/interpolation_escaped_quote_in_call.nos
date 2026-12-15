@@ -1,0 +1,6 @@
+# expect: true
+# An escaped quote in a string inside `${...}` belongs to that inner string.
+# The interpolation used to be left as literal text.
+greet(n) = "hi " ++ n
+
+main() = "${greet("a\"b")}!" == "hi a\"b!"

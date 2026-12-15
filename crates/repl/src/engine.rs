@@ -16058,6 +16058,20 @@ mod check_module_tests {
     use super::*;
 
     #[test]
+    fn test_unknown_name_in_interpolation_marked_at_the_name() {
+        // The editor marks an unknown name inside `${...}` where it is, not
+        // at the start of the file.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "main() = {\n    n = 1\n    s = \"value: ${interpMissing} end\"\n    s\n}\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let at = code.find("interpMissing").unwrap();
+        let diag = diags.iter().find(|d| d.message.contains("interpMissing"))
+            .unwrap_or_else(|| panic!("expected an unknown-name error, got {:?}", diags));
+        assert_eq!(diag.line, Some(3), "diagnostics: {:?}", diags);
+        assert_eq!(diag.range, Some((at, at + "interpMissing".len())), "diagnostics: {:?}", diags);
+    }
+
+    #[test]
     fn test_method_on_int_variable() {
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "main() = { me = 42; me.xxx() }";

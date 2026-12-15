@@ -1,0 +1,8 @@
+# expect: true
+# Escapes in the literal parts of an interpolated string are processed, and
+# the interpolations between them are evaluated.
+main() = {
+    x = 41
+    s = "tab\t${x + 1}\n\"q\" \\${x} end"
+    s == "tab" ++ "\t" ++ "42" ++ "\n" ++ "\"q\" \\41 end"
+}
