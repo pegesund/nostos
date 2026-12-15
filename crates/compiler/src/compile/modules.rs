@@ -762,6 +762,24 @@ impl Compiler {
                 env.bind(mvar_name.clone(), mvar_type, true);
             }
 
+            // Module prefixes this module's `use` statements brought into scope,
+            // for import-aware constructor resolution.
+            {
+                let module_key = if self.module_path.is_empty() {
+                    String::new()
+                } else {
+                    self.module_path.join(".")
+                };
+                if let Some(prefixes) = self.module_import_prefixes.get("") {
+                    env.imported_module_prefixes.extend(prefixes.iter().cloned());
+                }
+                if !module_key.is_empty() {
+                    if let Some(prefixes) = self.module_import_prefixes.get(&module_key) {
+                        env.imported_module_prefixes.extend(prefixes.iter().cloned());
+                    }
+                }
+            }
+
             // Copy function imports from compiler to TypeEnv for cross-module resolution
             // This allows imported functions like `query` from `stdlib.pool` to be found
             // during type inference even when called by their short name

@@ -25211,6 +25211,28 @@ scope_depth: self.block_depth,
 
     /// Compile a record construction.
     fn compile_record(&mut self, type_name: &str, fields: &[RecordField]) -> Result<Reg, CompileError> {
+        // A bare name may refer to another module's record type that is known
+        // through the registry (editor flows allow this without `use`):
+        // resolve it to its qualified name instead of re-declaring the type.
+        if !self.known_constructors.contains(type_name) && !type_name.contains('.') {
+            let qualified = self.imports.get(type_name).cloned()
+                .filter(|q| self.known_constructors.contains(q))
+                .or_else(|| {
+                    let suffix = format!(".{}", type_name);
+                    let mut hits: Vec<&String> = self.types.keys()
+                        .filter(|t| t.ends_with(&suffix) && !t.starts_with("stdlib."))
+                        .collect();
+                    hits.sort();
+                    if hits.len() == 1 && self.known_constructors.contains(hits[0].as_str()) {
+                        Some(hits[0].clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(qualified) = qualified {
+                return self.compile_record(&qualified, fields);
+            }
+        }
         // Enforce that type must be predeclared
         if !self.known_constructors.contains(type_name) {
             // Check if this is a private type from an imported module

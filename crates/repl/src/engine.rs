@@ -2068,35 +2068,12 @@ impl ReplEngine {
                     }
                 }
 
-                // Then, add type definitions from OTHER modules (via compiler's type registry)
-                // This enables cross-module type references like Person from test_types
-                for (type_name, type_val) in self.compiler.get_all_types() {
-                    // Skip stdlib types and types from the same module
-                    if type_name.starts_with("stdlib.") {
-                        continue;
-                    }
-                    let module_prefix = format!("{}.", actual_module_name);
-                    if type_name.starts_with(&module_prefix) {
-                        continue; // Already added from source manager
-                    }
-                    // Extract unqualified name
-                    let short_name = if let Some(dot_pos) = type_name.rfind('.') {
-                        &type_name[dot_pos + 1..]
-                    } else {
-                        &type_name[..]
-                    };
-                    // Skip if we already added this type name
-                    if added_types.contains(short_name) {
-                        continue;
-                    }
-                    // Reconstruct type source
-                    let type_source = self.reconstruct_type_source_for_check(&type_val);
-                    if !type_source.is_empty() {
-                        prefix.push_str(&type_source);
-                        prefix.push_str("\n\n");
-                        added_types.insert(short_name.to_string());
-                    }
-                }
+                // Foreign modules' types are NOT prepended: they are already
+                // registered in the compiler's type registry under their own
+                // module (red.RColor), and re-declaring them here would re-home
+                // them into THIS module (main.RColor), which breaks constructor
+                // resolution when two modules share a constructor name (the
+                // phantom current-module copy outranks the imported one).
 
                 if prefix.is_empty() {
                     (input.to_string(), 0)
@@ -20542,6 +20519,10 @@ mod lsp_integration_tests {
         engine.load_directory(dir.to_str().unwrap()).unwrap();
         let diags = engine.check_module_diagnostics("main", main_src);
         assert!(diags.is_empty(), "Mark(5) with `use red.*` must resolve to red's Mark(Int), got {:?}", diags);
+        // The edit path must resolve the same way.
+        let edited = "use red.*\n\nmain() = {\n    m = Mark(6)\n    match m { Mark(n) -> n + 1, RPlain -> 0 }\n}\n";
+        let recompile = engine.recompile_module_with_content("main", edited);
+        assert!(recompile.is_ok(), "edited Mark(6) must still resolve to red's Mark(Int): {:?}", recompile.err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
