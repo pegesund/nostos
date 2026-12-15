@@ -1,0 +1,21 @@
+# Or-patterns with bindings nest inside list patterns (parenthesized, since a
+# bare | inside [..] is the cons tail), tuples and guards; each position
+# adopts the matching alternative's binding.
+# expect: 1
+type V = A(Int) | B(Int) | C
+
+main() = {
+    r1 = match [A(1), C] {
+        [(A(x) | B(x)), C] -> x
+        _ -> -1
+    }
+    r2 = match B(9) {
+        A(x) | B(x) when x > 5 -> x
+        _ -> 0
+    }
+    r3 = match (A(2), B(3)) {
+        (A(a) | B(a), A(b) | B(b)) -> a * 10 + b
+        _ -> -1
+    }
+    if r1 == 1 && r2 == 9 && r3 == 23 then 1 else 0
+}

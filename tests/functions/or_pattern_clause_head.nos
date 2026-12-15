@@ -1,0 +1,9 @@
+# Or-patterns with bindings work in function clause heads: the matching
+# alternative's payload binds x whichever constructor arrives.
+# expect: 57
+type V = A(Int) | B(Int) | C
+
+g(A(x) | B(x)) = x + 1
+g(C) = 0
+
+main() = g(A(4)) * 10 + g(B(6)) + g(C)

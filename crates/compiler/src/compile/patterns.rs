@@ -1304,24 +1304,63 @@ impl Compiler {
 
                 // Pin doesn't create bindings - just constrains the match
             }
-            Pattern::Or(patterns, _span) => {
-                // Or pattern: match if ANY sub-pattern matches
-                // "a" | "b" | "c" -> matches if value is "a" OR "b" OR "c"
-
-                // Start with false - will OR in each sub-pattern's result
+            Pattern::Or(patterns, span) => {
+                // Or pattern: match if ANY alternative matches. Every
+                // alternative must bind the same variable names, and the
+                // bindings of the FIRST matching alternative win: each
+                // alternative is compiled in a fresh scope (so `x` in the
+                // second alternative is a new binding, not a pin against the
+                // first alternative's register) and its values are copied
+                // into one canonical register per name only when it is the
+                // first alternative to succeed.
                 self.chunk.emit(Instruction::LoadFalse(success_reg), 0);
 
-                for sub_pattern in patterns {
+                let mut canonical: Vec<(String, Reg, bool)> = Vec::new();
+                for (alt_idx, sub_pattern) in patterns.iter().enumerate() {
+                    // Fresh scope per alternative: bindings of earlier
+                    // alternatives must not turn later ones into pin tests.
+                    let saved_locals = self.locals.clone();
                     let (sub_success, sub_bindings) = self.compile_pattern_test(sub_pattern, scrut_reg)?;
+                    self.locals = saved_locals;
 
-                    // OR the sub-pattern's success with our overall success
+                    // All alternatives must bind the same names.
+                    if alt_idx == 0 {
+                        for (name, _, is_float) in &sub_bindings {
+                            canonical.push((name.clone(), self.alloc_reg(), *is_float));
+                        }
+                    } else {
+                        let mut expected: Vec<&str> = canonical.iter().map(|(n, _, _)| n.as_str()).collect();
+                        let mut got: Vec<&str> = sub_bindings.iter().map(|(n, _, _)| n.as_str()).collect();
+                        expected.sort();
+                        got.sort();
+                        if expected != got {
+                            return Err(CompileError::TypeError {
+                                message: format!(
+                                    "or-pattern alternatives bind different variables: `{}` vs `{}`",
+                                    expected.join(", "), got.join(", ")
+                                ),
+                                span: *span,
+                            });
+                        }
+                    }
+
+                    // Adopt this alternative's bindings when it matched and
+                    // no earlier alternative did (first match wins).
+                    let adopt = self.alloc_reg();
+                    self.chunk.emit(Instruction::Not(adopt, success_reg), 0);
+                    self.chunk.emit(Instruction::And(adopt, adopt, sub_success), 0);
+                    let skip_adopt = self.chunk.emit(Instruction::JumpIfFalse(adopt, 0), 0);
+                    for (name, canon_reg, _) in &canonical {
+                        if let Some((_, src_reg, _)) = sub_bindings.iter().find(|(n, _, _)| n == name) {
+                            self.chunk.emit(Instruction::Move(*canon_reg, *src_reg), 0);
+                        }
+                    }
+                    let after_adopt = self.chunk.code.len();
+                    self.chunk.patch_jump(skip_adopt, after_adopt);
+
                     self.chunk.emit(Instruction::Or(success_reg, success_reg, sub_success), 0);
-
-                    // For now, collect bindings from all sub-patterns
-                    // Note: In proper implementation, all alternatives should bind the same variables
-                    // and we should only keep bindings from the first matching alternative
-                    bindings.extend(sub_bindings);
                 }
+                bindings.extend(canonical);
             }
             Pattern::Range(start, end, inclusive, span) => {
                 // Range pattern: start..end (exclusive) or start..=end (inclusive)

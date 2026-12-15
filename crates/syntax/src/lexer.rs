@@ -673,6 +673,14 @@ pub fn typed_int_overflow_error(text: &str) -> Option<String> {
         (d, "u32")
     } else if let Some(d) = text.strip_suffix("u64") {
         (d, "u64")
+    } else if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || c == '_') {
+        // A bare integer literal that logos could not turn into Int(i64):
+        // it overflowed. Without this, the token is silently dropped and
+        // the parser reports a confusing error on a later token.
+        return Some(format!(
+            "integer literal `{}` is out of range for Int (valid range: -9223372036854775808 to 9223372036854775807); use the `n` suffix for a BigInt literal",
+            text
+        ));
     } else {
         return None;
     };

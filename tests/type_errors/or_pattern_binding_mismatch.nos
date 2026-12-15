@@ -1,0 +1,10 @@
+# Alternatives of an or-pattern must bind the same variables, or the arm body
+# would read unbound registers for the alternative that matched.
+# expect_error: or-pattern alternatives bind different variables
+type V = A(Int) | B(Int)
+
+f(v: V) -> Int = match v {
+    A(x) | B(y) -> x
+}
+
+main() = f(A(1))

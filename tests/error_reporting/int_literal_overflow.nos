@@ -1,0 +1,9 @@
+# A bare integer literal too large for Int must produce a clear out-of-range
+# error pointing at the literal (with a BigInt suffix suggestion), not a
+# confusing parse error on a later token (the literal used to be silently
+# dropped from the token stream).
+# expect_error: out of range for Int
+main() = {
+    a = 99999999999999999999
+    a
+}

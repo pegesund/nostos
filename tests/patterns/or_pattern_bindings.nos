@@ -1,0 +1,16 @@
+# Or-pattern alternatives bind the same variable, and the FIRST matching
+# alternative's value wins: `A(x) | B(x)` used to compile the second
+# alternative's x as a pin test against the first's (never-written) register,
+# so B(5) failed the whole arm at runtime with "no pattern matched".
+# expect: 700
+type V = A(Int) | B(Int) | C
+
+f(v: V) -> Int = match v {
+    A(x) | B(x) -> x * 2
+    C -> 0
+}
+
+main() = {
+    r = f(A(3)) * 100 + f(B(5)) * 10 + f(C)
+    r
+}
