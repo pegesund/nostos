@@ -1,0 +1,5 @@
+use base.*
+
+pub describe(i: Item) -> String = "item:${i.v}"
+
+pub rightGo(x) = describe(x)

@@ -1,0 +1,12 @@
+# Two modules exporting the SAME signature cannot merge into an overload
+# umbrella: every call would be silently arbitrary, so the import pair is a
+# conflict. (Distinguishable signatures merge; see
+# cross_module_overload_umbrella.)
+# expect_error: import conflict
+use m1.*
+use m2.*
+
+main() = {
+    println(greet(1))
+    0
+}

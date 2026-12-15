@@ -1,0 +1,5 @@
+use base.*
+
+pub describe(x: String) -> String = "str:${x}"
+
+pub leftGo(x) = describe(x)

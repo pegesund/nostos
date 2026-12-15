@@ -8288,7 +8288,7 @@ impl Compiler {
                 .filter_map(|k| k.split_once('/').map(|x| x.1.to_string()))
                 .collect();
             let unqualified = base_name.rsplit('.').next().unwrap_or(base_name);
-            if let Some(imported_base) = self.imports.get(unqualified) {
+            for imported_base in self.imported_alias_bases(unqualified) {
                 if imported_base.as_str() != base_name && !self.prelude_functions.contains(imported_base.as_str()) {
                     let import_prefix = format!("{}/", imported_base);
                     for (key, fn_info) in &self.functions {
@@ -8823,7 +8823,7 @@ impl Compiler {
         // import alias of the same name is one overload set too.
         {
             let unqualified = base_name.rsplit('.').next().unwrap_or(base_name);
-            if let Some(imported_base) = self.imports.get(unqualified) {
+            for imported_base in self.imported_alias_bases(unqualified) {
                 if imported_base.as_str() != base_name && !self.prelude_functions.contains(imported_base.as_str()) {
                     let import_prefix = format!("{}/", imported_base);
                     for (key, _) in &self.functions {
@@ -18712,7 +18712,7 @@ impl Compiler {
                         // "ext.process/Int" to also exist in the function table.
                         if resolved_name.contains('.') {
                             let unqualified = resolved_name.rsplit('.').next().unwrap_or(&resolved_name);
-                            if let Some(imported_base) = self.imports.get(unqualified).cloned() {
+                            for imported_base in self.imported_alias_bases(unqualified) {
                                 if imported_base.as_str() != resolved_name.as_str() && !self.prelude_functions.contains(imported_base.as_str()) {
                                     let import_prefix = format!("{}/", imported_base);
                                     let local_prefix = format!("{}/", resolved_name);
@@ -21265,11 +21265,11 @@ impl Compiler {
         // overload set: merge the imported function's clauses too, so argument
         // validation does not reject a call that matches the imported overload.
         let unqualified = resolved.rsplit('.').next().unwrap_or(&resolved);
-        if let Some(imported_base) = self.imports.get(unqualified) {
+        for imported_base in self.imported_alias_bases(unqualified) {
             if imported_base.as_str() != resolved && !self.prelude_functions.contains(imported_base.as_str()) {
                 let import_prefix = format!("{}/", imported_base);
                 for (key, def) in &self.fn_asts {
-                    if key.starts_with(&import_prefix) || key == imported_base {
+                    if key.starts_with(&import_prefix) || *key == imported_base {
                         for clause in &def.clauses {
                             let param_types: Vec<Option<TypeExpr>> = clause.params.iter()
                                 .map(|p| p.ty.clone())
@@ -29402,6 +29402,33 @@ impl Compiler {
         Ok(())
     }
 
+    /// Separator for extra-import slots: a bare name glob-imported from a
+    /// second module is stored in `imports` under "name\u{1}1", "name\u{1}2"…
+    /// so the whole alias set travels with every imports clone/save/restore
+    /// (module snapshots, per-fn contexts, TypeEnv population).
+    pub const EXTRA_IMPORT_SEP: char = '\u{1}';
+
+    /// All qualified names a bare name is imported as: the primary alias
+    /// and any extra modules it was glob-imported from (one overload
+    /// umbrella across modules).
+    fn imported_alias_bases(&self, unqualified: &str) -> Vec<String> {
+        let mut bases: Vec<String> = Vec::new();
+        if let Some(b) = self.imports.get(unqualified) {
+            bases.push(b.clone());
+        }
+        for i in 1..16 {
+            match self.imports.get(&format!("{}{}{}", unqualified, Self::EXTRA_IMPORT_SEP, i)) {
+                Some(b) => {
+                    if !bases.contains(b) {
+                        bases.push(b.clone());
+                    }
+                }
+                None => break,
+            }
+        }
+        bases
+    }
+
     /// Add an import with conflict checking.
     /// Returns an error if the name is already imported from a different module.
     /// Allows re-importing the same name from the same module (idempotent).
@@ -29415,13 +29442,39 @@ impl Compiler {
         // Check if this name is already imported from a DIFFERENT module
         if let Some(existing_source) = self.import_sources.get(&local_name) {
             if existing_source != source_module {
-                // Conflict! Same name imported from two different modules
-                return Err(CompileError::ImportConflict {
-                    name: local_name,
-                    module1: existing_source.clone(),
-                    module2: source_module.to_string(),
-                    span,
-                });
+                // Functions with one bare name form ONE overload set, also
+                // across modules: importing describe from two modules merges
+                // their overloads, and a genuinely ambiguous call errors at
+                // the call site, exactly like local overloads. Only
+                // non-overloadable items (types, mvars) conflict here.
+                let existing_qualified = self.imports.get(&local_name).cloned();
+                let is_type_clash = self.types.contains_key(&qualified_name)
+                    || existing_qualified.as_deref().is_some_and(|q| self.types.contains_key(q))
+                    || self.mvars.contains_key(&qualified_name)
+                    || existing_qualified.as_deref().is_some_and(|q| self.mvars.contains_key(q));
+                if is_type_clash {
+                    return Err(CompileError::ImportConflict {
+                        name: local_name,
+                        module1: existing_source.clone(),
+                        module2: source_module.to_string(),
+                        span,
+                    });
+                }
+                if existing_qualified.as_deref() != Some(qualified_name.as_str()) {
+                    for i in 1..16 {
+                        let slot = format!("{}{}{}", local_name, Self::EXTRA_IMPORT_SEP, i);
+                        match self.imports.get(&slot) {
+                            Some(q) if q == &qualified_name => break,
+                            Some(_) => continue,
+                            None => {
+                                self.imports.insert(slot.clone(), qualified_name);
+                                self.import_sources.insert(slot, source_module.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
             }
             // Same module - allow re-import (idempotent)
         }
@@ -29536,14 +29589,20 @@ impl Compiler {
                                     let entry = self.fn_asts_by_base.entry(local_name.clone()).or_default();
                                     for key in keys { entry.insert(key); }
                                 }
-                                // Update self.imports to point to the most recently imported module.
-                                // "Latest import wins" semantics: if user writes `use stdlib.rhtml.*`
-                                // after the stdlib prelude imported stdlib.list.span, the rhtml.span
-                                // should be the primary alias. This ensures function_aliases in TypeEnv
-                                // points to an overload that actually exists for the expected arity.
-                                self.imports.insert(local_name.clone(), qualified_base.clone());
-                                self.import_sources.insert(local_name.clone(), module_path.clone());
-                                continue;
+                                // Prelude shadowing keeps "latest import wins": if the user
+                                // writes `use stdlib.rhtml.*` after the prelude imported
+                                // stdlib.list.span, rhtml.span becomes the primary alias.
+                                // Two EXPLICIT imports of the same name are not shadowing:
+                                // they fall through to add_import_checked, which merges them
+                                // into one overload umbrella (or rejects an indistinguishable
+                                // same-signature pair).
+                                let existing_is_prelude = existing_qualified.as_deref()
+                                    .is_some_and(|q| self.prelude_functions.contains(q));
+                                if existing_is_prelude {
+                                    self.imports.insert(local_name.clone(), qualified_base.clone());
+                                    self.import_sources.insert(local_name.clone(), module_path.clone());
+                                    continue;
+                                }
                             }
                         }
                     }

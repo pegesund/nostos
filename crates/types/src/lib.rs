@@ -918,6 +918,21 @@ impl TypeEnv {
                 names_to_check.push(mq.as_str());
             }
         }
+        // Extra-import slots: a bare name glob-imported from more than one
+        // module forms one overload umbrella; the compiler stores additional
+        // aliases under "name\u{1}1", "name\u{1}2"… in the same alias map.
+        if !name.contains('.') {
+            for i in 1..16 {
+                match self.function_aliases.get(&format!("{}{}{}", name, '\u{1}', i)) {
+                    Some(q) => {
+                        if !names_to_check.contains(&q.as_str()) {
+                            names_to_check.push(q.as_str());
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
 
         for check_name in &names_to_check {
             if !check_name.contains('/') {

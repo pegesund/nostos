@@ -1,0 +1,1 @@
+pub greet(x: Int) -> String = "m2:${x}"

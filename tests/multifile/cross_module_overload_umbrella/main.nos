@@ -1,0 +1,15 @@
+# Glob-importing the same bare function name from several modules merges the
+# signatures into ONE overload set (umbrella): base.describe(Int),
+# left.describe(String) and right.describe(Item) are all reachable as plain
+# describe, including through generic wrappers compiled in the other modules.
+# expect: 1
+use base.*
+use left.*
+use right.*
+
+main() = {
+    a = leftGo("hi")
+    b = rightGo(Item(7))
+    c = describe(3)
+    if a == "str:hi" && b == "item:7" && c == "int:3" then 1 else 0
+}

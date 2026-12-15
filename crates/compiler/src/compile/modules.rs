@@ -132,6 +132,81 @@ impl Compiler {
         // Invalidate cached HM base env — types/traits/pending_fn_signatures will be rebuilt
         self.cached_hm_base_env = None;
 
+        // Validate cross-module import umbrellas now that every module's
+        // fn_asts are present: a bare name glob-imported from two modules is
+        // one overload set only while the signatures stay distinguishable.
+        // Two modules exporting the SAME signature would make every call
+        // silently arbitrary, so that pair is a conflict.
+        {
+            let mut reported: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (fn_def, module_path, imports, _, source, source_name) in &pending {
+                for key in imports.keys() {
+                    let Some((bare, _)) = key.split_once(Self::EXTRA_IMPORT_SEP) else { continue };
+                    let mut bases: Vec<&String> = Vec::new();
+                    if let Some(b) = imports.get(bare) {
+                        bases.push(b);
+                    }
+                    for i in 1..16 {
+                        match imports.get(&format!("{}{}{}", bare, Self::EXTRA_IMPORT_SEP, i)) {
+                            Some(b) => {
+                                if !bases.contains(&b) {
+                                    bases.push(b);
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    let suffixes = |base: &str| -> std::collections::HashSet<&str> {
+                        let prefix = format!("{}/", base);
+                        self.fn_asts
+                            .keys()
+                            .filter_map(|k| k.strip_prefix(&prefix))
+                            .map(|sfx| {
+                                let owned: &str = sfx;
+                                owned
+                            })
+                            .collect::<Vec<&str>>()
+                            .into_iter()
+                            .collect()
+                    };
+                    for i in 0..bases.len() {
+                        for j in (i + 1)..bases.len() {
+                            let a = suffixes(bases[i]);
+                            if a.is_empty() {
+                                continue;
+                            }
+                            let b = suffixes(bases[j]);
+                            if a.intersection(&b).next().is_some() {
+                                let report_key = format!(
+                                    "{}|{}|{}|{}",
+                                    module_path.join("."), bare, bases[i], bases[j]
+                                );
+                                if reported.insert(report_key) {
+                                    let module_of = |q: &str| {
+                                        q.rsplit_once('.').map(|x| x.0.to_string()).unwrap_or_else(|| q.to_string())
+                                    };
+                                    errors.push((
+                                        fn_def.name.node.clone(),
+                                        CompileError::ImportConflict {
+                                            name: bare.to_string(),
+                                            module1: module_of(bases[i]),
+                                            module2: module_of(bases[j]),
+                                            span: fn_def.name.span,
+                                        },
+                                        source_name.clone(),
+                                        source.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !errors.is_empty() {
+                return errors;
+            }
+        }
+
         // Pre-build function signatures for type checking (done once, not per-function)
         // Preserve cached stdlib signatures (loaded from cache via register_function_signature_from_cache)
         // which start with "stdlib." - only clear non-stdlib entries.
