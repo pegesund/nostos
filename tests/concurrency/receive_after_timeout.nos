@@ -1,0 +1,11 @@
+# receive supports an `after <ms> -> expr` timeout arm inside the block (the
+# documented receiveTimeout(ms) function never existed; the language
+# reference now shows this form).
+# expect: 42
+main() = {
+    r = receive {
+        x -> x
+        after 100 -> 42
+    }
+    r
+}

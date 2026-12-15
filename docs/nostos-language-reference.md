@@ -2245,16 +2245,12 @@ result = receive {
 ## Receive with Timeout
 
 ```nostos
-# Receive with timeout (milliseconds)
-result = receiveTimeout(1000) {
+# Receive with timeout: an `after <ms> -> expr` arm inside the block
+result = receive {
     msg -> "Got: " ++ msg
+    after 1000 -> "Timed out!"
 }
-
-# Returns Option - None if timeout
-match result {
-    Some(value) -> println(value),
-    None -> println("Timed out!")
-}
+println(result)
 ```
 
 ## MVar (Mutable Variable)
@@ -2474,7 +2470,7 @@ channelReceive(ch: Channel[T]) -> T = {
 # Avoid: shared mutable variables
 
 # 2. Use timeouts to prevent deadlocks
-receiveTimeout(5000) { ... }
+receive { msg -> handle(msg)  after 5000 -> giveUp() }
 
 # 3. Handle process failures
 spawnLink for supervised processes
@@ -5040,9 +5036,9 @@ debounce(ms: Int, fn: () -> ()) = {
         # Start new timer
         me = self()
         newTimer = spawn(() => {
-            match receiveTimeout(ms) {
-                None -> send(me, "fire")  # Timeout = execute
-                Some("cancel") -> ()       # Cancelled
+            receive {
+                "cancel" -> ()             # Cancelled
+                after ms -> send(me, "fire")  # Timeout = execute
             }
         })
         timer = Some(newTimer)
@@ -5777,12 +5773,12 @@ testWithTimeout(name: String, timeoutMs: Int, test: () -> T) = {
         send(me, ("done", result))
     })
 
-    match receiveTimeout(timeoutMs) {
-        Some(("done", result)) -> {
+    receive {
+        ("done", result) -> {
             println("Test '" ++ name ++ "' passed")
             result
         }
-        None -> {
+        after timeoutMs -> {
             println("Test '" ++ name ++ "' timed out!")
             assert(false)
         }
