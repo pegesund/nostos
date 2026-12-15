@@ -365,6 +365,17 @@ pub struct InferCtx<'a> {
     /// Int-returning builtin (e.g. round), and mixed Int/Float arithmetic is
     /// legal via coercion with a Float result.
     method_ret_vars: HashSet<u32>,
+    /// Type variables that were operands of arithmetic while still unknown,
+    /// with the span of the first such operator. When a pending method call
+    /// later resolves such a variable to a type without Num, the misuse is
+    /// reported at the operator, as for an operand whose type was known
+    /// (issue #69, bug 10: `c[0].toInt() * 2`).
+    arithmetic_operand_vars: HashMap<u32, Span>,
+    /// Type variables of values bound with a type annotation
+    /// (`x: Int = c[0].toInt()`). Such a value's type is demanded by the
+    /// annotation, so a conflict is reported at the value, even when the
+    /// value is also used in arithmetic later.
+    annotated_value_vars: HashSet<u32>,
     /// Deferred Set/Map return type checks: function call return types that may
     /// resolve to Set[X] or Map[K, V], requiring Hash+Eq on element/key type.
     deferred_collection_ret_checks: Vec<(Type, Span)>,
@@ -540,6 +551,8 @@ impl<'a> InferCtx<'a> {
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
+            arithmetic_operand_vars: HashMap::new(),
+            annotated_value_vars: HashSet::new(),
             deferred_collection_ret_checks: Vec::new(),
             deferred_fn_call_checks: Vec::new(),
             deferred_generic_trait_checks: Vec::new(),
@@ -6007,6 +6020,28 @@ impl<'a> InferCtx<'a> {
                                 // the method's actual return type (Option[Int]), so
                                 // the context is the EXPECTED side (issue #69, bug 10).
                                 if !resolved_ret.has_any_type_var() && !resolved_ft_ret.has_any_type_var() {
+                                    // The result was used in arithmetic before its
+                                    // type was known. If that type cannot do
+                                    // arithmetic, the operator is the mistake.
+                                    // Not when a type annotation demands the
+                                    // type: then the annotation conflicts with
+                                    // the call, whatever the arithmetic does.
+                                    let operator_span = match &call.ret_ty {
+                                        Type::Var(id) if !self.annotated_value_vars.contains(id) => {
+                                            self.arithmetic_operand_vars.get(id).copied()
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(op_span) = operator_span {
+                                        if self.env.definitely_not_implements(&resolved_ft_ret, "Num") {
+                                            self.mark_error_span(op_span);
+                                            return Err(TypeError::MissingTraitImpl {
+                                                ty: resolved_ft_ret.display(),
+                                                trait_name: "Num".to_string(),
+                                                resolved_type: Some(resolved_ft_ret.clone()),
+                                            });
+                                        }
+                                    }
                                     self.mark_error_span(call.span);
                                     return Err(TypeError::Mismatch {
                                         expected: a.display(),
@@ -9813,6 +9848,11 @@ impl<'a> InferCtx<'a> {
                 // Apply substitutions to get resolved types
                 let resolved_left = self.env.apply_subst(&left_ty);
                 let resolved_right = self.env.apply_subst(&right_ty);
+                for operand in [&resolved_left, &resolved_right] {
+                    if let Type::Var(id) = operand {
+                        self.arithmetic_operand_vars.entry(*id).or_insert(op_span);
+                    }
+                }
 
                 // For scalar dispatch, peek at pending constraints to see through type variables
                 // This allows patterns like `(Named, Float)` to match even when the Named type
@@ -11413,6 +11453,12 @@ impl<'a> InferCtx<'a> {
         // "expected <annotation>, found <actual>" in the correct direction.
         if let Some(ty_expr) = &binding.ty {
             let annotated_ty = self.type_from_ast(ty_expr);
+            if let Type::Var(id) = self.env.apply_subst(&value_ty) {
+                self.annotated_value_vars.insert(id);
+            }
+            if let Type::Var(id) = &value_ty {
+                self.annotated_value_vars.insert(*id);
+            }
             self.unify(annotated_ty.clone(), value_ty.clone());
             // Also record for deferred check (batch unify errors are dropped)
             self.deferred_typed_binding_checks.push((

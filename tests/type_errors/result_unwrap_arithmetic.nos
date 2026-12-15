@@ -1,4 +1,4 @@
-# expect_error: type mismatch
+# expect_error: String does not implement Num
 # Result[String, String].unwrap() * 2 should fail
 main() = {
     x: Result[String, String] = Ok("hello")

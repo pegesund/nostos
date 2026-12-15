@@ -1,4 +1,4 @@
-# expect_error: type mismatch
+# expect_error: List[Int] does not implement Num
 # Filter returns a list, adding Int to a list is a type error
 f(xs) = xs.filter(x => x > 0) + 1
 main() = f([1, 2, 3])

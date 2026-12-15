@@ -2923,7 +2923,7 @@ impl Compiler {
         // Report structural type errors from try_hm_inference.
         {
             let mut reported_fns: HashSet<String> = HashSet::new();
-            for (fn_name, type_err) in std::mem::take(&mut self.hm_inference_errors) {
+            for (fn_name, type_err, error_span) in std::mem::take(&mut self.hm_inference_errors) {
                 // Skip errors where top-level types are unresolved (noise from batch inference).
                 // But keep errors where top-level constructors differ (e.g., List vs Function)
                 // even if inner types have unresolved vars.
@@ -3009,7 +3009,9 @@ impl Compiler {
                 if let Some(key) = fn_key {
                     if let Some((source_name, source)) = self.fn_sources.get(&key).cloned() {
                         if let Some(fn_ast) = self.fn_asts.get(&key) {
-                            let span = fn_ast.name.span;
+                            // At the expression where the type checker found
+                            // the error, or else at the function.
+                            let span = error_span.unwrap_or(fn_ast.name.span);
                             let compile_error = CompileError::TypeError { message: error_message, span };
                             errors.push((fn_name.clone(), compile_error, source_name, source));
                         }

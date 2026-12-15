@@ -1255,8 +1255,9 @@ pub struct Compiler {
     /// Function ASTs for monomorphization: function name -> FnDef
     /// Used to recompile functions with different type contexts
     fn_asts: HashMap<String, FnDef>,
-    /// Structural type errors from try_hm_inference that would be lost when it returns None.
-    hm_inference_errors: Vec<(String, nostos_types::TypeError)>,
+    /// Errors kept by try_hm_inference that would be lost when it returns
+    /// None, with the type checker's span for each when it has one.
+    hm_inference_errors: Vec<(String, nostos_types::TypeError, Option<Span>)>,
     /// Imports that were active when each fn_ast was registered.
     /// Used to restore the correct import context during monomorphization.
     fn_ast_imports: HashMap<String, HashMap<String, String>>,
@@ -10268,15 +10269,16 @@ impl Compiler {
                     for (span, ty) in expr_types {
                         self.inferred_expr_types.insert(span, ty);
                     }
-                } else if let Some((_, e @ nostos_types::TypeError::ArityMismatch { .. })) = hm_err {
+                } else if let Some((_, e @ nostos_types::TypeError::ArityMismatch { .. }, error_span)) = hm_err {
                     // A wrong argument count to a method on a formerly-generic
                     // parameter is only checkable once the variant has concrete
                     // types; the base function's inference left the call pending
                     // on a type-variable receiver. Without this the bad call
                     // reaches the VM (issue #69, bug 9). Other variant inference
                     // errors stay ignored: they can be false positives from
-                    // specialized function types.
-                    return Err(self.convert_type_error(e, def.name.span));
+                    // specialized function types. The error is reported where
+                    // the type checker found it, or else at the function.
+                    return Err(self.convert_type_error(e, error_span.unwrap_or(def.name.span)));
                 }
             }
         } else {
