@@ -1,0 +1,1 @@
+pub type Rec = { name: String, score: Option[Int], res: Result[Int, String], tags: [Option[String]] }

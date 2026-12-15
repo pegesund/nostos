@@ -282,8 +282,21 @@ pub convertNumber(n: Float, typeName) =
     else if typeName == "BigInt" then n.asBigInt()
     else n  # Float64 or Float
 
+# stdlib's own generic types arrive module-qualified ("stdlib.list.Option[Int]")
+# in field type names whenever the record type is defined in another module.
+# Normalize the base so the builtin branches below still recognize them.
+pub normalizeTypeBase(base) =
+    if base == "stdlib.list.Option" then "Option"
+    else if base == "stdlib.list.Result" then "Result"
+    else base
+
 # Convert a Json value to the expected primitive type
-pub convertPrimitive(json, typeName) =
+pub convertPrimitive(json, typeName) = {
+    (jsonTypeBase, jsonTypeArgs) = parseTypeName(typeName)
+    convertPrimitiveNorm(json, rebuildTypeName(normalizeTypeBase(jsonTypeBase), jsonTypeArgs))
+}
+
+convertPrimitiveNorm(json, typeName) =
     if isNumericType(typeName) then
         match json {
             Number(n) -> convertNumber(n, typeName)
@@ -325,8 +338,12 @@ pub convertPrimitive(json, typeName) =
             [t] -> t
             _ -> throw("Option expects exactly one type argument in " ++ typeName)
         }
+        # Accept both encodings: untagged (null / value) for interop, and the
+        # tagged variant form toJson emits ({"Some": v} / {"None": null}).
         match json {
             Null -> None
+            Object([("None", _)]) -> None
+            Object([("Some", v)]) -> Some(convertPrimitive(v, innerType))
             _ -> Some(convertPrimitive(json, innerType))
         }
     }
@@ -525,7 +542,8 @@ pub substituteTypeParam(fieldType, typeParamMap) =
 # Convert Json to typed value by type name
 # Supports parameterized types like "Result[Int, String]"
 pub fromJsonValue(typeName, json) = {
-    (baseType, typeArgs) = parseTypeName(typeName)
+    (rawBaseType, typeArgs) = parseTypeName(typeName)
+    baseType = normalizeTypeBase(rawBaseType)
 
     # Handle builtin types (primitives and generics) that don't have typeInfo
     if baseType == "List" || baseType == "Option" || baseType == "Map" || baseType == "Result" ||
