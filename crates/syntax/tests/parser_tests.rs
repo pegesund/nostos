@@ -974,3 +974,188 @@ fn test_receive_top_level_bad_syntax() {
     assert!(first.message.contains("receive"),
         "Expected error message to mention receive, got: {}", first.message);
 }
+
+// =============================================================================
+// Unclosed delimiters (issue #64)
+// =============================================================================
+
+mod unclosed_delimiters {
+    use super::*;
+    use nostos_syntax::errors::{parse_errors_to_source_errors_with_source, SourceError};
+
+    /// Parse `source` and expect exactly one error.
+    fn single_error(source: &str) -> SourceError {
+        let (_, errors) = parse(source);
+        let mut source_errors = parse_errors_to_source_errors_with_source(&errors, source);
+        assert_eq!(source_errors.len(), 1, "Expected one error, got: {:?}", source_errors);
+        source_errors.remove(0)
+    }
+
+    /// Offset just after the first occurrence of `text` in `source`.
+    fn end_of(source: &str, text: &str) -> usize {
+        source.find(text).unwrap() + text.len()
+    }
+
+    /// The error is placed right after `before_missing` and the opener is the
+    /// label, at `opener` (the offset of the delimiter).
+    fn assert_missing_after(err: &SourceError, source: &str, close: &str, before_missing: &str, opener: usize) {
+        assert_eq!(err.message, format!("missing `{}`", close));
+        assert_eq!(err.span.start, end_of(source, before_missing), "error at {:?}", err.span);
+        assert_eq!(err.labels.len(), 1, "labels: {:?}", err.labels);
+        assert_eq!(err.labels[0].0.start, opener, "label at {:?}", err.labels[0].0);
+        assert!(err.labels[0].1.starts_with("unclosed `"), "label: {}", err.labels[0].1);
+    }
+
+    #[test]
+    fn paren_in_block_is_missing_at_end_of_its_line() {
+        let source = "f(xs) = {\n    y = g(xs\n    y + 1\n}\n\nmain() = f(1)\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, ")", "g(xs", source.find("g(").unwrap() + 1);
+    }
+
+    #[test]
+    fn bracket_in_block_is_missing_at_end_of_its_line() {
+        let source = "main() = {\n    xs = [1, 2, 3\n    xs.length()\n}\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, "]", "[1, 2, 3", source.find('[').unwrap());
+    }
+
+    #[test]
+    fn paren_open_to_end_of_file_is_missing_at_end_of_its_line() {
+        // Issue #64, example 3: used to blame `main` on line 3.
+        let source = "scale(xs, factor) = xs.map(x => (x * factor, x)\n\nmain() = {\n    ys = scale([1, 2, 3], 10)\n    ys.length()\n}\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, ")", "(x * factor, x)", source.find("map(").unwrap() + 3);
+    }
+
+    #[test]
+    fn paren_in_match_arm_is_missing_at_end_of_the_arm() {
+        // Issue #64, example 1: used to blame the lambda's `=>` on line 1.
+        let source = "labels(xs) = xs.map(n => {\n    match n % 3 {\n        0 -> \"fizz\" ++ show(n\n        _ -> show(n)\n    }\n})\n\nmain() = labels([1, 2, 3]).length()\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, ")", "show(n", source.find("show(n").unwrap() + 4);
+    }
+
+    #[test]
+    fn brace_open_to_end_of_file_is_missing_after_the_body() {
+        let source = "f() = {\n    x = 1\n    x + 1\n\nmain() = f()\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, "}", "x + 1", source.find('{').unwrap());
+    }
+
+    #[test]
+    fn earliest_suspect_is_blamed_when_several_are_open() {
+        let source = "main() = {\n    a = f(1\n    b = g(2\n    a\n}\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, ")", "f(1", source.find("f(").unwrap() + 1);
+    }
+
+    #[test]
+    fn closer_of_wrong_kind_on_a_later_line_means_missing_before_it() {
+        // Without an indentation hint, the `)` belongs before the `}`.
+        let source = "f() = {\n    y = g(1,\n        2\n}\n\nmain() = f()\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, ")", "        2", source.find("g(").unwrap() + 1);
+    }
+
+    #[test]
+    fn closer_of_wrong_kind_on_the_same_line_is_the_mistake() {
+        let source = "main() = {\n    x = (1 + 2]\n    x\n}\n";
+        let err = single_error(source);
+        assert_eq!(err.message, "expected `)`, found `]`");
+        assert_eq!(&source[err.span.start..err.span.end], "]");
+        assert_eq!(err.labels[0].0.start, source.find("(1").unwrap());
+    }
+
+    #[test]
+    fn stray_closer_keeps_the_parsers_own_error() {
+        let (_, errors) = parse("main() = 1)\n");
+        let source_errors = parse_errors_to_source_errors_with_source(&errors, "main() = 1)\n");
+        assert!(!source_errors.is_empty());
+        assert!(source_errors.iter().all(|e| e.labels.is_empty()), "errors: {:?}", source_errors);
+    }
+
+    #[test]
+    fn parse_expr_reports_missing_paren_at_the_end() {
+        let source = "foo(1, bar(2)";
+        let (_, errors) = nostos_syntax::parse_expr(source);
+        let source_errors = parse_errors_to_source_errors_with_source(&errors, source);
+        assert_eq!(source_errors.len(), 1, "Expected one error, got: {:?}", source_errors);
+        assert_eq!(source_errors[0].message, "missing `)`");
+        // At the end of the input, after the last token.
+        assert_eq!(source_errors[0].span.start, source.len());
+        assert_eq!(source_errors[0].labels[0].0.start, 3);
+    }
+
+    #[test]
+    fn missing_closer_at_end_of_file_without_newline_is_after_the_last_token() {
+        let source = "main() = {\n    x = [1, 2";
+        let err = single_error(source);
+        assert_eq!(err.message, "missing `]`");
+        assert_eq!(err.span.start, source.len(), "error at {:?}", err.span);
+    }
+
+    #[test]
+    fn missing_closer_before_a_non_ascii_character_covers_the_whole_character() {
+        // A non-breaking space after `1`. A span of one byte would end
+        // inside it, and the CLI's renderer panicked on that.
+        let source = "main() = {\n    x = foo(1\u{a0}\n    x\n}\n";
+        let err = single_error(source);
+        assert_eq!(err.message, "missing `)`");
+        assert_eq!(err.span.start, end_of(source, "foo(1"));
+        assert_eq!(err.span.end, end_of(source, "foo(1\u{a0}"));
+    }
+
+    #[test]
+    fn body_without_indentation_blames_the_unclosed_paren() {
+        // The `{` looks unclosed by indentation, but the final `}` closes
+        // it. Only the `(` above it can be the unclosed one.
+        let source = "main() = {\nprintln(\"a\")\nx = foo(1\nprintln(\"b\")\n}\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, ")", "foo(1", source.find("foo(").unwrap() + 3);
+    }
+
+    #[test]
+    fn wrong_closer_on_the_same_line_in_a_body_without_indentation() {
+        let source = "main() = {\nx = (1 + 2]\nx\n}\n";
+        let err = single_error(source);
+        assert_eq!(err.message, "expected `)`, found `]`");
+        assert_eq!(&source[err.span.start..err.span.end], "]");
+    }
+
+    #[test]
+    fn tab_indented_body_under_space_indented_line() {
+        let source = "main() = {\n    xs.each(x => {\n\t\tfoo(x\n\t\tx\n    })\n}\n";
+        let err = single_error(source);
+        assert_missing_after(&err, source, ")", "foo(x", source.find("foo(").unwrap() + 3);
+    }
+
+    #[test]
+    fn closer_that_closes_an_indentation_suspect_does_not_blame_it() {
+        // The `(` of `foo` looks unclosed by indentation, but the `)` closes
+        // it. The `[` is the mistake.
+        let source = "main() = {\n    r = foo(1,\n    [2, 3)\n    r\n}\n";
+        let err = single_error(source);
+        assert_eq!(err.message, "expected `]`, found `)`");
+        assert_eq!(err.span.start, source.find("3)").unwrap() + 1);
+        assert_eq!(err.labels[0].0.start, source.find('[').unwrap());
+    }
+
+    #[test]
+    fn extra_closer_inside_a_block_keeps_the_parsers_own_error() {
+        // Nothing open is closed by the second `)`, so it is stray, not a
+        // sign that the `}` is missing.
+        let source = "main() = {\n    x = foo(1))\n    x\n}\n";
+        let (_, errors) = parse(source);
+        let source_errors = parse_errors_to_source_errors_with_source(&errors, source);
+        assert!(!source_errors.is_empty());
+        assert!(source_errors.iter().all(|e| !e.message.starts_with("missing")), "errors: {:?}", source_errors);
+        assert_eq!(source_errors[0].span.start, source.find("))").unwrap() + 1);
+    }
+
+    #[test]
+    fn multiline_arguments_still_parse() {
+        parse_ok("main() = {\n    xs = [1, 2,\n          3]\n    total = xs.fold(0, (acc, x) =>\n        acc + x)\n    total\n}\n");
+        parse_ok("main() = foo(\n    1,\n    2\n)\n");
+    }
+}

@@ -1,0 +1,10 @@
+# expect_error: unclosed_paren_at_eof_position.nos:5:48
+# A `(` left open to the end of the file is reported right after the last
+# token of its line, where the `)` is missing, not at the end of the file
+# or at the next definition (issue #64).
+scale(xs, factor) = xs.map(x => (x * factor, x)
+
+main() = {
+    ys = scale([1, 2, 3], 10)
+    ys.length()
+}

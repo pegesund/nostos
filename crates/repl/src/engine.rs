@@ -16070,6 +16070,25 @@ mod check_module_tests {
     use super::*;
 
     #[test]
+    fn test_unclosed_paren_marks_missing_closer_and_opener() {
+        // Issue #64: the editor marks the end of the line where the `)` is
+        // missing, and the `(` that is never closed.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "describe(p) = {\n    age = p.1\n    println(\"age: \" ++ show(age)\n    age * 2\n}\n\nmain() = describe((\"Kari\", 41))\n";
+        let diags = engine.check_module_diagnostics("", code);
+        // One error. The opener is related information, not an error of
+        // its own.
+        assert_eq!(diags.len(), 1, "diagnostics: {:?}", diags);
+        let missing_at = code.find("show(age)").unwrap() + "show(age)".len();
+        assert_eq!(diags[0].message, "missing `)`");
+        assert_eq!(diags[0].line, Some(3));
+        assert_eq!(diags[0].range.map(|r| r.0), Some(missing_at), "diagnostics: {:?}", diags);
+        assert_eq!(diags[0].related.len(), 1, "diagnostics: {:?}", diags);
+        assert_eq!(diags[0].related[0].message, "unclosed `(`");
+        assert_eq!(diags[0].related[0].range.map(|r| r.0), Some(code.find("println(").unwrap() + 7), "diagnostics: {:?}", diags);
+    }
+
+    #[test]
     fn test_method_on_int_variable() {
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "main() = { me = 42; me.xxx() }";
