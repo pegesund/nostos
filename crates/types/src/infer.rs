@@ -365,6 +365,14 @@ pub struct InferCtx<'a> {
     /// Int-returning builtin (e.g. round), and mixed Int/Float arithmetic is
     /// legal via coercion with a Float result.
     method_ret_vars: HashSet<u32>,
+    /// Further independent errors found by `solve` besides the one it
+    /// returns, earliest in the source first (issue #69, bug 11). Callers
+    /// that report every error take them with `take_additional_errors`.
+    additional_errors: Vec<(TypeError, Option<Span>)>,
+    /// Type variables made by `error_type`.
+    error_vars: HashSet<u32>,
+    /// Errors of failing calls during one run of `check_pending_method_calls`.
+    pending_call_errors: Vec<(TypeError, Option<Span>)>,
     /// Deferred Set/Map return type checks: function call return types that may
     /// resolve to Set[X] or Map[K, V], requiring Hash+Eq on element/key type.
     deferred_collection_ret_checks: Vec<(Type, Span)>,
@@ -540,6 +548,9 @@ impl<'a> InferCtx<'a> {
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
+            additional_errors: Vec::new(),
+            error_vars: HashSet::new(),
+            pending_call_errors: Vec::new(),
             deferred_collection_ret_checks: Vec::new(),
             deferred_fn_call_checks: Vec::new(),
             deferred_generic_trait_checks: Vec::new(),
@@ -2987,17 +2998,72 @@ impl<'a> InferCtx<'a> {
         Ok(())
     }
 
-    /// Pick the collected trait-requirement failure that appears earliest in
-    /// the source (issue #69, bug 11).
-    fn earliest_trait_error(errs: &mut Vec<(TypeError, Option<Span>)>) -> (TypeError, Option<Span>) {
+    /// Sort collected errors by their place in the source, earliest first.
+    /// Errors without a span go last.
+    fn sort_by_source_position(errs: &mut [(TypeError, Option<Span>)]) {
         errs.sort_by_key(|(_, s)| match s {
             Some(sp) => (0u8, sp.file_id, sp.start),
             None => (1u8, u32::MAX, usize::MAX),
         });
-        errs.swap_remove(0)
+    }
+
+    /// The id of `ty` when it is a type variable.
+    fn var_id(ty: &Type) -> Option<u32> {
+        match ty {
+            Type::Var(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Return the collected error that appears earliest in the source, and
+    /// keep the others in `additional_errors` (issue #69, bug 11: every
+    /// independent mistake in a function is reported, in source order).
+    /// Each error may come with the type variable whose requirement failed.
+    /// A later failure on the same variable is the same value used again
+    /// (`n = s.toInt() * 2`, then `n + 1`), a follow-on of the first, and is
+    /// left out.
+    fn earliest_trait_error(&mut self, errs: &mut Vec<(TypeError, Option<Span>, Option<u32>)>) -> (TypeError, Option<Span>) {
+        errs.sort_by_key(|(_, s, _)| match s {
+            Some(sp) => (0u8, sp.file_id, sp.start),
+            None => (1u8, u32::MAX, usize::MAX),
+        });
+        let mut failed_vars: HashSet<u32> = HashSet::new();
+        let mut kept: Vec<(TypeError, Option<Span>)> = Vec::new();
+        for (error, span, var) in std::mem::take(errs) {
+            if let Some(id) = var {
+                let root = match self.env.apply_subst(&Type::Var(id)) {
+                    Type::Var(root) => root,
+                    _ => id,
+                };
+                if failed_vars.contains(&id) || failed_vars.contains(&root) {
+                    continue;
+                }
+                failed_vars.insert(id);
+                failed_vars.insert(root);
+            }
+            kept.push((error, span));
+        }
+        let first = kept.remove(0);
+        self.keep_additional_errors(kept);
+        first
+    }
+
+    /// Keep further errors for `take_additional_errors`. One without a span
+    /// is left out: it cannot be shown where the mistake is, and such an
+    /// error repeats one that has a span (a trait requirement carried in a
+    /// signature, for example).
+    fn keep_additional_errors(&mut self, errors: Vec<(TypeError, Option<Span>)>) {
+        self.additional_errors.extend(errors.into_iter().filter(|(_, span)| span.is_some()));
+    }
+
+    /// The further errors `solve` found besides the one it returned,
+    /// earliest first. See `additional_errors`.
+    pub fn take_additional_errors(&mut self) -> Vec<(TypeError, Option<Span>)> {
+        std::mem::take(&mut self.additional_errors)
     }
 
     pub fn solve(&mut self) -> Result<(), TypeError> {
+        self.additional_errors.clear();
         const MAX_ITERATIONS: usize = 1000;
         let mut iteration = 0;
         let mut deferred_count = 0;
@@ -3012,7 +3078,7 @@ impl<'a> InferCtx<'a> {
         // last-in first-out, so the first failure met is usually the LAST one
         // in the source; collecting them and reporting the EARLIEST puts the
         // error where the user's first mistake is (issue #69, bug 11).
-        let mut trait_impl_errors: Vec<(TypeError, Option<Span>)> = Vec::new();
+        let mut trait_impl_errors: Vec<(TypeError, Option<Span>, Option<u32>)> = Vec::new();
 
         while let Some(constraint) = self.constraints.pop() {
             iteration += 1;
@@ -3038,6 +3104,8 @@ impl<'a> InferCtx<'a> {
                 // Note: check_pending_method_calls may produce spurious errors since
                 // constraint solving is incomplete - use .ok() to ignore them
                 self.check_pending_method_calls().ok();
+                // Errors ignored here have no further errors to report either.
+                self.additional_errors.clear();
                 self.finalize_expr_types();
                 return Ok(());
             }
@@ -3142,7 +3210,7 @@ impl<'a> InferCtx<'a> {
                                     // collected: this mismatch popped later, so
                                     // the trait error is the one the user made.
                                     if !trait_impl_errors.is_empty() {
-                                        let (err, espan) = Self::earliest_trait_error(&mut trait_impl_errors);
+                                        let (err, espan) = self.earliest_trait_error(&mut trait_impl_errors);
                                         self.mark_error_span(espan);
                                         return Err(err);
                                     }
@@ -3204,7 +3272,7 @@ impl<'a> InferCtx<'a> {
                                     } else {
                                         // See the trait_impl_errors guard above.
                                         if !trait_impl_errors.is_empty() {
-                                            let (err, espan) = Self::earliest_trait_error(&mut trait_impl_errors);
+                                            let (err, espan) = self.earliest_trait_error(&mut trait_impl_errors);
                                             self.mark_error_span(espan);
                                             return Err(err);
                                         }
@@ -3219,6 +3287,10 @@ impl<'a> InferCtx<'a> {
                 }
                 Constraint::HasTrait(ty, trait_name, span) => {
                     let resolved = self.env.apply_subst(&ty);
+                    // The error type satisfies every requirement.
+                    if matches!(&resolved, Type::Var(id) if self.error_vars.contains(id)) {
+                        continue;
+                    }
                     // Expand type aliases so e.g. `type Score = Int` makes Score implement Num
                     let resolved = self.expand_type_alias(&resolved).unwrap_or(resolved);
                     // Update span tracking when a span is present, for precise error reporting
@@ -3281,7 +3353,7 @@ impl<'a> InferCtx<'a> {
                                         ty: resolved.display(),
                                         trait_name,
                                         resolved_type: Some(resolved.clone()),
-                                    }, span.or(self.current_constraint_span)));
+                                    }, span.or(self.current_constraint_span), Self::var_id(&ty)));
                                     deferred_count = 0;
                                 }
                             } else if resolved.has_any_type_var() {
@@ -3297,7 +3369,7 @@ impl<'a> InferCtx<'a> {
                                         ty: resolved.display(),
                                         trait_name,
                                         resolved_type: Some(resolved.clone()),
-                                    }, span.or(self.current_constraint_span)));
+                                    }, span.or(self.current_constraint_span), Self::var_id(&ty)));
                                 } else {
                                     // Save for post-solve retry - type vars may resolve later
                                     self.deferred_has_trait.push((ty, trait_name, span));
@@ -3309,7 +3381,7 @@ impl<'a> InferCtx<'a> {
                                     ty: resolved.display(),
                                     trait_name,
                                     resolved_type: Some(resolved.clone()),
-                                }, span.or(self.current_constraint_span)));
+                                }, span.or(self.current_constraint_span), Self::var_id(&ty)));
                                 deferred_count = 0;
                             }
                         }
@@ -3513,7 +3585,14 @@ impl<'a> InferCtx<'a> {
         // phases run (an early return used to skip them anyway). The one
         // earliest in the source is where the user's first mistake is.
         if !trait_impl_errors.is_empty() {
-            let (err, span) = Self::earliest_trait_error(&mut trait_impl_errors);
+            // Method calls that waited for their receiver's type are checked
+            // too, so a wrong call in the same function is reported with the
+            // trait failures (issue #69, bug 11). Their own further errors
+            // are kept by check_pending_method_calls.
+            if let Err(e) = self.check_pending_method_calls() {
+                trait_impl_errors.push((e, self.last_error_span, None));
+            }
+            let (err, span) = self.earliest_trait_error(&mut trait_impl_errors);
             self.mark_error_span(span);
             return Err(err);
         }
@@ -3564,7 +3643,11 @@ impl<'a> InferCtx<'a> {
             }
         }
 
+        // Every failure is collected, then reported earliest first, without
+        // follow-ons (issue #69, bug 11, see earliest_trait_error).
+        let mut deferred_trait_errors: Vec<(TypeError, Option<Span>, Option<u32>)> = Vec::new();
         for (ty, trait_name, span) in &self.deferred_has_trait.clone() {
+            let raw_var = Self::var_id(ty);
             let resolved = self.env.apply_subst(ty);
             // Expand type aliases so e.g. `type Score = Int` makes Score implement Num
             let resolved = self.expand_type_alias(&resolved).unwrap_or(resolved);
@@ -3584,11 +3667,11 @@ impl<'a> InferCtx<'a> {
                     // regardless of their parameter/return types. So even with unresolved
                     // type vars in the function signature, this is always an error.
                     // Display the type, substituting what we can.
-                    return Err(TypeError::MissingTraitImpl {
+                    deferred_trait_errors.push((TypeError::MissingTraitImpl {
                         ty: resolved.display(),
                         trait_name: trait_name.clone(),
                         resolved_type: Some(resolved.clone()),
-                    });
+                    }, *span, raw_var));
                 }
                 _ => {
                     if !self.env.implements(&resolved, trait_name) {
@@ -3613,14 +3696,19 @@ impl<'a> InferCtx<'a> {
                         } else {
                             resolved.display()
                         };
-                        return Err(TypeError::MissingTraitImpl {
+                        deferred_trait_errors.push((TypeError::MissingTraitImpl {
                             ty: display_ty,
                             trait_name: trait_name.clone(),
                             resolved_type: Some(resolved.clone()),
-                        });
+                        }, *span, raw_var));
                     }
                 }
             }
+        }
+        if !deferred_trait_errors.is_empty() {
+            let (first, span) = self.earliest_trait_error(&mut deferred_trait_errors);
+            self.mark_error_span(span);
+            return Err(first);
         }
 
         // Post-solve: resolve deferred overload calls now that type variables
@@ -5040,6 +5128,12 @@ impl<'a> InferCtx<'a> {
             let mut made_progress = false;
 
             for call in pending {
+                // A failing call ends only its own processing: the other calls
+                // are still checked, so every independent mistake is reported
+                // (issue #69, bug 11).
+                let call_span = call.span;
+                let span_before_call = self.last_error_span;
+                let call_result: Result<(), TypeError> = 'call: {
                 // Resolve the receiver type now that constraints are solved
                 let resolved_receiver = self.env.apply_subst(&call.receiver_ty);
                 // Expand type aliases so e.g. `type Nums = [Int]` resolves to List for method dispatch
@@ -5080,11 +5174,13 @@ impl<'a> InferCtx<'a> {
                         // Before deferring, try to constrain the return type from known
                         // method signatures. This catches errors like `f(x) = x.isEmpty() + 1`
                         // where isEmpty returns Bool but the result is used as Int.
-                        self.try_constrain_deferred_method_return(
+                        if let Err(e) = self.try_constrain_deferred_method_return(
                             &call.method_name, &call.ret_ty, &call.receiver_ty, call.span,
-                        )?;
+                        ) {
+                            break 'call Err(e);
+                        }
                         deferred.push(call);
-                        continue;
+                        break 'call Ok(());
                     }
                 }
 
@@ -5151,7 +5247,7 @@ impl<'a> InferCtx<'a> {
                     && self.unqualified_overloads_ambiguous(&call.method_name, &call.arg_types)
                 {
                     deferred.push(call);
-                    continue;
+                    break 'call Ok(());
                 }
                 let qualified_name = format!("{}.{}", type_name, call.method_name);
 
@@ -5385,7 +5481,7 @@ impl<'a> InferCtx<'a> {
                                 }
                             }
                             made_progress = true;
-                            continue;
+                            break 'call Ok(());
                         }
 
                         // Check arity (accounting for optional parameters)
@@ -5396,7 +5492,7 @@ impl<'a> InferCtx<'a> {
                         if provided < min_args || provided > max_args {
                             // Set error span for precise error location
                             self.mark_error_span(call.span);
-                            return Err(TypeError::ArityMismatch {
+                            break 'call Err(TypeError::ArityMismatch {
                                 expected: if min_args == max_args { max_args } else { min_args },
                                 found: provided,
                             });
@@ -5426,7 +5522,7 @@ impl<'a> InferCtx<'a> {
                                 };
                                 if is_non_numeric {
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::MissingTraitImpl {
+                                    break 'call Err(TypeError::MissingTraitImpl {
                                         ty: resolved_elem.display(),
                                         trait_name: "Num".to_string(),
                                         resolved_type: Some(resolved_elem.clone()),
@@ -5467,7 +5563,7 @@ impl<'a> InferCtx<'a> {
                                 };
                                 if is_non_orderable {
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::MissingTraitImpl {
+                                    break 'call Err(TypeError::MissingTraitImpl {
                                         ty: resolved_elem.display(),
                                         trait_name: "Ord".to_string(),
                                         resolved_type: Some(resolved_elem.clone()),
@@ -5488,7 +5584,7 @@ impl<'a> InferCtx<'a> {
                                 let resolved_elem = self.env.apply_subst(elem);
                                 if self.env.definitely_not_implements(&resolved_elem, "Eq") {
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::MissingTraitImpl {
+                                    break 'call Err(TypeError::MissingTraitImpl {
                                         ty: resolved_elem.display(),
                                         trait_name: "Eq".to_string(),
                                         resolved_type: Some(resolved_elem.clone()),
@@ -5513,7 +5609,7 @@ impl<'a> InferCtx<'a> {
                                     let key_ty = self.env.apply_subst(&ft.ret);
                                     if self.env.definitely_not_implements(&key_ty, "Eq") {
                                         self.mark_error_span(call.span);
-                                        return Err(TypeError::MissingTraitImpl {
+                                        break 'call Err(TypeError::MissingTraitImpl {
                                             ty: key_ty.display(),
                                             trait_name: "Eq".to_string(),
                                             resolved_type: Some(key_ty.clone()),
@@ -5530,7 +5626,7 @@ impl<'a> InferCtx<'a> {
                                 let resolved_elem = self.env.apply_subst(elem);
                                 if !matches!(&resolved_elem, Type::Tuple(_) | Type::Var(_) | Type::TypeParam(_)) {
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::Mismatch {
+                                    break 'call Err(TypeError::Mismatch {
                                         expected: "List of tuples".to_string(),
                                         found: format!("List[{}]", resolved_elem.display()),
                                     });
@@ -5581,7 +5677,7 @@ impl<'a> InferCtx<'a> {
                                                         Type::BigInt | Type::Decimal)
                                                     {
                                                         self.mark_error_span(call.span);
-                                                        return Err(TypeError::MissingTraitImpl {
+                                                        break 'call Err(TypeError::MissingTraitImpl {
                                                             ty: resolved_elem.display(),
                                                             trait_name: "Num".to_string(),
                                                             resolved_type: Some(resolved_elem.clone()),
@@ -5691,7 +5787,9 @@ impl<'a> InferCtx<'a> {
                                     if expected_params.len() == actual_fn.params.len() {
                                         // Unify each parameter
                                         for (expected_p, actual_p) in expected_params.iter().zip(actual_fn.params.iter()) {
-                                            self.unify_types(actual_p, expected_p)?;
+                                            if let Err(e) = self.unify_types(actual_p, expected_p) {
+                                                break 'call Err(e);
+                                            }
                                         }
                                         // Unify return types - catch structural mismatches
                                         match self.unify_types(&actual_fn.ret, &expected_ret) {
@@ -5710,7 +5808,7 @@ impl<'a> InferCtx<'a> {
                                                     Type::Map(_, _) | Type::Tuple(_));
                                                 if ret_is_simple && expected_is_wrapper {
                                                     self.mark_error_span(call.span);
-                                                    return Err(TypeError::Mismatch {
+                                                    break 'call Err(TypeError::Mismatch {
                                                         expected: resolved_expected_ret.display(),
                                                         found: resolved_ret.display(),
                                                     });
@@ -5727,7 +5825,7 @@ impl<'a> InferCtx<'a> {
                                                     Type::Unit);
                                                 if ret_is_wrapper && expected_is_simple {
                                                     self.mark_error_span(call.span);
-                                                    return Err(TypeError::Mismatch {
+                                                    break 'call Err(TypeError::Mismatch {
                                                         expected: resolved_expected_ret.display(),
                                                         found: resolved_ret.display(),
                                                     });
@@ -5735,7 +5833,7 @@ impl<'a> InferCtx<'a> {
                                                 // Both-concrete case: use resolved Type values instead of error strings
                                                 if !resolved_ret.has_any_type_var() && !resolved_expected_ret.has_any_type_var() {
                                                     self.mark_error_span(call.span);
-                                                    return Err(TypeError::Mismatch {
+                                                    break 'call Err(TypeError::Mismatch {
                                                         expected: resolved_expected_ret.display(),
                                                         found: resolved_ret.display(),
                                                     });
@@ -5767,7 +5865,7 @@ impl<'a> InferCtx<'a> {
                                                         let fresh_param = self.env.apply_subst(lambda_param);
                                                         if !fresh_elem.has_any_type_var() && !fresh_param.has_any_type_var() {
                                                             self.mark_error_span(call.span);
-                                                            return Err(TypeError::Mismatch {
+                                                            break 'call Err(TypeError::Mismatch {
                                                                 expected: fresh_param.display(),
                                                                 found: fresh_elem.display(),
                                                             });
@@ -5794,7 +5892,7 @@ impl<'a> InferCtx<'a> {
                                                         Type::Map(_, _) | Type::Tuple(_));
                                                     if ret_is_simple && expected_is_wrapper {
                                                         self.mark_error_span(call.span);
-                                                        return Err(TypeError::Mismatch {
+                                                        break 'call Err(TypeError::Mismatch {
                                                             expected: resolved_expected_ret.display(),
                                                             found: resolved_ret.display(),
                                                         });
@@ -5802,7 +5900,7 @@ impl<'a> InferCtx<'a> {
                                                     // Also check both-concrete case using resolved Type values
                                                     if !resolved_ret.has_any_type_var() && !resolved_expected_ret.has_any_type_var() {
                                                         self.mark_error_span(call.span);
-                                                        return Err(TypeError::Mismatch {
+                                                        break 'call Err(TypeError::Mismatch {
                                                             expected: resolved_expected_ret.display(),
                                                             found: resolved_ret.display(),
                                                         });
@@ -5858,7 +5956,7 @@ impl<'a> InferCtx<'a> {
                                         && !matches!(&resolved_arg, Type::Function(_) | Type::Var(_) | Type::TypeParam(_))
                                     {
                                         self.mark_error_span(call.span);
-                                        return Err(TypeError::Mismatch {
+                                        break 'call Err(TypeError::Mismatch {
                                             expected: "function".to_string(),
                                             found: resolved_arg.display(),
                                         });
@@ -5875,7 +5973,7 @@ impl<'a> InferCtx<'a> {
                                         // Non-list where List expected
                                         if param_is_list && !arg_is_list {
                                             self.mark_error_span(call.span);
-                                            return Err(TypeError::Mismatch {
+                                            break 'call Err(TypeError::Mismatch {
                                                 expected: "List".to_string(),
                                                 found: resolved_arg.display(),
                                             });
@@ -5883,7 +5981,7 @@ impl<'a> InferCtx<'a> {
                                         // Non-map where Map expected
                                         if param_is_map && !arg_is_map {
                                             self.mark_error_span(call.span);
-                                            return Err(TypeError::Mismatch {
+                                            break 'call Err(TypeError::Mismatch {
                                                 expected: "Map".to_string(),
                                                 found: resolved_arg.display(),
                                             });
@@ -5917,7 +6015,7 @@ impl<'a> InferCtx<'a> {
                                             if !arg_p.has_any_type_var() && !param_p.has_any_type_var()
                                                 && self.unify_types(arg_p, param_p).is_err() {
                                                 self.mark_error_span(call.span);
-                                                return Err(TypeError::Mismatch {
+                                                break 'call Err(TypeError::Mismatch {
                                                     expected: param_p.display(),
                                                     found: arg_p.display(),
                                                 });
@@ -5941,7 +6039,7 @@ impl<'a> InferCtx<'a> {
                                             Type::Map(_, _) | Type::Tuple(_));
                                         if arg_is_concrete_simple && param_is_wrapper {
                                             self.mark_error_span(call.span);
-                                            return Err(TypeError::Mismatch {
+                                            break 'call Err(TypeError::Mismatch {
                                                 expected: param_ret.display(),
                                                 found: arg_ret.display(),
                                             });
@@ -5958,7 +6056,7 @@ impl<'a> InferCtx<'a> {
                                             Type::Unit);
                                         if arg_is_wrapper && param_is_simple {
                                             self.mark_error_span(call.span);
-                                            return Err(TypeError::Mismatch {
+                                            break 'call Err(TypeError::Mismatch {
                                                 expected: param_ret.display(),
                                                 found: arg_ret.display(),
                                             });
@@ -5970,7 +6068,7 @@ impl<'a> InferCtx<'a> {
                                     let fresh_param = self.env.apply_subst(param_ty);
                                     if !fresh_arg.has_any_type_var() && !fresh_param.has_any_type_var() {
                                         self.mark_error_span(call.span);
-                                        return Err(TypeError::Mismatch {
+                                        break 'call Err(TypeError::Mismatch {
                                             expected: fresh_param.display(),
                                             found: fresh_arg.display(),
                                         });
@@ -5980,7 +6078,7 @@ impl<'a> InferCtx<'a> {
                                     // [1,2,3].flatten() where flatten expects List[List[a]]).
                                     if is_structural_mismatch(&fresh_arg, &fresh_param) {
                                         self.mark_error_span(call.span);
-                                        return Err(TypeError::Mismatch {
+                                        break 'call Err(TypeError::Mismatch {
                                             expected: fresh_param.display(),
                                             found: fresh_arg.display(),
                                         });
@@ -5989,7 +6087,7 @@ impl<'a> InferCtx<'a> {
                                 Err(TypeError::ArityMismatch { expected, found }) => {
                                     // Function arity mismatch (e.g., passing 2-arg function to map)
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::ArityMismatch { expected, found });
+                                    break 'call Err(TypeError::ArityMismatch { expected, found });
                                 }
                                 Err(_) => {} // Other errors - ignore for now
                             }
@@ -6008,7 +6106,7 @@ impl<'a> InferCtx<'a> {
                                 // the context is the EXPECTED side (issue #69, bug 10).
                                 if !resolved_ret.has_any_type_var() && !resolved_ft_ret.has_any_type_var() {
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::Mismatch {
+                                    break 'call Err(TypeError::Mismatch {
                                         expected: a.display(),
                                         found: b.display(),
                                     });
@@ -6038,7 +6136,7 @@ impl<'a> InferCtx<'a> {
                                 if (ret_is_simple && expected_is_wrapper) ||
                                    (ret_is_wrapper && expected_is_simple) {
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::Mismatch {
+                                    break 'call Err(TypeError::Mismatch {
                                         expected: resolved_ft_ret.display(),
                                         found: resolved_ret.display(),
                                     });
@@ -6058,7 +6156,7 @@ impl<'a> InferCtx<'a> {
                                 );
                                 if is_container_mismatch {
                                     self.mark_error_span(call.span);
-                                    return Err(TypeError::Mismatch {
+                                    break 'call Err(TypeError::Mismatch {
                                         expected: resolved_ft_ret.display(),
                                         found: resolved_ret.display(),
                                     });
@@ -6097,7 +6195,7 @@ impl<'a> InferCtx<'a> {
 
                     if (is_list_only || is_string_method) && !is_tuple_length {
                         self.mark_error_span(call.span);
-                        return Err(TypeError::UndefinedMethod {
+                        break 'call Err(TypeError::UndefinedMethod {
                             method: call.method_name.clone(),
                             receiver_type: type_name.to_string(),
                         });
@@ -6166,7 +6264,7 @@ impl<'a> InferCtx<'a> {
                                     .map(|p| p.display())
                                     .unwrap_or_default();
                                 self.mark_error_span(call.span);
-                                return Err(TypeError::Mismatch {
+                                break 'call Err(TypeError::Mismatch {
                                     expected: param_kind_display,
                                     found: resolved_receiver.display(),
                                 });
@@ -6200,7 +6298,7 @@ impl<'a> InferCtx<'a> {
                                     let resolved_arg = self.env.apply_subst(arg_ty);
                                     if self.unify_types(&resolved_arg, param_ty).is_err() {
                                         self.mark_error_span(call.span);
-                                        return Err(TypeError::Mismatch {
+                                        break 'call Err(TypeError::Mismatch {
                                             expected: param_ty.display(),
                                             found: resolved_arg.display(),
                                         });
@@ -6242,7 +6340,9 @@ impl<'a> InferCtx<'a> {
                                         ret_type = resolved.clone();
                                     }
                                 }
-                                self.unify_types(&call.ret_ty, &ret_type)?;
+                                if let Err(e) = self.unify_types(&call.ret_ty, &ret_type) {
+                                    break 'call Err(e);
+                                }
                                 found_in_trait = true;
                                 break;
                             }
@@ -6250,7 +6350,7 @@ impl<'a> InferCtx<'a> {
                     }
 
                     if found_in_trait {
-                        continue; // Method found in trait, move to next pending call
+                        break 'call Ok(()); // Method found in trait, move to next pending call
                     }
                 }
 
@@ -6342,7 +6442,7 @@ impl<'a> InferCtx<'a> {
                                     );
                                     if is_container_mismatch {
                                         self.mark_error_span(call.span);
-                                        return Err(TypeError::Mismatch {
+                                        break 'call Err(TypeError::Mismatch {
                                             expected: resolved_expected.display(),
                                             found: resolved_ret.display(),
                                         });
@@ -6353,7 +6453,7 @@ impl<'a> InferCtx<'a> {
                         }
                     }
 
-                    continue;
+                    break 'call Ok(());
                 }
 
                 let is_primitive = matches!(&resolved,
@@ -6366,7 +6466,7 @@ impl<'a> InferCtx<'a> {
                 if is_list_only && is_primitive {
                     let type_name = resolved.display();
                     self.mark_error_span(call.span);
-                    return Err(TypeError::UndefinedMethod {
+                    break 'call Err(TypeError::UndefinedMethod {
                         method: call.method_name.clone(),
                         receiver_type: type_name,
                     });
@@ -6386,6 +6486,13 @@ impl<'a> InferCtx<'a> {
                     self.method_calls_stuck_on_var.push(call.clone());
                 }
             }
+                Ok(())
+                };
+                if let Err(e) = call_result {
+                    // A span left from before this call is not this error's.
+                    let marked = self.last_error_span.filter(|_| self.last_error_span != span_before_call);
+                    self.record_pending_call_error(e, marked.or(call_span));
+                }
             } // end for call in pending
 
             // If no deferred calls remain or no progress was made, stop iterating
@@ -6643,7 +6750,27 @@ impl<'a> InferCtx<'a> {
             pending = deferred;
         } // end iteration loop
 
-        Ok(())
+        // Report the failing call earliest in the source. The others are
+        // independent mistakes and are kept for callers that report them all.
+        let mut errors = std::mem::take(&mut self.pending_call_errors);
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Self::sort_by_source_position(&mut errors);
+        let (first, span) = errors.remove(0);
+        self.keep_additional_errors(errors);
+        self.mark_error_span(span);
+        Err(first)
+    }
+
+    /// Keep the error of a failing pending method call with the span it
+    /// was reported at (or the call's own span when it marked none), so the
+    /// other calls can still be checked.
+    fn record_pending_call_error(&mut self, error: TypeError, span: Option<Span>) {
+        self.pending_call_errors.push((error, span));
+        // The next error marks its own span.
+        self.last_error_span = None;
+        self.erroring = false;
     }
 
     /// Apply substitution and resolve TypeParams to their mapped types.
@@ -7101,6 +7228,13 @@ impl<'a> InferCtx<'a> {
     fn unify_types(&mut self, t1: &Type, t2: &Type) -> Result<(), TypeError> {
         let t1 = self.apply_full_subst(t1);
         let t2 = self.apply_full_subst(t2);
+
+        // The error type unifies with anything and stays unbound.
+        if matches!(&t1, Type::Var(id) if self.error_vars.contains(id))
+            || matches!(&t2, Type::Var(id) if self.error_vars.contains(id))
+        {
+            return Ok(());
+        }
 
         // Expand type aliases before matching (e.g., `type Id = Int` → Int)
         let t1 = if let Some(expanded) = self.expand_type_alias(&t1) { expanded } else { t1 };
@@ -9786,6 +9920,31 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// A fully known built-in type that no trait implementation can make
+    /// numeric. User-defined types are left out, since they may implement
+    /// Num in code the environment has not seen yet.
+    fn builtin_never_numeric(ty: &Type) -> bool {
+        match ty {
+            Type::String | Type::Bool | Type::Char | Type::Unit => true,
+            Type::List(_) | Type::Map(_, _) | Type::Set(_) | Type::Tuple(_) | Type::Function(_) => true,
+            Type::Named { name, .. } => name == "Option" || name == "Result",
+            _ => false,
+        }
+    }
+
+    /// A type for the result of an expression that is already an error.
+    /// It unifies with every type without being bound and never fails a
+    /// trait requirement, so later uses of the result report nothing new.
+    /// A plain fresh variable would be bound by the first use and make the
+    /// next one an error the user never made.
+    fn error_type(&mut self) -> Type {
+        let ty = self.fresh();
+        if let Type::Var(id) = ty {
+            self.error_vars.insert(id);
+        }
+        ty
+    }
+
     /// Infer types for a binary operation.
     fn infer_binop(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> Result<Type, TypeError> {
         // For Pipe operator, handle RHS Call specially: a |> f(b) => f(a, b)
@@ -9819,8 +9978,16 @@ impl<'a> InferCtx<'a> {
                 // is currently represented as Var(x) that will resolve to Named during solving
                 let left_for_dispatch = self.peek_pending_resolution(&resolved_left);
 
+                // An operand of a built-in type that can never do arithmetic
+                // is an error reported at this operator. The result then has
+                // no meaningful type, so it gets the error type. Giving it the
+                // operand's type would repeat the error at every later use
+                // (issue #69, bug 11: `a = s.toInt() * 2` and then `a + b`).
+                let never_numeric = [&resolved_left, &resolved_right].iter()
+                    .any(|t| Self::builtin_never_numeric(t));
+
                 // Check for Int/Float mixing - result is Float due to implicit coercion
-                match (&left_for_dispatch, &resolved_right) {
+                let arithmetic_result = match (&left_for_dispatch, &resolved_right) {
                     (Type::Int, Type::Float) | (Type::Float, Type::Int) |
                     (Type::Int, Type::Float64) | (Type::Float64, Type::Int) |
                     (Type::Int64, Type::Float) | (Type::Float, Type::Int64) |
@@ -9896,7 +10063,12 @@ impl<'a> InferCtx<'a> {
                         self.require_trait_at(left_ty.clone(), "Num", op_span);
                         Ok(left_ty)
                     }
+                };
+                if never_numeric {
+                    arithmetic_result?;
+                    return Ok(self.error_type());
                 }
+                arithmetic_result
             }
 
             // Comparison: both operands same type with Ord, result Bool

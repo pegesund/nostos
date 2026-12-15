@@ -3497,6 +3497,10 @@ fn main() -> ExitCode {
         if let Err((e, filename, source)) = compiler.compile_all() {
             let source_error = e.to_source_error();
             report_error(&source_error, &filename, &source, json_errors);
+            // Further independent errors in the same function (issue #69, bug 11).
+            for (more, more_filename, more_source) in compiler.take_more_errors() {
+                report_error(&more.to_source_error(), &more_filename, &more_source, json_errors);
+            }
             return ExitCode::FAILURE;
         }
     }

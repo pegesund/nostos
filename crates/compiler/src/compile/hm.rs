@@ -1858,6 +1858,55 @@ impl Compiler {
         (Some((sig, resolved_expr_types)), None)
     }
 
+    /// Whether a solve error from per-function inference is noise from
+    /// inference limits rather than a mistake in the code.
+    fn type_check_error_suppressed(&self, e: &nostos_types::TypeError) -> bool {
+        if let nostos_types::TypeError::StructuralMismatch(t1, t2) = e {
+            // Suppress if at least one top-level type is unresolved
+            fn is_top_level_unresolved(ty: &nostos_types::Type) -> bool {
+                match ty {
+                    nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_) => true,
+                    nostos_types::Type::Named { name, .. } => name.starts_with('?'),
+                    _ => false,
+                }
+            }
+            // Also suppress when both types share the same top-level constructor
+            // but one has unresolved TypeParams inside (e.g., List[TypeParam("a")] vs List[Int]).
+            // This is noise from batch inference where a generic function's return type
+            // wasn't fully instantiated. But keep errors where constructors differ
+            // (e.g., Int vs List[TypeParam]) as those are likely real structural mismatches.
+            fn same_top_constructor(t1: &nostos_types::Type, t2: &nostos_types::Type) -> bool {
+                use nostos_types::Type;
+                matches!((t1, t2),
+                    (Type::List(_), Type::List(_)) |
+                    (Type::Set(_), Type::Set(_)) |
+                    (Type::Map(_, _), Type::Map(_, _)) |
+                    (Type::Array(_), Type::Array(_)) |
+                    (Type::IO(_), Type::IO(_)) |
+                    (Type::Tuple(_), Type::Tuple(_))
+                ) || matches!((t1, t2), (Type::Named { name: n1, .. }, Type::Named { name: n2, .. }) if n1 == n2)
+            }
+            is_top_level_unresolved(t1) || is_top_level_unresolved(t2)
+                || (same_top_constructor(t1, t2) && (t1.has_any_type_var() || t2.has_any_type_var()))
+        } else if let nostos_types::TypeError::OccursCheck(var, ty_str) = e {
+            // OccursCheck in type_check_fn (per-function inference) is reliable.
+            // Unlike batch inference, here we infer a single function body in isolation,
+            // so cyclic types like `f = (x) => f` (producing `?0 = ?1 -> ?0`) are real.
+            // Only suppress if the cycle involves TypeParam names (uppercase letters),
+            // which can appear spuriously in multi-clause generic functions.
+            // Real cycles involve type variables (?N) cycling through function arrows.
+            let is_type_param_only = !var.contains('?') && !ty_str.contains('?');
+            is_type_param_only
+        } else if e.should_suppress() {
+            true
+        } else if let nostos_types::TypeError::NoSuchField { ty, field, resolved_type } = e {
+            // NoSuchField needs compiler context (type_defs) for full validation
+            self.should_suppress_field_error(ty, field, resolved_type)
+        } else {
+            false
+        }
+    }
+
     /// Type check a function definition using Hindley-Milner type inference.
     /// Returns Ok(()) if type checking passes, or a CompileError with details.
     ///
@@ -1866,6 +1915,9 @@ impl Compiler {
     /// resolving local names (to avoid cross-module conflicts when functions in different
     /// modules have the same local name but different arities).
     pub fn type_check_fn(&self, def: &FnDef, qualified_name: &str) -> Result<Vec<(Span, nostos_types::Type)>, CompileError> {
+        // Further errors from an earlier check of this function (a probe, or
+        // the other pass) are replaced by this check's.
+        self.extra_type_errors.borrow_mut().retain(|(name, _, _)| name != qualified_name);
         // Create a fresh type environment for inference
         let mut env = nostos_types::standard_env();
 
@@ -3185,53 +3237,26 @@ impl Compiler {
             // (e.g., Int vs List) should NOT be suppressed even if inner types are unresolved.
             // should_suppress() uses deep checking (any nested Var) which is needed for
             // try_hm_inference but too aggressive here in type_check_fn.
-            let suppress = if let nostos_types::TypeError::StructuralMismatch(t1, t2) = &e {
-                // Suppress if at least one top-level type is unresolved
-                fn is_top_level_unresolved(ty: &nostos_types::Type) -> bool {
-                    match ty {
-                        nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_) => true,
-                        nostos_types::Type::Named { name, .. } => name.starts_with('?'),
-                        _ => false,
+            // The solver keeps checking after an error, and its further
+            // independent errors are reported with the first that is not
+            // noise (issue #69, bug 11). When the first is noise, a real one
+            // after it is still reported.
+            let first_span = ctx.last_error_span().unwrap_or(span);
+            let mut found: Vec<(nostos_types::TypeError, Span)> = std::iter::once((e, first_span))
+                .chain(ctx.take_additional_errors().into_iter().map(|(x, s)| (x, s.unwrap_or(span))))
+                .filter(|(x, _)| !self.type_check_error_suppressed(x))
+                .collect();
+            if !found.is_empty() {
+                let (first, error_span) = found.remove(0);
+                // Trait impl methods report only some errors (see the caller),
+                // so their further errors are not kept.
+                if !def.name.node.contains('.') {
+                    for (extra, extra_span) in found {
+                        let extra_error = self.convert_type_error(extra, extra_span);
+                        self.extra_type_errors.borrow_mut().push((qualified_name.to_string(), error_span, extra_error));
                     }
                 }
-                // Also suppress when both types share the same top-level constructor
-                // but one has unresolved TypeParams inside (e.g., List[TypeParam("a")] vs List[Int]).
-                // This is noise from batch inference where a generic function's return type
-                // wasn't fully instantiated. But keep errors where constructors differ
-                // (e.g., Int vs List[TypeParam]) as those are likely real structural mismatches.
-                fn same_top_constructor(t1: &nostos_types::Type, t2: &nostos_types::Type) -> bool {
-                    use nostos_types::Type;
-                    matches!((t1, t2),
-                        (Type::List(_), Type::List(_)) |
-                        (Type::Set(_), Type::Set(_)) |
-                        (Type::Map(_, _), Type::Map(_, _)) |
-                        (Type::Array(_), Type::Array(_)) |
-                        (Type::IO(_), Type::IO(_)) |
-                        (Type::Tuple(_), Type::Tuple(_))
-                    ) || matches!((t1, t2), (Type::Named { name: n1, .. }, Type::Named { name: n2, .. }) if n1 == n2)
-                }
-                is_top_level_unresolved(t1) || is_top_level_unresolved(t2)
-                    || (same_top_constructor(t1, t2) && (t1.has_any_type_var() || t2.has_any_type_var()))
-            } else if let nostos_types::TypeError::OccursCheck(ref var, ref ty_str) = e {
-                // OccursCheck in type_check_fn (per-function inference) is reliable.
-                // Unlike batch inference, here we infer a single function body in isolation,
-                // so cyclic types like `f = (x) => f` (producing `?0 = ?1 -> ?0`) are real.
-                // Only suppress if the cycle involves TypeParam names (uppercase letters),
-                // which can appear spuriously in multi-clause generic functions.
-                // Real cycles involve type variables (?N) cycling through function arrows.
-                let is_type_param_only = !var.contains('?') && !ty_str.contains('?');
-                is_type_param_only
-            } else if e.should_suppress() {
-                true
-            } else if let nostos_types::TypeError::NoSuchField { ref ty, ref field, ref resolved_type } = e {
-                // NoSuchField needs compiler context (type_defs) for full validation
-                self.should_suppress_field_error(ty, field, resolved_type)
-            } else {
-                false
-            };
-            if !suppress {
-                let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(e, error_span));
+                return Err(self.convert_type_error(first, error_span));
             }
         }
 
