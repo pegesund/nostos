@@ -5217,6 +5217,14 @@ impl ReplEngine {
             self.compiler.pre_register_module_type_names(&parsed.module, parsed.components.clone());
         }
 
+        // Pass 1.5a3: Pre-register top-level pub bindings and consts from ALL
+        // modules, so that `use module.{NAME}` statements validated during
+        // Pass 1.5b resolve them regardless of module ordering (mirrors the
+        // CLI's project-load pipeline).
+        for parsed in &parsed_modules {
+            self.compiler.pre_register_module_bindings(&parsed.module, parsed.components.clone());
+        }
+
         // Pass 1.5b: Pre-register metadata (use stmts, traits, trait impls) from ALL modules
         // before compiling any function bodies. This ensures trait methods from module A
         // are visible when compiling trait impl bodies in module B, regardless of
@@ -8178,6 +8186,14 @@ impl ReplEngine {
         for (name, vis) in self.compiler.get_all_mvar_visibility() {
             if !name.starts_with("stdlib.") {
                 check_compiler.register_mvar_visibility(name, vis);
+            }
+        }
+
+        // Mirror project constants: `use module.{CONST}` validates against the
+        // scratch compiler's constant table, and const references must compile.
+        for (name, info) in self.compiler.get_constants() {
+            if !name.starts_with("stdlib.") {
+                check_compiler.register_constant(name.clone(), info.clone());
             }
         }
 
@@ -20504,6 +20520,25 @@ mod lsp_integration_tests {
         let mut f = std::fs::File::create(temp_dir.join("nostos.toml")).unwrap();
         writeln!(f, "[project]\nname = \"test\"").unwrap();
         temp_dir
+    }
+
+    #[test]
+    fn test_cross_module_const_import_in_editor() {
+        // pub consts must be importable (selective and wildcard) in the LSP
+        // engine paths regardless of module order: the module defining them
+        // ("zcfg") sorts after the importing module ("main").
+        let dir = create_temp_dir("const_import");
+        std::fs::write(dir.join("zcfg.nos"), "pub const LIMIT = 100\npub const PI = 3.14\n").unwrap();
+        let main_src = "use zcfg.{LIMIT}\n\nmain() = LIMIT + 1\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "selective const import must work in editor paths, got {:?}", diags);
+        let edited = "use zcfg.*\n\nmain() = LIMIT + 2\n";
+        let recompile = engine.recompile_module_with_content("main", edited);
+        assert!(recompile.is_ok(), "wildcard const import must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

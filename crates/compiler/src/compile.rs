@@ -26250,6 +26250,16 @@ scope_depth: self.block_depth,
         &self.mvars
     }
 
+    /// Get the compile-time constants (qualified name -> ConstInfo).
+    pub fn get_constants(&self) -> &HashMap<String, ConstInfo> {
+        &self.constants
+    }
+
+    /// Register a constant (used by scratch compilers to mirror project state).
+    pub fn register_constant(&mut self, name: String, info: ConstInfo) {
+        self.constants.insert(name, info);
+    }
+
     /// Get the list of module init functions that need to be called at module load time.
     pub fn get_module_init_functions(&self) -> &[String] {
         &self.module_init_functions
