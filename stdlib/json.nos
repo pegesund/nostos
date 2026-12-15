@@ -35,6 +35,9 @@ pub is_digit(c) = match c {
 }
 # --- Whitespace handling ---
 
+# Strict-mode failure helper: generic return type lets it sit in any arm
+jsonFail[T](msg: String) -> T = throw(msg)
+
 pub skip_ws(chars) = match chars {
     [c | rest] -> if is_whitespace(c) then skip_ws(rest) else chars
     [] -> []
@@ -45,17 +48,17 @@ pub skip_ws(chars) = match chars {
 
 pub parse_null(chars) = match chars {
     ['n', 'u', 'l', 'l' | rest] -> (Null, rest)
-    _ -> (Null, chars)
+    _ -> throw("JSON parse error: invalid literal, expected null")
 
 }
 pub parse_true(chars) = match chars {
     ['t', 'r', 'u', 'e' | rest] -> (Bool(true), rest)
-    _ -> (Bool(false), chars)
+    _ -> throw("JSON parse error: invalid literal, expected true")
 
 }
 pub parse_false(chars) = match chars {
     ['f', 'a', 'l', 's', 'e' | rest] -> (Bool(false), rest)
-    _ -> (Bool(false), chars)
+    _ -> throw("JSON parse error: invalid literal, expected false")
 
 
 }
@@ -83,24 +86,30 @@ pub collect_number_chars(chars, acc) = {
 pub parse_number(chars) = match chars {
     ['-' | rest] -> {
         (num_chars, remaining, has_dot) = collect_number_chars(rest, [])
-        str = String.from_chars(num_chars)
-        if has_dot then {
-            num = optUnwrapOr(String.toFloat(str), 0.0)
-            (Number(0.0 - num), remaining)
-        } else {
-            num = optUnwrapOr(String.toInt(str), 0)
-            (Integer(0 - num), remaining)
+        if isEmpty(num_chars) then jsonFail("JSON parse error: invalid number")
+        else {
+            str = String.from_chars(num_chars)
+            if has_dot then {
+                num = optUnwrapOr(String.toFloat(str), 0.0)
+                (Number(0.0 - num), remaining)
+            } else {
+                num = optUnwrapOr(String.toInt(str), 0)
+                (Integer(0 - num), remaining)
+            }
         }
     }
     _ -> {
         (num_chars, rest, has_dot) = collect_number_chars(chars, [])
-        str = String.from_chars(num_chars)
-        if has_dot then {
-            num = optUnwrapOr(String.toFloat(str), 0.0)
-            (Number(num), rest)
-        } else {
-            num = optUnwrapOr(String.toInt(str), 0)
-            (Integer(num), rest)
+        if isEmpty(num_chars) then jsonFail("JSON parse error: unexpected character, expected a JSON value")
+        else {
+            str = String.from_chars(num_chars)
+            if has_dot then {
+                num = optUnwrapOr(String.toFloat(str), 0.0)
+                (Number(num), rest)
+            } else {
+                num = optUnwrapOr(String.toInt(str), 0)
+                (Integer(num), rest)
+            }
         }
     }
 
@@ -124,7 +133,7 @@ pub collect_string_chars(chars, acc) = match chars {
     ['"' | rest]  -> (acc, rest)
     ['\\', c | rest] -> collect_string_chars(rest, acc ++ [unescape_char(c)])
     [c | rest]    -> collect_string_chars(rest, acc ++ [c])
-    []            -> (acc, [])
+    []            -> throw("JSON parse error: unterminated string")
 
 }
 pub parse_string(chars) = {
@@ -157,7 +166,7 @@ pub parse_array_item(chars) = {
             ([value | more], final)
         }
         [']' | rest] -> ([value], rest)
-        _ -> ([value], after_ws)
+        _ -> jsonFail("JSON parse error: expected ',' or ']' in array")
     }
 }
 
@@ -191,10 +200,10 @@ pub parse_object_entry(chars) = {
                     ([(key, value) | more], final)
                 }
                 ['}' | rest3] -> ([(key, value)], rest3)
-                _ -> ([(key, value)], after_ws)
+                _ -> jsonFail("JSON parse error: expected ',' or '}' in object")
             }
         }
-        _ -> ([], after_colon)
+        _ -> jsonFail("JSON parse error: expected ':' after object key")
     }
 }
 
@@ -622,8 +631,9 @@ pub buildVariantFieldsWithSubs(ctorFields, jsonValue, typeParamMap, acc) = match
 # Parse a JSON string into a Json value
 pub jsonParse(input) -> Json = {
     chars = String.chars(input)
-    (value, _) = parse_value(chars)
-    value
+    (value, rest) = parse_value(chars)
+    if isEmpty(skip_ws(rest)) then value
+    else jsonFail("JSON parse error: trailing characters after JSON value")
 }
 
 # Convert a Json value back to a JSON string

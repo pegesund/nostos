@@ -309,6 +309,12 @@ pub struct InferCtx<'a> {
     erroring: bool,
     /// Current span being processed (for propagating to nested unifications)
     current_constraint_span: Option<Span>,
+    /// Span of the expression currently being inferred. Used as the fallback
+    /// span for constraints emitted during function-type instantiation (e.g.
+    /// HasTrait bounds re-emitted when a generic function is referenced at a
+    /// call site), so "Missing trait implementation" errors point at the call
+    /// instead of the top of the file.
+    instantiation_span: Option<Span>,
     /// Source text that the spans of the function being inferred point into.
     /// Used to locate a binary operator between its operands. None is fine:
     /// operator errors then cover the whole expression.
@@ -537,6 +543,7 @@ impl<'a> InferCtx<'a> {
             last_error_span: None,
             erroring: false,
             current_constraint_span: None,
+            instantiation_span: None,
             source: None,
             expr_types: HashMap::new(),
             type_param_mappings: HashMap::new(),
@@ -1445,7 +1452,7 @@ impl<'a> InferCtx<'a> {
                 self.constraints.push(Constraint::HasTrait(
                     Type::Var(*new_id),
                     bound.clone(),
-                    None,
+                    self.instantiation_span,
                 ));
             }
         }
@@ -1665,7 +1672,7 @@ impl<'a> InferCtx<'a> {
                             self.constraints.push(Constraint::HasTrait(
                                 fresh_var.clone(),
                                 constraint.clone(),
-                                None,
+                                self.instantiation_span,
                             ));
                         }
                     }
@@ -1804,7 +1811,7 @@ impl<'a> InferCtx<'a> {
                                         self.constraints.push(Constraint::HasTrait(
                                             var_subst_var.clone(),
                                             bound.clone(),
-                                            None,
+                                            self.instantiation_span,
                                         ));
                                     }
                                 }
@@ -7881,6 +7888,7 @@ impl<'a> InferCtx<'a> {
 
     /// Infer the type of an expression and store it for later retrieval.
     pub fn infer_expr(&mut self, expr: &Expr) -> Result<Type, TypeError> {
+        self.instantiation_span = Some(expr.span());
         let ty = match self.infer_expr_inner(expr) {
             Ok(ty) => {
                 // A successful inference means any earlier error was caught and

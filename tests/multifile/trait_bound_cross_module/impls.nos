@@ -1,0 +1,11 @@
+use shapes.{Area, Circle}
+
+Circle: Area
+    area(self) = 2.0 * self.r
+end
+
+pub type Sq = { s: Float }
+
+Sq: Area
+    area(self) = self.s * self.s
+end
