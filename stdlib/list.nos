@@ -78,6 +78,48 @@ resErr[T, E](result: Result[T, E]) -> Option[E] = match result {
     Err(e) -> Some(e)
 }
 
+# Range with a step: start, start+step, ... up to but excluding stop.
+# A negative step counts down. Step 0 throws.
+range(start: Int, stop: Int, step: Int) -> List[Int] = {
+    if step == 0 then throw("range: step must not be 0") else {
+        var out = []
+        var i = start
+        if step > 0 then {
+            while i < stop {
+                out = out ++ [i]
+                i = i + step
+            }
+        } else {
+            while i > stop {
+                out = out ++ [i]
+                i = i + step
+            }
+        }
+        out
+    }
+}
+
+# Character classification (ASCII)
+isAlpha(c: Char) -> Bool = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+isDigit(c: Char) -> Bool = '0' <= c && c <= '9'
+isAlphanumeric(c: Char) -> Bool = isAlpha(c) || isDigit(c)
+isWhitespace(c: Char) -> Bool = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+isUpper(c: Char) -> Bool = 'A' <= c && c <= 'Z'
+isLower(c: Char) -> Bool = 'a' <= c && c <= 'z'
+
+# Character case conversion (ASCII)
+charToLower(c: Char) -> Char = if isUpper(c) then (c.toInt() + 32).toChar() else c
+charToUpper(c: Char) -> Char = if isLower(c) then (c.toInt() - 32).toChar() else c
+
+# Swap the elements of a pair
+swap[A, B](pair: (A, B)) -> (B, A) = {
+    (x, y) = pair
+    (y, x)
+}
+
+# Clamp a value into the inclusive range [lo, hi]
+clamp(x: a, lo: a, hi: a) -> a = if x < lo then lo else if x > hi then hi else x
+
 # Option helpers - prefixed with 'opt' to avoid conflicts with List methods
 
 # Transform the value inside Some, or return None

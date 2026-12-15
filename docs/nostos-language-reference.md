@@ -774,9 +774,9 @@ match result {
 2.pow(10)               # 1024
 
 # Float operations
-3.14.floor()            # 3.0
-3.14.ceil()             # 4.0
-3.14.round()            # 3.0
+3.14.floor()            # 3 (returns Int)
+3.14.ceil()             # 4 (returns Int)
+3.14.round()            # 3 (returns Int)
 3.14.abs()              # 3.14
 (-1.5).abs()            # 1.5
 4.0.sqrt()              # 2.0
@@ -803,10 +803,10 @@ c.isAlphanumeric()      # true
 c.isWhitespace()        # false
 c.isUpper()             # true
 c.isLower()             # false
-c.toLower()             # 'a'
-c.toUpper()             # 'A'
+charToLower(c)          # 'a'
+charToUpper('a')        # 'A'
 c.toInt()               # 65 (ASCII/Unicode value)
-Char.fromInt(65)        # 'A'
+65.toChar()             # 'A'
 ```
 
 ## Tuple
@@ -840,8 +840,8 @@ assert_eq(4, 2 + 2)
 
 # Type conversion
 show(anyValue)          # Convert to String
-"42".parseInt()         # String to Int
-"3.14".parseFloat()     # String to Float
+"42".parseInt()         # Some(42) — returns Option[Int]
+"3.14".parseFloat()     # Some(3.14) — returns Option[Float]
 
 # Comparison
 min(a, b)               # Smaller of two

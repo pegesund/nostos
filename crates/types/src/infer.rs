@@ -360,6 +360,11 @@ pub struct InferCtx<'a> {
     /// In BinOp::Add, we avoid eagerly unifying field-result Vars with Int,
     /// so the Num trait bound can be checked after HasField resolves the actual type.
     field_result_vars: HashSet<u32>,
+    /// Result Vars of pending method calls. Arithmetic with a Float operand
+    /// must not eagerly unify these to Float: the method may resolve to an
+    /// Int-returning builtin (e.g. round), and mixed Int/Float arithmetic is
+    /// legal via coercion with a Float result.
+    method_ret_vars: HashSet<u32>,
     /// Deferred Set/Map return type checks: function call return types that may
     /// resolve to Set[X] or Map[K, V], requiring Hash+Eq on element/key type.
     deferred_collection_ret_checks: Vec<(Type, Span)>,
@@ -534,6 +539,7 @@ impl<'a> InferCtx<'a> {
             deferred_concat_checks: Vec::new(),
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
+            method_ret_vars: HashSet::new(),
             deferred_collection_ret_checks: Vec::new(),
             deferred_fn_call_checks: Vec::new(),
             deferred_generic_trait_checks: Vec::new(),
@@ -5149,7 +5155,7 @@ impl<'a> InferCtx<'a> {
                         "Float" | "Float32" | "Float64" |
                         "Int" | "Int8" | "Int16" | "Int32" | "Int64" |
                         "UInt8" | "UInt16" | "UInt32" | "UInt64" |
-                        "BigInt" | "Decimal" => {
+                        "BigInt" | "Decimal" | "Char" => {
                             // Numeric types don't support list-only or string-only methods.
                             // Don't look them up — let the error branch below catch these.
                             let list_and_string_methods = [
@@ -5168,9 +5174,19 @@ impl<'a> InferCtx<'a> {
                             if list_and_string_methods.contains(&call.method_name.as_str()) {
                                 None
                             } else {
-                                // Look up generic unqualified builtin (accepts any type via Var param)
+                                // Look up the unqualified builtin: either generic (Var
+                                // first param accepts any receiver) or one whose first
+                                // param is the same primitive as the receiver (e.g.
+                                // floor: Float -> Int on a Float receiver). The latter
+                                // ensures the builtin's RETURN type is unified too, so
+                                // `x: Float = 3.14.floor()` is caught as a mismatch.
+                                let recv = self.env.apply_subst(&call.receiver_ty);
                                 self.env.functions.get(&call.method_name).cloned().filter(|ft| {
-                                    matches!(ft.params.first(), Some(Type::Var(_)))
+                                    match ft.params.first() {
+                                        Some(Type::Var(_)) => true,
+                                        Some(p) => std::mem::discriminant(p) == std::mem::discriminant(&recv),
+                                        None => false,
+                                    }
                                 })
                             }
                         }
@@ -9392,6 +9408,9 @@ impl<'a> InferCtx<'a> {
 
                 // Record method call for post-solve UFCS type checking
                 // This handles cases where receiver type is not yet resolved
+                if let Type::Var(id) = &ret_ty {
+                    self.method_ret_vars.insert(*id);
+                }
                 self.pending_method_calls.push(PendingMethodCall {
                     receiver_ty: receiver_ty.clone(),
                     method_name: method.node.clone(),
@@ -9721,6 +9740,23 @@ impl<'a> InferCtx<'a> {
                         // The compiler will dispatch to {typeLower}{Op}Scalar function
                         self.require_trait_at(left_ty.clone(), "Num", op_span);
                         Ok(left_ty)
+                    }
+                    // Method-call result variable + Float operand: the call may
+                    // resolve to an Int-returning builtin (round, floor, length...),
+                    // and Int/Float mixing coerces to Float, so the result is Float
+                    // either way. Eagerly unifying the var with Float here would
+                    // make the later pending-method return unification fail.
+                    (Type::Var(id), Type::Float | Type::Float64)
+                        if self.method_ret_vars.contains(id) =>
+                    {
+                        self.require_trait_at(left_ty.clone(), "Num", op_span);
+                        Ok(Type::Float)
+                    }
+                    (Type::Float | Type::Float64, Type::Var(id))
+                        if self.method_ret_vars.contains(id) =>
+                    {
+                        self.require_trait_at(right_ty.clone(), "Num", op_span);
+                        Ok(Type::Float)
                     }
                     // Type variable + concrete numeric
                     (Type::Var(id), Type::Float | Type::Int | Type::Float64 | Type::Int64) => {
