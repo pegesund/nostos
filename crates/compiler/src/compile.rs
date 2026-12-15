@@ -16174,6 +16174,14 @@ impl Compiler {
             }
 
             // Receive: receive pattern -> body ... after timeout -> timeout_body end
+            //
+            // Selective receive (Erlang-style): a message that matches no arm
+            // is NOT discarded - it is stashed (ReceiveStash) and the receive
+            // loops for the next message; when an arm matches or the timeout
+            // fires, ReceiveCommit puts the stashed messages back in front of
+            // the mailbox for later receives. A timed receive pushes its
+            // absolute deadline (ReceiveDeadline) so looping waits only for
+            // the remaining time, and pops it on every exit.
             Expr::Receive(arms, after_clause, _) => {
                 // Mark function as having blocking operations
                 self.current_fn_has_blocking = true;
@@ -16181,144 +16189,115 @@ impl Compiler {
                 // Allocate a register for the received message
                 let msg_reg = self.alloc_reg();
 
-                // Record the position of the receive instruction so we can loop back if no pattern matches.
-                // For regular receive (no timeout), we loop back here when no arm matches.
-                // For timeout receive, we re-enter with the remaining timeout (handled by the ReceiveTimeout instruction).
-                let receive_instruction_pos = self.chunk.code.len();
-
-                // Handle timeout if present
-                let (timeout_jump, has_timeout) = if let Some((timeout_expr, _)) = after_clause {
-                    // Compile timeout expression
+                let has_timeout = after_clause.is_some();
+                let timeout_reg_opt = if let Some((timeout_expr, _)) = after_clause {
                     let timeout_reg = self.compile_expr_tail(timeout_expr, false)?;
-                    // Emit receive with timeout - places message in msg_reg or Unit if timeout
-                    self.chunk.emit(Instruction::ReceiveTimeout(msg_reg, timeout_reg), line);
-                    // Check if msg_reg is Unit (timeout indicator)
-                    let is_unit_reg = self.alloc_reg();
-                    self.chunk.emit(Instruction::TestUnit(is_unit_reg, msg_reg), line);
-                    // Jump to timeout handling if Unit
-                    (Some(self.chunk.emit(Instruction::JumpIfTrue(is_unit_reg, 0), line)), true)
+                    self.chunk.emit(Instruction::ReceiveDeadline(timeout_reg), line);
+                    Some(timeout_reg)
                 } else {
-                    // No timeout - regular receive
-                    self.chunk.emit(Instruction::Receive(msg_reg), line);
-                    (None, false)
+                    None
                 };
 
-                // The message is in msg_reg after Receive completes
-                // We need to match it against the arms
+                // Loop target when a message matched no arm: fetch the next one.
+                let receive_instruction_pos = self.chunk.code.len();
+
+                let timeout_jump = if let Some(timeout_reg) = timeout_reg_opt {
+                    // Places message in msg_reg, or Unit on timeout. The wait is
+                    // governed by the deadline pushed above, so looping back here
+                    // waits only for the remaining time.
+                    self.chunk.emit(Instruction::ReceiveTimeout(msg_reg, timeout_reg), line);
+                    let is_unit_reg = self.alloc_reg();
+                    self.chunk.emit(Instruction::TestUnit(is_unit_reg, msg_reg), line);
+                    Some(self.chunk.emit(Instruction::JumpIfTrue(is_unit_reg, 0), line))
+                } else {
+                    self.chunk.emit(Instruction::Receive(msg_reg), line);
+                    None
+                };
 
                 let dst = self.alloc_reg();
                 let mut end_jumps = Vec::new();
-                // Collect jumps for "no pattern matched" - will loop back to receive or fall through to timeout
+                // Jumps taken when the message matches no arm at all -> stash block.
                 let mut no_match_jumps = Vec::new();
+                // Jumps from a failed pattern/guard of arm i -> start of arm i+1.
+                let mut next_arm_jumps: Vec<usize> = Vec::new();
 
                 for (i, arm) in arms.iter().enumerate() {
                     let is_last = i == arms.len() - 1;
+
+                    // This arm starts here: route the previous arm's failures to it.
+                    let arm_start = self.chunk.code.len();
+                    for jump_idx in next_arm_jumps.drain(..) {
+                        self.chunk.patch_jump(jump_idx, arm_start);
+                    }
 
                     // Save locals before processing arm (pattern bindings should be scoped to this arm)
                     let saved_locals = self.locals.clone();
 
                     // Try to match the pattern against the message
                     let (match_success, bindings) = self.compile_pattern_test(&arm.pattern, msg_reg)?;
-
-                    // For receive (unlike match), ALL arms including the last need a JumpIfFalse.
-                    // If the last arm doesn't match, we should loop back to receive the next message.
-                    let next_arm_jump = Some(self.chunk.emit(Instruction::JumpIfFalse(match_success, 0), line));
+                    let pattern_fail = self.chunk.emit(Instruction::JumpIfFalse(match_success, 0), line);
+                    if is_last {
+                        no_match_jumps.push(pattern_fail);
+                    } else {
+                        next_arm_jumps.push(pattern_fail);
+                    }
 
                     // Bind pattern variables with type info from pattern
                     for (name, reg, is_float) in bindings {
                         self.locals.insert(name, LocalInfo { reg, is_float, mutable: false, is_cell: false, scope_depth: self.block_depth });
                     }
 
-                    // Compile guard if present
+                    // Compile guard if present. A failed guard tries the NEXT
+                    // arm (like match), not the next message.
                     if let Some(ref guard) = arm.guard {
                         let guard_reg = self.compile_expr_tail(guard, false)?;
                         let guard_fail = self.chunk.emit(Instruction::JumpIfFalse(guard_reg, 0), line);
-                        // Compile body
-                        let body_reg = self.compile_expr_tail(&arm.body, is_tail)?;
-                        self.chunk.emit(Instruction::Move(dst, body_reg), line);
-                        end_jumps.push(self.chunk.emit(Instruction::Jump(0), line));
-                        // Guard failed - treat as no-match for this arm (try next arm or loop)
-                        no_match_jumps.push(guard_fail);
-                    } else {
-                        // No guard - compile body directly
-                        let body_reg = self.compile_expr_tail(&arm.body, is_tail)?;
-                        self.chunk.emit(Instruction::Move(dst, body_reg), line);
-                        if !is_last {
-                            end_jumps.push(self.chunk.emit(Instruction::Jump(0), line));
+                        if is_last {
+                            no_match_jumps.push(guard_fail);
+                        } else {
+                            next_arm_jumps.push(guard_fail);
                         }
                     }
 
-                    // Patch next arm jump (pattern mismatch -> try next arm)
-                    if let Some(jump_idx) = next_arm_jump {
-                        if !is_last {
-                            // Jump to next arm
-                            self.chunk.patch_jump(jump_idx, self.chunk.code.len());
-                        } else {
-                            // Last arm: if no match, collect for loop-back
-                            no_match_jumps.push(jump_idx);
-                        }
+                    // The message is consumed: return stashed messages to the
+                    // mailbox and, for timed receives, drop the deadline.
+                    self.chunk.emit(Instruction::ReceiveCommit, line);
+                    if has_timeout {
+                        self.chunk.emit(Instruction::ReceivePopDeadline, line);
                     }
+
+                    let body_reg = self.compile_expr_tail(&arm.body, is_tail)?;
+                    self.chunk.emit(Instruction::Move(dst, body_reg), line);
+                    end_jumps.push(self.chunk.emit(Instruction::Jump(0), line));
 
                     // Restore locals after arm (pattern bindings shouldn't leak to next arm)
                     self.locals = saved_locals;
                 }
 
-                // After all arms: if no pattern matched, we need to loop back to receive.
-                // For regular receive: jump back to the Receive instruction.
-                // For timeout receive: the timeout body handles this case (treat no-match as timeout).
-                if !has_timeout {
-                    // Patch no_match_jumps to loop back to the Receive instruction
-                    for jump_idx in no_match_jumps {
-                        self.chunk.patch_jump(jump_idx, receive_instruction_pos);
-                    }
-                } else {
-                    // For timeout receive: no-match falls through to timeout body.
-                    // (The timeout already fired once - looping would need re-computing remaining time
-                    // which is complex. Treating as timeout is the safe fallback.)
-                    // We let these jumps fall through to the timeout body section below.
-                    // But first we need to add end_jump for the non-timeout path to skip timeout body.
-                    // no_match_jumps will be patched to timeout body position (same as timeout_jump target).
-                    // We'll collect them here and patch after emitting the timeout body.
-                    // Store them for patching after timeout body is set up.
-                    end_jumps.extend(no_match_jumps.iter().copied());
-                    // Actually clear end_jumps additions - handle separately
-                    let no_match_count = no_match_jumps.len();
-                    // Remove the ones we just added from end_jumps
-                    let end_len = end_jumps.len();
-                    end_jumps.truncate(end_len - no_match_count);
-                    // For timeout receive no-match: emit a jump to timeout body
-                    // We'll patch these after we know where the timeout body starts
-                    for jump_idx in &no_match_jumps {
-                        // Temporarily store them; patch after timeout body position known
-                        end_jumps.push(*jump_idx);
-                    }
-                    // Mark: the no_match_jumps in end_jumps need to go to timeout body, not end
-                    // This is tricky - let's use a separate variable
-                    // Actually simplify: for timeout receive, no-match -> loop back to receive.
-                    // Recompute remaining timeout is not needed if we just loop back to ReceiveTimeout.
-                    // ReceiveTimeout will see remaining time... but it recomputes from the stored reg.
-                    // The timeout_reg holds the ORIGINAL timeout value, so looping would reset the timer!
-                    // This is incorrect but safer than the current bug. Users with timeout should use
-                    // wildcard _ as last pattern if they want to catch all messages.
-                    // For now, remove the timeout no_match additions from end_jumps:
-                    let end_len2 = end_jumps.len();
-                    end_jumps.truncate(end_len2 - no_match_jumps.len());
-                    // And loop back to receive_instruction_pos (re-running timeout with original value)
-                    for jump_idx in no_match_jumps {
-                        self.chunk.patch_jump(jump_idx, receive_instruction_pos);
-                    }
+                // Stash block: the message matched no arm. Keep it for later
+                // receives and loop back for the next message.
+                let stash_pos = self.chunk.code.len();
+                for jump_idx in no_match_jumps {
+                    self.chunk.patch_jump(jump_idx, stash_pos);
                 }
+                for jump_idx in next_arm_jumps.drain(..) {
+                    // Defensive: failures of a trailing arm with no successor.
+                    self.chunk.patch_jump(jump_idx, stash_pos);
+                }
+                self.chunk.emit(Instruction::ReceiveStash(msg_reg), line);
+                let loop_jump = self.chunk.emit(Instruction::Jump(0), line);
+                self.chunk.patch_jump(loop_jump, receive_instruction_pos);
 
                 // Handle timeout body if present
                 if let Some((_, timeout_body)) = after_clause {
-                    // Jump past timeout body (for normal message case that DID match)
-                    let skip_timeout = self.chunk.emit(Instruction::Jump(0), line);
-                    end_jumps.push(skip_timeout);
-
                     // Patch timeout jump to point here
                     if let Some(jump_idx) = timeout_jump {
                         self.chunk.patch_jump(jump_idx, self.chunk.code.len());
                     }
+                    // The receive is over: return stashed messages and drop
+                    // the deadline before running the timeout body.
+                    self.chunk.emit(Instruction::ReceiveCommit, line);
+                    self.chunk.emit(Instruction::ReceivePopDeadline, line);
 
                     // Compile timeout body
                     let timeout_result = self.compile_expr_tail(timeout_body, is_tail)?;

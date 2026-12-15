@@ -1,0 +1,22 @@
+# expect: "ok"
+# Selective receive: a message that matches no arm must stay in the
+# mailbox (not be dropped), and be delivered to a later receive.
+# Mailbox order of the skipped messages is preserved.
+
+main() = {
+    me = self()
+    send(me, ("other", 1))
+    send(me, ("other", 2))
+    send(me, ("wanted", 99))
+
+    # This receive only matches "wanted": it must skip the two
+    # "other" messages without destroying them.
+    w = receive { ("wanted", n) -> n, after 3000 -> -1 }
+
+    # The skipped messages must still be there, in order.
+    a = receive { ("other", n) -> n, after 3000 -> -1 }
+    b = receive { ("other", n) -> n, after 3000 -> -1 }
+
+    if w == 99 && a == 1 && b == 2 then "ok"
+    else "bad: " ++ show((w, a, b))
+}

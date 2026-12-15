@@ -399,6 +399,18 @@ pub struct AsyncProcess {
     /// Monitors.
     pub monitors: HashMap<RefId, Pid>,
 
+    /// Selective receive: messages the current receive examined and rejected
+    /// (no arm matched). Flushed back to receive_requeue by ReceiveCommit.
+    pub receive_stash: Vec<ThreadSafeValue>,
+
+    /// Selective receive: rejected messages waiting to be re-delivered, in
+    /// original mailbox order, before anything new from the mailbox.
+    pub receive_requeue: std::collections::VecDeque<ThreadSafeValue>,
+
+    /// Deadline stack for timed receives: a looping ReceiveTimeout waits for
+    /// the remaining time to the top deadline instead of a fresh timeout.
+    pub receive_deadlines: Vec<tokio::time::Instant>,
+
     /// Processes monitoring this one.
     pub monitored_by: HashMap<RefId, Pid>,
 
@@ -651,6 +663,9 @@ impl AsyncProcess {
             instructions_since_yield: 0,
             links: Vec::new(),
             monitors: HashMap::new(),
+            receive_stash: Vec::new(),
+            receive_requeue: std::collections::VecDeque::new(),
+            receive_deadlines: Vec::new(),
             monitored_by: HashMap::new(),
             handlers: Vec::new(),
             binop_dispatch_cache: HashMap::new(),
@@ -690,6 +705,9 @@ impl AsyncProcess {
             instructions_since_yield: 0,
             links: Vec::new(),
             monitors: HashMap::new(),
+            receive_stash: Vec::new(),
+            receive_requeue: std::collections::VecDeque::new(),
+            receive_deadlines: Vec::new(),
             monitored_by: HashMap::new(),
             handlers: Vec::new(),
             binop_dispatch_cache: HashMap::new(),
@@ -6393,6 +6411,13 @@ impl AsyncProcess {
 
             // === Concurrency: Receive (async!) ===
             Receive(dst) => {
+                // Selective receive: rejected messages queued for re-delivery
+                // come before anything new from the mailbox.
+                if let Some(m) = self.receive_requeue.pop_front() {
+                    let gc_msg = m.to_gc_value(&mut self.heap);
+                    set_reg!(dst, gc_msg);
+                    return Ok(StepResult::Continue);
+                }
                 // Await a message from the mailbox, but periodically check the interrupt
                 // flag so that if a spawned process panicked we don't hang forever.
                 // IMPORTANT: Always try to receive a pending message first (non-blocking),
@@ -6440,12 +6465,27 @@ impl AsyncProcess {
 
             // === Concurrency: Receive with Timeout ===
             ReceiveTimeout(dst, timeout_reg) => {
-                let timeout_ms = match reg!(timeout_reg) {
-                    GcValue::Int64(n) => n as u64,
-                    _ => return Err(RuntimeError::Panic("ReceiveTimeout: expected Int64 for timeout".into())),
-                };
+                // Selective receive: rejected messages queued for re-delivery
+                // come before anything new from the mailbox.
+                if let Some(m) = self.receive_requeue.pop_front() {
+                    let gc_msg = m.to_gc_value(&mut self.heap);
+                    set_reg!(dst, gc_msg);
+                    return Ok(StepResult::Continue);
+                }
 
-                let timeout = Duration::from_millis(timeout_ms);
+                // A deadline pushed by ReceiveDeadline governs the wait, so a
+                // receive that loops after skipping a non-matching message
+                // waits only for the REMAINING time. The timeout register is
+                // the fallback for bytecode compiled before deadlines existed.
+                let timeout = if let Some(deadline) = self.receive_deadlines.last() {
+                    deadline.saturating_duration_since(tokio::time::Instant::now())
+                } else {
+                    let timeout_ms = match reg!(timeout_reg) {
+                        GcValue::Int64(n) => n as u64,
+                        _ => return Err(RuntimeError::Panic("ReceiveTimeout: expected Int64 for timeout".into())),
+                    };
+                    Duration::from_millis(timeout_ms)
+                };
 
                 // Use tokio timeout - properly yields to scheduler
                 match tokio::time::timeout(timeout, self.mailbox.recv()).await {
@@ -6463,6 +6503,32 @@ impl AsyncProcess {
                         set_reg!(dst, GcValue::Unit);
                     }
                 }
+            }
+
+            // === Selective receive bookkeeping ===
+            ReceiveStash(msg_reg) => {
+                let msg = reg!(msg_reg);
+                let safe = ThreadSafeValue::from_gc_value(&msg, &self.heap)
+                    .ok_or_else(|| RuntimeError::Panic(
+                        "receive: cannot stash a message that is not process-safe".into()))?;
+                self.receive_stash.push(safe);
+            }
+            ReceiveCommit => {
+                // The stashed messages are older than anything already queued
+                // for re-delivery, so they go to the front, keeping order.
+                for m in self.receive_stash.drain(..).rev() {
+                    self.receive_requeue.push_front(m);
+                }
+            }
+            ReceiveDeadline(ms_reg) => {
+                let ms = match reg!(ms_reg) {
+                    GcValue::Int64(n) => n.max(0) as u64,
+                    _ => return Err(RuntimeError::Panic("ReceiveDeadline: expected Int64 for timeout".into())),
+                };
+                self.receive_deadlines.push(tokio::time::Instant::now() + Duration::from_millis(ms));
+            }
+            ReceivePopDeadline => {
+                self.receive_deadlines.pop();
             }
 
             // === Sleep ===

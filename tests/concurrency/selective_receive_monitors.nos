@@ -1,0 +1,12 @@
+# expect: 3
+# Three monitored children; each DOWN message is awaited by ref with a
+# guard. Arrival order is arbitrary, so this only works if a
+# non-matching DOWN stays in the mailbox for the next receive.
+
+main() = {
+    results = [1, 2, 3].map(n => spawn_monitor(() => n * 10))
+    results.map(pr => {
+        (pid, ref) = pr
+        receive { (r, p, reason) when r == ref -> 1, after 5000 -> 0 }
+    }).sum()
+}

@@ -185,7 +185,7 @@ use crate::value::TypeValue;
 ///
 /// Version 2: `CachedModule.exports` is now populated with the module's public
 /// functions (it was always empty in version 1).
-pub const CACHE_FORMAT_VERSION: u32 = 2;
+pub const CACHE_FORMAT_VERSION: u32 = 3;
 
 /// Global cache manifest tracking all cached modules
 #[derive(Clone, Debug, Serialize, Deserialize)]

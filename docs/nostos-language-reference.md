@@ -2217,6 +2217,23 @@ result = receive {
 }
 ```
 
+Receive is **selective**: a message that matches no arm (or fails every
+guard) is not discarded - it stays in the mailbox and is delivered to a
+later receive, in order. The current receive skips it and keeps waiting
+for a message it can match.
+
+```nostos
+main() = {
+    me = self()
+    send(me, ("other", 1))
+    send(me, ("wanted", 99))
+    w = receive { ("wanted", n) -> n }   # skips ("other", 1)
+    o = receive { ("other", n) -> n }    # still there: 1
+    println(show((w, o)))                # (99, 1)
+    0
+}
+```
+
 ## Receive with Timeout
 
 ```nostos

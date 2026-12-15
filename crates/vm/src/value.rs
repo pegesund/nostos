@@ -1716,6 +1716,18 @@ pub enum Instruction {
     Receive(Reg),
     /// Receive with timeout: dst = receive or Unit if timeout (timeout_ms in timeout_reg)
     ReceiveTimeout(Reg, Reg),
+    /// Selective receive: stash a message that matched no arm so it can be
+    /// returned to the mailbox when the receive completes.
+    ReceiveStash(Reg),
+    /// Selective receive: the current receive matched (or timed out) - put
+    /// stashed messages back in front of the mailbox for later receives.
+    ReceiveCommit,
+    /// Timed receive: push the absolute deadline (now + ms from reg) so a
+    /// looping ReceiveTimeout waits for the REMAINING time, not a fresh full
+    /// timeout, after skipping a non-matching message.
+    ReceiveDeadline(Reg),
+    /// Timed receive: pop the deadline pushed by ReceiveDeadline.
+    ReceivePopDeadline,
     /// Sleep for N milliseconds (value in register)
     Sleep(Reg),
     /// Get VM stats: dst = (spawned, exited, active) process counts

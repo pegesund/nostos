@@ -1,0 +1,26 @@
+# expect: "ok"
+# 1) A failing guard must fall through to the NEXT arm, not throw the
+#    message away. 2) A guard that matches nothing must leave the
+#    message in the mailbox for a later receive.
+
+main() = {
+    me = self()
+    send(me, 5)
+
+    # Guard fails on first arm -> second arm must take it.
+    r1 = receive {
+        n when n > 100 -> "big",
+        n -> "small " ++ show(n),
+        after 3000 -> "timeout"
+    }
+
+    send(me, 7)
+    # No arm matches 7 (guard excludes it): must time out WITHOUT
+    # consuming the message...
+    r2 = receive { n when n > 100 -> "big", after 300 -> "timeout" }
+    # ...so this receive still gets the 7.
+    r3 = receive { n -> show(n), after 3000 -> "gone" }
+
+    if r1 == "small 5" && r2 == "timeout" && r3 == "7" then "ok"
+    else "bad: " ++ r1 ++ "/" ++ r2 ++ "/" ++ r3
+}
