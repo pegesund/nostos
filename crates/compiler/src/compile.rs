@@ -5363,6 +5363,28 @@ impl Compiler {
             }
 
             AstKind::FieldAccess { expr, field } => {
+                // A field access whose target is still a raw FnDef/TypeDef AST
+                // is an unresolved compile-time template field (e.g. ~fn.arity):
+                // substitution only rewrites the fields it knows, so name the
+                // mistake instead of dumping the AST.
+                if let AstKind::FnDef { .. } = &expr.kind {
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "unknown template field `~fn.{}`; available fields on a function parameter: name, params, body, returnType",
+                            field
+                        ),
+                        span,
+                    });
+                }
+                if let AstKind::TypeDef { .. } = &expr.kind {
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "unknown template field `~typeDef.{}`; available fields on a type parameter: name, typeParams, fields",
+                            field
+                        ),
+                        span,
+                    });
+                }
                 Expr::FieldAccess(
                     Box::new(self.ast_value_to_expr(expr)?),
                     Ident { node: field.clone(), span },
