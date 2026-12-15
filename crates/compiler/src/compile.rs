@@ -12031,7 +12031,9 @@ impl Compiler {
 
             // Match expression
             Expr::Match(scrutinee, arms, span) => {
-                self.compile_match(scrutinee, arms, is_tail, span.start)
+                // span_line, not span.start: this value is recorded as the
+                // instruction's source LINE and shown in runtime stack traces.
+                self.compile_match(scrutinee, arms, is_tail, self.span_line(*span))
             }
 
             // Block

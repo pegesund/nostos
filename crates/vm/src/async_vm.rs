@@ -11993,8 +11993,8 @@ impl AsyncProcess {
         if type_name.starts_with("List[") {
             return self.json_to_primitive(&json, type_name);
         }
-        if type_name.starts_with("Option[") {
-            let inner_type = type_name[7..type_name.len()-1].to_string();
+        if let Some(inner) = Self::option_inner_type(type_name) {
+            let inner_type = inner.to_string();
             // Null Json -> None, anything else -> Some(converted)
             if let GcValue::Variant(var_ptr) = &json {
                 let ctor = {
@@ -12200,10 +12200,28 @@ impl AsyncProcess {
         self.json_to_primitive_inner(json, expected_type, true)
     }
 
+    /// If `type_name` is an Option application, return the inner type.
+    /// Field type names are module-qualified when the record type lives in
+    /// another module ("stdlib.list.Option[Int]"), so match on the final
+    /// path segment of the head, not on a literal "Option[" prefix.
+    fn option_inner_type(type_name: &str) -> Option<&str> {
+        let open = type_name.find('[')?;
+        if !type_name.ends_with(']') {
+            return None;
+        }
+        let head = &type_name[..open];
+        let base = head.rsplit('.').next().unwrap_or(head);
+        if base == "Option" {
+            Some(&type_name[open + 1..type_name.len() - 1])
+        } else {
+            None
+        }
+    }
+
     fn json_to_primitive_inner(&mut self, json: &GcValue, expected_type: &str, wrap_option: bool) -> Result<GcValue, RuntimeError> {
         // If the target type is Option[T], handle Null->None and non-Null->Some(T)
         // Only when called from Postgres typed query path (wrap_option=true)
-        if wrap_option && expected_type.starts_with("Option[") {
+        if wrap_option && Self::option_inner_type(expected_type).is_some() {
             // Already an Option value (the stdlib json path pre-converts its
             // fields): wrapping again would give Some(Some(x)) / Some(None).
             if let GcValue::Variant(var_ptr) = json {
@@ -12214,7 +12232,7 @@ impl AsyncProcess {
                     }
                 }
             }
-            let inner_type = &expected_type[7..expected_type.len()-1];
+            let inner_type = Self::option_inner_type(expected_type).unwrap();
             // Check if json is a Null variant
             let is_null = match json {
                 GcValue::Variant(var_ptr) => {
@@ -12253,7 +12271,7 @@ impl AsyncProcess {
                 if ctor == "Null" {
                     // If the expected field type is Option[T], a Null should become None
                     // (handled above, but kept for safety)
-                    if expected_type.starts_with("Option[") {
+                    if Self::option_inner_type(expected_type).is_some() {
                         let none_ptr = self.heap.alloc_variant(
                             Arc::new("Option".to_string()),
                             Arc::new("None".to_string()),
@@ -12767,9 +12785,9 @@ impl AsyncProcess {
                     _ => Err(format!("expected Bool, got '{}'", value)),
                 }
             }
-            _ if type_name.starts_with("Option[") => {
+            _ if Self::option_inner_type(type_name).is_some() => {
                 // Option[T] - parse inner type and wrap in Some
-                let inner_type = &type_name[7..type_name.len()-1]; // Extract T from Option[T]
+                let inner_type = Self::option_inner_type(type_name).unwrap();
                 match self.parse_string_to_type(value, inner_type) {
                     Ok(inner_val) => {
                         let var_ptr = self.heap.alloc_variant(
