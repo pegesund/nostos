@@ -2721,13 +2721,42 @@ impl Compiler {
             Expr::Char(c, _) => AstKind::Char(*c),
             Expr::Unit(_) => AstKind::Unit,
             Expr::String(StringLit::Plain(s), _) => AstKind::String(s.clone()),
-            Expr::String(StringLit::Interpolated(parts), _) => {
-                // For interpolated strings, just join the parts for now
-                let s: String = parts.iter().map(|p| match p {
-                    StringPart::Lit(s) => s.clone(),
-                    StringPart::Expr(e) => format!("${{{:?}}}", e),
-                }).collect();
-                AstKind::String(s)
+            Expr::String(StringLit::Interpolated(parts), span) => {
+                // Desugar to `"lit" ++ show(expr) ++ ...` (the same semantics
+                // compile_interpolated_string emits) so expression parts -
+                // including splices like ${~fn.name} inside quote blocks -
+                // keep their structure and expand at template expansion,
+                // instead of leaking a Debug-formatted AST into the string.
+                let mk_show = |e: &Expr| -> Expr {
+                    Expr::Call(
+                        Box::new(Expr::Var(nostos_syntax::ast::Ident {
+                            node: "show".to_string(),
+                            span: *span,
+                        })),
+                        vec![],
+                        vec![nostos_syntax::ast::CallArg::Positional(e.clone())],
+                        *span,
+                    )
+                };
+                let mut acc: Option<Expr> = None;
+                for p in parts {
+                    let piece = match p {
+                        StringPart::Lit(s) => Expr::String(StringLit::Plain(s.clone()), *span),
+                        StringPart::Expr(e) => mk_show(e),
+                    };
+                    acc = Some(match acc {
+                        None => piece,
+                        Some(a) => Expr::BinOp(
+                            Box::new(a),
+                            nostos_syntax::ast::BinOp::Concat,
+                            Box::new(piece),
+                            *span,
+                        ),
+                    });
+                }
+                let desugared =
+                    acc.unwrap_or_else(|| Expr::String(StringLit::Plain(String::new()), *span));
+                return self.expr_to_ast_value(&desugared);
             }
 
             // Variable
