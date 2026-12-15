@@ -1307,9 +1307,10 @@ pub struct Compiler {
     /// When true, functions that were never monomorphized are compiled with best-effort types,
     /// using the generic numeric toFloat/toInt dispatch instead of triggering monomorphization.
     compiling_stranded_fn: bool,
-    /// Maps local function name (user-visible) → internal qualified name (used for default lookup).
-    /// Populated by compile_local_fn_def so callers can find param defaults for local fns.
-    local_fn_internal_names: HashMap<String, String>,
+    /// Parameter names and defaults of the local functions with default
+    /// parameters in scope, by name. A call fills in the defaults it leaves
+    /// out. Populated by compile_local_fn_def, scoped like `locals`.
+    local_fn_params: HashMap<String, (Vec<Option<String>>, Vec<Option<Expr>>)>,
     /// Maps local variable name → function name when a variable is assigned a function reference.
     /// e.g., `f = add` stores "f" → "add". Used to look up param defaults when calling via var.
     local_var_fn_refs: HashMap<String, String>,
@@ -1757,7 +1758,7 @@ impl Compiler {
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
-            local_fn_internal_names: HashMap::new(),
+            local_fn_params: HashMap::new(),
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
@@ -2516,7 +2517,7 @@ impl Compiler {
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
-            local_fn_internal_names: HashMap::new(),
+            local_fn_params: HashMap::new(),
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
@@ -17433,7 +17434,7 @@ impl Compiler {
         let callee_is_local_value = if let Some(ref qname) = maybe_qualified_name {
             !qname.contains('.')
                 && self.locals.contains_key(qname.as_str())
-                && !self.local_fn_internal_names.contains_key(qname.as_str())
+                && !self.local_fn_params.contains_key(qname.as_str())
                 && !self.local_var_fn_refs.contains_key(qname.as_str())
         } else {
             false
@@ -17444,12 +17445,16 @@ impl Compiler {
         let (param_names, param_defaults): (Vec<Option<String>>, Vec<Option<Expr>>) =
             if callee_is_local_value {
                 (vec![], vec![])
+            } else if let Some((names, defaults)) = maybe_qualified_name.as_ref()
+                .filter(|q| !q.contains('.'))
+                .and_then(|q| self.local_fn_params.get(q.as_str()))
+            {
+                // A local function with default parameters
+                (names.clone(), defaults.clone())
             } else if let Some(ref qname) = maybe_qualified_name {
-                // Check if this is a local function variable with defaults
-                // Try local_fn_internal_names first (for locally-defined functions with defaults)
-                // then local_var_fn_refs (for variables assigned from functions with defaults, e.g. f = add)
-                let effective_name = self.local_fn_internal_names.get(qname.as_str())
-                    .or_else(|| self.local_var_fn_refs.get(qname.as_str()))
+                // Check local_var_fn_refs (for variables assigned from
+                // functions with defaults, e.g. f = add)
+                let effective_name = self.local_var_fn_refs.get(qname.as_str())
                     .cloned()
                     .unwrap_or_else(|| qname.clone());
                 // Get arg types from provided args so we can select the right overload's defaults
@@ -18654,16 +18659,8 @@ impl Compiler {
                 // Fall through to generic call path at the end of compile_call
             } else {
 
-            // Check if this is a recursive call to a local function with defaults.
-            // Local fn names map to internal qualified names (e.g., "go" -> "main/.__local_go_2").
-            // By resolving to the internal name, the self-recursion check (CallSelf) will work.
-            let resolved_name = if let Some(internal_base) = self.local_fn_internal_names.get(&qualified_name).cloned() {
-                // Use the internal name directly - it's already fully qualified
-                internal_base
-            } else {
-                // Resolve the name (handles imports and module path) with ambiguity checking
-                self.resolve_name_checked(&qualified_name, func.span())?
-            };
+            // Resolve the name (handles imports and module path) with ambiguity checking
+            let resolved_name = self.resolve_name_checked(&qualified_name, func.span())?;
 
             // Check if the resolved name is a known constructor (e.g., Trees.Leaf, Trees.Branch)
             // Constructors are not in self.functions, so resolve_function_call would fail.
@@ -23548,6 +23545,7 @@ impl Compiler {
         let saved_locals = self.locals.clone();
         let saved_local_types = self.local_types.clone();
         let saved_local_var_fn_refs = self.local_var_fn_refs.clone();
+        let saved_local_fn_params = self.local_fn_params.clone();
         self.block_depth += 1;
 
         // Pre-process: merge multiple Stmt::LocalFnDef with the same name into one
@@ -23669,6 +23667,7 @@ scope_depth: self.block_depth,
         self.locals = saved_locals;
         self.local_types = saved_local_types;
         self.local_var_fn_refs = saved_local_var_fn_refs;
+        self.local_fn_params = saved_local_fn_params;
         self.closure_mutated_vars = saved_closure_mutated;
         self.local_arity_overloads = saved_arity_overloads;
 
@@ -24213,104 +24212,32 @@ scope_depth: self.block_depth,
 
     /// Compile a local function definition with default parameters.
     /// This is emitted by the parser for `f(a, b = default) = body` inside blocks.
-    /// The function is compiled as a named function and stored as a local variable.
+    /// It is compiled as a binding of the name to a lambda that takes every
+    /// parameter (FnDef::local_fn_lambda), like a local function without
+    /// defaults, so it captures the variables of the enclosing scope and can
+    /// call itself. A call fills in the defaults it leaves out, from
+    /// `local_fn_params`.
     fn compile_local_fn_def(&mut self, fn_def: &FnDef) -> Result<Reg, CompileError> {
-        // Generate a unique name for this local function to avoid collisions
-        // with other local functions of the same name in other scopes.
-        let local_fn_name = {
-            let module_prefix = if self.module_path.is_empty() {
-                String::new()
-            } else {
-                format!("{}.", self.module_path.join("."))
-            };
-            let current_fn = self.current_function_name.as_deref().unwrap_or("__top__");
-            let arity = fn_def.clauses.first().map(|c| c.params.len()).unwrap_or(0);
-            format!("{}{}.__local_{}_{}", module_prefix, current_fn, fn_def.name.node, arity)
+        let (Some(clause), Some(lambda)) = (fn_def.clauses.first(), fn_def.local_fn_lambda()) else {
+            let reg = self.alloc_reg();
+            self.chunk.emit(Instruction::LoadUnit(reg), 0);
+            return Ok(reg);
         };
-
-        // Compile the function definition under this unique name
-        let saved_fn_name_qualified = self.fn_name_already_qualified;
-        self.fn_name_already_qualified = true;
-
-        // Save context and set up for local function compilation
-        let saved_module_path = self.module_path.clone();
-        // (module_path stays the same for local functions)
-
-        // Register a forward declaration so the function can call itself (recursion)
-        // Use the user-visible name as well as the unique internal name
-        let arity = fn_def.clauses.first().map(|c| c.params.len()).unwrap_or(0);
-        let wildcard_key = format!("{}/{}", local_fn_name, vec!["_"; arity].join(","));
-
-        // Use a synthetic FnDef with the unique name
-        let mut local_def = fn_def.clone();
-        local_def.name = Spanned::new(local_fn_name.clone(), fn_def.name.span);
-
-        // Register the mapping from user-visible name to internal qualified name BEFORE
-        // compiling the function body, so that recursive calls inside the body can
-        // resolve the local fn name to its internal name and use CallSelf.
-        self.local_fn_internal_names.insert(fn_def.name.node.clone(), local_fn_name.clone());
-
-        // Temporarily remove this local function's HM signature from pending_fn_signatures.
-        // This prevents the inner function from being treated as a polymorphic generic function
-        // just because its parameters reference outer generic type params (like 'a' from the
-        // enclosing generic function). Without this, local recursive functions inside generic
-        // functions fail at runtime with "Function not found" because they are marked as
-        // polymorphic and never registered in self.functions.
-        // Example: applyN[a](f: a -> a, x: a, n: Int) = { go(curr: a, rem: Int) = ... }
-        // Without this fix, go is never registered and LoadFunctionByName fails.
-        let saved_local_pending_sigs: Vec<_> = {
-            let wildcard_local_key = format!("{}/{}", local_fn_name, vec!["_"; arity].join(","));
-            let keys_to_remove: Vec<String> = self.pending_fn_signatures.keys()
-                .filter(|k| k.starts_with(&format!("{}/", local_fn_name)) || *k == &wildcard_local_key)
-                .cloned()
-                .collect();
-            keys_to_remove.into_iter().map(|k| {
-                let v = self.pending_fn_signatures.remove(&k).unwrap();
-                (k, v)
-            }).collect()
-        };
-
-        // Compile the function using compile_fn_def
-        // This registers it in self.functions under the unique name
-        let prev_locals = self.locals.clone();
-        let _ = self.compile_fn_def(&local_def);
-
-        // Restore the removed pending signatures
-        for (k, v) in saved_local_pending_sigs {
-            self.pending_fn_signatures.insert(k, v);
-        }
-        self.fn_name_already_qualified = saved_fn_name_qualified;
-        self.locals = prev_locals;
-
-        // Now bind the user-visible name as a local variable pointing to this function
-        // We load the function by name at runtime
-        let fn_reg = self.alloc_reg();
-        let wildcard_key_used = if self.functions.contains_key(&wildcard_key) {
-            wildcard_key
-        } else {
-            // Try to find the actual registered key
-            let prefix = format!("{}/", local_fn_name);
-            self.functions.keys()
-                .find(|k| k.starts_with(&prefix))
-                .cloned()
-                .unwrap_or_else(|| format!("{}/{}", local_fn_name, vec!["_"; arity].join(",")))
-        };
-        let fn_name_const = self.chunk.add_constant(Value::String(Arc::new(wildcard_key_used)));
-        self.chunk.emit(Instruction::LoadFunctionByName(fn_reg, fn_name_const), 0);
-
-        // Store as local variable with the user's chosen name
-        self.locals.insert(fn_def.name.node.clone(), LocalInfo {
-            reg: fn_reg,
-            is_float: false,
+        let names = clause.params.iter()
+            .map(|p| p.pattern.simple_name().map(|n| n.to_string()))
+            .collect();
+        let defaults = clause.params.iter().map(|p| p.default.clone()).collect();
+        // Registered before the body, so a recursive call gets the defaults.
+        self.local_fn_params.insert(fn_def.name.node.clone(), (names, defaults));
+        let binding = Binding {
+            visibility: Visibility::Private,
             mutable: false,
-            is_cell: false,
-scope_depth: self.block_depth,
-        });
-
-        // Note: local_fn_internal_names mapping was already inserted before compile_fn_def
-        // (needed for recursive calls inside the function body to resolve correctly).
-
-        Ok(fn_reg)
+            pattern: Pattern::Var(fn_def.name.clone()),
+            ty: None,
+            value: lambda,
+            span: fn_def.span,
+        };
+        self.compile_binding(&binding)
     }
 
     /// Compile a let binding.

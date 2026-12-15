@@ -9077,17 +9077,14 @@ impl<'a> InferCtx<'a> {
                         }
                         Stmt::LocalFnDef(fn_def) => {
                             // Local function definition with default params.
-                            // Infer the function type and bind the name to it.
-                            if let Some(clause) = fn_def.clauses.first() {
-                                let mut param_tys = Vec::new();
-                                for param in &clause.params {
-                                    let ty = self.fresh();
-                                    if let nostos_syntax::ast::Pattern::Var(ident) = &param.pattern {
-                                        self.env.bind(ident.node.clone(), ty.clone(), false);
-                                    }
-                                    param_tys.push(ty);
-                                }
-                                let body_ty = self.infer_expr(&clause.body).unwrap_or_else(|_| self.fresh());
+                            // It is checked as the lambda it is compiled as
+                            // (see FnDef::local_fn_lambda). The name is bound
+                            // first so the function can call itself, with the
+                            // number of required parameters, so a call may
+                            // leave out the ones with defaults.
+                            if let (Some(clause), Some(lambda)) = (fn_def.clauses.first(), fn_def.local_fn_lambda()) {
+                                let param_tys: Vec<Type> = clause.params.iter().map(|_| self.fresh()).collect();
+                                let ret_ty = self.fresh();
                                 let required_count = clause.params.iter()
                                     .filter(|p| p.default.is_none())
                                     .count();
@@ -9096,14 +9093,41 @@ impl<'a> InferCtx<'a> {
                                 } else {
                                     None
                                 };
-                                let fn_ty = Type::Function(FunctionType {
-                                    params: param_tys,
-                                    ret: Box::new(body_ty),
+                                self.env.bind(fn_def.name.node.clone(), Type::Function(FunctionType {
+                                    params: param_tys.clone(),
+                                    ret: Box::new(ret_ty.clone()),
                                     type_params: vec![],
                                     required_params,
                                     var_bounds: vec![],
-                                });
-                                self.env.bind(fn_def.name.node.clone(), fn_ty, false);
+                                }), false);
+                                let lambda_ty = self.infer_expr(&lambda)?;
+                                self.unify(Type::Function(FunctionType {
+                                    params: param_tys.clone(),
+                                    ret: Box::new(ret_ty),
+                                    type_params: vec![],
+                                    required_params: None,
+                                    var_bounds: vec![],
+                                }), lambda_ty);
+                                // A default value may use the parameters
+                                // before it, and has its parameter's type.
+                                let outer_bindings = self.env.bindings.clone();
+                                let mut defaults: Result<(), TypeError> = Ok(());
+                                for (param, ty) in clause.params.iter().zip(param_tys.iter()) {
+                                    if let Some(default) = &param.default {
+                                        match self.infer_expr(default) {
+                                            Ok(default_ty) => self.unify(ty.clone(), default_ty),
+                                            Err(e) => {
+                                                defaults = Err(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let nostos_syntax::ast::Pattern::Var(ident) = &param.pattern {
+                                        self.env.bind(ident.node.clone(), ty.clone(), false);
+                                    }
+                                }
+                                self.env.bindings = outer_bindings;
+                                defaults?;
                             }
                         }
                     }

@@ -1279,7 +1279,8 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
                                                                 let is_type_annotation = expr_looks_like_type(&value_expr);
                                                                 if is_type_annotation {
                                                                     // Type annotation: `f(a: Int)` → param with no default
-                                                                    Some(FnParam { pattern: Pattern::Var(param_name), ty: None, default: None })
+                                                                    let ty = expr_to_type_expr(&value_expr);
+                                                                    Some(FnParam { pattern: Pattern::Var(param_name), ty, default: None })
                                                                 } else {
                                                                     // Default value: `f(a, b = 5)` → param with default
                                                                     Some(FnParam { pattern: Pattern::Var(param_name), ty: None, default: Some(value_expr) })
