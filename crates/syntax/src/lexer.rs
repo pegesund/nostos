@@ -228,16 +228,20 @@ pub enum Token {
     Float(String),
 
     // String literal (double-quoted), with support for ${...} interpolations
-    // that may contain inner double-quoted strings.
+    // that may contain inner double-quoted strings. Holds the source text
+    // between the quotes, escapes unprocessed: the parser processes them in
+    // the literal parts, and parses `${...}` from the source text so its
+    // spans point into the file (see unescape_string).
     #[regex(r#"""#, lex_string_with_interpolation)]
     String(String),
 
     // String literal (single-quoted) - allows embedding double quotes without escaping
     // e.g., '{"name": "John"}' for JSON
     // Requires 2+ characters to avoid conflict with Char literals
+    // Holds the source text between the quotes, like String.
     #[regex(r"'([^'\\]|\\.){2,}'", |lex| {
         let s = lex.slice();
-        Some(parse_string_escapes_single(&s[1..s.len()-1]))
+        Some(s[1..s.len()-1].to_string())
     })]
     SingleQuoteString(String),
 
@@ -437,8 +441,13 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
         }
     }
 
-    let raw = &remainder[..content_end];
-    Some(parse_string_escapes(raw))
+    Some(remainder[..content_end].to_string())
+}
+
+/// The value of a string token's text, with its escapes processed. Single-
+/// and double-quoted strings have the same escapes.
+pub fn unescape_string(raw: &str) -> String {
+    parse_string_escapes(raw)
 }
 
 /// Callback for Hash token - only match if followed by '{' (for set literals)
@@ -472,39 +481,6 @@ fn parse_char(s: &str) -> Option<char> {
 
 /// Parse string with escape sequences (for double-quoted strings).
 fn parse_string_escapes(s: &str) -> String {
-    let mut result = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                let escaped = match next {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '\\' => '\\',
-                    '\'' => '\'',
-                    '"' => '"',
-                    '0' => '\0',
-                    _ => {
-                        result.push(c);
-                        continue;
-                    }
-                };
-                chars.next();
-                result.push(escaped);
-            } else {
-                result.push(c);
-            }
-        } else {
-            result.push(c);
-        }
-    }
-    result
-}
-
-/// Parse string with escape sequences (for single-quoted strings).
-/// Same as parse_string_escapes but uses \' to escape single quotes.
-fn parse_string_escapes_single(s: &str) -> String {
     let mut result = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

@@ -7567,6 +7567,17 @@ impl<'a> InferCtx<'a> {
             // Other literals
             Expr::Bool(_, _) => Ok(Type::Bool),
             Expr::Char(_, _) => Ok(Type::Char),
+            // The expressions in an interpolated string are checked like
+            // any other: an unknown name or a type error in `${...}` is
+            // reported. Any value can be interpolated.
+            Expr::String(nostos_syntax::ast::StringLit::Interpolated(parts), _) => {
+                for part in parts {
+                    if let nostos_syntax::ast::StringPart::Expr(e) = part {
+                        self.infer_expr(e)?;
+                    }
+                }
+                Ok(Type::String)
+            }
             Expr::String(_, _) => Ok(Type::String),
             Expr::Unit(_) => Ok(Type::Unit),
 
