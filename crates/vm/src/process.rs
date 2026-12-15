@@ -578,6 +578,16 @@ pub enum ThreadSafeValue {
     Float64(f64),
     Pid(u64),
     Ref(u64),
+    /// A mutable array (also the representation of recursion cells for local
+    /// recursive closures). `id` identifies it within one converted value so
+    /// cycles - a cell holding a closure that captures the cell - round-trip.
+    Array {
+        id: u32,
+        items: Vec<ThreadSafeValue>,
+    },
+    /// Back-reference to an Array (by id) already seen in this value: closes
+    /// the cycle without infinite recursion.
+    ArrayRef(u32),
     String(String),
     Char(char),
     List(Vec<ThreadSafeValue>),
@@ -701,6 +711,20 @@ impl ThreadSafeMapKey {
 impl ThreadSafeValue {
     /// Convert a GcValue to a thread-safe value (deep copy).
     pub fn from_gc_value(value: &GcValue, heap: &Heap) -> Option<Self> {
+        let mut seen_arrays: std::collections::HashMap<crate::gc::RawGcPtr, u32> =
+            std::collections::HashMap::new();
+        Self::from_gc_value_rec(value, heap, &mut seen_arrays)
+    }
+
+    /// Recursive worker for from_gc_value. `seen_arrays` maps an array's heap
+    /// pointer to the id assigned on first visit, so a cyclic capture (a
+    /// recursion cell holding a closure that captures the cell) becomes an
+    /// ArrayRef instead of infinite recursion.
+    fn from_gc_value_rec(
+        value: &GcValue,
+        heap: &Heap,
+        seen_arrays: &mut std::collections::HashMap<crate::gc::RawGcPtr, u32>,
+    ) -> Option<Self> {
         Some(match value {
             GcValue::Unit => ThreadSafeValue::Unit,
             // Shared, not copied: both processes see and mutate the same record.
@@ -717,21 +741,21 @@ impl ThreadSafeValue {
             }
             GcValue::List(list) => {
                 let items: Option<Vec<_>> = list.items().iter()
-                    .map(|v| ThreadSafeValue::from_gc_value(v, heap))
+                    .map(|v| ThreadSafeValue::from_gc_value_rec(v, heap, seen_arrays))
                     .collect();
                 ThreadSafeValue::List(items?)
             }
             GcValue::Tuple(ptr) => {
                 let tuple = heap.get_tuple(*ptr)?;
                 let items: Option<Vec<_>> = tuple.items.iter()
-                    .map(|v| ThreadSafeValue::from_gc_value(v, heap))
+                    .map(|v| ThreadSafeValue::from_gc_value_rec(v, heap, seen_arrays))
                     .collect();
                 ThreadSafeValue::Tuple(items?)
             }
             GcValue::Record(ptr) => {
                 let rec = heap.get_record(*ptr)?;
                 let fields: Option<Vec<_>> = rec.fields.iter()
-                    .map(|v| ThreadSafeValue::from_gc_value(v, heap))
+                    .map(|v| ThreadSafeValue::from_gc_value_rec(v, heap, seen_arrays))
                     .collect();
                 ThreadSafeValue::Record {
                     type_name: rec.type_name.to_string(),
@@ -744,7 +768,7 @@ impl ThreadSafeValue {
                 let closure = heap.get_closure(*ptr)?;
                 // Recursively convert captures to thread-safe values
                 let captures: Option<Vec<_>> = closure.captures.iter()
-                    .map(|v| ThreadSafeValue::from_gc_value(v, heap))
+                    .map(|v| ThreadSafeValue::from_gc_value_rec(v, heap, seen_arrays))
                     .collect();
                 ThreadSafeValue::Closure {
                     function: closure.function.clone(),
@@ -755,7 +779,7 @@ impl ThreadSafeValue {
             GcValue::Variant(ptr) => {
                 let variant = heap.get_variant(*ptr)?;
                 let fields: Option<Vec<_>> = variant.fields.iter()
-                    .map(|v| ThreadSafeValue::from_gc_value(v, heap))
+                    .map(|v| ThreadSafeValue::from_gc_value_rec(v, heap, seen_arrays))
                     .collect();
                 ThreadSafeValue::Variant {
                     type_name: Arc::new(variant.type_name.to_string()),
@@ -805,6 +829,22 @@ impl ThreadSafeValue {
                     .collect();
                 ThreadSafeValue::List(items)
             }
+            // Mutable arrays (and recursion cells, which are 1-element
+            // arrays). Deep-copied like everything else that crosses a
+            // process boundary; cycles become ArrayRef back-references.
+            GcValue::Array(ptr) => {
+                let raw = ptr.as_raw();
+                if let Some(id) = seen_arrays.get(&raw) {
+                    return Some(ThreadSafeValue::ArrayRef(*id));
+                }
+                let id = seen_arrays.len() as u32;
+                seen_arrays.insert(raw, id);
+                let arr = heap.get_array(*ptr)?;
+                let items: Option<Vec<_>> = arr.items.iter()
+                    .map(|v| ThreadSafeValue::from_gc_value_rec(v, heap, seen_arrays))
+                    .collect();
+                ThreadSafeValue::Array { id, items: items? }
+            }
             // Other values cannot be sent safely
             _ => return None,
         })
@@ -812,6 +852,19 @@ impl ThreadSafeValue {
 
     /// Convert back to GcValue, allocating on the given heap.
     pub fn to_gc_value(&self, heap: &mut Heap) -> GcValue {
+        let mut arrays: std::collections::HashMap<u32, crate::gc::GcPtr<crate::gc::GcArray>> =
+            std::collections::HashMap::new();
+        self.to_gc_value_rec(heap, &mut arrays)
+    }
+
+    /// Recursive worker for to_gc_value. `arrays` maps Array ids to the
+    /// pointers allocated for them, so ArrayRef back-references resolve to
+    /// the same array and cyclic captures are rebuilt faithfully.
+    fn to_gc_value_rec(
+        &self,
+        heap: &mut Heap,
+        arrays: &mut std::collections::HashMap<u32, crate::gc::GcPtr<crate::gc::GcArray>>,
+    ) -> GcValue {
         match self {
             ThreadSafeValue::Unit => GcValue::Unit,
             ThreadSafeValue::ReactiveRecord(r) => GcValue::ReactiveRecord(r.0.clone()),
@@ -827,21 +880,21 @@ impl ThreadSafeValue {
             }
             ThreadSafeValue::List(items) => {
                 let gc_items: Vec<GcValue> = items.iter()
-                    .map(|v| v.to_gc_value(heap))
+                    .map(|v| v.to_gc_value_rec(heap, arrays))
                     .collect();
                 let list = heap.make_list(gc_items);
                 GcValue::List(list)
             }
             ThreadSafeValue::Tuple(items) => {
                 let gc_items: Vec<GcValue> = items.iter()
-                    .map(|v| v.to_gc_value(heap))
+                    .map(|v| v.to_gc_value_rec(heap, arrays))
                     .collect();
                 let ptr = heap.alloc_tuple(gc_items);
                 GcValue::Tuple(ptr)
             }
             ThreadSafeValue::Record { type_name, field_names, fields, mutable_fields } => {
                 let gc_fields: Vec<GcValue> = fields.iter()
-                    .map(|v| v.to_gc_value(heap))
+                    .map(|v| v.to_gc_value_rec(heap, arrays))
                     .collect();
                 let ptr = heap.alloc_record(
                     type_name.clone(),
@@ -854,7 +907,7 @@ impl ThreadSafeValue {
             ThreadSafeValue::Closure { function, captures, capture_names } => {
                 // Recursively convert captures to GcValue
                 let gc_captures: Vec<GcValue> = captures.iter()
-                    .map(|v| v.to_gc_value(heap))
+                    .map(|v| v.to_gc_value_rec(heap, arrays))
                     .collect();
                 let inline_op = InlineOp::from_function(function);
                 let ptr = heap.alloc_closure(
@@ -866,7 +919,7 @@ impl ThreadSafeValue {
             }
             ThreadSafeValue::Variant { type_name, constructor, fields, tag_index } => {
                 let gc_fields: Vec<GcValue> = fields.iter()
-                    .map(|v| v.to_gc_value(heap))
+                    .map(|v| v.to_gc_value_rec(heap, arrays))
                     .collect();
                 let ptr = heap.alloc_variant_with_tag(
                     type_name.clone(),
@@ -908,6 +961,29 @@ impl ThreadSafeValue {
             ThreadSafeValue::Float32Array(items) => {
                 let ptr = heap.alloc_float32_array(items.clone());
                 GcValue::Float32Array(ptr)
+            }
+            ThreadSafeValue::Array { id, items } => {
+                // Allocate first (with placeholders) and register the pointer
+                // BEFORE converting the elements, so an ArrayRef inside them
+                // (a recursion cell's cycle) resolves to this very array.
+                let ptr = heap.alloc_array(vec![GcValue::Unit; items.len()]);
+                arrays.insert(*id, ptr);
+                for (i, item) in items.iter().enumerate() {
+                    let gc_item = item.to_gc_value_rec(heap, arrays);
+                    if let Some(arr) = heap.get_array_mut(ptr) {
+                        arr.items[i] = gc_item;
+                    }
+                }
+                GcValue::Array(ptr)
+            }
+            ThreadSafeValue::ArrayRef(id) => {
+                match arrays.get(id) {
+                    Some(ptr) => GcValue::Array(*ptr),
+                    // An ArrayRef can only be produced after its Array was
+                    // visited, so this is unreachable for values built by
+                    // from_gc_value; degrade to Unit rather than panic.
+                    None => GcValue::Unit,
+                }
             }
         }
     }

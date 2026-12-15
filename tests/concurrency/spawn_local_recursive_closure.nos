@@ -1,0 +1,22 @@
+# expect: "ok"
+# A spawned closure may call a local recursive function. The recursion
+# cell (a closure that captures itself) is a cyclic value: copying it
+# across the process boundary must preserve the cycle.
+
+main() = {
+    me = self()
+    isEven(n: Int) -> Bool = if n == 0 then true else isOdd(n - 1)
+    isOdd(n: Int) -> Bool = if n == 0 then false else isEven(n - 1)
+    countdown(n: Int) = if n > 0 then { send(me, n); countdown(n - 1) } else ()
+
+    spawn(() => countdown(3))
+    a = receive { x -> x, after 3000 -> -1 }
+    b = receive { x -> x, after 3000 -> -1 }
+    c = receive { x -> x, after 3000 -> -1 }
+
+    spawn(() => send(me, isEven(10)))
+    e = receive { x -> x, after 3000 -> false }
+
+    if a == 3 && b == 2 && c == 1 && e then "ok"
+    else "bad: " ++ show((a, b, c, e))
+}
