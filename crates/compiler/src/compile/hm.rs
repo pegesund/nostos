@@ -485,6 +485,9 @@ impl Compiler {
         // (e.g., `use stdlib.json.{Integer as JInt}` needs JInt -> stdlib.json.Integer
         //  so HM inference can resolve JInt in Record/constructor expressions)
         for (short_name, qualified_name) in &self.imports {
+            if let Some(pos) = qualified_name.rfind('.') {
+                env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
+            }
             let in_types = self.types.contains_key(qualified_name);
             let in_aliases = self.type_alias_targets.contains_key(qualified_name);
             let in_constructors = self.known_constructors.contains(qualified_name);
@@ -846,6 +849,9 @@ impl Compiler {
 
         // Copy function imports from compiler to TypeEnv for cross-module resolution (per-call, module-specific)
         for (short_name, qualified_name) in &self.imports {
+            if let Some(pos) = qualified_name.rfind('.') {
+                env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
+            }
             let is_type = qualified_name.split('.').last()
                 .map(|s| s.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
                 .unwrap_or(false);
@@ -2531,6 +2537,25 @@ impl Compiler {
                 }
             }
 
+            // Record every imported module prefix (functions, types and
+            // constructors alike) so constructor resolution can prefer
+            // imported modules over non-imported ones. module_imports only
+            // carries function imports, so also consult module_import_prefixes,
+            // which was collected from ALL imports (types/ctors included).
+            for qualified in effective_imports.values() {
+                if let Some(pos) = qualified.rfind('.') {
+                    env.imported_module_prefixes.insert(qualified[..pos].to_string());
+                }
+            }
+            if let Some(prefixes) = self.module_import_prefixes.get("") {
+                env.imported_module_prefixes.extend(prefixes.iter().cloned());
+            }
+            if !module_path.is_empty() {
+                if let Some(prefixes) = self.module_import_prefixes.get(module_path) {
+                    env.imported_module_prefixes.extend(prefixes.iter().cloned());
+                }
+            }
+
             for (short_name, qualified_base) in &effective_imports {
                 if !qualified_base.starts_with("stdlib.") { continue; }
                 let prefix = format!("{}/", qualified_base);
@@ -2764,6 +2789,9 @@ impl Compiler {
         // during type inference even when called by their short name.
         // First: add global imports (from self.imports)
         for (short_name, qualified_name) in &self.imports {
+            if let Some(pos) = qualified_name.rfind('.') {
+                env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
+            }
             // Only add function aliases (skip type aliases which are handled separately)
             let is_type = qualified_name.split('.').last()
                 .map(|s| s.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
@@ -2791,14 +2819,28 @@ impl Compiler {
             // This ensures use statements from top-level files are available.
             if let Some(toplevel_imports) = self.module_imports.get("") {
                 for (short, qualified) in toplevel_imports {
+                    if let Some(pos) = qualified.rfind('.') {
+                        env.imported_module_prefixes.insert(qualified[..pos].to_string());
+                    }
                     env.function_aliases.insert(short.clone(), qualified.clone());
                 }
             }
             if !module_path.is_empty() {
                 if let Some(mod_imports) = self.module_imports.get(module_path) {
                     for (short, qualified) in mod_imports {
+                        if let Some(pos) = qualified.rfind('.') {
+                            env.imported_module_prefixes.insert(qualified[..pos].to_string());
+                        }
                         env.function_aliases.insert(short.clone(), qualified.clone());
                     }
+                }
+            }
+            if let Some(prefixes) = self.module_import_prefixes.get("") {
+                env.imported_module_prefixes.extend(prefixes.iter().cloned());
+            }
+            if !module_path.is_empty() {
+                if let Some(prefixes) = self.module_import_prefixes.get(module_path) {
+                    env.imported_module_prefixes.extend(prefixes.iter().cloned());
                 }
             }
         }

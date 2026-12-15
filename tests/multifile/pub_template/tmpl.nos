@@ -1,0 +1,3 @@
+pub template doubled(fn) = quote {
+    ~fn.body + ~fn.body
+}

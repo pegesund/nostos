@@ -2160,8 +2160,10 @@ fn fn_def() -> impl Parser<Token, FnDef, Error = Simple<Token>> + Clone {
 
 /// Parser for a template function definition.
 fn template_def() -> impl Parser<Token, FnDef, Error = Simple<Token>> + Clone {
-    just(Token::Template)
-        .ignore_then(ident())
+    just(Token::Pub)
+        .or_not()
+        .then_ignore(just(Token::Template))
+        .then(ident())
         .then(type_params())
         .then(
             fn_param()
@@ -2174,7 +2176,7 @@ fn template_def() -> impl Parser<Token, FnDef, Error = Simple<Token>> + Clone {
         .then_ignore(just(Token::Eq))
         .then_ignore(skip_newlines())
         .then(expr())
-        .map_with_span(|(((((name, type_params), params), guard), return_type), body), span| {
+        .map_with_span(|((((((vis, name), type_params), params), guard), return_type), body), span| {
             let clause = FnClause {
                 params,
                 guard,
@@ -2183,7 +2185,7 @@ fn template_def() -> impl Parser<Token, FnDef, Error = Simple<Token>> + Clone {
                 span: to_span(span.clone()),
             };
             FnDef {
-                visibility: Visibility::Private, // Templates are always private
+                visibility: if vis.is_some() { Visibility::Public } else { Visibility::Private },
                 doc: None,
                 decorators: vec![],
                 span: to_span(span),

@@ -1,0 +1,7 @@
+# expect: 42
+use tmpl.*
+
+@doubled
+base() = 21
+
+main() = base()

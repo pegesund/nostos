@@ -1,0 +1,10 @@
+# expect: 5
+# Two modules define a constructor named Mark; only red is imported, so the
+# bare Mark(5) must resolve to red's Mark(Int), not blue's Mark(String)
+# (which used to win on alphabetical order).
+use red.*
+
+main() = {
+    m = Mark(5)
+    match m { Mark(n) -> n, Plain -> 0 }
+}

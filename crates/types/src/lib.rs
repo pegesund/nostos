@@ -708,6 +708,11 @@ pub struct TypeEnv {
     /// Function aliases: short name -> qualified name (e.g., "query" -> "stdlib.pool.query")
     /// Used to resolve imports during type inference
     pub function_aliases: HashMap<String, String>,
+    /// Module prefixes brought into scope by `use` statements (functions, types
+    /// and constructors alike), e.g. "red" from `use red.*`. Used to prefer
+    /// constructors from imported modules when several modules define a
+    /// constructor with the same bare name.
+    pub imported_module_prefixes: std::collections::HashSet<String>,
     /// Function parameter names: function name -> list of param names.
     /// Used for matching named arguments in UFCS method calls.
     pub function_param_names: HashMap<String, Vec<String>>,

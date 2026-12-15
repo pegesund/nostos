@@ -1214,6 +1214,10 @@ pub struct Compiler {
     /// Per-module imports: module_path_str -> {short_name -> qualified_name}
     /// Populated during Pass 1.5b so batch inference can resolve cross-module function calls.
     module_imports: HashMap<String, HashMap<String, String>>,
+    /// Per-module set of imported module prefixes, from ALL `use` imports
+    /// (functions, types and constructors). Keyed like module_imports.
+    /// Used by constructor resolution to prefer imported modules.
+    module_import_prefixes: HashMap<String, std::collections::HashSet<String>>,
     /// Source info for each function: function name -> (source_name, source_code)
     fn_sources: HashMap<String, (String, Arc<String>)>,
     /// Function type parameters with bounds: function name -> type parameters
@@ -1692,6 +1696,7 @@ impl Compiler {
             hm_inference_errors: Vec::new(),
             fn_ast_imports: HashMap::new(),
             module_imports: HashMap::new(),
+            module_import_prefixes: HashMap::new(),
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
@@ -2449,6 +2454,7 @@ impl Compiler {
             hm_inference_errors: Vec::new(),
             fn_ast_imports: HashMap::new(),
             module_imports: HashMap::new(),
+            module_import_prefixes: HashMap::new(),
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),

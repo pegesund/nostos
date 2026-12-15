@@ -10410,7 +10410,7 @@ impl<'a> InferCtx<'a> {
         // We prefer constructors from explicitly imported modules over non-imported ones.
         // This handles the case where both Html and RNode have an Empty constructor:
         // when `use stdlib.rhtml.*` is in scope, Empty should resolve to RNode.Empty.
-        let explicitly_imported_module_prefixes: std::collections::HashSet<String> =
+        let mut explicitly_imported_module_prefixes: std::collections::HashSet<String> =
             self.env.function_aliases.values()
                 .filter_map(|qualified| {
                     // Extract the module prefix: "stdlib.rhtml.span" -> "stdlib.rhtml"
@@ -10418,6 +10418,9 @@ impl<'a> InferCtx<'a> {
                     Some(qualified[..last_dot].to_string())
                 })
                 .collect();
+        // Modules whose types/constructors were imported via `use` (tracked
+        // directly, since function_aliases only carries lowercase names).
+        explicitly_imported_module_prefixes.extend(self.env.imported_module_prefixes.iter().cloned());
         type_names.sort_by(|a, b| {
             // Priority: preferred type (from declared return type) first,
             // then current module's types, then other user types, then built-in types,
@@ -10438,14 +10441,16 @@ impl<'a> InferCtx<'a> {
             let b_is_preferred = preferred_type.as_ref().map(|p| b.as_str() == p.as_str()).unwrap_or(false);
             // Check if this stdlib type's module was explicitly imported via a use statement.
             // e.g., "stdlib.rhtml.RNode" is explicitly imported if "stdlib.rhtml" is in the set.
-            let a_module = if a_is_stdlib { a.rfind('.').map(|pos| &a[..pos]) } else { None };
-            let b_module = if b_is_stdlib { b.rfind('.').map(|pos| &b[..pos]) } else { None };
+            let a_module = a.rfind('.').map(|pos| &a[..pos]);
+            let b_module = b.rfind('.').map(|pos| &b[..pos]);
             let a_is_explicitly_imported = a_module.map(|m| explicitly_imported_module_prefixes.contains(m)).unwrap_or(false);
             let b_is_explicitly_imported = b_module.map(|m| explicitly_imported_module_prefixes.contains(m)).unwrap_or(false);
-            // Lower number = higher priority (sorted ascending)
-            // Priority 4 = stdlib from explicitly imported module, priority 5 = other stdlib
-            let a_priority = if a_is_preferred { 0 } else if a_is_current { 1 } else if !a_is_stdlib && !a_is_builtin { 2 } else if a_is_builtin { 3 } else if a_is_explicitly_imported { 4 } else { 5 };
-            let b_priority = if b_is_preferred { 0 } else if b_is_current { 1 } else if !b_is_stdlib && !b_is_builtin { 2 } else if b_is_builtin { 3 } else if b_is_explicitly_imported { 4 } else { 5 };
+            // Lower number = higher priority (sorted ascending).
+            // User types from explicitly imported modules beat other user types:
+            // with `use red.*` in scope (and not blue), Mark(5) must resolve to
+            // red's Mark even though "blue" sorts first alphabetically.
+            let a_priority = if a_is_preferred { 0 } else if a_is_current { 1 } else if !a_is_stdlib && !a_is_builtin { if a_is_explicitly_imported { 2 } else { 3 } } else if a_is_builtin { 4 } else if a_is_explicitly_imported { 5 } else { 6 };
+            let b_priority = if b_is_preferred { 0 } else if b_is_current { 1 } else if !b_is_stdlib && !b_is_builtin { if b_is_explicitly_imported { 2 } else { 3 } } else if b_is_builtin { 4 } else if b_is_explicitly_imported { 5 } else { 6 };
             a_priority.cmp(&b_priority).then(a.cmp(b))
         });
 

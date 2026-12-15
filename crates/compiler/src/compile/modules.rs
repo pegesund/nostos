@@ -766,6 +766,9 @@ impl Compiler {
             // This allows imported functions like `query` from `stdlib.pool` to be found
             // during type inference even when called by their short name
             for (short_name, qualified_name) in &self.imports {
+                if let Some(pos) = qualified_name.rfind('.') {
+                    env.imported_module_prefixes.insert(qualified_name[..pos].to_string());
+                }
                 // Only add function aliases (skip type aliases which are handled separately)
                 // A name is likely a function if the qualified name contains a module path
                 // and the base name starts with a lowercase letter
@@ -1036,8 +1039,14 @@ impl Compiler {
                     ctx.env.function_aliases = base_function_aliases.clone();
                     if let Some(mod_imports) = self.module_imports.get(&module_key) {
                         for (short, qualified) in mod_imports {
+                            if let Some(pos) = qualified.rfind('.') {
+                                ctx.env.imported_module_prefixes.insert(qualified[..pos].to_string());
+                            }
                             ctx.env.function_aliases.insert(short.clone(), qualified.clone());
                         }
+                    }
+                    if let Some(prefixes) = self.module_import_prefixes.get(&module_key) {
+                        ctx.env.imported_module_prefixes.extend(prefixes.iter().cloned());
                     }
                     let qualified_name = format!("{}.{}", module_key, fn_def.name.node);
                     let mut qualified_def = fn_def.clone();
@@ -1096,8 +1105,14 @@ impl Compiler {
                     ctx.env.function_aliases = base_function_aliases.clone();
                     if let Some(mod_imports) = self.module_imports.get("") {
                         for (short, qualified) in mod_imports {
+                            if let Some(pos) = qualified.rfind('.') {
+                                ctx.env.imported_module_prefixes.insert(qualified[..pos].to_string());
+                            }
                             ctx.env.function_aliases.insert(short.clone(), qualified.clone());
                         }
+                    }
+                    if let Some(prefixes) = self.module_import_prefixes.get("") {
+                        ctx.env.imported_module_prefixes.extend(prefixes.iter().cloned());
                     }
                     let _ = ctx.infer_function(fn_def);
                 }
@@ -3103,7 +3118,13 @@ impl Compiler {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             if !fn_imports.is_empty() {
-                self.module_imports.insert(module_key, fn_imports);
+                self.module_imports.insert(module_key.clone(), fn_imports);
+            }
+            let prefixes: std::collections::HashSet<String> = self.imports.values()
+                .filter_map(|v| v.rfind('.').map(|pos| v[..pos].to_string()))
+                .collect();
+            if !prefixes.is_empty() {
+                self.module_import_prefixes.insert(module_key, prefixes);
             }
         }
 
@@ -3698,7 +3719,13 @@ impl Compiler {
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            self.module_imports.insert(module_key, fn_imports);
+            self.module_imports.insert(module_key.clone(), fn_imports);
+            let prefixes: std::collections::HashSet<String> = self.imports.values()
+                .filter_map(|v| v.rfind('.').map(|pos| v[..pos].to_string()))
+                .collect();
+            if !prefixes.is_empty() {
+                self.module_import_prefixes.insert(module_key, prefixes);
+            }
         }
 
         // Restore imports to prevent transitive leaking between file-based modules

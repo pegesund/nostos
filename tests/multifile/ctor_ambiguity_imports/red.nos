@@ -1,0 +1,1 @@
+pub type RColor = Mark(Int) | Plain
