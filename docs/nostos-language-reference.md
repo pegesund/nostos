@@ -414,9 +414,9 @@ earlyExit(x) = {
 factorial(0) = 1
 factorial(n) = n * factorial(n - 1)
 
-# List patterns
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# List patterns (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 
 # The clauses are tried in order
 ```
@@ -3608,9 +3608,9 @@ factorialTail(n) = go(n, 1)
 go(0, acc) = acc
 go(n, acc) = go(n - 1, n * acc)
 
-# Recursive list processing
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# Recursive list processing (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 ```
 
 ## Generic Functions
@@ -3942,6 +3942,8 @@ fetchAll(urls: List[String]) -> List[String] = {
 ## Graceful Shutdown
 
 ```nostos
+use stdlib.server.*
+
 mvar running: Bool = true
 
 handler(req) = match req.path {
@@ -4428,9 +4430,9 @@ words.groupBy(w => w.charAt(0))
 ## Recursive List Functions
 
 ```nostos
-# Sum
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# Sum (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 
 # Length
 len([]) = 0
@@ -6009,7 +6011,7 @@ end
 
 ```nostos
 trait Printable
-    print(self) -> String
+    describe(self) -> String  # `print` would shadow the builtin
 end
 
 trait Sortable
@@ -6035,8 +6037,8 @@ printAndCompare[T: Show + Eq](a: T, b: T) = {
     a.eq(b)
 }
 
-# Alternative syntax with when
-process(item: T) when T: Show = item.show()
+# (There is no function-level `when T: Show` clause - bounds go in the
+# brackets. `when` appears only on trait implementations, see below.)
 ```
 
 ## Generic Trait Implementations
