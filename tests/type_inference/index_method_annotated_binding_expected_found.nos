@@ -1,0 +1,8 @@
+# expect_error: expected Int, found Option[Int]
+# The annotation is the expected type and the method's return type is what
+# was found (issue #69, bug 10: the message used to be reversed).
+main() = {
+    c = ["5"]
+    x: Int = c[0].toInt()
+    x + 1
+}
