@@ -16155,9 +16155,12 @@ impl Compiler {
                         self.chunk.emit(Instruction::SpawnLink(dst, func_reg, arg_regs.into()), line);
                     }
                     SpawnKind::Monitored => {
-                        // SpawnMonitor returns (pid, ref)
+                        // SpawnMonitor fills two registers (pid, ref); the
+                        // expression's value is the tuple of the two.
+                        let pid_dst = self.alloc_reg();
                         let ref_dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::SpawnMonitor(dst, ref_dst, func_reg, arg_regs.into()), line);
+                        self.chunk.emit(Instruction::SpawnMonitor(pid_dst, ref_dst, func_reg, arg_regs.into()), line);
+                        self.chunk.emit(Instruction::MakeTuple(dst, vec![pid_dst, ref_dst].into()), line);
                     }
                 }
                 Ok(dst)

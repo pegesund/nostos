@@ -448,6 +448,7 @@ impl InspectorTab {
             ThreadSafeValue::Int64(_) => "Int64".to_string(),
             ThreadSafeValue::Float64(_) => "Float64".to_string(),
             ThreadSafeValue::Pid(_) => "Pid".to_string(),
+            ThreadSafeValue::Ref(_) => "Ref".to_string(),
             ThreadSafeValue::String(_) => "String".to_string(),
             ThreadSafeValue::Char(_) => "Char".to_string(),
             ThreadSafeValue::List(items) => format!("List({})", items.len()),
@@ -473,6 +474,7 @@ impl InspectorTab {
             ThreadSafeValue::Int64(n) => n.to_string(),
             ThreadSafeValue::Float64(f) => f.to_string(),
             ThreadSafeValue::Pid(p) => format!("<{}>", p),
+            ThreadSafeValue::Ref(r) => format!("<ref {}>", r),
             ThreadSafeValue::String(s) => {
                 // Escape special characters for display
                 let escaped = s.replace('\\', "\\\\")
@@ -549,7 +551,8 @@ impl InspectorTab {
         match value {
             ThreadSafeValue::ReactiveRecord(_) => true,
             ThreadSafeValue::Unit | ThreadSafeValue::Bool(_) | ThreadSafeValue::Int64(_) |
-            ThreadSafeValue::Float64(_) | ThreadSafeValue::Pid(_) | ThreadSafeValue::Char(_) |
+            ThreadSafeValue::Float64(_) | ThreadSafeValue::Pid(_) | ThreadSafeValue::Ref(_) |
+            ThreadSafeValue::Char(_) |
             ThreadSafeValue::Function(_) | ThreadSafeValue::NativeFunction(_) => true,
             ThreadSafeValue::String(s) => s.len() <= 50,
             ThreadSafeValue::List(items) => items.is_empty(),
@@ -613,6 +616,7 @@ impl InspectorTab {
             ThreadSafeValue::Int64(n) => n.to_string(),
             ThreadSafeValue::Float64(f) => f.to_string(),
             ThreadSafeValue::Pid(p) => format!("<{}>", p),
+            ThreadSafeValue::Ref(r) => format!("<ref {}>", r),
             ThreadSafeValue::String(s) => format!("{:?}", s),
             ThreadSafeValue::Char(c) => format!("{:?}", c),
             ThreadSafeValue::List(items) => {

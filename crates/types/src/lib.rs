@@ -1251,8 +1251,9 @@ impl TypeEnv {
             Type::Unit => {
                 matches!(trait_name, "Eq" | "Show" | "Hash")
             }
-            // Pid only implements Eq and Show (not hashable)
-            Type::Pid => {
+            // Pid and Ref implement Eq and Show (not hashable); Refs exist
+            // to be compared against the ref in a monitor DOWN message.
+            Type::Pid | Type::Ref => {
                 matches!(trait_name, "Eq" | "Show")
             }
             _ => false,

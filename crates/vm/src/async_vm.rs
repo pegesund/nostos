@@ -315,6 +315,9 @@ pub struct AsyncSharedState {
     /// PID counter for generating unique PIDs.
     pub next_pid: AtomicU64,
 
+    /// Ref counter for generating unique monitor references.
+    pub next_ref: AtomicU64,
+
     /// Whether profiling is enabled.
     pub profiling_enabled: bool,
 
@@ -326,6 +329,11 @@ impl AsyncSharedState {
     /// Allocate a new unique PID.
     pub fn alloc_pid(&self) -> Pid {
         Pid(self.next_pid.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Allocate a unique monitor reference id.
+    pub fn alloc_ref(&self) -> u64 {
+        self.next_ref.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Register a process in the registry.
@@ -6248,6 +6256,117 @@ impl AsyncProcess {
                 tokio::task::yield_now().await;
 
                 set_reg!(dst, GcValue::Pid(child_pid.0));
+            }
+
+            // === Concurrency: SpawnMonitor ===
+            // Like Spawn, but returns (pid, ref) and sends the parent a DOWN
+            // message (ref, pid, reason) when the child exits: reason is
+            // "normal" on clean exit, the error text on a crash. A monitored
+            // child's crash does NOT interrupt the parent: the DOWN message
+            // IS the notification.
+            SpawnMonitor(dst, ref_dst, func_reg, ref args) => {
+                let func_val = reg!(func_reg);
+                let arg_values: Vec<GcValue> = args.iter().map(|r| reg!(*r)).collect();
+
+                let (func, captures): (Arc<FunctionValue>, Arc<[GcValue]>) = match func_val {
+                    GcValue::Function(f) => (f, Arc::from([] as [GcValue; 0])),
+                    GcValue::Closure(ptr, _) => {
+                        let closure = self.heap.get_closure(ptr)
+                            .ok_or_else(|| RuntimeError::Panic("spawn_monitor: invalid closure pointer".into()))?;
+                        (closure.function.clone(), closure.captures.clone())
+                    }
+                    _ => return Err(RuntimeError::Panic("spawn_monitor: expected function or closure".into())),
+                };
+
+                let mut safe_args: Vec<ThreadSafeValue> = Vec::with_capacity(arg_values.len());
+                for v in arg_values.iter() {
+                    match ThreadSafeValue::from_gc_value(v, &self.heap) {
+                        Some(sv) => safe_args.push(sv),
+                        None => return Err(RuntimeError::Panic(format!(
+                            "spawn_monitor: argument of type {} cannot be sent to another process",
+                            v.type_name(&self.heap)))),
+                    }
+                }
+                let mut safe_captures: Vec<ThreadSafeValue> = Vec::with_capacity(captures.len());
+                for v in captures.iter() {
+                    match ThreadSafeValue::from_gc_value(v, &self.heap) {
+                        Some(sv) => safe_captures.push(sv),
+                        None => return Err(RuntimeError::Panic(format!(
+                            "spawn_monitor: captured value of type {} cannot be sent to another process",
+                            v.type_name(&self.heap)))),
+                    }
+                }
+
+                let child_pid = self.shared.alloc_pid();
+                let monitor_ref = self.shared.alloc_ref();
+                let parent_pid = self.pid;
+                let shared_clone = self.shared.clone();
+
+                let (mailbox_sender, mailbox_receiver) = tokio::sync::mpsc::unbounded_channel();
+                self.shared.register_process(child_pid, mailbox_sender.clone()).await;
+
+                let shared_for_cleanup = self.shared.clone();
+                let spawn_task = AssertSend(async move {
+                    let mut process = AsyncProcess::new_with_mailbox(child_pid, shared_clone.clone(), mailbox_sender, mailbox_receiver);
+
+                    let gc_args: Vec<GcValue> = safe_args.iter()
+                        .map(|v| v.to_gc_value(&mut process.heap))
+                        .collect();
+                    let gc_captures: Vec<GcValue> = safe_captures.iter()
+                        .map(|v| v.to_gc_value(&mut process.heap))
+                        .collect();
+
+                    let reg_count = func.code.register_count;
+                    let mut registers = vec![GcValue::Unit; reg_count];
+                    for (i, arg) in gc_args.into_iter().enumerate() {
+                        if i < reg_count {
+                            registers[i] = arg;
+                        }
+                    }
+
+                    process.frames.push(CallFrame {
+                        function: func.clone(),
+                        ip: 0,
+                        registers,
+                        captures: gc_captures.into(),
+                        return_reg: None,
+                    });
+
+                    let result = process.run().await;
+
+                    shared_clone.unregister_process(child_pid).await;
+                    shared_clone.process_abort_handles.write().await.remove(&child_pid);
+
+                    // Deliver the DOWN message to the monitoring process.
+                    let reason = match &result {
+                        Ok(_) => "normal".to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    let down_msg = ThreadSafeValue::Tuple(vec![
+                        ThreadSafeValue::Ref(monitor_ref),
+                        ThreadSafeValue::Pid(child_pid.0),
+                        ThreadSafeValue::String(reason),
+                    ]);
+                    shared_clone.send_message(parent_pid, down_msg).await;
+                });
+
+                let is_interactive = self.shared.interactive_mode.load(Ordering::SeqCst);
+                let join_handle = if let Some(ref handle) = self.shared.spawn_runtime_handle {
+                    if is_interactive {
+                        handle.spawn(spawn_task)
+                    } else {
+                        tokio::spawn(spawn_task)
+                    }
+                } else {
+                    tokio::spawn(spawn_task)
+                };
+
+                shared_for_cleanup.process_abort_handles.write().await.insert(child_pid, join_handle.abort_handle());
+
+                tokio::task::yield_now().await;
+
+                set_reg!(dst, GcValue::Pid(child_pid.0));
+                set_reg!(ref_dst, GcValue::Ref(monitor_ref));
             }
 
             // === Concurrency: Send ===
@@ -12683,6 +12802,7 @@ impl AsyncVM {
             output_sender: None,
             panel_command_sender: None,
             next_pid: AtomicU64::new(1),
+            next_ref: AtomicU64::new(1),
             profiling_enabled: config.profiling_enabled,
             extensions: RwLock::new(None),
         });

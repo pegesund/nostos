@@ -577,6 +577,7 @@ pub enum ThreadSafeValue {
     Int64(i64),
     Float64(f64),
     Pid(u64),
+    Ref(u64),
     String(String),
     Char(char),
     List(Vec<ThreadSafeValue>),
@@ -708,6 +709,7 @@ impl ThreadSafeValue {
             GcValue::Int64(i) => ThreadSafeValue::Int64(*i),
             GcValue::Float64(f) => ThreadSafeValue::Float64(*f),
             GcValue::Pid(p) => ThreadSafeValue::Pid(*p),
+            GcValue::Ref(r) => ThreadSafeValue::Ref(*r),
             GcValue::Char(c) => ThreadSafeValue::Char(*c),
             GcValue::String(ptr) => {
                 let s = heap.get_string(*ptr)?;
@@ -817,6 +819,7 @@ impl ThreadSafeValue {
             ThreadSafeValue::Int64(i) => GcValue::Int64(*i),
             ThreadSafeValue::Float64(f) => GcValue::Float64(*f),
             ThreadSafeValue::Pid(p) => GcValue::Pid(*p),
+            ThreadSafeValue::Ref(r) => GcValue::Ref(*r),
             ThreadSafeValue::Char(c) => GcValue::Char(*c),
             ThreadSafeValue::String(s) => {
                 let ptr = heap.alloc_string(s.clone());

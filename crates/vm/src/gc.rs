@@ -2138,6 +2138,7 @@ impl Heap {
             (GcValue::Decimal(a), GcValue::Decimal(b)) => a == b,
             // Special
             (GcValue::Pid(a), GcValue::Pid(b)) => a == b,
+            (GcValue::Ref(a), GcValue::Ref(b)) => a == b,
 
             // BigInt - compare by content
             (GcValue::BigInt(a), GcValue::BigInt(b)) => {

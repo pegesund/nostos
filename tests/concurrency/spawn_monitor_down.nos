@@ -1,0 +1,16 @@
+# expect: "ok"
+# spawn_monitor returns (pid, ref) and delivers a DOWN message
+# (ref, pid, reason) when the child exits: "normal" on clean exit,
+# the error text on a crash. A monitored crash must NOT kill the parent.
+
+main() = {
+    (pid, ref) = spawn_monitor(() => 42)
+    (r, p, reason) = receive { (a, b, c) -> (a, b, c), after 5000 -> (ref, pid, "timeout") }
+    okNormal = r == ref && p == pid && reason == "normal"
+
+    (pid2, ref2) = spawn_monitor(() => throw("deliberate crash"))
+    (r2, p2, reason2) = receive { (a, b, c) -> (a, b, c), after 5000 -> (ref2, pid2, "timeout") }
+    okCrash = r2 == ref2 && p2 == pid2 && reason2 != "normal" && reason2 != "timeout"
+
+    if okNormal && okCrash then "ok" else "bad: " ++ reason ++ "/" ++ reason2
+}

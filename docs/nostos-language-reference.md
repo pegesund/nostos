@@ -2162,6 +2162,25 @@ spawn(() => worker(1))
 spawn(() => worker(2))
 ```
 
+## Monitoring Processes
+
+```nostos
+# spawn_monitor returns (pid, ref) and delivers a DOWN message to the
+# spawning process when the child exits. The message is the tuple
+# (ref, pid, reason): reason is "normal" on a clean exit, or the error
+# text if the child crashed. A monitored child's crash does not kill
+# the parent - the DOWN message IS the notification.
+main() = {
+    (pid, ref) = spawn_monitor(() => riskyWork())
+    (r, p, reason) = receive { (a, b, c) -> (a, b, c), after 5000 -> (ref, pid, "timeout") }
+    if reason == "normal" then println("worker finished")
+    else println("worker died: " ++ reason)
+    0
+}
+
+riskyWork() = 42
+```
+
 ## Message Passing
 
 ```nostos

@@ -9386,7 +9386,7 @@ impl<'a> InferCtx<'a> {
             }
 
             // Spawn
-            Expr::Spawn(_, func, args, _) => {
+            Expr::Spawn(kind, func, args, _) => {
                 // Lambda and Var are already callable - unify with function type.
                 // Everything else (Block, Call, Send, etc.) gets auto-wrapped in a
                 // thunk by the compiler, so we just infer the inner expression type.
@@ -9417,7 +9417,13 @@ impl<'a> InferCtx<'a> {
                     }
                 }
 
-                Ok(Type::Pid)
+                match kind {
+                    nostos_syntax::ast::SpawnKind::Monitored => {
+                        // spawn_monitor returns (pid, ref)
+                        Ok(Type::Tuple(vec![Type::Pid, Type::Ref]))
+                    }
+                    _ => Ok(Type::Pid),
+                }
             }
 
             // Send
