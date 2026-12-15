@@ -1,0 +1,10 @@
+# expect_error: unknown_name_in_deferred_body_position.nos:7:5
+# `x.isSome()` defers the body of the generic `f` until a call site gives
+# `x` a type. The unknown name in the deferred body is reported where it is
+# used, not over the whole definition (issue #69, bug 2).
+f(x) = {
+    y = x.isSome()
+    nonexistent()
+}
+
+main() = 0
