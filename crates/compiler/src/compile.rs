@@ -1256,7 +1256,7 @@ pub struct Compiler {
     /// Used to recompile functions with different type contexts
     fn_asts: HashMap<String, FnDef>,
     /// Structural type errors from try_hm_inference that would be lost when it returns None.
-    hm_inference_errors: Vec<(String, nostos_types::TypeError)>,
+    hm_inference_errors: Vec<(String, nostos_types::TypeError, Option<Span>)>,
     /// Imports that were active when each fn_ast was registered.
     /// Used to restore the correct import context during monomorphization.
     fn_ast_imports: HashMap<String, HashMap<String, String>>,
@@ -9495,6 +9495,19 @@ impl Compiler {
             "words" => Some("String.words"),
             _ => None,
         }
+    }
+
+    /// Whether toInt/toFloat on a receiver of unresolved type is left to
+    /// monomorphization rather than dispatched on the runtime value. In a
+    /// generic function the receiver's type is known in each specialization,
+    /// where the result type (an Option for a String, a number otherwise) is
+    /// checked: dispatching at runtime let `c[0].toInt() * 2` on a list of
+    /// strings crash. A stranded generic function is compiled only once, and
+    /// a specialization has nothing left to defer to.
+    fn defer_unresolved_conversion(&self) -> bool {
+        (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
+            && !self.compiling_stranded_fn
+            && !self.current_fn_is_variant
     }
 
     /// Check if a method name also exists as a generic builtin (with type variable
@@ -18509,6 +18522,11 @@ impl Compiler {
                         let dst = self.alloc_reg();
                         if first_arg_definitely_numeric {
                             self.chunk.emit(Instruction::IntToFloat(dst, arg_regs[0]), line);
+                        } else if self.defer_unresolved_conversion() {
+                            return Err(CompileError::UnresolvedTraitMethod {
+                                method: qualified_name.clone(),
+                                span: func.span(),
+                            });
                         } else {
                             // Unresolved receiver: dispatch on the runtime value (it may be a
                             // String, where toFloat means parsing and returns an Option).
@@ -18520,6 +18538,11 @@ impl Compiler {
                         let dst = self.alloc_reg();
                         if first_arg_definitely_numeric {
                             self.chunk.emit(Instruction::FloatToInt(dst, arg_regs[0]), line);
+                        } else if self.defer_unresolved_conversion() {
+                            return Err(CompileError::UnresolvedTraitMethod {
+                                method: qualified_name.clone(),
+                                span: func.span(),
+                            });
                         } else {
                             // Unresolved receiver: dispatch on the runtime value (it may be a
                             // String, where toInt means parsing and returns an Option).
@@ -28050,8 +28073,8 @@ scope_depth: self.block_depth,
         // Previously stdlib functions with annotations skipped HM inference, which meant
         // trait bounds were lost and couldn't propagate through generic wrapper functions.
         let (hm_result, hm_err) = self.try_hm_inference(def);
-        if let Some((name, err, _)) = hm_err {
-            self.hm_inference_errors.push((name, err));
+        if let Some(err) = hm_err {
+            self.hm_inference_errors.push(err);
         }
         if let Some((sig, expr_types)) = hm_result {
             // Store resolved expr types from per-function inference.
