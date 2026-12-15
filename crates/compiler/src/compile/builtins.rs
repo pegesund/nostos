@@ -391,6 +391,7 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "Map.isEmpty", signature: "Map k v -> Bool", doc: "Check if map is empty" },
     BuiltinInfo { name: "Map.empty", signature: "() -> Map k v", doc: "Create an empty map (alias for %{})" },
     BuiltinInfo { name: "Map.union", signature: "Map k v -> Map k v -> Map k v", doc: "Union of two maps (second wins on conflict)" },
+    BuiltinInfo { name: "Map.merge", signature: "Map k v -> Map k v -> Map k v", doc: "Alias for Map.union (second wins on conflict)" },
     BuiltinInfo { name: "Map.intersection", signature: "Map k v -> Map k v -> Map k v", doc: "Intersection of two maps (keys in both)" },
     BuiltinInfo { name: "Map.difference", signature: "Map k v -> Map k v -> Map k v", doc: "Keys in first map but not second" },
     BuiltinInfo { name: "Map.toList", signature: "Map k v -> [(k, v)]", doc: "Convert map to list of key-value pairs" },

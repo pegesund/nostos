@@ -626,10 +626,9 @@ list.zip([10, 20, 30])  # [(1, 10), (2, 20), (3, 30)]
 
 # Check
 list.isEmpty()          # false
-list.nonEmpty()         # true
 
 # Convert
-list.toSet()            # Set with unique elements
+Set.fromList(list)      # Set with unique elements
 ```
 
 ## Map[K, V]
@@ -655,12 +654,13 @@ map.isEmpty()           # false
 # Iterate
 map.keys()              # ["a", "b", "c"]
 map.values()            # [1, 2, 3]
-map.entries()           # [("a", 1), ("b", 2), ("c", 3)]
+map.toList()            # [("a", 1), ("b", 2), ("c", 3)]
 
-# Transform
-map.map((k, v) => (k, v * 2))     # %{"a": 2, "b": 4, "c": 6}
-map.filter((k, v) => v > 1)       # %{"b": 2, "c": 3}
-map.mapValues(v => v * 2)         # %{"a": 2, "b": 4, "c": 6}
+# Transform: go through a list of pairs and back
+Map.fromList(map.toList().map(kv => { (k, v) = kv; (k, v * 2) }))
+                                  # %{"a": 2, "b": 4, "c": 6}
+Map.fromList(map.toList().filter(kv => { (_, v) = kv; v > 1 }))
+                                  # %{"b": 2, "c": 3}
 
 # Merge
 map.merge(%{"c": 30, "d": 4})     # %{"a": 1, "b": 2, "c": 30, "d": 4}
@@ -1869,16 +1869,16 @@ m.keys()                # ["a", "b", "c"]
 m.values()              # [1, 2, 3]
 
 # Get entries as list of tuples
-m.entries()             # [("a", 1), ("b", 2), ("c", 3)]
+m.toList()              # [("a", 1), ("b", 2), ("c", 3)]
 
-# Map over values
-m.mapValues(v => v * 2) # %{"a": 2, "b": 4, "c": 6}
+# Map over values (via the entry list)
+Map.fromList(m.toList().map(kv => { (k, v) = kv; (k, v * 2) }))
 
 # Filter entries
-m.filter((k, v) => v > 1)  # %{"b": 2, "c": 3}
+Map.fromList(m.toList().filter(kv => { (_, v) = kv; v > 1 }))
 
-# Fold
-m.fold(0, (acc, k, v) => acc + v)  # 6
+# Fold over values
+m.values().fold(0, (acc, v) => acc + v)  # 6
 ```
 
 ## Merging Maps
@@ -1996,29 +1996,28 @@ f32 = Float32Array.new(100)
 ## Typed Array Operations
 
 ```nostos
-arr = Float64Array.fromList([1.0, 2.0, 3.0, 4.0, 5.0])
+var arr = Float64Array.fromList([1.0, 2.0, 3.0, 4.0, 5.0])
 
 # Index access
 arr[0]                  # 1.0
 arr[2]                  # 3.0
 
-# Index assignment (returns new array in immutable mode)
-arr[0] = 10.0           # [10.0, 2.0, 3.0, 4.0, 5.0]
+# Index assignment mutates in place
+arr[0] = 10.0
+arr.get(0)              # 10.0
+
+# set returns a NEW array (the original is unchanged)
+arr2 = arr.set(1, 20.0)
+arr2.get(1)             # 20.0
+arr.get(1)              # 2.0
 
 # Length
 arr.length()            # 5
 
-# Map (returns new typed array)
-arr.map(x => x * 2)     # [2.0, 4.0, 6.0, 8.0, 10.0]
-
-# Fold/reduce
-arr.fold(0.0, (acc, x) => acc + x)  # 15.0
-
-# Sum (optimized)
-arr.sum()               # 15.0
-
-# Slice
-arr.slice(1, 4)         # [2.0, 3.0, 4.0]
+# Typed arrays expose a deliberately small, low-level API. For bulk
+# transformations, go through a list and back:
+doubled = Float64Array.fromList(arr.toList().map(x => x * 2.0))
+total = arr.toList().sum()
 ```
 
 ## Buffer Type
@@ -2026,15 +2025,15 @@ arr.slice(1, 4)         # [2.0, 3.0, 4.0]
 ```nostos
 # Growable byte buffer
 
-buf = Buffer.new()
+var buf = Buffer.new()
 buf = buf.append("Hello")
 buf = buf.append(" World")
 buf.toString()          # "Hello World"
 
 # Useful for building strings or binary data
 buildCsv(rows: List[List[String]]) -> String = {
-    buf = Buffer.new()
-    rows.forEach(row => {
+    var buf = Buffer.new()
+    rows.each(row => {
         buf = buf.append(row.join(","))
         buf = buf.append("\n")
     })
@@ -2066,21 +2065,18 @@ nested = ((1, 2), (3, 4))
 
 ```nostos
 # List to Set (removes duplicates)
-[1, 2, 2, 3, 3, 3].toSet()      # #{1, 2, 3}
+Set.fromList([1, 2, 2, 3, 3, 3])     # #{1, 2, 3}
 
 # Set to List
-#{1, 2, 3}.toList()             # [1, 2, 3]
+#{1, 2, 3}.toList()                  # [1, 2, 3]
 
 # List of pairs to Map
-[("a", 1), ("b", 2)].toMap()    # %{"a": 1, "b": 2}
+Map.fromList([("a", 1), ("b", 2)])   # %{"a": 1, "b": 2}
 
 # Map to list of pairs
-%{"a": 1, "b": 2}.entries()     # [("a", 1), ("b", 2)]
+%{"a": 1, "b": 2}.toList()           # [("a", 1), ("b", 2)]
 
-# List to typed array
-[1.0, 2.0, 3.0].toFloat64Array()
-
-# Typed array to list
+# List to typed array and back
 Float64Array.fromList([1.0, 2.0]).toList()
 ```
 
@@ -2626,8 +2622,8 @@ sum = [1, 2, 3].fold(0, (acc, x) => acc + x)
 range(1, 5).map(x => x * x)     # [1, 4, 9, 16]
 range(1, 10).filter(x => x % 2 == 0)  # [2, 4, 6, 8]
 
-# forEach for side effects
-[1, 2, 3].forEach(x => println(show(x)))
+# each for side effects
+[1, 2, 3].each(x => println(show(x)))
 ```
 
 ## Early Return
@@ -4472,7 +4468,7 @@ range(0, n).fold(1, (acc, _) => acc * base)  # Power
 
 ```nostos
 # When you need side effects
-[1, 2, 3].forEach(x => println(show(x)))
+[1, 2, 3].each(x => println(show(x)))
 
 # vs map which returns values
 results = [1, 2, 3].map(x => {
@@ -6713,7 +6709,8 @@ addClient(ws: WebSocket) -> Int = {
 }
 
 broadcastExcept(senderId: Int, message: String) = {
-    clientMap.entries().each((id, ws) => {
+    clientMap.toList().each(kv => {
+        (id, ws) = kv
         if id != senderId then {
             try { WebSocket.send(ws, message) }
             catch _ { clientMap = clientMap.remove(id) }
