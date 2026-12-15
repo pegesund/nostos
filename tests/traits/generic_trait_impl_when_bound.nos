@@ -1,0 +1,10 @@
+# expect: "Box(7);Box(hi)"
+# `when` bounds exist on trait IMPLEMENTATIONS (not on function signatures):
+# Box[T]: Show when T: Show.
+type Box[T] = { value: T }
+
+Box[T]: Show when T: Show
+    show(self) = "Box(" ++ self.value.show() ++ ")"
+end
+
+main() = Box(value: 7).show() ++ ";" ++ Box(value: "hi").show()

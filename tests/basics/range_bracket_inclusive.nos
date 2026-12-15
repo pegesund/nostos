@@ -1,0 +1,12 @@
+# expect: "[1, 2, 3, 4, 5];[1, 4, 9];[2, 3, 4];[0, 1, 2];[0, 2, 4]"
+# Bracket ranges are INCLUSIVE at both ends (the (1..5) paren form does not
+# exist); range(a, b) is exclusive; range(a, b, step) steps.
+main() = {
+    a = show([1..5])
+    b = show([1..3].map(x => x * x))
+    n = 2
+    c = show([n..n+2])
+    d = show(range(0, 3))
+    e = show(range(0, 6, 2))
+    a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e
+}

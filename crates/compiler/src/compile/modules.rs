@@ -3604,6 +3604,16 @@ impl Compiler {
             }
         }
 
+        // Also pre-register constants: `use module.{CONST}` validates existence
+        // against self.constants during metadata pre-registration, so consts must
+        // be present for ALL modules before ANY module's use statements are
+        // processed, regardless of module ordering.
+        for item in &module.items {
+            if let Item::ConstDef(const_def) = item {
+                let _ = self.compile_const_def(const_def);
+            }
+        }
+
         self.module_path = old_module_path;
     }
 
@@ -3880,6 +3890,15 @@ impl Compiler {
                         );
                     }
                 }
+            }
+        }
+
+        // Pre-register constants so that `use module.{CONST}` and `use module.*`
+        // in other modules can resolve them regardless of module compile order.
+        // (compile_const_def is idempotent: it just inserts into self.constants.)
+        for item in &module.items {
+            if let Item::ConstDef(const_def) = item {
+                self.compile_const_def(const_def)?;
             }
         }
 
