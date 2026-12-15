@@ -20550,6 +20550,98 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_cross_module_umbrella_in_editor() {
+        // Glob-importing the same bare name from several modules merges the
+        // signatures into one overload set. The editor/LSP paths (load,
+        // diagnostics, recompile-after-edit) must accept it exactly like the
+        // batch compiler does.
+        let dir = create_temp_dir("cross_module_umbrella");
+        std::fs::write(dir.join("base.nos"), "pub type Item = { v: Int }\n\npub describe(x: Int) -> String = \"int:${x}\"\n").unwrap();
+        std::fs::write(dir.join("left.nos"), "use base.*\n\npub describe(x: String) -> String = \"str:${x}\"\n\npub leftGo(x) = describe(x)\n").unwrap();
+        std::fs::write(dir.join("right.nos"), "use base.*\n\npub describe(i: Item) -> String = \"item:${i.v}\"\n\npub rightGo(x) = describe(x)\n").unwrap();
+        let main_src = "use base.*\nuse left.*\nuse right.*\n\nmain() = {\n    a = leftGo(\"hi\")\n    b = rightGo(Item(7))\n    c = describe(3)\n    if a == \"str:hi\" && b == \"item:7\" && c == \"int:3\" then 1 else 0\n}\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "umbrella project reported errors: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "umbrella main must be clean, got {:?}", diags);
+
+        // Edit main (simulated user edit): still clean, and a call that
+        // matches NO overload is reported.
+        let edited = main_src.replace("describe(3)", "describe(4)");
+        let r = engine.recompile_module_with_content("main", &edited);
+        assert!(r.is_ok(), "recompile after edit failed: {:?}", r.err());
+        let bad = main_src.replace("describe(3)", "describe(3.5)");
+        let bad_diags = engine.check_module_diagnostics("main", &bad);
+        assert!(
+            !bad_diags.is_empty(),
+            "describe(Float) matches no overload and must be reported"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_umbrella_overload_removal_detected_on_recompile() {
+        // Two-phase check: removing one module's contribution to a
+        // cross-module overload umbrella must surface in the dependent module
+        // when IT is rechecked after the edit.
+        let dir = create_temp_dir("umbrella_removal");
+        std::fs::write(dir.join("base.nos"), "pub type Item = { v: Int }\n\npub describe(x: Int) -> String = \"int:${x}\"\n").unwrap();
+        std::fs::write(dir.join("right.nos"), "use base.*\n\npub describe(i: Item) -> String = \"item:${i.v}\"\n").unwrap();
+        let main_src = "use base.*\nuse right.*\n\nmain() = describe(Item(7)) ++ describe(3)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "clean umbrella project reported errors: {:?}", status
+        );
+
+        // User deletes the Item overload in right.nos.
+        let _ = engine.recompile_module_with_content("right", "use base.*\n");
+        // main's describe(Item(7)) now matches no overload: a recheck of main
+        // must report it.
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(
+            !diags.is_empty(),
+            "describe(Item) was removed; recheck of main must report the dead call"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_same_signature_import_conflict_reported_in_editor() {
+        // The compiler must accept distinguishable cross-module overloads
+        // (umbrella) but reject two modules exporting the SAME signature; the
+        // editor/LSP load path has to report that conflict, not swallow it.
+        let dir = create_temp_dir("same_sig_conflict");
+        std::fs::write(dir.join("m1.nos"), "pub greet(x: Int) -> String = \"m1:${x}\"\n").unwrap();
+        std::fs::write(dir.join("m2.nos"), "pub greet(x: Int) -> String = \"m2:${x}\"\n").unwrap();
+        std::fs::write(dir.join("main.nos"), "use m1.*\nuse m2.*\n\nmain() = println(greet(1))\n").unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        let load = engine.load_directory(dir.to_str().unwrap());
+        let status = engine.get_all_compile_status();
+        let reported = load.is_err()
+            || status.iter().any(|(_, s)| s.contains("Error"))
+            || status.iter().any(|(_, s)| s.contains("conflict"));
+        assert!(
+            reported,
+            "same-signature glob imports must be reported in the editor, got load={:?} status={:?}",
+            load.err(), status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_recompile_with_local_and_imported_overload_set() {
         // main defines tag(String) and imports lib's tag(Int): one overload
         // set. After an edit, the recompile path must still accept calls to
