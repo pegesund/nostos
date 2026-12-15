@@ -107,7 +107,7 @@ identity[T](x: T) -> T = x
 | Immutable by default | `x = 5` | Rust, Scala |
 | UFCS | `5.double()` | D, Nim |
 | Templates/macros | `@decorator` | Rust (proc macros), Elixir |
-| Traits | `trait Show { show() }` | Rust, Scala, Haskell (typeclasses) |
+| Traits | `trait Show show(self) -> String end` | Rust, Scala, Haskell (typeclasses) |
 
 ## What Nostos is Good For
 
@@ -1544,13 +1544,14 @@ add(1, 2)                         # Or qualified: math.add(1, 2)
 ## Traits
 
 ```nostos
-trait Show {
-    show(self) -> String
-}
+trait Describe
+    describe(self) -> String
+end
 
-impl Show for Point {
-    show(self) = "(" ++ show(self.x) ++ "," ++ show(self.y) ++ ")"
-}
+# Implement with `Type: Trait ... end` (there is no `impl X for Y`)
+Point: Describe
+    describe(self) = "(" ++ show(self.x) ++ "," ++ show(self.y) ++ ")"
+end
 ```
 
 ## Templates

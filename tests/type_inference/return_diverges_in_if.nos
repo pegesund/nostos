@@ -1,0 +1,35 @@
+# expect: "ok"
+# A `return` in one branch of an if-expression diverges: the other branch's
+# type must win, instead of unifying the if with ().
+
+h(k: Int) -> Result[String, String] = {
+    label = if k < 0 then return Err("neg") else "pos:" ++ show(k)
+    Ok(label)
+}
+
+g(n: Int) -> Result[String, String] = {
+    label = match n {
+        0 -> "zero"
+        k -> if k < 0 then return Err("negative") else "pos:" ++ show(k)
+    }
+    Ok(label)
+}
+
+sumBroken() -> Int = {
+    var total = 0
+    var i = 0
+    while true {
+        v = if i >= 5 then break else i * 10
+        total = total + v
+        i = i + 1
+    }
+    total
+}
+
+main() = {
+    r = (h(5), h(-1), g(0), g(-2), sumBroken())
+    match r {
+        (Ok("pos:5"), Err("neg"), Ok("zero"), Err("negative"), 100) -> "ok"
+        _ -> "bad"
+    }
+}

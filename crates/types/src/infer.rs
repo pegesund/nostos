@@ -9562,11 +9562,13 @@ impl<'a> InferCtx<'a> {
                         self.unify(break_tv, Type::Unit);
                     }
                 }
-                Ok(Type::Unit) // Break doesn't continue execution normally
+                // Break diverges: it never produces a value in place, so its type
+                // must unify with anything (e.g. the other branch of an `if`).
+                Ok(self.fresh())
             }
 
-            // Continue: returns Never (doesn't produce a value normally)
-            Expr::Continue(_) => Ok(Type::Unit),
+            // Continue diverges: fresh var unifies with any surrounding context
+            Expr::Continue(_) => Ok(self.fresh()),
 
             // Return: optional value, returns Never (doesn't produce a value normally)
             Expr::Return(value, _) => {
@@ -9587,7 +9589,9 @@ impl<'a> InferCtx<'a> {
                         self.unify(ret_tv, Type::Unit);
                     }
                 }
-                Ok(Type::Unit) // Return doesn't continue execution normally
+                // Return diverges: it never produces a value in place, so its type
+                // must unify with anything (e.g. `if c then return e else "x"`).
+                Ok(self.fresh())
             }
         }
     }
