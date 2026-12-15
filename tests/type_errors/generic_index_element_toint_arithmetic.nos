@@ -1,0 +1,9 @@
+# A generic function, called with a list of strings. String.toInt gives an
+# expect_error: generic_index_element_toint_arithmetic.nos:5:13
+# Option[Int], so `* 2` is a type error, not a runtime crash.
+pick(c) = {
+    first = c[0].toInt()
+    first * 2
+}
+
+main() = pick(["5"])

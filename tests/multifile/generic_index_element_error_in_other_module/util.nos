@@ -1,0 +1,3 @@
+# Helpers for main.nos.
+
+pub pick(c) = c[0].toInt() * 2
