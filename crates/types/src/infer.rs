@@ -10210,6 +10210,9 @@ impl<'a> InferCtx<'a> {
                                 if let Some(field_types) = concrete_field_types {
                                     // Validate pattern arity matches constructor field count
                                     if pats.len() != field_types.len() {
+                                        // Point the error at the constructor pattern itself,
+                                        // not the whole enclosing match/function.
+                                        self.mark_error_span(Some(name.span));
                                         return Err(TypeError::ArityMismatch {
                                             expected: field_types.len(),
                                             found: pats.len(),
@@ -10224,6 +10227,7 @@ impl<'a> InferCtx<'a> {
                                 } else {
                                     // Validate pattern arity matches constructor param count
                                     if pats.len() != f.params.len() {
+                                        self.mark_error_span(Some(name.span));
                                         return Err(TypeError::ArityMismatch {
                                             expected: f.params.len(),
                                             found: pats.len(),

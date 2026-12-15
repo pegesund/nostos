@@ -1,0 +1,10 @@
+# expect_error: pattern_ctor_arity_points_at_pattern.nos:8:5
+# A constructor pattern with wrong arity must be reported AT the
+# pattern (line 8), not with a whole-match or whole-function span.
+
+type Ev = Hit(Int, Int) | Miss
+
+main() = match Hit(5, 6) {
+    Hit(n) -> n
+    Miss -> 0
+}
