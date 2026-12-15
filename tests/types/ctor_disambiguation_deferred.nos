@@ -1,0 +1,20 @@
+# A bare ambiguous unit constructor whose context arrives only during solve
+# (typed-lambda parameter) resolves by that context, not alphabetically; an
+# uncontexted one keeps the old priority-order pick.
+# expect: 22
+type Avocado = Ripe | Green
+type Light = Red | Green
+
+lightVal(l: Light) -> Int = match l {
+    Red -> 1
+    Green -> 2
+}
+
+main() = {
+    g = (l: Light) => lightVal(l)
+    a = g(Green)
+    t: (Light, Light) = (Green, Red)
+    (x, _) = t
+    b = lightVal(x)
+    a * 10 + b
+}

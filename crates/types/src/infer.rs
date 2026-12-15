@@ -472,6 +472,12 @@ pub struct InferCtx<'a> {
     /// E.g., if both IntTree and StrTree have a `Node` constructor, and the function returns
     /// `StrTree`, prefer `StrTree.Node` over `IntTree.Node`.
     current_declared_return_type: Option<String>,
+    /// Ambiguous bare unit constructors (several types share the name, no
+    /// expected-type hint at collection time): each gets a fresh var that
+    /// ordinary unification resolves (annotation, parameter, scrutinee);
+    /// after solve, still-unresolved ones fall back to the priority-order
+    /// pick (candidates stored in that order).
+    deferred_unit_ctors: Vec<(Type, Vec<String>)>,
     /// Stack of type variables for the current loop's break value type.
     /// When a while/for loop is entered, a fresh type var is pushed.
     /// `break value` unifies its value type with the top of this stack.
@@ -540,6 +546,7 @@ impl<'a> InferCtx<'a> {
             polymorphic_body_deferred_overloads: Vec::new(),
             freshened_binding_vars: Vec::new(),
             current_declared_return_type: None,
+            deferred_unit_ctors: Vec::new(),
             loop_break_type_stack: Vec::new(),
             fn_return_type_stack: Vec::new(),
             fn_has_return_stack: Vec::new(),
@@ -1057,6 +1064,28 @@ impl<'a> InferCtx<'a> {
             deferred_overloads = still_deferred;
         }
         Ok(deferred_overloads)
+    }
+
+    /// Resolve deferred ambiguous unit constructors after the main solve: a
+    /// var that context already pinned needs nothing more; a still-free var
+    /// falls back to the priority-order pick (the pre-deferral behavior).
+    fn resolve_deferred_unit_ctors(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_unit_ctors);
+        for (var, candidates) in deferred {
+            let resolved = self.env.apply_subst(&var);
+            if matches!(resolved, Type::Var(_)) {
+                if let Some(first) = candidates.first() {
+                    let param_count = match self.env.types.get(first.as_str()) {
+                        Some(TypeDef::Variant { params, .. }) => params.len(),
+                        Some(TypeDef::Record { params, .. }) => params.len(),
+                        _ => 0,
+                    };
+                    let args: Vec<Type> = (0..param_count).map(|_| self.fresh()).collect();
+                    let target = Type::Named { name: first.clone(), args };
+                    let _ = self.unify_types(&var, &target);
+                }
+            }
+        }
     }
 
     /// Turn a raw unification failure from deferred-overload resolution into a
@@ -3460,6 +3489,12 @@ impl<'a> InferCtx<'a> {
         // Post-solve: resolve deferred overload calls now that type variables
         // (e.g., lambda params from map/filter) may be resolved.
         let mut deferred_overloads = self.run_deferred_overload_passes()?;
+
+        // Ambiguous unit constructors: contexts solved above (annotations,
+        // parameters, scrutinees, overload picks) have pinned their vars;
+        // whatever is still free takes the priority-order fallback before
+        // method calls and trait checks read these types.
+        self.resolve_deferred_unit_ctors();
 
         // Sequential deferred overload resolution: when chained calls have all-Var args
         // (e.g., filter(pred, map(f, xs))), try committing overloads sequentially so
@@ -7623,21 +7658,56 @@ impl<'a> InferCtx<'a> {
                 // with pick(l: Light) must pick Light.Green even when another
                 // type in scope also has a Green constructor.
                 let param_hints: Vec<Option<String>> = if let Expr::Var(ident) = func.as_ref() {
-                    if self.env.lookup(&ident.node).is_some() {
-                        Vec::new()
+                    if let Some((bound_ty, _)) = self.env.lookup(&ident.node) {
+                        // A local binding with a known function type (a typed
+                        // lambda, g = (l: Light) => …) disambiguates bare
+                        // constructor arguments the same way a named function
+                        // does.
+                        let bound_ty = bound_ty.clone();
+                        match self.env.apply_subst(&bound_ty) {
+                            Type::Function(ft) if ft.params.len() >= args.len() => {
+                                ft.params.iter()
+                                    .map(|p| match p {
+                                        Type::Named { name, .. } => {
+                                            Some(name.rsplit('.').next().unwrap_or(name.as_str()).to_string())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            }
+                            _ => Vec::new(),
+                        }
                     } else {
-                        let overloads = self.env.lookup_all_functions_with_arity(&ident.node, args.len());
-                        if overloads.len() == 1 {
-                            overloads[0].params.iter()
-                                .map(|p| match p {
-                                    Type::Named { name, .. } => {
-                                        Some(name.rsplit('.').next().unwrap_or(name.as_str()).to_string())
+                        let named_hint = |p: &Type| match p {
+                            Type::Named { name, .. } => {
+                                Some(name.rsplit('.').next().unwrap_or(name.as_str()).to_string())
+                            }
+                            _ => None,
+                        };
+                        let single: Option<Vec<Option<String>>> = {
+                            let overloads = self.env.lookup_all_functions_with_arity(&ident.node, args.len());
+                            if overloads.len() == 1 {
+                                Some(overloads[0].params.iter().map(named_hint).collect())
+                            } else if overloads.is_empty() {
+                                None
+                            } else {
+                                Some(Vec::new())
+                            }
+                        };
+                        match single {
+                            Some(hints) => hints,
+                            None => {
+                                // No function: the callee may be a constructor,
+                                // whose declared field types disambiguate bare
+                                // constructor arguments the same way
+                                // (Signal(Green) with color: Light).
+                                match self.lookup_constructor(&ident.node) {
+                                    Some(Type::Function(ft)) if ft.params.len() == args.len() => {
+                                        ft.params.iter().map(named_hint).collect()
                                     }
-                                    _ => None,
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
+                                    _ => Vec::new(),
+                                }
+                            }
                         }
                     }
                 } else {
@@ -8430,9 +8500,19 @@ impl<'a> InferCtx<'a> {
                     for field in fields {
                         match field {
                             RecordField::Positional(expr) => {
-                                // Positional args match in order
-                                let ty = self.infer_expr(expr)?;
+                                // Positional args match in order. The declared
+                                // field type disambiguates bare constructor
+                                // arguments (Signal(Green) with color: Light),
+                                // so set the hint before inferring the value.
                                 let idx = positional_count;
+                                let saved_hint = self.current_declared_return_type.clone();
+                                if let Some(Type::Named { name, .. }) = def_fields.get(idx).map(|(_, t, _)| t) {
+                                    let base = name.rsplit('.').next().unwrap_or(name.as_str());
+                                    self.current_declared_return_type = Some(base.to_string());
+                                }
+                                let ty_result = self.infer_expr(expr);
+                                self.current_declared_return_type = saved_hint;
+                                let ty = ty_result?;
                                 positional_count += 1;
                                 if idx < def_fields.len() {
                                     let (fname, fty, _) = &def_fields[idx];
@@ -8451,7 +8531,16 @@ impl<'a> InferCtx<'a> {
                                 }
                             }
                             RecordField::Named(fname, expr) => {
-                                let ty = self.infer_expr(expr)?;
+                                let saved_hint = self.current_declared_return_type.clone();
+                                if let Some((_, Type::Named { name, .. }, _)) =
+                                    def_fields.iter().find(|(n, _, _)| n == &fname.node)
+                                {
+                                    let base = name.rsplit('.').next().unwrap_or(name.as_str());
+                                    self.current_declared_return_type = Some(base.to_string());
+                                }
+                                let ty_result = self.infer_expr(expr);
+                                self.current_declared_return_type = saved_hint;
+                                let ty = ty_result?;
                                 if let Some((_, fty, _)) =
                                     def_fields.iter().find(|(n, _, _)| n == &fname.node)
                                 {
@@ -8508,7 +8597,14 @@ impl<'a> InferCtx<'a> {
                                 for field in fields {
                                     match field {
                                         RecordField::Named(fname, expr) => {
-                                            let ty = self.infer_expr(expr)?;
+                                            let saved_hint = self.current_declared_return_type.clone();
+                                            if let Some((_, Type::Named { name, .. })) = ctor_fields.iter().find(|(n, _)| n == &fname.node) {
+                                                let base = name.rsplit('.').next().unwrap_or(name.as_str());
+                                                self.current_declared_return_type = Some(base.to_string());
+                                            }
+                                            let ty_result = self.infer_expr(expr);
+                                            self.current_declared_return_type = saved_hint;
+                                            let ty = ty_result?;
                                             if let Some((_, expected_field_ty)) = ctor_fields.iter().find(|(n, _)| n == &fname.node) {
                                                 self.unify(expected_field_ty.clone(), ty);
                                                 provided.insert(fname.node.clone(), ());
@@ -8521,7 +8617,14 @@ impl<'a> InferCtx<'a> {
                                             }
                                         }
                                         RecordField::Positional(expr) => {
-                                            let ty = self.infer_expr(expr)?;
+                                            let saved_hint = self.current_declared_return_type.clone();
+                                            if let Some((_, Type::Named { name, .. })) = ctor_fields.get(positional_count) {
+                                                let base = name.rsplit('.').next().unwrap_or(name.as_str());
+                                                self.current_declared_return_type = Some(base.to_string());
+                                            }
+                                            let ty_result = self.infer_expr(expr);
+                                            self.current_declared_return_type = saved_hint;
+                                            let ty = ty_result?;
                                             if positional_count < ctor_fields.len() {
                                                 let (_, expected_field_ty) = &ctor_fields[positional_count];
                                                 self.unify(expected_field_ty.clone(), ty);
@@ -8535,14 +8638,34 @@ impl<'a> InferCtx<'a> {
                             }
                         }
 
-                        // Positional args or fallback - infer arg types and unify
+                        // Positional args or fallback - infer arg types and unify.
+                        // The constructor's declared parameter types disambiguate
+                        // bare constructor arguments (Wrap(Green) with Wrap(Light)),
+                        // so set the hint per argument before inferring it.
+                        let ctor_param_hints: Vec<Option<String>> = match &ctor_ty {
+                            Type::Function(ft) => ft.params.iter()
+                                .map(|p| match p {
+                                    Type::Named { name, .. } => {
+                                        Some(name.rsplit('.').next().unwrap_or(name.as_str()).to_string())
+                                    }
+                                    _ => None,
+                                })
+                                .collect(),
+                            _ => Vec::new(),
+                        };
                         let mut arg_types = Vec::new();
-                        for field in fields {
+                        for (field_idx, field) in fields.iter().enumerate() {
                             let expr = match field {
                                 RecordField::Positional(e) => e,
                                 RecordField::Named(_, e) => e,
                             };
-                            arg_types.push(self.infer_expr(expr)?);
+                            let saved_hint = self.current_declared_return_type.clone();
+                            if let Some(Some(h)) = ctor_param_hints.get(field_idx) {
+                                self.current_declared_return_type = Some(h.clone());
+                            }
+                            let t = self.infer_expr(expr);
+                            self.current_declared_return_type = saved_hint;
+                            arg_types.push(t?);
                         }
 
                         // Check arity explicitly to produce correct "expected N, found M" message
@@ -10321,6 +10444,33 @@ impl<'a> InferCtx<'a> {
             let b_priority = if b_is_preferred { 0 } else if b_is_current { 1 } else if !b_is_stdlib && !b_is_builtin { 2 } else if b_is_builtin { 3 } else if b_is_explicitly_imported { 4 } else { 5 };
             a_priority.cmp(&b_priority).then(a.cmp(b))
         });
+
+        // No hint and several candidate types: when every candidate's
+        // constructor is a unit constructor, don't guess here — hand back a
+        // fresh var and let unification resolve it from context (binding
+        // annotation, parameter type, match scrutinee), with the priority
+        // pick as the post-solve fallback. Guessing eagerly would resolve
+        // `Green` by alphabet whenever the context arrives later than this
+        // call (typed lambdas, deferred overloads).
+        if preferred_type.is_none() && matching_type_names.len() > 1 && !name.contains('.') {
+            let ordered: Vec<String> = type_names.iter()
+                .filter(|tn| matching_type_names.contains(*tn))
+                .map(|tn| (*tn).clone())
+                .collect();
+            let all_unit = !ordered.is_empty() && ordered.iter().all(|tn| {
+                match types_clone.get(tn.as_str()) {
+                    Some(TypeDef::Variant { constructors, .. }) => constructors.iter().any(|c| {
+                        matches!(c, Constructor::Unit(n) if n.as_str() == name)
+                    }),
+                    _ => false,
+                }
+            });
+            if all_unit {
+                let v = self.fresh();
+                self.deferred_unit_ctors.push((v.clone(), ordered));
+                return Some(v);
+            }
+        }
         for type_name in type_names {
             let def = types_clone.get(type_name).expect("type_name from types_clone keys");
             // Check if this is a record type with the same name as the constructor
@@ -10634,6 +10784,40 @@ impl<'a> InferCtx<'a> {
     }
 
     /// Infer types for a binding.
+    /// The single type name an annotation points constructor disambiguation
+    /// at: the name itself (`Light`), or for a composite annotation
+    /// (`List[Light]`, `Option[Light]`, `(Light, Light)`) the one distinct
+    /// leaf name. Composites mixing several names give no hint.
+    fn annotation_ctor_hint(ty_expr: &nostos_syntax::ast::TypeExpr) -> Option<String> {
+        use nostos_syntax::ast::TypeExpr as TE;
+        fn collect(te: &TE, out: &mut std::collections::HashSet<String>) {
+            match te {
+                TE::Name(ident) => {
+                    let base = ident.node.rsplit('.').next().unwrap_or(&ident.node);
+                    out.insert(base.to_string());
+                }
+                TE::Generic(_, args) => {
+                    for a in args {
+                        collect(a, out);
+                    }
+                }
+                TE::Tuple(items) => {
+                    for a in items {
+                        collect(a, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        collect(ty_expr, &mut names);
+        if names.len() == 1 {
+            names.into_iter().next()
+        } else {
+            None
+        }
+    }
+
     pub fn infer_binding(&mut self, binding: &Binding) -> Result<Type, TypeError> {
         // Snapshot constraint counts before inferring value, for let-polymorphism analysis
         let constraints_before = self.constraints.len();
@@ -10671,9 +10855,10 @@ impl<'a> InferCtx<'a> {
         // `f: Fruit = Green` must pick Fruit.Green even when another type in
         // scope (local or imported) also has a Green constructor.
         let saved_declared_return_for_binding = self.current_declared_return_type.clone();
-        if let Some(nostos_syntax::ast::TypeExpr::Name(ident)) = &binding.ty {
-            let base_name = ident.node.rsplit('.').next().unwrap_or(&ident.node);
-            self.current_declared_return_type = Some(base_name.to_string());
+        if let Some(ty_expr) = &binding.ty {
+            if let Some(base_name) = Self::annotation_ctor_hint(ty_expr) {
+                self.current_declared_return_type = Some(base_name);
+            }
         }
         let value_ty_result = self.infer_expr(&binding.value);
         self.current_declared_return_type = saved_declared_return_for_binding;

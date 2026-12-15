@@ -1,0 +1,28 @@
+# Every expected-type context disambiguates a bare constructor shared by
+# several types: record field (Signal(Green) with color: Light), variant
+# constructor argument (Wrap(Green) with Wrap(Light)), named-field record
+# construction, and a composite binding annotation (List[Light]).
+# Avocado sorts before both Light and Signal, so alphabetical fallback
+# would pick the wrong type in every case.
+# expect: 2222
+type Avocado = Ripe | Green
+type Light = Red | Green
+type Signal = { color: Light }
+type Holder = Wrap(Light) | Nothing
+
+lightVal(l: Light) -> Int = match l {
+    Red -> 1
+    Green -> 2
+}
+
+main() = {
+    a = lightVal(Signal(Green).color)
+    b = lightVal(Signal(color: Green).color)
+    c = match Wrap(Green) {
+        Wrap(x) -> lightVal(x)
+        Nothing -> 0
+    }
+    xs: List[Light] = [Green]
+    d = xs.fold(0, (acc, l) => acc + lightVal(l))
+    a * 1000 + b * 100 + c * 10 + d
+}
