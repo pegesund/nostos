@@ -1,0 +1,13 @@
+# A local function and an imported one with the same bare name form ONE
+# overload set: tag(Int) comes from lib, tag(String) is local. Both a
+# generic caller and direct calls must pick per argument type; the local
+# overload used to shadow the import entirely (compile error on direct
+# calls, wrong static pick and a runtime Concat panic via generic callers)
+# expect: "LI1MSaLI2MSb"
+use lib.*
+
+tag(x: String) = "MS" ++ x
+
+both(v) = tag(v)
+
+main() = both(1) ++ both("a") ++ tag(2) ++ tag("b")

@@ -8270,17 +8270,24 @@ impl Compiler {
         // Also check imported overloads for cross-module function name resolution.
         // When base_name is "ext.process" and there's an import "process" -> "base.process",
         // we need to also include "base.process/..." overloads as candidates so that
-        // runtime dispatch can consider both local and imported overloads.
-        // IMPORTANT: Only do this when no direct candidates were found. If we already
-        // found "beta.transform/_" from the prefix scan, adding "alpha.transform/_" from
-        // imports would create a false ambiguity (both score the same, alphabetical wins).
-        if candidates.is_empty() && base_name.contains('.') {
+        // runtime dispatch can consider both local and imported overloads. A local
+        // function and an imported one with the same bare name form ONE overload set
+        // (main.tag(String) + lib.tag(Int)); leaving the import out hardwired the
+        // local overload into generic callers and broke at runtime. An imported key
+        // whose signature suffix is already present is skipped: that is the same
+        // overload reached through a re-export, and adding it would only create a
+        // false ambiguity.
+        {
+            let existing_suffixes: Vec<String> = candidates.iter()
+                .filter_map(|k| k.split_once('/').map(|x| x.1.to_string()))
+                .collect();
             let unqualified = base_name.rsplit('.').next().unwrap_or(base_name);
             if let Some(imported_base) = self.imports.get(unqualified) {
                 if imported_base.as_str() != base_name && !self.prelude_functions.contains(imported_base.as_str()) {
                     let import_prefix = format!("{}/", imported_base);
                     for (key, fn_info) in &self.functions {
                         if candidates.contains(key) { continue; }
+                        if key.strip_prefix(&import_prefix).is_some_and(|sfx| existing_suffixes.iter().any(|e| e == sfx)) { continue; }
                         if let Some(suffix) = key.strip_prefix(&import_prefix) {
                             let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
                             if param_count == arity {
@@ -8296,6 +8303,7 @@ impl Compiler {
                     }
                     for (key, def) in &self.fn_asts {
                         if candidates.contains(key) { continue; }
+                        if key.strip_prefix(&import_prefix).is_some_and(|sfx| existing_suffixes.iter().any(|e| e == sfx)) { continue; }
                         if let Some(suffix) = key.strip_prefix(&import_prefix) {
                             let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
                             if param_count == arity && !candidates.contains(key) {
@@ -8805,8 +8813,9 @@ impl Compiler {
 
         // Also count imported overloads for cross-module function name resolution.
         // When base_name is "ext.process" and there's an import "process" -> "base.process",
-        // we need to also count "base.process/..." overloads.
-        if base_name.contains('.') {
+        // we need to also count "base.process/..." overloads. A bare local name with an
+        // import alias of the same name is one overload set too.
+        {
             let unqualified = base_name.rsplit('.').next().unwrap_or(base_name);
             if let Some(imported_base) = self.imports.get(unqualified) {
                 if imported_base.as_str() != base_name && !self.prelude_functions.contains(imported_base.as_str()) {
@@ -18518,9 +18527,6 @@ impl Compiler {
                 if any_arg_unknown {
                     let overload_count = self.count_overloads_with_arity(&resolved_name, call_arity);
                     if overload_count > 1 {
-                        if std::env::var("NOSTOS_DBG_P").is_ok() && resolved_name.contains("pick") {
-                            eprintln!("DBG_P-CBN {} args={:?} in={:?}", resolved_name, arg_types, self.current_function_name);
-                        }
                         // Inside a generic function that call sites
                         // monomorphize, defer the body instead of emitting
                         // runtime dispatch: the monomorphized variant has
@@ -21091,6 +21097,28 @@ impl Compiler {
                         .map(|p| p.ty.clone())
                         .collect();
                     all_clause_types.push(param_types);
+                }
+            }
+        }
+
+        // A local function and an imported one with the same bare name form ONE
+        // overload set: merge the imported function's clauses too, so argument
+        // validation does not reject a call that matches the imported overload.
+        let unqualified = resolved.rsplit('.').next().unwrap_or(&resolved);
+        if let Some(imported_base) = self.imports.get(unqualified) {
+            if imported_base.as_str() != resolved && !self.prelude_functions.contains(imported_base.as_str()) {
+                let import_prefix = format!("{}/", imported_base);
+                for (key, def) in &self.fn_asts {
+                    if key.starts_with(&import_prefix) || key == imported_base {
+                        for clause in &def.clauses {
+                            let param_types: Vec<Option<TypeExpr>> = clause.params.iter()
+                                .map(|p| p.ty.clone())
+                                .collect();
+                            if !all_clause_types.contains(&param_types) {
+                                all_clause_types.push(param_types);
+                            }
+                        }
+                    }
                 }
             }
         }
