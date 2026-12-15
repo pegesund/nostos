@@ -25669,6 +25669,17 @@ scope_depth: self.block_depth,
         });
     }
 
+    /// Register an mvar's visibility (for mirroring into a scratch compiler:
+    /// `use module.*` only imports mvars it knows to be public).
+    pub fn register_mvar_visibility(&mut self, name: &str, visibility: Visibility) {
+        self.mvar_visibility.insert(name.to_string(), visibility);
+    }
+
+    /// All known mvar visibilities, for mirroring into a scratch compiler.
+    pub fn get_all_mvar_visibility(&self) -> impl Iterator<Item = (&str, Visibility)> {
+        self.mvar_visibility.iter().map(|(n, v)| (n.as_str(), *v))
+    }
+
     /// Register a known module prefix.
     /// This allows the compiler to recognize module-qualified names like `mymodule.func()`.
     pub fn register_known_module(&mut self, module: &str) {

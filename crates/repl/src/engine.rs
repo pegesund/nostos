@@ -8172,6 +8172,20 @@ impl ReplEngine {
             }
         }
 
+        // Mirror project mvars and their visibility: `use module.*` imports
+        // public mvars, and bare reads/writes of them must check clean.
+        for (name, info) in self.compiler.get_mvars() {
+            if !name.starts_with("stdlib.") {
+                check_compiler.register_mvar_with_info(
+                    name, info.type_name.clone(), MvarInitValue::Unit);
+            }
+        }
+        for (name, vis) in self.compiler.get_all_mvar_visibility() {
+            if !name.starts_with("stdlib.") {
+                check_compiler.register_mvar_visibility(name, vis);
+            }
+        }
+
         // Register external types from the main compiler
         for (name, type_val) in self.compiler.get_all_types() {
             check_compiler.register_external_type(&name, &type_val);
@@ -20553,6 +20567,29 @@ mod lsp_integration_tests {
         let good = "use lib.*\n\ntag(x: String) = \"MS\" ++ x\n\nmain() = tag(2) ++ tag(\"b\")\n";
         let diags = engine.check_module_diagnostics("main", good);
         assert!(diags.is_empty(), "valid overload calls reported: {:?}", diags);
+    }
+
+    #[test]
+    fn test_check_clean_on_imported_pub_mvar() {
+        // `use state.*` imports the pub mvar total; the editor check must
+        // accept bare reads and writes of it, and still reject unknown names.
+        let dir = create_temp_dir("imported_pub_mvar_check");
+        std::fs::write(dir.join("state.nos"), "pub mvar total: Int = 0\n").unwrap();
+        std::fs::write(
+            dir.join("main.nos"),
+            "use state.*\n\nmain() = {\n    total = total + 1\n    total\n}\n",
+        ).unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+
+        let good = "use state.*\n\nmain() = {\n    total = total + 2\n    total\n}\n";
+        let diags = engine.check_module_diagnostics("main", good);
+        assert!(diags.is_empty(), "imported pub mvar flagged: {:?}", diags);
+
+        let bad = "use state.*\n\nmain() = {\n    total = total + nosuchvar\n    total\n}\n";
+        let diags = engine.check_module_diagnostics("main", bad);
+        assert!(!diags.is_empty(), "unknown variable passed the editor check");
     }
 
     #[test]
