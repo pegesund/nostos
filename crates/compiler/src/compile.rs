@@ -1421,6 +1421,13 @@ pub struct Compiler {
     /// Allows looking up types by file path instead of file_id.
     #[allow(dead_code)]
     file_path_to_id: HashMap<String, u32>,
+    /// file_id -> (source_name, source) for every module added to this
+    /// compiler. Used to attribute an error to the file its SPAN points
+    /// into: a cross-module failure (e.g. monomorphizing lib.f at a call in
+    /// main.nos) is recorded against the callee's module, but its span
+    /// belongs to the caller's file; rendering it against the wrong source
+    /// drops the location entirely.
+    pub file_id_sources: HashMap<u32, (String, std::sync::Arc<String>)>,
 
     /// When compiling a single file: the directory it lives in, used only
     /// to improve "module not found" errors by pointing at sibling .nos
@@ -1802,6 +1809,7 @@ impl Compiler {
             inferred_expr_types: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
+            file_id_sources: HashMap::new(),
             single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
@@ -2561,6 +2569,7 @@ impl Compiler {
             inferred_expr_types: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
+            file_id_sources: HashMap::new(),
             single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),

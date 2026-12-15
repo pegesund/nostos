@@ -37,6 +37,18 @@ impl Compiler {
             })
             .unwrap();
         let (_fn_name, error, source_name, source) = best_error;
+        // The error is recorded against the function that failed to compile,
+        // but its span may point into a DIFFERENT file (e.g. the call site in
+        // main.nos of a monomorphization that failed inside lib.nos). Rendering
+        // a span against the wrong source drops the location box entirely, so
+        // re-attribute by the span's file_id when we know that file.
+        let (source_name, source) = {
+            let fid = error.span().file_id;
+            match self.file_id_sources.get(&fid) {
+                Some((n, s)) if fid != 0 && n != &source_name => (n.clone(), s.clone()),
+                _ => (source_name, source),
+            }
+        };
         Err((error, source_name, source))
     }
 
@@ -3167,6 +3179,16 @@ impl Compiler {
 
     /// Compile a module and add it to the current compilation context.
     pub fn add_module(&mut self, module: &Module, module_path: Vec<String>, source: Arc<String>, source_name: String) -> Result<(), CompileError> {
+        // Register this module's file_id so errors can be attributed to the
+        // file their span points into (see file_id_sources).
+        let module_file_id = module.items.iter().find_map(|item| match item {
+            Item::FnDef(f) => Some(f.name.span.file_id),
+            Item::TypeDef(t) => Some(t.span.file_id),
+            _ => None,
+        });
+        if let Some(fid) = module_file_id {
+            self.file_id_sources.insert(fid, (source_name.clone(), source.clone()));
+        }
         self.record_binding_sources(module, &module_path, &source, &source_name);
         // Update line_starts for this file
         self.line_starts = vec![0];
