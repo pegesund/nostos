@@ -346,6 +346,10 @@ pub struct InferCtx<'a> {
     /// These are saved when the type is still unresolved (Var) so they can be
     /// re-checked after check_pending_method_calls resolves more types.
     deferred_has_field: Vec<(Type, String, Type, Option<Span>)>,
+    /// Field ASSIGNMENTS (writes): checked post-solve so writing a field of an
+    /// immutable (non-`var type`) record is a compile error even through a
+    /// generic function whose parameter got seeded/resolved to the record type.
+    field_writes: Vec<(Type, String, Option<Span>)>,
     /// Deferred length/len checks: the argument type and call span.
     /// length() only works on collections (List, String, Map, Set, arrays).
     deferred_length_checks: Vec<(Type, Span)>,
@@ -535,6 +539,7 @@ impl<'a> InferCtx<'a> {
             solve_completed: false,
             deferred_has_trait: Vec::new(),
             deferred_has_field: Vec::new(),
+            field_writes: Vec::new(),
             deferred_length_checks: Vec::new(),
             deferred_concat_checks: Vec::new(),
             param_seeds: Vec::new(),
@@ -4484,6 +4489,28 @@ impl<'a> InferCtx<'a> {
             self.mark_error_span(span);
             return Err(err);
         }
+
+        // Field writes into immutable records are compile errors. Checked here,
+        // after every substitution source has run, so a generic writer whose
+        // parameter was seeded to the concrete record type is caught too.
+        let writes = std::mem::take(&mut self.field_writes);
+        for (ty, field, span) in &writes {
+            let resolved = self.env.apply_subst(ty);
+            if let Type::Named { name, .. } = &resolved {
+                if let Some(crate::TypeDef::Record { is_mutable: false, fields, .. }) =
+                    self.env.lookup_type(name)
+                {
+                    // Only flag fields the record actually has: a missing field
+                    // is reported by the HasField constraint with a better message.
+                    if fields.iter().any(|(n, _, _)| n == field) {
+                        self.field_writes = writes.clone();
+                        self.mark_error_span(*span);
+                        return Err(TypeError::ImmutableField { field: field.clone() });
+                    }
+                }
+            }
+        }
+        self.field_writes = writes;
 
         Ok(())
     }
@@ -9185,6 +9212,7 @@ impl<'a> InferCtx<'a> {
                                 }
                                 nostos_syntax::ast::AssignTarget::Field(obj, field) => {
                                     let obj_ty = self.infer_expr(obj)?;
+                                    self.field_writes.push((obj_ty.clone(), field.node.clone(), Some(value_span)));
                                     self.require_field_at(obj_ty, &field.node, expr_ty, Some(value_span));
                                 }
                                 nostos_syntax::ast::AssignTarget::Index(obj, idx) => {

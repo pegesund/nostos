@@ -1685,6 +1685,41 @@ impl Compiler {
                 }
             }
 
+            // Resolving `a` to a concrete type also pins each bound's RESULT
+            // letter to that type's field type: in "HasField(age,b) a" with a
+            // resolved to User, b IS User.age's type (Int). Without this, the
+            // bound is dropped below and b stays a free parameter, so
+            // setAge(u, n) = { u.age = n; u } accepts a String n and panics
+            // at runtime.
+            {
+                let mut extra: Vec<(String, String)> = Vec::new();
+                for bound in &bounds {
+                    if !bound.starts_with("HasField(") { continue; }
+                    let Some(paren_end) = bound.find(')') else { continue };
+                    let inner = &bound[9..paren_end];
+                    let Some((field_name, result_letter)) = inner.split_once(',') else { continue };
+                    let result_letter = result_letter.trim();
+                    let after_paren = bound[paren_end + 1..].trim();
+                    let Some(var_letter) = after_paren.split_whitespace().last() else { continue };
+                    let Some(concrete) = resolved_vars.get(var_letter) else { continue };
+                    if resolved_vars.contains_key(result_letter) { continue; }
+                    let td = self.type_defs.get(concrete).or_else(|| {
+                        let suffix = format!(".{}", concrete);
+                        self.type_defs.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v)
+                    });
+                    if let Some(td) = td {
+                        if let TypeBody::Record(fields) = &td.body {
+                            if let Some(f) = fields.iter().find(|f| f.name.node == field_name) {
+                                extra.push((result_letter.to_string(), self.type_expr_to_string(&f.ty)));
+                            }
+                        }
+                    }
+                }
+                for (letter, ty) in extra {
+                    resolved_vars.entry(letter).or_insert(ty);
+                }
+            }
+
             // Apply substitutions to param_types and ret_type
             if !resolved_vars.is_empty() {
                 for pt in param_types.iter_mut() {

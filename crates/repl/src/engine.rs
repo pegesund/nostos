@@ -18646,7 +18646,7 @@ pub vec(data) -> Vec = Vec(data)
         // Step 1: Load a file with a type definition and a function
         let temp_dir = std::env::temp_dir();
         let file_path = temp_dir.join("line_test.nos");
-        let full_file = r#"type Counter = { count: Int }
+        let full_file = r#"var type Counter = { count: Int }
 
 increment(c: Counter) = {
     c.count = c.count + 1
