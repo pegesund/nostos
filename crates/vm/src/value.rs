@@ -316,6 +316,23 @@ pub enum AstKind {
         name: String,
         args: Vec<AstValue>,
     },
+    /// Constructor pattern with named fields: P { x: 1, y } (field order free)
+    PatternConstructorNamed {
+        name: String,
+        fields: Vec<(String, AstValue)>,
+        has_rest: bool,
+    },
+    /// Or pattern: 1 | 2 | 3
+    PatternOr(Vec<AstValue>),
+    /// Range pattern: 1..5 / 1..=5
+    PatternRange {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    /// A source pattern form that quoting cannot represent yet; converting it
+    /// back to a pattern is an error (never a silent wildcard).
+    PatternUnsupported(String),
 
     // === Splice (for template expansion) ===
     /// Splice marker: ~expr (to be replaced during template expansion)
@@ -520,6 +537,26 @@ impl fmt::Display for AstValue {
                 }
                 write!(f, "]")
             }
+            AstKind::PatternConstructorNamed { name, fields, has_rest } => {
+                write!(f, "{} {{ ", name)?;
+                for (i, (fname, pat)) in fields.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}: {}", fname, pat)?;
+                }
+                if *has_rest { write!(f, ", _")?; }
+                write!(f, " }}")
+            }
+            AstKind::PatternOr(pats) => {
+                for (i, pat) in pats.iter().enumerate() {
+                    if i > 0 { write!(f, " | ")?; }
+                    write!(f, "{}", pat)?;
+                }
+                Ok(())
+            }
+            AstKind::PatternRange { start, end, inclusive } => {
+                write!(f, "{}..{}{}", start, if *inclusive { "=" } else { "" }, end)
+            }
+            AstKind::PatternUnsupported(what) => write!(f, "<unsupported pattern: {}>", what),
             AstKind::PatternConstructor { name, args } => {
                 write!(f, "{}", name)?;
                 if !args.is_empty() {

@@ -2954,25 +2954,47 @@ impl Compiler {
                 },
             },
             Pattern::Variant(name, fields, _) => {
-                let args = match fields {
-                    VariantPatternFields::Unit => vec![],
-                    VariantPatternFields::Positional(pats) => {
-                        pats.iter().map(|p| self.pattern_to_ast_value(p)).collect()
-                    }
+                match fields {
+                    VariantPatternFields::Unit => AstKind::PatternConstructor {
+                        name: name.node.clone(),
+                        args: vec![],
+                    },
+                    VariantPatternFields::Positional(pats) => AstKind::PatternConstructor {
+                        name: name.node.clone(),
+                        args: pats.iter().map(|p| self.pattern_to_ast_value(p)).collect(),
+                    },
+                    // Named fields must keep their names: positionalizing them
+                    // silently reorders the match when the pattern's field order
+                    // differs from the declaration's.
                     VariantPatternFields::Named(fields) => {
-                        fields.iter().filter_map(|f| match f {
-                            RecordPatternField::Named(_, p) => Some(self.pattern_to_ast_value(p)),
-                            RecordPatternField::Punned(ident) => Some(AstValue::new(AstKind::PatternVar(ident.node.clone()))),
-                            RecordPatternField::Rest(_) => None,
-                        }).collect()
+                        let mut has_rest = false;
+                        let named: Vec<(String, AstValue)> = fields.iter().filter_map(|f| match f {
+                            RecordPatternField::Named(fname, p) =>
+                                Some((fname.node.clone(), self.pattern_to_ast_value(p))),
+                            RecordPatternField::Punned(ident) =>
+                                Some((ident.node.clone(), AstValue::new(AstKind::PatternVar(ident.node.clone())))),
+                            RecordPatternField::Rest(_) => { has_rest = true; None }
+                        }).collect();
+                        AstKind::PatternConstructorNamed {
+                            name: name.node.clone(),
+                            fields: named,
+                            has_rest,
+                        }
                     }
-                };
-                AstKind::PatternConstructor {
-                    name: name.node.clone(),
-                    args,
                 }
             }
-            _ => AstKind::PatternWildcard, // Fallback for unsupported patterns
+            Pattern::Or(pats, _) => AstKind::PatternOr(
+                pats.iter().map(|p| self.pattern_to_ast_value(p)).collect()
+            ),
+            Pattern::Range(start, end, inclusive, _) => AstKind::PatternRange {
+                start: *start,
+                end: *end,
+                inclusive: *inclusive,
+            },
+            Pattern::TypeAnnotated(inner, _, _) => return self.pattern_to_ast_value(inner),
+            // Anything else is NOT silently a wildcard: converting it back
+            // errors, so the template author sees what is missing.
+            other => AstKind::PatternUnsupported(format!("{:?}", other)),
         };
 
         AstValue::new(kind)
@@ -3409,6 +3431,12 @@ impl Compiler {
             }
             AstKind::PatternConstructor { args, .. } => {
                 for item in args { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternConstructorNamed { fields, .. } => {
+                for (_, item) in fields { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternOr(pats) => {
+                for item in pats { Self::collect_ast_pattern_locals(item, out); }
             }
             _ => {}
         }
@@ -4582,7 +4610,9 @@ impl Compiler {
                     AstKind::Bool(_) | AstKind::Char(_) | AstKind::Unit |
                     AstKind::Var(_) | AstKind::PatternWildcard | AstKind::PatternVar(_) |
                     AstKind::PatternLit(_) | AstKind::PatternTuple(_) |
-                    AstKind::PatternList { .. } | AstKind::PatternConstructor { .. }) => kind.clone(),
+                    AstKind::PatternList { .. } | AstKind::PatternConstructor { .. } |
+                    AstKind::PatternConstructorNamed { .. } | AstKind::PatternOr(_) |
+                    AstKind::PatternRange { .. } | AstKind::PatternUnsupported(_)) => kind.clone(),
 
             // FnDef - recursively process the body
             AstKind::FnDef { name, params, body, return_type } => AstKind::FnDef {
@@ -5848,6 +5878,7 @@ impl Compiler {
             AstKind::PatternLit(inner) => {
                 match &inner.kind {
                     AstKind::Int(n) => Ok(Pattern::Int(*n, span)),
+                    AstKind::Float(x) => Ok(Pattern::Float(*x, span)),
                     AstKind::Bool(b) => Ok(Pattern::Bool(*b, span)),
                     AstKind::String(s) => Ok(Pattern::String(s.clone(), span)),
                     AstKind::Char(c) => Ok(Pattern::Char(*c, span)),
@@ -5860,6 +5891,36 @@ impl Compiler {
             }
             // For variable AST nodes used as patterns, treat as pattern var
             AstKind::Var(name) => Ok(Pattern::Var(Ident { node: name.clone(), span })),
+            AstKind::PatternConstructorNamed { name, fields, has_rest } => {
+                let mut rec_fields: Vec<RecordPatternField> = Vec::new();
+                for (fname, fpat) in fields {
+                    rec_fields.push(RecordPatternField::Named(
+                        Ident { node: fname.clone(), span },
+                        self.ast_value_to_pattern(fpat)?,
+                    ));
+                }
+                if *has_rest {
+                    rec_fields.push(RecordPatternField::Rest(span));
+                }
+                Ok(Pattern::Variant(
+                    Ident { node: name.clone(), span },
+                    VariantPatternFields::Named(rec_fields),
+                    span,
+                ))
+            }
+            AstKind::PatternOr(pats) => {
+                let converted: Result<Vec<_>, _> = pats.iter()
+                    .map(|p| self.ast_value_to_pattern(p))
+                    .collect();
+                Ok(Pattern::Or(converted?, span))
+            }
+            AstKind::PatternRange { start, end, inclusive } => {
+                Ok(Pattern::Range(*start, *end, *inclusive, span))
+            }
+            AstKind::PatternUnsupported(what) => Err(CompileError::TypeError {
+                message: format!("this pattern form is not supported inside quote blocks yet: {}", what),
+                span,
+            }),
             AstKind::PatternConstructor { name, args } => {
                 let fields = if args.is_empty() {
                     VariantPatternFields::Unit
