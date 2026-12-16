@@ -3661,16 +3661,20 @@ impl Compiler {
                     ))
                     .collect(),
             },
-            AstKind::FnDef { name, params, body, return_type, is_pub } => {
+            AstKind::FnDef { name, params, param_defaults, body, return_type, is_pub } => {
                 let mut scope: HashSet<String> =
                     params.iter().map(|(n, _)| n.clone()).collect();
                 scope.insert(name.clone());
                 locals.push(scope);
                 let body = Box::new(self.hygienize_ast(body, def_module, locals));
+                let param_defaults = param_defaults.iter()
+                    .map(|d| d.as_ref().map(|e| Box::new(self.hygienize_ast(e, def_module, locals))))
+                    .collect();
                 locals.pop();
                 AstKind::FnDef {
                     name: name.clone(),
                     params: params.clone(),
+                    param_defaults,
                     body,
                     return_type: return_type.clone(),
                     is_pub: *is_pub,
@@ -3897,6 +3901,9 @@ impl Compiler {
                             (name, ty)
                         })
                         .collect(),
+                    param_defaults: clause.params.iter()
+                        .map(|p| p.default.as_ref().map(|d| Box::new(self.expr_to_ast_value(d))))
+                        .collect(),
                     body: Box::new(self.expr_to_ast_value(&clause.body)),
                     return_type: clause.return_type.as_ref()
                         .map(|t| self.type_expr_to_string(t)),
@@ -3924,7 +3931,7 @@ impl Compiler {
                         return Err(CompileError::TypeError { message: msg, span: decorator.span });
                     }
                     // Extract body expression and any generated functions
-                    self.extract_body_and_generated_fns(&expanded_ast, decorator, &current_def.name.node)?
+                    self.extract_body_and_generated_fns(&expanded_ast, decorator, &current_def.name.node, clause.params.len())?
                 } else {
                     // For non-quote bodies, substitute variable references
                     (self.substitute_vars_in_expr(template_body, &substitutions)?, vec![])
@@ -3965,7 +3972,7 @@ impl Compiler {
 
     /// Extract the body expression and any generated function definitions from an expanded AST.
     /// Handles AstKind::Items containing both expressions and FnDefs.
-    fn extract_body_and_generated_fns(&self, ast: &AstValue, decorator: &Decorator, decorated_name: &str) -> Result<(Expr, Vec<FnDef>), CompileError> {
+    fn extract_body_and_generated_fns(&self, ast: &AstValue, decorator: &Decorator, decorated_name: &str, decorated_arity: usize) -> Result<(Expr, Vec<FnDef>), CompileError> {
         use value::AstKind;
 
         match &ast.kind {
@@ -4023,8 +4030,12 @@ impl Compiler {
                 // the decorated function's own (a spliced ~fn) is not a new
                 // function: its body becomes the decorated function's body.
                 for stmt in stmts {
-                    if let AstKind::FnDef { name, body, .. } = &stmt.kind {
-                        if name == decorated_name {
+                    if let AstKind::FnDef { name, params, body, .. } = &stmt.kind {
+                        // Same name but a different arity is a GENERATED
+                        // OVERLOAD sibling, not the spliced ~fn: taking its
+                        // body as the decorated body would compile it against
+                        // the decorated clause's parameters.
+                        if name == decorated_name && params.len() == decorated_arity {
                             decorated_body = Some(self.ast_value_to_expr(body)?);
                         } else if let Some(fn_def) = self.ast_fndef_to_fndef(stmt)? {
                             generated_fns.push(fn_def);
@@ -4037,8 +4048,8 @@ impl Compiler {
 
                 // The result slot may also hold a FnDef: a quote ending in a
                 // spliced ~fn or an eval that defines a function.
-                if let AstKind::FnDef { name, body, .. } = &result.kind {
-                    if name == decorated_name {
+                if let AstKind::FnDef { name, params, body, .. } = &result.kind {
+                    if name == decorated_name && params.len() == decorated_arity {
                         decorated_body = Some(self.ast_value_to_expr(body)?);
                     } else if let Some(fn_def) = self.ast_fndef_to_fndef(result)? {
                         generated_fns.push(fn_def);
@@ -4116,20 +4127,25 @@ impl Compiler {
     fn ast_fndef_to_fndef(&self, ast: &AstValue) -> Result<Option<FnDef>, CompileError> {
         use value::AstKind;
 
-        if let AstKind::FnDef { name, params, body, return_type, is_pub } = &ast.kind {
-            // Convert params
+        if let AstKind::FnDef { name, params, param_defaults, body, return_type, is_pub } = &ast.kind {
+            // Convert params, keeping each parameter's default expression
             let fn_params: Vec<FnParam> = params.iter()
-                .map(|(pname, ptype)| {
-                    FnParam {
+                .enumerate()
+                .map(|(i, (pname, ptype))| {
+                    let default = param_defaults.get(i)
+                        .and_then(|d| d.as_ref())
+                        .map(|d| self.ast_value_to_expr(d))
+                        .transpose()?;
+                    Ok(FnParam {
                         pattern: Pattern::Var(Ident {
                             node: pname.clone(),
                             span: Span::default(),
                         }),
                         ty: ptype.as_ref().map(|t| self.string_to_type_expr(t)),
-                        default: None,
-                    }
+                        default,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<FnParam>, CompileError>>()?;
 
             // Convert body
             let body_expr = self.ast_value_to_expr(body)?;
@@ -4835,9 +4851,12 @@ impl Compiler {
                     AstKind::PatternRange { .. } | AstKind::PatternUnsupported(_)) => kind.clone(),
 
             // FnDef - recursively process the body
-            AstKind::FnDef { name, params, body, return_type, is_pub } => AstKind::FnDef {
+            AstKind::FnDef { name, params, param_defaults, body, return_type, is_pub } => AstKind::FnDef {
                 name: name.clone(),
                 params: params.clone(),
+                param_defaults: param_defaults.iter()
+                    .map(|d| d.as_ref().map(|e| Box::new(self.substitute_splices_in_ast(e, substitutions))))
+                    .collect(),
                 body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
                 return_type: return_type.clone(),
                 is_pub: *is_pub,
@@ -5776,9 +5795,13 @@ impl Compiler {
                     let return_type = fn_def.clauses[0].return_type.as_ref()
                         .map(|t| self.type_expr_name(t));
 
+                    let param_defaults: Vec<Option<Box<AstValue>>> = fn_def.clauses[0].params.iter()
+                        .map(|p| p.default.as_ref().map(|d| Box::new(self.expr_to_ast_value(d))))
+                        .collect();
                     ast_items.push(AstValue::new(AstKind::FnDef {
                         name: fn_def.name.node.clone(),
                         params,
+                        param_defaults,
                         body: Box::new(body),
                         return_type,
                         is_pub: matches!(fn_def.visibility, Visibility::Public),
@@ -5818,6 +5841,9 @@ impl Compiler {
                             AstValue::new(AstKind::FnDef {
                                 name: method.name.node.clone(),
                                 params,
+                                param_defaults: method.clauses[0].params.iter()
+                                    .map(|p| p.default.as_ref().map(|d| Box::new(self.expr_to_ast_value(d))))
+                                    .collect(),
                                 body: Box::new(body),
                                 return_type,
                                 is_pub: false,
@@ -22992,6 +23018,46 @@ impl Compiler {
                 (key, (names, defaults))
             })
             .collect();
+        // A local function and an imported one with the same bare name form
+        // ONE overload set (same rule as resolve_function_call_named): include
+        // the imported bases' overloads, otherwise a named argument that only
+        // exists on the imported overload can never be mapped and the local
+        // overload's parameter list is reported as the only valid one.
+        {
+            let unqualified = base_name.rsplit('.').next().unwrap_or(base_name);
+            for imported_base in self.imported_alias_bases(unqualified) {
+                if imported_base.as_str() == resolved.as_str()
+                    || self.prelude_functions.contains(imported_base.as_str())
+                {
+                    continue;
+                }
+                let import_prefix = format!("{}/", imported_base);
+                for (key, def) in &self.fn_asts {
+                    if !key.starts_with(&import_prefix) || def.clauses.is_empty() {
+                        continue;
+                    }
+                    if candidates.iter().any(|(k, _)| *k == key) {
+                        continue;
+                    }
+                    // A re-exported overload reached under another base is the
+                    // same function: skip keys whose signature suffix is
+                    // already present.
+                    let suffix = key.split_once('/').map(|x| x.1);
+                    if suffix.is_some_and(|s| candidates.iter()
+                        .any(|(k, _)| k.split_once('/').map(|x| x.1) == Some(s)))
+                    {
+                        continue;
+                    }
+                    let names: Vec<Option<String>> = def.clauses[0].params.iter()
+                        .map(|p| self.pattern_binding_name(&p.pattern))
+                        .collect();
+                    let defaults: Vec<Option<Expr>> = def.clauses[0].params.iter()
+                        .map(|p| p.default.clone())
+                        .collect();
+                    candidates.push((key, (names, defaults)));
+                }
+            }
+        }
         candidates.sort_by(|a, b| a.0.cmp(b.0));
         if candidates.len() <= 1
             || (named_arg_names.is_empty() && total_args.is_none() && provided_arg_types.is_empty())

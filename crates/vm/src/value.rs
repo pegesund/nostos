@@ -366,6 +366,10 @@ pub enum AstKind {
     FnDef {
         name: String,
         params: Vec<(String, Option<String>)>, // (name, optional type)
+        /// Default-value expression per parameter (None = required). Kept
+        /// separately from `params` so generated overloads with optional
+        /// parameters keep their defaults through template expansion.
+        param_defaults: Vec<Option<Box<AstValue>>>,
         body: Box<AstValue>,
         return_type: Option<String>,
         /// Whether the definition was written `pub` (kept so generated

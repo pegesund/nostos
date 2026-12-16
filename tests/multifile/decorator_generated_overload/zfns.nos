@@ -1,0 +1,4 @@
+use zdec.*
+
+@withTagged
+pub fmt(a: String) -> String = a ++ "-plain"

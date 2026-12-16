@@ -1,0 +1,22 @@
+# expect: "a-plain;b=T=5;c=U=9"
+# A decorator may ~eval-generate an OVERLOAD of the decorated function
+# (same name, different arity). That sibling used to be mistaken for the
+# spliced ~fn because only the name was compared: its body was taken as
+# the decorated function's new body and compiled against the decorated
+# clause's parameters ("cannot find value `tag` in this scope"), and the
+# generated parameter defaults were dropped by the AST round-trip
+# ("Wrong number of arguments: expected 3, found 2").
+template withTagged(fn) = quote {
+    ~fn
+    ~eval("pub " ++ ~fn.name ++ "(a: String, tag: String, n: Int = 5) -> String = a ++ \"=\" ++ tag ++ \"=\" ++ show(n)")
+}
+
+@withTagged
+fmt(a: String) -> String = a ++ "-plain"
+
+main() = {
+    r1 = fmt("a")
+    r2 = fmt("b", "T")
+    r3 = fmt("c", "U", n: 9)
+    "${r1};${r2};${r3}"
+}

@@ -1,0 +1,15 @@
+# expect: "a-local;b-T;c-Y-9"
+# A local fmt and imported fmt overloads form ONE overload set. The
+# named-arg parameter mapping only considered the local overload, so
+# "c".fmt(n: 9) failed with "unknown named argument 'n'; valid parameter
+# names are: a" even though the imported 3-param overload fits.
+use zfmt.*
+
+fmt(a: String) -> String = a ++ "-local"
+
+main() = {
+    r1 = fmt("a")
+    r2 = fmt("b", "T")
+    r3 = "c".fmt(n: 9)
+    "${r1};${r2};${r3}"
+}

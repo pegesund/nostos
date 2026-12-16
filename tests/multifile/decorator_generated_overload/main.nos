@@ -1,0 +1,11 @@
+# expect: "a-plain;b=T=5;c=U=9"
+# The decorator-generated overload (with a defaulted param) must be
+# importable and callable cross-module, positionally and with named args.
+use zfns.*
+
+main() = {
+    r1 = fmt("a")
+    r2 = fmt("b", "T")
+    r3 = "c".fmt("U", n: 9)
+    "${r1};${r2};${r3}"
+}

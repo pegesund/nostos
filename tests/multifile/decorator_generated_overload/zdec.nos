@@ -1,0 +1,4 @@
+pub template withTagged(fn) = quote {
+    ~fn
+    ~eval("pub " ++ ~fn.name ++ "(a: String, tag: String, n: Int = 5) -> String = a ++ \"=\" ++ tag ++ \"=\" ++ show(n)")
+}
