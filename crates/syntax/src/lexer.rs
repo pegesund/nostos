@@ -228,20 +228,16 @@ pub enum Token {
     Float(String),
 
     // String literal (double-quoted), with support for ${...} interpolations
-    // that may contain inner double-quoted strings. Holds the source text
-    // between the quotes, escapes unprocessed: the parser processes them in
-    // the literal parts, and parses `${...}` from the source text so its
-    // spans point into the file (see unescape_string).
+    // that may contain inner double-quoted strings.
     #[regex(r#"""#, lex_string_with_interpolation)]
     String(String),
 
     // String literal (single-quoted) - allows embedding double quotes without escaping
     // e.g., '{"name": "John"}' for JSON
     // Requires 2+ characters to avoid conflict with Char literals
-    // Holds the source text between the quotes, like String.
     #[regex(r"'([^'\\]|\\.){2,}'", |lex| {
         let s = lex.slice();
-        Some(s[1..s.len()-1].to_string())
+        Some(parse_string_escapes_single(&s[1..s.len()-1]))
     })]
     SingleQuoteString(String),
 
@@ -370,15 +366,20 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
     //   - interpolation blocks: ${...} which may contain nested strings and braces
     let remainder = lex.remainder();
     let mut chars = remainder.char_indices().peekable();
-    // raw_content: the bytes between the opening `"` and the closing `"`
-    let content_end;
+    // The token value is built piecewise: literal runs get their escapes
+    // decoded here, while `${...}` segments are copied RAW. The parser's
+    // segment scanner needs the escapes intact — once `\"` has been decoded
+    // to `"`, a nested string literal's boundary is indistinguishable from
+    // its contents.
+    let mut out = String::new();
+    let mut lit_start = 0usize;
 
     loop {
         match chars.next() {
             None => return None, // unterminated string
             Some((i, '"')) => {
                 // Closing quote found
-                content_end = i;
+                out.push_str(&parse_string_escapes(&remainder[lit_start..i]));
                 // Bump lexer past the content and the closing quote
                 lex.bump(i + 1);
                 break;
@@ -387,7 +388,7 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
                 // Skip the next character (escape sequence)
                 chars.next();
             }
-            Some((_, '$')) => {
+            Some((seg_start, '$')) => {
                 // Peek at next char: only enter interpolation mode if it's `{`
                 // Do NOT consume the peeked char here — let the outer loop handle it.
                 match chars.peek() {
@@ -400,9 +401,12 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
                             match chars.next() {
                                 None => return None, // unterminated interpolation
                                 Some((_, '{')) => depth += 1,
-                                Some((_, '}')) => {
+                                Some((seg_end, '}')) => {
                                     depth -= 1;
                                     if depth == 0 {
+                                        out.push_str(&parse_string_escapes(&remainder[lit_start..seg_start]));
+                                        out.push_str(&remainder[seg_start..=seg_end]);
+                                        lit_start = seg_end + 1;
                                         break;
                                     }
                                 }
@@ -441,13 +445,7 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
         }
     }
 
-    Some(remainder[..content_end].to_string())
-}
-
-/// The value of a string token's text, with its escapes processed. Single-
-/// and double-quoted strings have the same escapes.
-pub fn unescape_string(raw: &str) -> String {
-    parse_string_escapes(raw)
+    Some(out)
 }
 
 /// Callback for Hash token - only match if followed by '{' (for set literals)
@@ -481,6 +479,39 @@ fn parse_char(s: &str) -> Option<char> {
 
 /// Parse string with escape sequences (for double-quoted strings).
 fn parse_string_escapes(s: &str) -> String {
+    let mut result = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                let escaped = match next {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '\\' => '\\',
+                    '\'' => '\'',
+                    '"' => '"',
+                    '0' => '\0',
+                    _ => {
+                        result.push(c);
+                        continue;
+                    }
+                };
+                chars.next();
+                result.push(escaped);
+            } else {
+                result.push(c);
+            }
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+/// Parse string with escape sequences (for single-quoted strings).
+/// Same as parse_string_escapes but uses \' to escape single quotes.
+fn parse_string_escapes_single(s: &str) -> String {
     let mut result = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

@@ -1,0 +1,4 @@
+# expect_error: unknown constant `B` in const initializer
+const A = B
+
+main() = A

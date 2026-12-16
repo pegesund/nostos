@@ -1,0 +1,6 @@
+# expect: 10
+# A const may reference a const imported from a module that sorts LATER
+# (zbase after alpha): deferred evaluation retries after all metadata passes.
+use alpha.{SCALED}
+
+main() = SCALED

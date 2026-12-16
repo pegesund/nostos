@@ -1,0 +1,13 @@
+# A when-clause bound must let the impl body call the bound's methods on
+# the type parameter (x.area() with T: Area), including through a lambda.
+# expect: 8
+
+trait Area area(self) -> Int end
+
+type Rect = Rect { w: Int, h: Int }
+type Pack[T] = Pack { items: List[T] }
+
+Rect: Area area(self) = self.w * self.h end
+Pack[T]: Area when T: Area area(self) = self.items.map(x => x.area()).sum() end
+
+main() = Pack(items: [Rect(w: 1, h: 2), Rect(w: 2, h: 3)]).area()

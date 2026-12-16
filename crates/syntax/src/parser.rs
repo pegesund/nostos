@@ -3,7 +3,7 @@
 use chumsky::prelude::*;
 
 use crate::ast::*;
-use crate::lexer::{Token, unescape_string};
+use crate::lexer::Token;
 
 /// Parse error type
 pub type ParseError<'a> = Simple<Token>;
@@ -378,63 +378,115 @@ fn any_ident() -> impl Parser<Token, Ident, Error = Simple<Token>> + Clone {
     })
 }
 
-/// Parse a string token's text into a StringLit, handling `${expr}`
-/// interpolation. `raw` is the source text between the quotes, starting at
-/// byte `offset` of the source. Escapes are processed in the literal parts
-/// only. Each `${...}` is parsed from the source text, at its own place in
-/// the source, so the spans in it point into the file.
-fn parse_string_lit(raw: &str, offset: usize) -> StringLit {
-    if !raw.contains("${") {
-        return StringLit::Plain(unescape_string(raw));
+/// Parse a string into a StringLit, handling `${expr}` interpolation.
+/// `base` is the byte offset of the string's content in the source file
+/// (the token start plus the opening quote). Interpolation segments are
+/// parsed standalone, so without rebasing every segment's spans would start
+/// at 0 and collide across segments — two `${x.m()}` calls in one module
+/// would share a span, corrupting span-keyed method-resolution tables. The
+/// segment text is padded with `base + segment offset` blanks before
+/// parsing, which the lexer skips, so token spans land at (near-)real file
+/// positions. Escape decoding in literal runs can shift the offset slightly;
+/// spans stay unique and identical across compiler phases, which is what
+/// correctness needs.
+fn parse_string_lit(s: &str, base: usize) -> StringLit {
+    if !s.contains("${") {
+        return StringLit::Plain(s.to_string());
     }
 
     let mut parts: Vec<StringPart> = Vec::new();
-    let mut pos = 0;
+    let mut remaining = s;
 
-    while pos < raw.len() {
-        let remaining = &raw[pos..];
-        let Some(start) = remaining.find("${") else {
-            // No more interpolations, add remaining as literal
-            parts.push(StringPart::Lit(unescape_string(remaining)));
-            break;
-        };
-        // Add literal part before ${
-        if start > 0 {
-            parts.push(StringPart::Lit(unescape_string(&remaining[..start])));
-        }
-
-        // Find matching closing brace (handling nested braces)
-        let expr_start = start + 2;
-        let mut depth = 1;
-        let mut end = expr_start;
-        for (i, ch) in remaining[expr_start..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = expr_start + i;
-                        break;
-                    }
-                }
-                _ => {}
+    while !remaining.is_empty() {
+        if let Some(start) = remaining.find("${") {
+            // `\${` escapes interpolation: the lexer leaves the unknown escape
+            // `\$` untouched, so a backslash immediately before `${` means
+            // "literal ${...}": drop the backslash, keep the text, move on.
+            if start > 0 && remaining.as_bytes()[start - 1] == b'\\' {
+                parts.push(StringPart::Lit(format!("{}{}", &remaining[..start - 1], "${")));
+                remaining = &remaining[start + 2..];
+                continue;
             }
-        }
+            // Add literal part before ${
+            if start > 0 {
+                parts.push(StringPart::Lit(remaining[..start].to_string()));
+            }
 
-        if depth != 0 {
-            // Unmatched brace, treat rest as literal
-            parts.push(StringPart::Lit(unescape_string(remaining)));
+            // Find matching closing brace. Byte offsets via char_indices —
+            // a char index is NOT a byte offset once the expression holds a
+            // multibyte char. Nested string literals are skipped, so a brace
+            // or quote inside "..." or '...' cannot end the interpolation,
+            // mirroring the lexer's scan.
+            let expr_start = start + 2;
+            let mut depth = 1;
+            let mut end = expr_start;
+            let mut it = remaining[expr_start..].char_indices();
+
+            while let Some((i, ch)) = it.next() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = expr_start + i;
+                            break;
+                        }
+                    }
+                    '"' => {
+                        while let Some((_, c)) = it.next() {
+                            match c {
+                                '"' => break,
+                                '\\' => {
+                                    it.next();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    '\'' => {
+                        while let Some((_, c)) = it.next() {
+                            match c {
+                                '\'' => break,
+                                '\\' => {
+                                    it.next();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if depth == 0 {
+                // Successfully found matching brace
+                let expr_str = &remaining[expr_start..end];
+                // Parse the expression, rebased to its position in the file.
+                let consumed = s.len() - remaining.len();
+                let padded = format!("{}{}", " ".repeat(base + consumed + expr_start), expr_str);
+                let (parsed_expr, errors) = crate::parser::parse_expr(&padded);
+                if let Some(expr) = parsed_expr {
+                    if errors.is_empty() {
+                        parts.push(StringPart::Expr(expr));
+                    } else {
+                        // Parsing had errors, treat as literal
+                        parts.push(StringPart::Lit(format!("${{{}}}", expr_str)));
+                    }
+                } else {
+                    // Couldn't parse, treat as literal
+                    parts.push(StringPart::Lit(format!("${{{}}}", expr_str)));
+                }
+                remaining = &remaining[end + 1..];
+            } else {
+                // Unmatched brace, treat rest as literal
+                parts.push(StringPart::Lit(remaining.to_string()));
+                break;
+            }
+        } else {
+            // No more interpolations, add remaining as literal
+            parts.push(StringPart::Lit(remaining.to_string()));
             break;
         }
-
-        let expr_str = &remaining[expr_start..end];
-        let (parsed_expr, errors) = parse_expr_at(expr_str, offset + pos + expr_start);
-        match parsed_expr {
-            Some(expr) if errors.is_empty() => parts.push(StringPart::Expr(expr)),
-            // Couldn't parse, treat as literal
-            _ => parts.push(StringPart::Lit(unescape_string(&format!("${{{}}}", expr_str)))),
-        }
-        pos += end + 1;
     }
 
     if parts.is_empty() {
@@ -654,7 +706,7 @@ fn pattern() -> impl Parser<Token, Pattern, Error = Simple<Token>> + Clone {
         });
 
         let string = filter_map(|span, tok| match tok {
-            Token::String(s) | Token::SingleQuoteString(s) => Ok(Pattern::String(unescape_string(&s), to_span(span))),
+            Token::String(s) | Token::SingleQuoteString(s) => Ok(Pattern::String(s, to_span(span))),
             _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
         });
 
@@ -763,7 +815,7 @@ fn pattern() -> impl Parser<Token, Pattern, Error = Simple<Token>> + Clone {
         let map_key = choice((
             filter_map(|span, tok| match tok {
                 Token::Int(n) => Ok(Expr::Int(n, to_span(span))),
-                Token::String(s) | Token::SingleQuoteString(s) => Ok(Expr::String(StringLit::Plain(unescape_string(&s)), to_span(span))),
+                Token::String(s) | Token::SingleQuoteString(s) => Ok(Expr::String(StringLit::Plain(s), to_span(span))),
                 Token::True => Ok(Expr::Bool(true, to_span(span))),
                 Token::False => Ok(Expr::Bool(false, to_span(span))),
                 Token::Char(c) => Ok(Expr::Char(c, to_span(span))),
@@ -930,8 +982,10 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
         });
 
         let string = filter_map(|span: std::ops::Range<usize>, tok| match tok {
-            // The text starts after the opening quote.
-            Token::String(s) | Token::SingleQuoteString(s) => Ok(Expr::String(parse_string_lit(&s, span.start + 1), to_span(span))),
+            Token::String(s) | Token::SingleQuoteString(s) => {
+                let base = span.start + 1;
+                Ok(Expr::String(parse_string_lit(&s, base), to_span(span)))
+            }
             _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
         });
 
@@ -2735,7 +2789,7 @@ fn use_stmt() -> impl Parser<Token, UseStmt, Error = Simple<Token>> + Clone {
 fn test_def() -> impl Parser<Token, TestDef, Error = Simple<Token>> + Clone {
     just(Token::Test)
         .ignore_then(filter_map(|span, tok| match tok {
-            Token::String(s) | Token::SingleQuoteString(s) => Ok(unescape_string(&s)),
+            Token::String(s) | Token::SingleQuoteString(s) => Ok(s),
             _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
         }))
         .then_ignore(just(Token::Eq))
@@ -2769,7 +2823,7 @@ fn extern_decl() -> impl Parser<Token, ExternDecl, Error = Simple<Token>> + Clon
         .then(type_expr())
         .then_ignore(just(Token::From))
         .then(filter_map(|span, tok| match tok {
-            Token::String(s) | Token::SingleQuoteString(s) => Ok(unescape_string(&s)),
+            Token::String(s) | Token::SingleQuoteString(s) => Ok(s),
             _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
         }))
         .map(|(((name, params), return_type), from)| ExternKind::Function {
@@ -3027,16 +3081,9 @@ fn unclosed_delimiter_error(
 
 /// Parse a single expression (useful for REPL).
 pub fn parse_expr(source: &str) -> (Option<Expr>, Vec<Simple<Token>>) {
-    parse_expr_at(source, 0)
-}
-
-/// Parse an expression that starts at byte `offset` of a larger source, so
-/// its spans point into that source.
-fn parse_expr_at(source: &str, offset: usize) -> (Option<Expr>, Vec<Simple<Token>>) {
     // Filter out comment tokens - they're kept for syntax highlighting only
     let tokens: Vec<_> = crate::lexer::lex(source)
         .filter(|(tok, _)| !matches!(tok, Token::Comment | Token::MultiLineComment))
-        .map(|(tok, span)| (tok, span.start + offset..span.end + offset))
         .collect();
 
     // Merge `-128i8` style negated out-of-range literals into single tokens
@@ -3049,10 +3096,9 @@ fn parse_expr_at(source: &str, offset: usize) -> (Option<Expr>, Vec<Simple<Token
         return (None, out_of_range_errors);
     }
 
-    let end_at = offset + len;
     let (result, errors) = expr()
         .then_ignore(end())
-        .parse_recovery(chumsky::Stream::from_iter(end_at..end_at + 1, tokens.into_iter()));
+        .parse_recovery(chumsky::Stream::from_iter(len..len + 1, tokens.into_iter()));
 
     (result, errors)
 }

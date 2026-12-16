@@ -1,0 +1,7 @@
+use ztrait.*
+
+pub type Rect = Rect { w: Int, h: Int }
+pub type Duo[A, B] = Duo { left: A, right: B }
+
+Rect: Area area(self) = self.w * self.h end
+Duo[A, B]: Area when A: Area, B: Area area(self) = self.left.area() + self.right.area() end

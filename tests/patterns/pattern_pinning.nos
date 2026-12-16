@@ -1,0 +1,17 @@
+# expect: "-1;110;11;10;eq;ne"
+# Pattern-variable pinning: a pattern var naming an existing IMMUTABLE local
+# compiles to an equality test (Erlang-style); a MUTABLE local is rebound by
+# the match and the assignment is visible after it. Duplicate vars in one
+# pattern pin against each other: (x, x) tests equality of the elements.
+main() = {
+    v = 5
+    a = match 10 { v -> v, _ -> -1 }          # pin 5 != 10 -> -1
+    w = 10
+    b = match 10 { w -> w + 100, _ -> -1 }    # pin 10 == 10 -> 110
+    var m = 5
+    c = match 10 { m -> m + 1, _ -> -1 }      # mutable: rebind -> 11
+    d = m                                      # rebinding leaked: 10
+    e = match (3, 3) { (x, x) -> "eq", _ -> "ne" }
+    f = match (3, 4) { (y, y) -> "eq", _ -> "ne" }
+    "${a};${b};${c};${d};${e};${f}"
+}

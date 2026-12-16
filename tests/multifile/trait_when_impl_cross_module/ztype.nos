@@ -1,0 +1,1 @@
+pub type Rect = Rect { w: Int, h: Int }

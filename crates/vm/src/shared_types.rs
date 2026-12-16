@@ -324,7 +324,7 @@ impl SendableMapKey {
             SendableMapKey::Bool(b) => b.to_string(),
             SendableMapKey::Char(c) => format!("'{}'", c),
             SendableMapKey::Int64(i) => i.to_string(),
-            SendableMapKey::String(s) => format!("\"{}\"", s),
+            SendableMapKey::String(s) => format!("\"{}\"", escape_shown_string(s)),
             SendableMapKey::Record { type_name, field_names, fields } => {
                 let fields_str: Vec<_> = field_names.iter().zip(fields.iter())
                     .map(|(n, v)| format!("{}: {}", n, v.display()))
@@ -1129,6 +1129,24 @@ pub fn empty_shared_map() -> SharedMap {
     Arc::new(ImblHashMap::new())
 }
 
+/// Escape a string for quoted display (show): backslashes, quotes and the
+/// common control characters, so the shown form is unambiguous and stays on
+/// one line.
+pub fn escape_shown_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 impl SharedMapKey {
     /// Display the key for debugging.
     pub fn display(&self) -> String {
@@ -1144,7 +1162,7 @@ impl SharedMapKey {
             SharedMapKey::UInt16(i) => i.to_string(),
             SharedMapKey::UInt32(i) => i.to_string(),
             SharedMapKey::UInt64(i) => i.to_string(),
-            SharedMapKey::String(s) => format!("\"{}\"", s),
+            SharedMapKey::String(s) => format!("\"{}\"", escape_shown_string(s)),
             SharedMapKey::Record { type_name, field_names, fields } => {
                 let fields_str: Vec<_> = field_names.iter().zip(fields.iter())
                     .map(|(n, v)| format!("{}: {}", n, v.display()))
@@ -1182,7 +1200,7 @@ impl SharedMapValue {
                 }
             }
             SharedMapValue::Pid(p) => format!("<pid:{}>", p),
-            SharedMapValue::String(s) => format!("\"{}\"", s),
+            SharedMapValue::String(s) => format!("\"{}\"", escape_shown_string(s)),
             SharedMapValue::Char(c) => format!("'{}'", c),
             SharedMapValue::List(items) => {
                 let items_str: Vec<_> = items.iter().map(|v| v.display()).collect();

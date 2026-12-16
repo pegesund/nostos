@@ -1,0 +1,25 @@
+# expect: "47;300;1005;20"
+# Template hygiene: a template's unqualified globals resolve in its DEFINING
+# module, even under selective import and even when the target module defines
+# a function with the same name. Quote-local bindings still shadow.
+use ztpl.{logged, scaled, shadowtest, astpl}
+
+# target module's own bump must NOT capture the template's call
+bump(n: Int) -> Int = n + 999999
+
+@logged
+calc(x: Int) -> Int = x * 10
+
+@scaled
+sc(x: Int) -> Int = x + 1
+
+@shadowtest
+sh(x: Int) -> Int = x
+
+main() = {
+    a = calc(4)    # ztpl.bump(40) = 47, not local bump
+    b = sc(2)      # 3 * ztpl.FACTOR = 300
+    c = sh(5)      # quote-local bump = 1000 shadows: 1005
+    d = astpl(3)   # call-form template: ztpl.bump(3) * 2 = 20
+    "${a};${b};${c};${d}"
+}

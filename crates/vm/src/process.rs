@@ -321,17 +321,34 @@ pub fn format_stack_trace(frames: &[CallFrame]) -> String {
     }
 
     let mut result = String::new();
-    // Print frames from innermost (most recent) to outermost
-    for (i, frame) in frames.iter().rev().enumerate() {
+    // Print frames from innermost (most recent) to outermost. A run of
+    // identical frames (deep recursion, especially a stack overflow) is
+    // collapsed to its first line plus a repeat count, so an overflow prints
+    // a few lines instead of tens of thousands.
+    let mut rendered: Vec<String> = Vec::new();
+    for frame in frames.iter().rev() {
         let line = frame.current_line();
         let func_name = &frame.function.name;
         let file_name = frame.function.source_file.as_deref().unwrap_or("unknown");
-
         if line > 0 {
-            result.push_str(&format!("  {}. {} ({}:{})\n", i + 1, func_name, file_name, line));
+            rendered.push(format!("{} ({}:{})", func_name, file_name, line));
         } else {
-            result.push_str(&format!("  {}. {} ({})\n", i + 1, func_name, file_name));
+            rendered.push(format!("{} ({})", func_name, file_name));
         }
+    }
+    let mut i = 0usize;
+    let mut number = 1usize;
+    while i < rendered.len() {
+        let mut run = 1usize;
+        while i + run < rendered.len() && rendered[i + run] == rendered[i] {
+            run += 1;
+        }
+        result.push_str(&format!("  {}. {}\n", number, rendered[i]));
+        if run > 1 {
+            result.push_str(&format!("     ... repeated {} more times\n", run - 1));
+        }
+        number += run;
+        i += run;
     }
     result
 }

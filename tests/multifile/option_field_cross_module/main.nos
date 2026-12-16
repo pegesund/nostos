@@ -1,0 +1,19 @@
+# expect: "a=10;b=<null>"
+# Option fields of a record type defined in ANOTHER module are registered with a
+# module-qualified type name ("stdlib.list.Option[Int]"). makeRecordByName (and
+# the Pg typed-query path on top of it) must still wrap raw/Null values in
+# Some/None - the VM used to match on a literal "Option[" prefix and skipped
+# wrapping for qualified names, so a later match on the field panicked.
+use zmodels.{Row}
+use stdlib.json.{Json, Integer, Null}
+
+descr(r: Row) -> String = match r.score {
+    Some(n) -> show(n)
+    None -> "<null>"
+}
+
+main() = {
+    a: Row = makeRecordByName("zmodels.Row", %{"label": String("a"), "score": Integer(10)})
+    b: Row = makeRecordByName("zmodels.Row", %{"label": String("b"), "score": Null})
+    a.label ++ "=" ++ descr(a) ++ ";" ++ b.label ++ "=" ++ descr(b)
+}

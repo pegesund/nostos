@@ -667,9 +667,23 @@ pub struct BytecodeCache {
     compiler_version: String,
 }
 
+/// A stamp that changes whenever the running compiler binary changes.
+/// CARGO_PKG_VERSION alone is not enough: a rebuilt binary with the same
+/// version string would keep serving bytecode compiled by the old one.
+fn binary_stamp() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(&p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default()
+}
+
 impl BytecodeCache {
     /// Create a new cache manager
     pub fn new(cache_dir: std::path::PathBuf, compiler_version: &str) -> Self {
+        let compiler_version = &format!("{}+{}", compiler_version, binary_stamp());
         let manifest_path = cache_dir.join("manifest.bin");
         let manifest = if manifest_path.exists() {
             load_manifest(&manifest_path).unwrap_or_else(|_| CacheManifest::new(compiler_version))

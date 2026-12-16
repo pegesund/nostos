@@ -785,6 +785,14 @@ impl Compiler {
                 env.bind(mvar_name.clone(), mvar_type, true);
             }
 
+            // Register compile-time constants (qualified) so const reads and
+            // const patterns resolve in this phase too.
+            for (const_name, const_info) in &self.constants {
+                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                env.constant_types.insert(const_name.clone(), const_type.clone());
+                env.bind(const_name.clone(), const_type, false);
+            }
+
             // Module prefixes this module's `use` statements brought into scope,
             // for import-aware constructor resolution.
             {
@@ -1115,6 +1123,22 @@ impl Compiler {
                                 && !short_mvars.iter().any(|(s, _)| s == short)
                             {
                                 short_mvars.push((short.clone(), qualified.clone()));
+                            }
+                            // Imported constants, under their short names.
+                            if let Some(const_info) = self.constants.get(qualified) {
+                                if !ctx.env.bindings.contains_key(short.as_str()) {
+                                    let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                    ctx.env.bind(short.clone(), const_type, false);
+                                }
+                            }
+                        }
+                    }
+                    // The module's own constants, under their short names.
+                    for (const_name, const_info) in &self.constants {
+                        if let Some(rest) = const_name.strip_prefix(&mvar_prefix) {
+                            if !rest.contains('.') && !ctx.env.bindings.contains_key(rest) {
+                                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                ctx.env.bind(rest.to_string(), const_type, false);
                             }
                         }
                     }
@@ -3263,6 +3287,9 @@ impl Compiler {
                     v.split('.').last()
                         .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
                         .unwrap_or(false)
+                        // Imported constants (uppercase) must survive too, so
+                        // batch inference and type_check_fn can resolve them.
+                        || self.constants.contains_key(v.as_str())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -3385,6 +3412,14 @@ impl Compiler {
         // Set module path for qualified name generation
         let old_module_path = std::mem::replace(&mut self.module_path, module_path);
 
+        // Reject invalid top-level bindings now, so a multifile project
+        // reports the real error here instead of a misleading "not defined
+        // in module" at a dependent module's use statement.
+        if let Err(e) = Self::validate_top_level_bindings(&module.items) {
+            self.module_path = old_module_path;
+            return Err(e);
+        }
+
         // Register all public function names
         for item in &module.items {
             if let Item::FnDef(fn_def) = item {
@@ -3498,6 +3533,50 @@ impl Compiler {
 
     /// Pre-register type names and visibility from a module.
     /// Called BEFORE pre_register_module_metadata so that `use module.*` statements
+    /// Retry deferred const definitions (cross-module const references whose
+    /// defining module had not been processed yet). Runs to fixpoint; each
+    /// entry is retried under its own module path and import context.
+    pub fn retry_pending_const_defs(&mut self) {
+        loop {
+            let pending = std::mem::take(&mut self.pending_const_defs);
+            if pending.is_empty() {
+                return;
+            }
+            let before = pending.len();
+            let saved_path = self.module_path.clone();
+            let saved_imports = self.imports.clone();
+            for (const_def, module_path, imports) in pending {
+                self.module_path = module_path.clone();
+                self.imports = imports.clone();
+                if self.compile_const_def(&const_def).is_err() {
+                    self.pending_const_defs.push((const_def, module_path, imports));
+                }
+            }
+            self.module_path = saved_path;
+            self.imports = saved_imports;
+            if self.pending_const_defs.len() >= before {
+                return; // no progress
+            }
+        }
+    }
+
+    /// Report the first const definition that is still unresolvable after all
+    /// modules' metadata passes. Call after the last pre_register_module_metadata.
+    pub fn resolve_pending_const_defs(&mut self) -> Result<(), CompileError> {
+        self.retry_pending_const_defs();
+        let pending = std::mem::take(&mut self.pending_const_defs);
+        if let Some((const_def, module_path, imports)) = pending.into_iter().next() {
+            self.pending_const_module = Some(module_path.join("."));
+            let saved_path = std::mem::replace(&mut self.module_path, module_path);
+            let saved_imports = std::mem::replace(&mut self.imports, imports);
+            let result = self.compile_const_def(&const_def);
+            self.module_path = saved_path;
+            self.imports = saved_imports;
+            result?;
+        }
+        Ok(())
+    }
+
     /// Pre-register top-level value bindings (e.g., `pub pi = 3.14159`) from a module
     /// so that `use module.pi` in other modules can find them regardless of compilation order.
     /// This must be called for ALL modules before any use-statement processing (Pass 1.5b).
@@ -3530,6 +3609,24 @@ impl Compiler {
             }
         }
 
+        // Also pre-register templates, for the same reason: `use module.{tmpl}`
+        // validates existence during metadata pre-registration, and pipelines
+        // that skip compile_module_type_defs_only (e.g. the LSP engine's
+        // load_directory) would otherwise only register a module's templates
+        // in its OWN metadata pass, which can run after the importing module's.
+        for item in &module.items {
+            if let Item::FnDef(fn_def) = item {
+                if fn_def.is_template {
+                    let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
+                    self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
+                    self.templates.insert(qualified_name, fn_def.clone());
+                }
+            }
+        }
+
         self.module_path = old_module_path;
     }
 
@@ -3538,6 +3635,44 @@ impl Compiler {
     /// `use types.*` and `type DrawCmd = Draw(Shape, Color)`, the Color type from
     /// types.nos must be visible in type_visibility before canvas.nos processes
     /// its use statement.
+    /// Pass 1.5a4: a decorated function may GENERATE additional functions
+    /// (a fn-decorator template that splices ~eval'd definitions). `use`
+    /// statements are validated in pass 1.5b against function_visibility,
+    /// so the generated names must be registered before that. Runs after
+    /// pre_register_module_bindings so templates from every module are
+    /// known. Expansion errors are deliberately ignored here; the compile
+    /// phase reports them with proper spans.
+    pub fn pre_register_decorator_generated_fns(&mut self, module: &Module, module_path: Vec<String>) {
+        let old_module_path = std::mem::replace(&mut self.module_path, module_path);
+        self.pre_register_decorator_generated_fns_in_items(&module.items);
+        self.module_path = old_module_path;
+    }
+
+    fn pre_register_decorator_generated_fns_in_items(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::FnDef(fn_def) if !fn_def.is_template && !fn_def.decorators.is_empty() => {
+                    if let Ok((_, generated)) = self.apply_decorators(fn_def) {
+                        for gen_fn in &generated {
+                            let _ = self.register_fn_def_signature(gen_fn);
+                            let qualified = self.qualify_name(&gen_fn.name.node);
+                            // Never downgrade an existing Public entry.
+                            if !matches!(self.function_visibility.get(&qualified), Some(Visibility::Public)) {
+                                self.function_visibility.insert(qualified, gen_fn.visibility);
+                            }
+                        }
+                    }
+                }
+                Item::ModuleDef(module_def) => {
+                    self.module_path.push(module_def.name.node.clone());
+                    self.pre_register_decorator_generated_fns_in_items(&module_def.items);
+                    self.module_path.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn pre_register_module_type_names(&mut self, module: &Module, module_path: Vec<String>) {
         use nostos_syntax::ast::{Item, Visibility};
 
@@ -3675,6 +3810,9 @@ impl Compiler {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
                     let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                     self.templates.insert(qualified_name, fn_def.clone());
                 }
@@ -3720,6 +3858,9 @@ impl Compiler {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
                     let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                     self.templates.insert(qualified_name, fn_def.clone());
                 }
@@ -3809,15 +3950,6 @@ impl Compiler {
             }
         }
 
-        // Pre-register constants so that `use module.{CONST}` and `use module.*`
-        // in other modules can resolve them regardless of module compile order.
-        // (compile_const_def is idempotent: it just inserts into self.constants.)
-        for item in &module.items {
-            if let Item::ConstDef(const_def) = item {
-                self.compile_const_def(const_def)?;
-            }
-        }
-
         // Process use statements (needed for import resolution in trait impls)
         let mut deferred_use_stmts: Vec<&nostos_syntax::ast::UseStmt> = Vec::new();
         for item in &module.items {
@@ -3835,6 +3967,7 @@ impl Compiler {
         for item in &module.items {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
+                    self.template_modules.insert(fn_def.name.node.clone(), self.module_path.join("."));
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                 }
             }
@@ -3879,6 +4012,25 @@ impl Compiler {
             }
         }
 
+        // Compile const definitions now that this module's imports are set up:
+        // a const may reference a constant imported from another module. A
+        // const whose dependency lives in a module whose metadata pass has not
+        // run yet is deferred (with this module's import context) and retried
+        // after each later module's metadata pass; resolve_pending_const_defs
+        // reports what is still unresolvable at the end.
+        for item in &module.items {
+            if let Item::ConstDef(const_def) = item {
+                if self.compile_const_def(const_def).is_err() {
+                    self.pending_const_defs.push((
+                        const_def.clone(),
+                        self.module_path.clone(),
+                        self.imports.clone(),
+                    ));
+                }
+            }
+        }
+        self.retry_pending_const_defs();
+
         // Save per-module imports for batch inference before restoring.
         // This allows batch inference to set up correct function_aliases per module.
         if !self.module_path.is_empty() {
@@ -3890,6 +4042,9 @@ impl Compiler {
                     v.split('.').last()
                         .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
                         .unwrap_or(false)
+                        // Imported constants (uppercase) must survive too, so
+                        // batch inference and type_check_fn can resolve them.
+                        || self.constants.contains_key(v.as_str())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -4007,6 +4162,7 @@ impl Compiler {
         for item in items {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
+                    self.template_modules.insert(fn_def.name.node.clone(), self.module_path.join("."));
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                 }
             }

@@ -1,0 +1,6 @@
+# expect_error: non-exhaustive patterns
+# A guarded arm never makes a match exhaustive: the guard can fail.
+main() = {
+    o = Some(1)
+    match o { Some(n) when n > 0 -> n, None -> -1 }
+}
