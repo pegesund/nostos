@@ -1,0 +1,15 @@
+# expect: "6;blåbær;er gode;10;0;-1"
+# indexOf/lastIndexOf must return CHAR indices, consistent with
+# length/substring/charAt. With multibyte text, find()'s byte offset
+# used to leak through: indexOf("blåbær er gode", " ") was 8, and
+# substring(0, 8) gave "blåbær e".
+
+main() = {
+    s = "blåbær er gode"
+    i = s.indexOf(" ")
+    first = s.substring(0, i)
+    rest = s.substring(i + 1, s.length())
+    last = s.lastIndexOf("g")
+    atLast = s.substring(last, last + 1)
+    "${i};${first};${rest};${last};${s.indexOf("blå")};${s.indexOf("zzz")}"
+}

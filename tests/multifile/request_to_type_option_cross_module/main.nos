@@ -1,0 +1,22 @@
+# expect: "-1;7"
+# requestToType with a cross-module record type: a missing Option field
+# must default to None (regression: starts_with("Option") missed the
+# qualified field type "stdlib.list.Option[Int]")
+use zmodels.*
+
+check(req) = {
+    result: Result[UserParams, String] = requestToType(req, "UserParams")
+    match result {
+        Ok(params) -> match params.age {
+            Some(n) -> n
+            None -> -1
+        }
+        Err(msg) -> -2
+    }
+}
+
+main() = {
+    missing = HttpRequest(1, "GET", "/t", [], "", [("name", "Alice")], [], [], false)
+    present = HttpRequest(2, "GET", "/t", [], "", [("name", "Bob"), ("age", "7")], [], [], false)
+    "${check(missing)};${check(present)}"
+}

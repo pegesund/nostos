@@ -1,0 +1,10 @@
+# expect_error: expected `Int`, found `String`
+# A const pattern's value type must unify with the scrutinee type.
+const NAME = "ada"
+
+f(x: Int) -> String = match x {
+    NAME -> "?"
+    _ -> "other"
+}
+
+main() = f(1)

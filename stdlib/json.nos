@@ -231,14 +231,33 @@ pub parse_value(chars) = {
 
 # --- Stringify helpers ---
 
+# Escape one char for a JSON string literal: the inverse of unescape_char.
+pub escape_json_char(c) = match c {
+    '"' -> "\\\""
+    '\\' -> "\\\\"
+    '\n' -> "\\n"
+    '\t' -> "\\t"
+    '\r' -> "\\r"
+    '\x08' -> "\\b"
+    '\x0C' -> "\\f"
+    _ -> String.from_chars([c])
+}
+
+pub escape_json_chars(chars, acc) = match chars {
+    [] -> acc
+    [c | rest] -> escape_json_chars(rest, acc ++ escape_json_char(c))
+}
+
+pub escape_json_string(s) = escape_json_chars(String.chars(s), "")
+
 pub stringify_array([], acc) = acc
 pub stringify_array([x], acc) = acc ++ stringify(x)
 pub stringify_array([x | rest], acc) = stringify_array(rest, acc ++ stringify(x) ++ ",")
 
 pub stringify_object([], acc) = acc
-pub stringify_object([(k, v)], acc) = acc ++ "\"" ++ k ++ "\":" ++ stringify(v)
+pub stringify_object([(k, v)], acc) = acc ++ "\"" ++ escape_json_string(k) ++ "\":" ++ stringify(v)
 pub stringify_object([(k, v) | rest], acc) =
-    stringify_object(rest, acc ++ "\"" ++ k ++ "\":" ++ stringify(v) ++ ",")
+    stringify_object(rest, acc ++ "\"" ++ escape_json_string(k) ++ "\":" ++ stringify(v) ++ ",")
 
 pub stringify(json) -> String = match json {
     Null -> "null"
@@ -246,7 +265,7 @@ pub stringify(json) -> String = match json {
     Bool(false) -> "false"
     Number(n) -> show(n)
     Integer(n) -> show(n)
-    String(s) -> "\"" ++ s ++ "\""
+    String(s) -> "\"" ++ escape_json_string(s) ++ "\""
     Array(items) -> "[" ++ stringify_array(items, "") ++ "]"
     Object(pairs) -> "{" ++ stringify_object(pairs, "") ++ "}"
 
@@ -282,8 +301,21 @@ pub convertNumber(n: Float, typeName) =
     else if typeName == "BigInt" then n.asBigInt()
     else n  # Float64 or Float
 
+# stdlib's own generic types arrive module-qualified ("stdlib.list.Option[Int]")
+# in field type names whenever the record type is defined in another module.
+# Normalize the base so the builtin branches below still recognize them.
+pub normalizeTypeBase(base) =
+    if base == "stdlib.list.Option" then "Option"
+    else if base == "stdlib.list.Result" then "Result"
+    else base
+
 # Convert a Json value to the expected primitive type
-pub convertPrimitive(json, typeName) =
+pub convertPrimitive(json, typeName) = {
+    (jsonTypeBase, jsonTypeArgs) = parseTypeName(typeName)
+    convertPrimitiveNorm(json, rebuildTypeName(normalizeTypeBase(jsonTypeBase), jsonTypeArgs))
+}
+
+convertPrimitiveNorm(json, typeName) =
     if isNumericType(typeName) then
         match json {
             Number(n) -> convertNumber(n, typeName)
@@ -325,8 +357,12 @@ pub convertPrimitive(json, typeName) =
             [t] -> t
             _ -> throw("Option expects exactly one type argument in " ++ typeName)
         }
+        # Accept both encodings: untagged (null / value) for interop, and the
+        # tagged variant form toJson emits ({"Some": v} / {"None": null}).
         match json {
             Null -> None
+            Object([("None", _)]) -> None
+            Object([("Some", v)]) -> Some(convertPrimitive(v, innerType))
             _ -> Some(convertPrimitive(json, innerType))
         }
     }
@@ -428,16 +464,31 @@ pub getVariantFieldValue(fieldName, jsonValue) = match jsonValue {
     _ -> jsonValue  # Single-field variant: use value directly
 
 }
+# Like getVariantFieldValue, but with the field's position known. reflect()
+# emits multi-field constructor values as positional arrays whatever the
+# fields are called, so the position must come from the field list, not be
+# re-derived from a "_N" field name (named fields have no index in the name).
+pub getVariantFieldValueAt(fieldName, idx, jsonValue) = match jsonValue {
+    Array(items) -> listGet(items, idx)
+    Object(pairs) ->
+        if hasKey(pairs, fieldName)
+        then findField(pairs, fieldName)
+        else jsonValue
+    _ -> jsonValue  # Single-field variant: use value directly
+
+}
 # Build field map for variant constructor
-pub buildVariantFields(ctorFields, jsonValue, acc) = match ctorFields {
+pub buildVariantFields(ctorFields, jsonValue, acc) = buildVariantFieldsAt(ctorFields, 0, jsonValue, acc)
+
+pub buildVariantFieldsAt(ctorFields, idx, jsonValue, acc) = match ctorFields {
     [] -> acc
     [field | rest] -> {
         fieldName = Map.get(field, "name")
         fieldType = Map.get(field, "type")
-        value = getVariantFieldValue(fieldName, jsonValue)
+        value = getVariantFieldValueAt(fieldName, idx, jsonValue)
         convertedValue = convertPrimitive(value, fieldType)
         newAcc = Map.insert(acc, fieldName, convertedValue)
-        buildVariantFields(rest, jsonValue, newAcc)
+        buildVariantFieldsAt(rest, idx + 1, jsonValue, newAcc)
     }
 
 }
@@ -525,7 +576,8 @@ pub substituteTypeParam(fieldType, typeParamMap) =
 # Convert Json to typed value by type name
 # Supports parameterized types like "Result[Int, String]"
 pub fromJsonValue(typeName, json) = {
-    (baseType, typeArgs) = parseTypeName(typeName)
+    (rawBaseType, typeArgs) = parseTypeName(typeName)
+    baseType = normalizeTypeBase(rawBaseType)
 
     # Handle builtin types (primitives and generics) that don't have typeInfo
     if baseType == "List" || baseType == "Option" || baseType == "Map" || baseType == "Result" ||
@@ -612,16 +664,18 @@ pub buildRecordFieldsWithSubs(fields, pairs, typeParamMap, acc) = match fields {
 
 }
 # Build field map for variant constructor with type param substitution
-pub buildVariantFieldsWithSubs(ctorFields, jsonValue, typeParamMap, acc) = match ctorFields {
+pub buildVariantFieldsWithSubs(ctorFields, jsonValue, typeParamMap, acc) = buildVariantFieldsWithSubsAt(ctorFields, 0, jsonValue, typeParamMap, acc)
+
+pub buildVariantFieldsWithSubsAt(ctorFields, idx, jsonValue, typeParamMap, acc) = match ctorFields {
     [] -> acc
     [field | rest] -> {
         fieldName = Map.get(field, "name")
         rawFieldType = Map.get(field, "type")
         fieldType = substituteTypeParam(rawFieldType, typeParamMap)
-        value = getVariantFieldValue(fieldName, jsonValue)
+        value = getVariantFieldValueAt(fieldName, idx, jsonValue)
         convertedValue = convertPrimitive(value, fieldType)
         newAcc = Map.insert(acc, fieldName, convertedValue)
-        buildVariantFieldsWithSubs(rest, jsonValue, typeParamMap, newAcc)
+        buildVariantFieldsWithSubsAt(rest, idx + 1, jsonValue, typeParamMap, newAcc)
     }
 
 

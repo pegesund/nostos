@@ -652,7 +652,7 @@ impl GcMapKey {
             GcMapKey::UInt16(i) => i.to_string(),
             GcMapKey::UInt32(i) => i.to_string(),
             GcMapKey::UInt64(i) => i.to_string(),
-            GcMapKey::String(s) => format!("\"{}\"", s),
+            GcMapKey::String(s) => format!("\"{}\"", crate::shared_types::escape_shown_string(s)),
             GcMapKey::Record { type_name, field_names, fields } => {
                 let fields_str: Vec<_> = field_names.iter().zip(fields.iter())
                     .map(|(n, v)| format!("{}: {}", n, v.show()))
@@ -2339,9 +2339,11 @@ impl Heap {
             (GcValue::UInt16(a), GcValue::UInt16(b)) => Some(a.cmp(b)),
             (GcValue::UInt32(a), GcValue::UInt32(b)) => Some(a.cmp(b)),
             (GcValue::UInt64(a), GcValue::UInt64(b)) => Some(a.cmp(b)),
-            // Floats
-            (GcValue::Float32(a), GcValue::Float32(b)) => a.partial_cmp(b),
-            (GcValue::Float64(a), GcValue::Float64(b)) => a.partial_cmp(b),
+            // Floats: total order so NaN is sortable (it sorts after +inf)
+            // instead of making generic comparison fail. Direct <(/>) on
+            // floats keeps IEEE semantics via the typed comparison path.
+            (GcValue::Float32(a), GcValue::Float32(b)) => Some(a.total_cmp(b)),
+            (GcValue::Float64(a), GcValue::Float64(b)) => Some(a.total_cmp(b)),
             // Decimal
             (GcValue::Decimal(a), GcValue::Decimal(b)) => a.partial_cmp(b),
             // Char
@@ -2443,8 +2445,7 @@ impl Heap {
         match value {
             GcValue::String(ptr) => {
                 if let Some(s) = self.get_string(*ptr) {
-                    let escaped = s.data.replace('\\', "\\\\").replace('"', "\\\"");
-                    format!("\"{}\"", escaped)
+                    format!("\"{}\"", crate::shared_types::escape_shown_string(&s.data))
                 } else {
                     "<invalid string>".to_string()
                 }

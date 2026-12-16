@@ -1,0 +1,12 @@
+# expect: "7;hello;-2;true;21"
+# Constant expressions fold at compile time: consts may reference earlier
+# consts and combine with arithmetic, concatenation and boolean operators.
+const BASE = 2
+const SCALED = BASE * 3 + 1
+const GREETING = "hel" ++ "lo"
+const NEG = -BASE
+const FLAG = true && BASE == 2
+
+use3(x: Int) -> Int = x * SCALED
+
+main() = "${SCALED};${GREETING};${NEG};${FLAG};${use3(3)}"

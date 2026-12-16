@@ -1,0 +1,4 @@
+# Record types defined in another module: field types are module-qualified
+# (age is "stdlib.list.Option[Int]" internally, not "Option[Int]")
+pub type UserParams = { name: String, age: Option[Int] }
+pub type HttpRequest = { id: Int, method: String, path: String, headers: List[(String, String)], body: String, queryParams: List[(String, String)], cookies: List[(String, String)], formParams: List[(String, String)], isWebSocket: Bool }

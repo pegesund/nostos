@@ -1,0 +1,7 @@
+# expect_error: expected `Int`, found `String`
+# An imported mvar's declared type takes part in HM inference.
+use zm.{counter}
+
+calc(x: Int) -> Int = x + counter
+
+main() = calc(4)

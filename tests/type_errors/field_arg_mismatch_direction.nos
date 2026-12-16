@@ -1,0 +1,16 @@
+# expect_error: expected `User`, found `Int`
+# The mismatch direction must reflect provenance, not solve order: greet
+# demands a User (expected), the argument u.age is an Int (found). When
+# the receiver's type came from a function's return type, the deferred
+# HasField constraint used to resolve AFTER the call constraint and the
+# error read backwards ("expected Int, found User").
+
+type User = { name: String, age: Int }
+
+mk() -> User = User(name: "bo", age: 44)
+greet(u: User) -> String = "hi " ++ u.name
+
+main() = {
+    u = mk()
+    greet(u.age)
+}

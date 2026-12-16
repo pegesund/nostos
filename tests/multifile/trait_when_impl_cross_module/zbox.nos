@@ -1,0 +1,5 @@
+use ztrait.*
+
+pub type Pack[T] = Pack { items: List[T] }
+
+Pack[T]: Area when T: Area area(self) = self.items.map(x => x.area()).sum() end

@@ -1,0 +1,17 @@
+# expect: "hei yo;["hei a", "hei b"];hei named;hei nhei n;hei mhei m"
+# Imported fn with 0/1/2-arity overloads: as a value its arity must come
+# from the calling context, and named-argument calls must select the
+# overload that fits the call (param-name lookup used to depend on
+# HashMap iteration order and failed intermittently).
+use zov.*
+
+apply1(f, x) = f(x)
+
+main() = {
+    r1 = apply1(greet, "yo")
+    r2 = ["a", "b"].map(greet)
+    r3 = greet(name: "named")
+    r4 = greet(times: 2, name: "n")
+    r5 = greet(name: "m", times: 2)
+    "${r1};${r2};${r3};${r4};${r5}"
+}

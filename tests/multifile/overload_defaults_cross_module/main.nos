@@ -1,0 +1,15 @@
+# expect: "a-X;b-Y-9;c-Y-3;big:20;b:30"
+# Overloads with different defaults called across modules, bare and
+# module-qualified, with named args: the qualified path used to resolve
+# the overload by arity alone, so zdef.fmt("c", n: 3) hit the 2-param
+# overload and rejected the named argument.
+use zdef.*
+
+main() = {
+    r1 = fmt("a")
+    r2 = fmt("b", n: 9)
+    r3 = zdef.fmt("c", n: 3)
+    r4 = box(2, label: "big")
+    r5 = zdef.box(w: 3)
+    "${r1};${r2};${r3};${r4};${r5}"
+}

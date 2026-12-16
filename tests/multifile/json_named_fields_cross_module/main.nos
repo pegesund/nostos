@@ -1,0 +1,10 @@
+# Roundtrip of a nested record with named constructor fields across modules.
+# expect: "Åse;Oslo;2;true"
+use zmodel.*
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
+
+main() = {
+    p = Person(name: "Åse", age: 33, addr: Addr(city: "Oslo", zip: 150), tags: ["a", "b"])
+    p2: Person = fromJsonValue("zmodel.Person", jsonParse(toJson(p)))
+    "${p2.name};${p2.addr.city};${p2.tags.length()};${p2 == p}"
+}

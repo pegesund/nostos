@@ -1,0 +1,14 @@
+# expect_error: ~eval generated code that does not parse
+# When the ~eval string evaluates fine but is not valid Nostos code, the
+# author must see the generated code in the error - not a misleading
+# "unknown variable `fn`" from the quote degrading into a runtime call.
+
+template bad(fn) = quote {
+    ~fn
+    ~eval("pub " ++ ~fn.name ++ "_x(v: Int -> Int = v")
+}
+
+@bad
+base(x: Int) -> Int = x + 1
+
+main() = base(1)

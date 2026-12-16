@@ -1,0 +1,5 @@
+# Invalid: capitalized top-level binding. In a multifile project the
+# REAL error must be reported here, not as a misleading "`BASE` is not
+# defined in module `zzlate`" at the importing module's use statement.
+pub BASE = 100
+pub label(n: Int) -> String = "v${n}"

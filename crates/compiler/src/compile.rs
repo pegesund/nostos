@@ -1480,6 +1480,21 @@ pub struct Compiler {
     /// Template definitions: qualified name -> FnDef
     /// Templates are compile-time functions for metaprogramming
     templates: HashMap<String, FnDef>,
+    /// Defining module for each template (same keys as `templates`).
+    /// Used to resolve unqualified names in a template's quote body against
+    /// the module the template was defined in (hygiene), so a template can
+    /// call its own module's helpers when expanded in another module.
+    template_modules: HashMap<String, String>,
+    /// Const definitions whose initializers referenced constants not yet
+    /// registered (cross-module ordering); retried after later metadata passes.
+    pub(crate) pending_const_defs: Vec<(ConstDef, Vec<String>, HashMap<String, String>)>,
+    /// Module (dotted path) of the const reported by resolve_pending_const_defs,
+    /// so drivers can render the error against the right source file.
+    pub pending_const_module: Option<String>,
+    /// Which functions were compiled using each compile-time-baked definition
+    /// (canonical template or constant name -> qualified user function names).
+    /// Lets the editor re-expand dependents when the definition changes.
+    compile_time_users: HashMap<String, HashSet<String>>,
     /// Current decorator expansion context (for error messages)
     /// Contains (decorator_name, decorator_span, template_span) when inside apply_decorators
     current_decorator_context: Option<(String, Span, Span)>,
@@ -1505,6 +1520,11 @@ pub struct Compiler {
     /// Counter for generating unique identifiers in templates (gensym)
     /// Uses Cell for interior mutability since substitute_splices_in_ast takes &self
     gensym_counter: std::cell::Cell<u64>,
+    /// Set when ~eval in a template quote evaluates its argument to a string
+    /// but that string fails to PARSE as Nostos code. Without surfacing this,
+    /// the ~eval silently degrades into a runtime eval call with unresolved
+    /// splices, and the author sees an unrelated "unknown variable" error.
+    template_eval_error: std::cell::RefCell<Option<String>>,
     /// Cached base TypeEnv for try_hm_inference. Built lazily on first use per compilation pass.
     /// Contains everything stable during Pass 2: standard_env, types, traits, impls, builtins,
     /// mvars, top_level_bindings, pending_fn_signatures. Excludes volatile parts: self.functions,
@@ -1680,6 +1700,8 @@ pub struct TraitImplInfo {
     pub type_name: String,
     pub trait_name: String,
     pub method_names: Vec<String>,  // Maps to qualified function names like "Point.Show.show"
+    /// when-clause bounds: type param name -> required traits
+    pub constraints: Vec<(String, Vec<String>)>,
 }
 
 /// Determine the implicit type string of a literal pattern, e.g. Pattern::Int → "Int".
@@ -1836,6 +1858,10 @@ impl Compiler {
             checked_bindings: HashMap::new(),
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
+            template_modules: HashMap::new(),
+            compile_time_users: HashMap::new(),
+            pending_const_defs: Vec::new(),
+            pending_const_module: None,
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -1844,6 +1870,7 @@ impl Compiler {
             trait_method_ufcs_signatures: HashMap::new(),
             generated_items: Vec::new(),
             gensym_counter: std::cell::Cell::new(0),
+            template_eval_error: std::cell::RefCell::new(None),
             cached_hm_base_env: None,
         };
 
@@ -2597,6 +2624,10 @@ impl Compiler {
             checked_bindings: HashMap::new(),
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
+            template_modules: HashMap::new(),
+            compile_time_users: HashMap::new(),
+            pending_const_defs: Vec::new(),
+            pending_const_module: None,
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -2605,6 +2636,7 @@ impl Compiler {
             trait_method_ufcs_signatures: HashMap::new(),
             generated_items: Vec::new(),
             gensym_counter: std::cell::Cell::new(0),
+            template_eval_error: std::cell::RefCell::new(None),
             cached_hm_base_env: None,
         };
 
@@ -2728,13 +2760,42 @@ impl Compiler {
             Expr::Char(c, _) => AstKind::Char(*c),
             Expr::Unit(_) => AstKind::Unit,
             Expr::String(StringLit::Plain(s), _) => AstKind::String(s.clone()),
-            Expr::String(StringLit::Interpolated(parts), _) => {
-                // For interpolated strings, just join the parts for now
-                let s: String = parts.iter().map(|p| match p {
-                    StringPart::Lit(s) => s.clone(),
-                    StringPart::Expr(e) => format!("${{{:?}}}", e),
-                }).collect();
-                AstKind::String(s)
+            Expr::String(StringLit::Interpolated(parts), span) => {
+                // Desugar to `"lit" ++ show(expr) ++ ...` (the same semantics
+                // compile_interpolated_string emits) so expression parts -
+                // including splices like ${~fn.name} inside quote blocks -
+                // keep their structure and expand at template expansion,
+                // instead of leaking a Debug-formatted AST into the string.
+                let mk_show = |e: &Expr| -> Expr {
+                    Expr::Call(
+                        Box::new(Expr::Var(nostos_syntax::ast::Ident {
+                            node: "show".to_string(),
+                            span: *span,
+                        })),
+                        vec![],
+                        vec![nostos_syntax::ast::CallArg::Positional(e.clone())],
+                        *span,
+                    )
+                };
+                let mut acc: Option<Expr> = None;
+                for p in parts {
+                    let piece = match p {
+                        StringPart::Lit(s) => Expr::String(StringLit::Plain(s.clone()), *span),
+                        StringPart::Expr(e) => mk_show(e),
+                    };
+                    acc = Some(match acc {
+                        None => piece,
+                        Some(a) => Expr::BinOp(
+                            Box::new(a),
+                            nostos_syntax::ast::BinOp::Concat,
+                            Box::new(piece),
+                            *span,
+                        ),
+                    });
+                }
+                let desugared =
+                    acc.unwrap_or_else(|| Expr::String(StringLit::Plain(String::new()), *span));
+                return self.expr_to_ast_value(&desugared);
             }
 
             // Variable
@@ -2817,7 +2878,9 @@ impl Compiler {
             Expr::Match(scrutinee, arms, _) => AstKind::Match {
                 expr: Box::new(self.expr_to_ast_value(scrutinee)),
                 arms: arms.iter().map(|arm| {
-                    (self.pattern_to_ast_value(&arm.pattern), self.expr_to_ast_value(&arm.body))
+                    (self.pattern_to_ast_value(&arm.pattern),
+                     arm.guard.as_ref().map(|g| self.expr_to_ast_value(g)),
+                     self.expr_to_ast_value(&arm.body))
                 }).collect(),
             },
 
@@ -2860,7 +2923,9 @@ impl Compiler {
             Expr::Try(body, catch_arms, finally, _) => AstKind::Try {
                 body: Box::new(self.expr_to_ast_value(body)),
                 catch_arms: catch_arms.iter().map(|arm| {
-                    (self.pattern_to_ast_value(&arm.pattern), self.expr_to_ast_value(&arm.body))
+                    (self.pattern_to_ast_value(&arm.pattern),
+                     arm.guard.as_ref().map(|g| self.expr_to_ast_value(g)),
+                     self.expr_to_ast_value(&arm.body))
                 }).collect(),
                 finally: finally.as_ref().map(|f| Box::new(self.expr_to_ast_value(f))),
             },
@@ -2921,25 +2986,67 @@ impl Compiler {
                 },
             },
             Pattern::Variant(name, fields, _) => {
-                let args = match fields {
-                    VariantPatternFields::Unit => vec![],
-                    VariantPatternFields::Positional(pats) => {
-                        pats.iter().map(|p| self.pattern_to_ast_value(p)).collect()
-                    }
+                match fields {
+                    VariantPatternFields::Unit => AstKind::PatternConstructor {
+                        name: name.node.clone(),
+                        args: vec![],
+                    },
+                    VariantPatternFields::Positional(pats) => AstKind::PatternConstructor {
+                        name: name.node.clone(),
+                        args: pats.iter().map(|p| self.pattern_to_ast_value(p)).collect(),
+                    },
+                    // Named fields must keep their names: positionalizing them
+                    // silently reorders the match when the pattern's field order
+                    // differs from the declaration's.
                     VariantPatternFields::Named(fields) => {
-                        fields.iter().filter_map(|f| match f {
-                            RecordPatternField::Named(_, p) => Some(self.pattern_to_ast_value(p)),
-                            RecordPatternField::Punned(ident) => Some(AstValue::new(AstKind::PatternVar(ident.node.clone()))),
-                            RecordPatternField::Rest(_) => None,
-                        }).collect()
+                        let mut has_rest = false;
+                        let named: Vec<(String, AstValue)> = fields.iter().filter_map(|f| match f {
+                            RecordPatternField::Named(fname, p) =>
+                                Some((fname.node.clone(), self.pattern_to_ast_value(p))),
+                            RecordPatternField::Punned(ident) =>
+                                Some((ident.node.clone(), AstValue::new(AstKind::PatternVar(ident.node.clone())))),
+                            RecordPatternField::Rest(_) => { has_rest = true; None }
+                        }).collect();
+                        AstKind::PatternConstructorNamed {
+                            name: name.node.clone(),
+                            fields: named,
+                            has_rest,
+                        }
                     }
-                };
-                AstKind::PatternConstructor {
-                    name: name.node.clone(),
-                    args,
                 }
             }
-            _ => AstKind::PatternWildcard, // Fallback for unsupported patterns
+            Pattern::Or(pats, _) => AstKind::PatternOr(
+                pats.iter().map(|p| self.pattern_to_ast_value(p)).collect()
+            ),
+            Pattern::Pin(expr, _) => AstKind::PatternPin(
+                Box::new(self.expr_to_ast_value(expr))
+            ),
+            Pattern::StringCons(str_pat, _) => match str_pat {
+                StringPattern::Empty => AstKind::PatternLit(
+                    Box::new(AstValue::new(AstKind::String(String::new())))
+                ),
+                StringPattern::Cons(parts, rest) => AstKind::PatternStringCons {
+                    parts: parts.clone(),
+                    rest: Box::new(self.pattern_to_ast_value(rest)),
+                },
+            },
+            Pattern::Map(entries, _) => AstKind::PatternMap {
+                entries: entries.iter()
+                    .map(|(k, v)| (self.expr_to_ast_value(k), self.pattern_to_ast_value(v)))
+                    .collect(),
+            },
+            Pattern::Set(items, _) => AstKind::PatternSet(
+                items.iter().map(|p| self.pattern_to_ast_value(p)).collect()
+            ),
+            Pattern::Range(start, end, inclusive, _) => AstKind::PatternRange {
+                start: *start,
+                end: *end,
+                inclusive: *inclusive,
+            },
+            Pattern::TypeAnnotated(inner, _, _) => return self.pattern_to_ast_value(inner),
+            // Anything else is NOT silently a wildcard: converting it back
+            // errors, so the template author sees what is missing.
+            other => AstKind::PatternUnsupported(format!("{:?}", other)),
         };
 
         AstValue::new(kind)
@@ -3018,6 +3125,7 @@ impl Compiler {
                     message: format!("decorator template '{}' not found", decorator.name.node),
                     span: decorator.span,
                 })?;
+            self.record_template_use(&template_name, self.qualify_name(&type_def.name.node));
 
             // Get template parameters
             let params: Vec<String> = template.clauses[0].params.iter()
@@ -3064,15 +3172,20 @@ impl Compiler {
             // Get the template body and expand it
             let template_body = &template.clauses[0].body;
 
+            self.template_eval_error.borrow_mut().take();
             let expanded_ast = if let Expr::Quote(inner, _) = template_body {
-                self.substitute_splices_in_ast(
+                let quote_ast = self.hygienize_template_ast(
                     &self.expr_to_ast_value(inner),
-                    &substitutions
-                )
+                    &template_name,
+                );
+                self.substitute_splices_in_ast(&quote_ast, &substitutions)
             } else {
                 // For non-quote bodies, try to evaluate as AST
                 self.expr_to_ast_value(template_body)
             };
+            if let Some(msg) = self.template_eval_error.borrow_mut().take() {
+                return Err(CompileError::TypeError { message: msg, span: decorator.span });
+            }
 
             // Process the result
             match &expanded_ast.kind {
@@ -3274,7 +3387,7 @@ impl Compiler {
         use value::AstKind;
 
         match &ast.kind {
-            AstKind::FnDef { name, params, body, return_type } => {
+            AstKind::FnDef { name, params, body, return_type, .. } => {
                 let fn_params: Vec<FnParam> = params.iter()
                     .map(|(pname, pty)| FnParam {
                         pattern: Pattern::Var(Spanned::new(pname.clone(), Span::default())),
@@ -3315,7 +3428,343 @@ impl Compiler {
 
     /// Expand a template call by substituting parameters and compiling the result.
     /// Returns the expanded expression ready to be compiled.
-    fn expand_template(&self, template: &FnDef, args: &[CallArg]) -> Result<Expr, CompileError> {
+    /// Resolve unqualified global references in a template's quoted AST against
+    /// the template's defining module (hygiene). A template defined in module A
+    /// may call A's own helpers or constants; when it expands inside another
+    /// module those unqualified names would otherwise resolve in the target
+    /// module's scope and fail (or bind to a different function). Names bound
+    /// locally inside the quote (let bindings, lambda/fn params, match/catch
+    /// patterns) stay untouched, and spliced fragments are caller code, so the
+    /// walk never descends into AstKind::Splice.
+    fn hygienize_template_ast(&self, ast: &AstValue, template_key: &str) -> AstValue {
+        let Some(def_module) = self.template_modules.get(template_key) else {
+            return ast.clone();
+        };
+        if def_module.is_empty() || *def_module == self.module_path.join(".") {
+            return ast.clone();
+        }
+        let mut locals: Vec<HashSet<String>> = vec![HashSet::new()];
+        self.hygienize_ast(ast, def_module, &mut locals)
+    }
+
+    /// Does `module` define an item named `name` (function, type or constant)?
+    fn template_module_defines(&self, module: &str, name: &str) -> bool {
+        let qualified = format!("{}.{}", module, name);
+        self.function_visibility.contains_key(&qualified)
+            || self.constants.contains_key(&qualified)
+    }
+
+    /// Build the AST for `module.name` as a nested field-access chain.
+    fn qualified_name_ast(&self, module: &str, name: &str, like: &AstValue) -> AstValue {
+        use value::{AstKind, AstValue};
+        let mut segments = module.split('.');
+        let first = segments.next().unwrap_or(module);
+        let mut expr = AstValue::with_span(
+            AstKind::Var(first.to_string()), like.file_id, like.start, like.end,
+        );
+        for seg in segments {
+            expr = AstValue::with_span(
+                AstKind::FieldAccess { expr: Box::new(expr), field: seg.to_string() },
+                like.file_id, like.start, like.end,
+            );
+        }
+        AstValue::with_span(
+            AstKind::FieldAccess { expr: Box::new(expr), field: name.to_string() },
+            like.file_id, like.start, like.end,
+        )
+    }
+
+    /// Collect the variable names a pattern AST binds.
+    fn collect_ast_pattern_locals(ast: &AstValue, out: &mut HashSet<String>) {
+        use value::AstKind;
+        match &ast.kind {
+            AstKind::PatternVar(name) => { out.insert(name.clone()); }
+            AstKind::PatternTuple(items) => {
+                for item in items { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternList { elements, rest } => {
+                for item in elements { Self::collect_ast_pattern_locals(item, out); }
+                if let Some(rest) = rest { Self::collect_ast_pattern_locals(rest, out); }
+            }
+            AstKind::PatternConstructor { args, .. } => {
+                for item in args { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternConstructorNamed { fields, .. } => {
+                for (_, item) in fields { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternOr(pats) => {
+                for item in pats { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternStringCons { rest, .. } => {
+                Self::collect_ast_pattern_locals(rest, out);
+            }
+            AstKind::PatternMap { entries } => {
+                for (_, v) in entries { Self::collect_ast_pattern_locals(v, out); }
+            }
+            AstKind::PatternSet(items) => {
+                for item in items { Self::collect_ast_pattern_locals(item, out); }
+            }
+            _ => {}
+        }
+    }
+
+    fn hygienize_ast(
+        &self,
+        ast: &AstValue,
+        def_module: &str,
+        locals: &mut Vec<HashSet<String>>,
+    ) -> AstValue {
+        use value::{AstKind, AstValue};
+
+        let is_local = |locals: &Vec<HashSet<String>>, name: &str| {
+            locals.iter().any(|scope| scope.contains(name))
+        };
+
+        let kind = match &ast.kind {
+            AstKind::Var(name) => {
+                if !name.contains('.')
+                    && !is_local(locals, name)
+                    && self.template_module_defines(def_module, name)
+                {
+                    return self.qualified_name_ast(def_module, name, ast);
+                }
+                ast.kind.clone()
+            }
+            AstKind::BinOp { op, left, right } => AstKind::BinOp {
+                op: op.clone(),
+                left: Box::new(self.hygienize_ast(left, def_module, locals)),
+                right: Box::new(self.hygienize_ast(right, def_module, locals)),
+            },
+            AstKind::UnaryOp { op, operand } => AstKind::UnaryOp {
+                op: op.clone(),
+                operand: Box::new(self.hygienize_ast(operand, def_module, locals)),
+            },
+            AstKind::Call { func, args } => AstKind::Call {
+                func: Box::new(self.hygienize_ast(func, def_module, locals)),
+                args: args.iter()
+                    .map(|(n, a)| (n.clone(), self.hygienize_ast(a, def_module, locals)))
+                    .collect(),
+            },
+            AstKind::MethodCall { receiver, method, args } => {
+                let receiver = self.hygienize_ast(receiver, def_module, locals);
+                let args: Vec<AstValue> = args.iter()
+                    .map(|a| self.hygienize_ast(a, def_module, locals))
+                    .collect();
+                // UFCS: x.foo(a) is foo(x, a). When the defining module
+                // declares foo, resolve the method there by rewriting to a
+                // qualified call - the method name itself cannot carry a
+                // module path.
+                if !method.contains('.') && self.template_module_defines(def_module, method) {
+                    let mut call_args: Vec<(Option<String>, AstValue)> =
+                        vec![(None, receiver)];
+                    call_args.extend(args.into_iter().map(|a| (None, a)));
+                    AstKind::Call {
+                        func: Box::new(self.qualified_name_ast(def_module, method, ast)),
+                        args: call_args,
+                    }
+                } else {
+                    AstKind::MethodCall {
+                        receiver: Box::new(receiver),
+                        method: method.clone(),
+                        args,
+                    }
+                }
+            }
+            AstKind::FieldAccess { expr, field } => AstKind::FieldAccess {
+                expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
+                field: field.clone(),
+            },
+            AstKind::Index { expr, index } => AstKind::Index {
+                expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
+                index: Box::new(self.hygienize_ast(index, def_module, locals)),
+            },
+            AstKind::Lambda { params, body } => {
+                locals.push(params.iter().cloned().collect());
+                let body = Box::new(self.hygienize_ast(body, def_module, locals));
+                locals.pop();
+                AstKind::Lambda { params: params.clone(), body }
+            }
+            AstKind::Block { stmts, result } => {
+                locals.push(HashSet::new());
+                let stmts = stmts.iter()
+                    .map(|s| self.hygienize_ast(s, def_module, locals))
+                    .collect();
+                let result = Box::new(self.hygienize_ast(result, def_module, locals));
+                locals.pop();
+                AstKind::Block { stmts, result }
+            }
+            AstKind::Let { pattern, value } => {
+                // Hygienize the value first: the binding is not visible in its
+                // own initializer, and rebinding (`sum = sum + 1`) refers to
+                // the existing local, which an earlier Let already recorded.
+                let value = Box::new(self.hygienize_ast(value, def_module, locals));
+                let mut bound = HashSet::new();
+                Self::collect_ast_pattern_locals(pattern, &mut bound);
+                if let Some(scope) = locals.last_mut() {
+                    scope.extend(bound);
+                }
+                AstKind::Let { pattern: pattern.clone(), value }
+            }
+            AstKind::If { cond, then_branch, else_branch } => AstKind::If {
+                cond: Box::new(self.hygienize_ast(cond, def_module, locals)),
+                then_branch: Box::new(self.hygienize_ast(then_branch, def_module, locals)),
+                else_branch: else_branch.as_ref()
+                    .map(|e| Box::new(self.hygienize_ast(e, def_module, locals))),
+            },
+            AstKind::Match { expr, arms } => AstKind::Match {
+                expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
+                arms: arms.iter().map(|(pattern, guard, body)| {
+                    let mut bound = HashSet::new();
+                    Self::collect_ast_pattern_locals(pattern, &mut bound);
+                    locals.push(bound);
+                    let guard = guard.as_ref()
+                        .map(|g| self.hygienize_ast(g, def_module, locals));
+                    let body = self.hygienize_ast(body, def_module, locals);
+                    locals.pop();
+                    (pattern.clone(), guard, body)
+                }).collect(),
+            },
+            AstKind::Try { body, catch_arms, finally } => AstKind::Try {
+                body: Box::new(self.hygienize_ast(body, def_module, locals)),
+                catch_arms: catch_arms.iter().map(|(pattern, guard, body)| {
+                    let mut bound = HashSet::new();
+                    Self::collect_ast_pattern_locals(pattern, &mut bound);
+                    locals.push(bound);
+                    let guard = guard.as_ref()
+                        .map(|g| self.hygienize_ast(g, def_module, locals));
+                    let body = self.hygienize_ast(body, def_module, locals);
+                    locals.pop();
+                    (pattern.clone(), guard, body)
+                }).collect(),
+                finally: finally.as_ref()
+                    .map(|f| Box::new(self.hygienize_ast(f, def_module, locals))),
+            },
+            AstKind::Throw(inner) => AstKind::Throw(
+                Box::new(self.hygienize_ast(inner, def_module, locals))
+            ),
+            AstKind::List(items) => AstKind::List(
+                items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
+            ),
+            AstKind::Tuple(items) => AstKind::Tuple(
+                items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
+            ),
+            AstKind::Record { type_name, fields } => AstKind::Record {
+                type_name: type_name.as_ref().map(|n| {
+                    if !n.contains('.') && self.template_module_defines(def_module, n) {
+                        format!("{}.{}", def_module, n)
+                    } else {
+                        n.clone()
+                    }
+                }),
+                fields: fields.iter()
+                    .map(|(n, v)| (n.clone(), self.hygienize_ast(v, def_module, locals)))
+                    .collect(),
+            },
+            AstKind::Map { entries } => AstKind::Map {
+                entries: entries.iter()
+                    .map(|(k, v)| (
+                        self.hygienize_ast(k, def_module, locals),
+                        self.hygienize_ast(v, def_module, locals),
+                    ))
+                    .collect(),
+            },
+            AstKind::FnDef { name, params, body, return_type, is_pub } => {
+                let mut scope: HashSet<String> =
+                    params.iter().map(|(n, _)| n.clone()).collect();
+                scope.insert(name.clone());
+                locals.push(scope);
+                let body = Box::new(self.hygienize_ast(body, def_module, locals));
+                locals.pop();
+                AstKind::FnDef {
+                    name: name.clone(),
+                    params: params.clone(),
+                    body,
+                    return_type: return_type.clone(),
+                    is_pub: *is_pub,
+                }
+            }
+            AstKind::TraitImpl { trait_name, type_name, methods } => AstKind::TraitImpl {
+                trait_name: trait_name.clone(),
+                type_name: type_name.clone(),
+                methods: methods.iter()
+                    .map(|m| self.hygienize_ast(m, def_module, locals))
+                    .collect(),
+            },
+            AstKind::Items(items) => AstKind::Items(
+                items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
+            ),
+            // Splices are caller code: they must resolve in the caller's scope.
+            AstKind::Splice(_) => ast.kind.clone(),
+            // Literals, patterns and type definitions carry no expression names.
+            _ => ast.kind.clone(),
+        };
+
+        AstValue::with_span(kind, ast.file_id, ast.start, ast.end)
+    }
+
+    /// Record that `user_fn` (qualified) was compiled using the compile-time
+    /// definition `template_key` (a template or constant). The key is
+    /// canonicalized to defining-module.name so the editor can find users
+    /// when the definition's module is edited.
+    fn record_template_use(&mut self, template_key: &str, user_fn: String) {
+        let canonical = if template_key.contains('.') {
+            template_key.to_string()
+        } else if let Some(def_module) = self.template_modules.get(template_key) {
+            if def_module.is_empty() {
+                template_key.to_string()
+            } else {
+                format!("{}.{}", def_module, template_key)
+            }
+        } else {
+            template_key.to_string()
+        };
+        self.compile_time_users.entry(canonical).or_default().insert(user_fn);
+    }
+
+    /// Is this qualified name a registered type or mvar? Their uses are not
+    /// call-graph edges, so editors must invalidate importing modules broadly.
+    pub fn is_type_or_mvar(&self, qualified: &str) -> bool {
+        self.types.contains_key(qualified)
+            || self.type_visibility.contains_key(qualified)
+            || self.mvars.contains_key(qualified)
+            || self.mvar_visibility.contains_key(qualified)
+    }
+
+    /// Modules whose `use` statements import from `module` (exact prefix match).
+    pub fn modules_importing(&self, module: &str) -> Vec<String> {
+        self.module_import_prefixes
+            .iter()
+            .filter(|(_, prefixes)| prefixes.iter().any(|p| {
+                p == module || p.starts_with(&format!("{}.", module))
+            }))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Qualified names of the functions compiled using this compile-time
+    /// definition (template or constant).
+    pub fn get_compile_time_users(&self, name: &str) -> Vec<String> {
+        self.compile_time_users
+            .get(name)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Record that the function currently being compiled inlined the value of
+    /// the constant or top-level binding `const_name`.
+    fn record_const_use(&mut self, const_name: &str) {
+        if let Some(user) = self.current_function_name.as_deref() {
+            // current_function_name may carry an overload suffix (calc/Int);
+            // editor status and the call graph key by the base name.
+            let base = user.split('/').next().unwrap_or(user).to_string();
+            self.compile_time_users
+                .entry(const_name.to_string())
+                .or_default()
+                .insert(base);
+        }
+    }
+
+    fn expand_template(&self, template: &FnDef, template_key: &str, args: &[CallArg]) -> Result<Expr, CompileError> {
         // Get template parameters
         let params: Vec<String> = template.clauses[0].params.iter()
             .filter_map(|p| match &p.pattern {
@@ -3347,11 +3796,17 @@ impl Compiler {
 
         // If the body is a quote expression, extract and expand its content
         if let Expr::Quote(inner, _) = body {
-            // Substitute splices in the quoted expression
-            let expanded_ast = self.substitute_splices_in_ast(
+            // Resolve the template's own global references against its
+            // defining module, then substitute splices (caller code).
+            let quote_ast = self.hygienize_template_ast(
                 &self.expr_to_ast_value(inner),
-                &substitutions
+                template_key,
             );
+            self.template_eval_error.borrow_mut().take();
+            let expanded_ast = self.substitute_splices_in_ast(&quote_ast, &substitutions);
+            if let Some(msg) = self.template_eval_error.borrow_mut().take() {
+                return Err(CompileError::TypeError { message: msg, span: template.name.span });
+            }
             // Convert back to Expr
             self.ast_value_to_expr(&expanded_ast)
         } else {
@@ -3385,6 +3840,7 @@ impl Compiler {
                     message: format!("decorator template '{}' not found", decorator.name.node),
                     span: decorator.span,
                 })?;
+            self.record_template_use(&template_name, self.qualify_name(&def.name.node));
 
             // Set decorator context for error messages
             self.current_decorator_context = Some((
@@ -3451,6 +3907,7 @@ impl Compiler {
                     body: Box::new(self.expr_to_ast_value(&clause.body)),
                     return_type: clause.return_type.as_ref()
                         .map(|t| self.type_expr_to_string(t)),
+                    is_pub: matches!(current_def.visibility, Visibility::Public),
                 });
                 substitutions.insert(params[0].clone(), fn_ast);
 
@@ -3462,13 +3919,19 @@ impl Compiler {
 
                 // Expand the template body for this clause
                 let (new_body, mut clause_generated_fns) = if let Expr::Quote(inner, _) = template_body {
-                    // Substitute splices in the quoted expression
-                    let expanded_ast = self.substitute_splices_in_ast(
+                    // Resolve the template's own global references against its
+                    // defining module, then substitute splices (caller code).
+                    let quote_ast = self.hygienize_template_ast(
                         &self.expr_to_ast_value(inner),
-                        &substitutions
+                        &template_name,
                     );
+                    self.template_eval_error.borrow_mut().take();
+                    let expanded_ast = self.substitute_splices_in_ast(&quote_ast, &substitutions);
+                    if let Some(msg) = self.template_eval_error.borrow_mut().take() {
+                        return Err(CompileError::TypeError { message: msg, span: decorator.span });
+                    }
                     // Extract body expression and any generated functions
-                    self.extract_body_and_generated_fns(&expanded_ast, decorator)?
+                    self.extract_body_and_generated_fns(&expanded_ast, decorator, &current_def.name.node)?
                 } else {
                     // For non-quote bodies, substitute variable references
                     (self.substitute_vars_in_expr(template_body, &substitutions)?, vec![])
@@ -3509,7 +3972,7 @@ impl Compiler {
 
     /// Extract the body expression and any generated function definitions from an expanded AST.
     /// Handles AstKind::Items containing both expressions and FnDefs.
-    fn extract_body_and_generated_fns(&self, ast: &AstValue, decorator: &Decorator) -> Result<(Expr, Vec<FnDef>), CompileError> {
+    fn extract_body_and_generated_fns(&self, ast: &AstValue, decorator: &Decorator, decorated_name: &str) -> Result<(Expr, Vec<FnDef>), CompileError> {
         use value::AstKind;
 
         match &ast.kind {
@@ -3561,16 +4024,63 @@ impl Compiler {
             AstKind::Block { stmts, result } => {
                 let mut generated_fns = Vec::new();
                 let mut non_fndef_stmts = Vec::new();
+                let mut decorated_body: Option<Expr> = None;
 
-                // Separate FnDefs from other statements
+                // Separate FnDefs from other statements. A FnDef whose name is
+                // the decorated function's own (a spliced ~fn) is not a new
+                // function: its body becomes the decorated function's body.
                 for stmt in stmts {
-                    if let AstKind::FnDef { .. } = &stmt.kind {
-                        if let Some(fn_def) = self.ast_fndef_to_fndef(stmt)? {
+                    if let AstKind::FnDef { name, body, .. } = &stmt.kind {
+                        if name == decorated_name {
+                            decorated_body = Some(self.ast_value_to_expr(body)?);
+                        } else if let Some(fn_def) = self.ast_fndef_to_fndef(stmt)? {
                             generated_fns.push(fn_def);
                         }
                     } else {
                         // Keep non-FnDef statements (let bindings, etc.)
                         non_fndef_stmts.push(stmt.clone());
+                    }
+                }
+
+                // The result slot may also hold a FnDef: a quote ending in a
+                // spliced ~fn or an eval that defines a function.
+                if let AstKind::FnDef { name, body, .. } = &result.kind {
+                    if name == decorated_name {
+                        decorated_body = Some(self.ast_value_to_expr(body)?);
+                    } else if let Some(fn_def) = self.ast_fndef_to_fndef(result)? {
+                        generated_fns.push(fn_def);
+                    }
+                    let body = match decorated_body {
+                        Some(b) => {
+                            if non_fndef_stmts.is_empty() {
+                                b
+                            } else {
+                                let mut block_stmts: Vec<Stmt> = Vec::new();
+                                for st in &non_fndef_stmts {
+                                    block_stmts.push(Stmt::Expr(self.ast_value_to_expr(st)?));
+                                }
+                                block_stmts.push(Stmt::Expr(b.clone()));
+                                Expr::Block(block_stmts, Span { file_id: result.file_id, start: result.start, end: result.end })
+                            }
+                        }
+                        None => {
+                            return Err(CompileError::TypeError {
+                                message: format!(
+                                    "decorator @{} generates functions but doesn't keep or redefine the decorated function `{}`; splice ~fn (or a definition of `{}`) in the quote",
+                                    decorator.name.node, decorated_name, decorated_name
+                                ),
+                                span: decorator.span,
+                            });
+                        }
+                    };
+                    return Ok((body, generated_fns));
+                }
+
+                // A spliced ~fn among the statements with a Unit result
+                // keeps the decorated body.
+                if let Some(b) = decorated_body {
+                    if non_fndef_stmts.is_empty() && matches!(result.kind, AstKind::Unit) {
+                        return Ok((b, generated_fns));
                     }
                 }
 
@@ -3613,7 +4123,7 @@ impl Compiler {
     fn ast_fndef_to_fndef(&self, ast: &AstValue) -> Result<Option<FnDef>, CompileError> {
         use value::AstKind;
 
-        if let AstKind::FnDef { name, params, body, return_type } = &ast.kind {
+        if let AstKind::FnDef { name, params, body, return_type, is_pub } = &ast.kind {
             // Convert params
             let fn_params: Vec<FnParam> = params.iter()
                 .map(|(pname, ptype)| {
@@ -3635,7 +4145,7 @@ impl Compiler {
             let ret_type = return_type.as_ref().map(|t| self.string_to_type_expr(t));
 
             Ok(Some(FnDef {
-                visibility: Visibility::Private,
+                visibility: if *is_pub { Visibility::Public } else { Visibility::Private },
                 doc: None,
                 decorators: vec![],
                 name: Ident {
@@ -3678,11 +4188,14 @@ impl Compiler {
                         if fn_name == "eval" && args.len() == 1 {
                             // Compile-time eval: evaluate the argument to a string, then parse it
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let Some(code_string) = self.compile_time_eval_to_string(&arg) {
                                 // Parse the string as Nostos code
                                 if let Some(parsed_ast) = self.parse_code_to_ast(&code_string) {
                                     return parsed_ast;
                                 }
+                                self.template_eval_error.borrow_mut().get_or_insert_with(|| format!(
+                                    "~eval generated code that does not parse: {}", code_string));
                             }
                         }
                     }
@@ -3692,7 +4205,7 @@ impl Compiler {
                     if let AstKind::Var(var_name) = &expr.kind {
                         if let Some(ast_value) = substitutions.get(var_name) {
                             // Compile-time field access on FnDef AST
-                            if let AstKind::FnDef { name, params, body, return_type } = &ast_value.kind {
+                            if let AstKind::FnDef { name, params, body, return_type, .. } = &ast_value.kind {
                                 match field.as_str() {
                                     "name" => return AstValue::new(AstKind::String(name.clone())),
                                     "params" => {
@@ -3849,17 +4362,21 @@ impl Compiler {
                         // Handle ~eval(...) for compile-time code generation
                         if fn_name == "eval" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let Some(code_str) = self.compile_time_eval_to_string(&arg) {
                                 // Parse and return the AST
                                 if let Some(ast) = self.parse_code_to_ast(&code_str) {
                                     return ast;
                                 }
+                                self.template_eval_error.borrow_mut().get_or_insert_with(|| format!(
+                                    "~eval generated code that does not parse: {}", code_str));
                             }
                         }
                         // Handle ~toVar("name") for converting string to variable reference
                         // Useful for templates that need to reference parameters by name
                         if fn_name == "toVar" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let Some(var_name) = self.compile_time_eval_to_string(&arg) {
                                 return AstValue::new(AstKind::Var(var_name));
                             }
@@ -3868,6 +4385,7 @@ impl Compiler {
                         // Returns variable reference to the n-th parameter of the decorated function
                         if fn_name == "param" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let AstKind::Int(index) = &arg.kind {
                                 // Look up the 'fn' substitution (standard name for function decorators)
                                 if let Some(fn_ast) = substitutions.get("fn") {
@@ -3885,6 +4403,7 @@ impl Compiler {
                         // Runs the code using a fresh VM and returns the result as AST
                         if fn_name == "comptime" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             // Try string first (for comptime("code"))
                             let code_str = if let Some(s) = self.compile_time_eval_to_string(&arg) {
                                 Some(s)
@@ -3976,11 +4495,14 @@ impl Compiler {
                     if fn_name == "eval" && args.len() == 1 {
                         // Compile-time eval: evaluate the argument to a string, then parse it
                         let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                        let arg = Self::substitute_template_vars(&arg, substitutions);
                         if let Some(code_string) = self.compile_time_eval_to_string(&arg) {
                             // Parse the string as Nostos code
                             if let Some(parsed_ast) = self.parse_code_to_ast(&code_string) {
                                 return parsed_ast;
                             }
+                            self.template_eval_error.borrow_mut().get_or_insert_with(|| format!(
+                                "~eval generated code that does not parse: {}", code_string));
                         }
                     }
                 }
@@ -3994,8 +4516,15 @@ impl Compiler {
                 // First, substitute splices in the receiver
                 let subst_receiver = self.substitute_splices_in_ast(receiver, substitutions);
 
+                // Compile-time .map()/.join() apply only when the RECEIVER is
+                // spliced compile-time data (e.g. (~typeDef.fields).map(...)).
+                // A list literal written in the quote - even one whose
+                // elements contain splices, like [~fn.body] - is a runtime
+                // list and keeps runtime method-call semantics.
+                let receiver_is_spliced = matches!(&receiver.kind, AstKind::Splice(_));
+
                 // Handle compile-time .map() on lists
-                if method == "map" && args.len() == 1 {
+                if receiver_is_spliced && method == "map" && args.len() == 1 {
                     if let AstKind::List(items) = &subst_receiver.kind {
                         if let AstKind::Lambda { params, body } = &args[0].kind {
                             if params.len() == 1 {
@@ -4014,7 +4543,7 @@ impl Compiler {
                 }
 
                 // Handle compile-time .join() on lists
-                if method == "join" && args.len() == 1 {
+                if receiver_is_spliced && method == "join" && args.len() == 1 {
                     if let AstKind::List(items) = &subst_receiver.kind {
                         let separator_ast = self.substitute_splices_in_ast(&args[0], substitutions);
                         if let Some(separator) = self.compile_time_eval_to_string(&separator_ast) {
@@ -4153,7 +4682,7 @@ impl Compiler {
                             }
                         }
                     }
-                    AstKind::FnDef { name, params, body, return_type } => {
+                    AstKind::FnDef { name, params, body, return_type, .. } => {
                         // Field access on FnDef (e.g., fn.name, fn.params, fn.body, fn.returnType)
                         match field.as_str() {
                             "name" => return AstValue::new(AstKind::String(name.clone())),
@@ -4255,8 +4784,9 @@ impl Compiler {
             }
             AstKind::Match { expr, arms } => AstKind::Match {
                 expr: Box::new(self.substitute_splices_in_ast(expr, substitutions)),
-                arms: arms.iter().map(|(p, e)| {
+                arms: arms.iter().map(|(p, g, e)| {
                     (self.substitute_splices_in_ast(p, substitutions),
+                     g.as_ref().map(|g| self.substitute_splices_in_ast(g, substitutions)),
                      self.substitute_splices_in_ast(e, substitutions))
                 }).collect(),
             },
@@ -4305,21 +4835,27 @@ impl Compiler {
                     AstKind::Bool(_) | AstKind::Char(_) | AstKind::Unit |
                     AstKind::Var(_) | AstKind::PatternWildcard | AstKind::PatternVar(_) |
                     AstKind::PatternLit(_) | AstKind::PatternTuple(_) |
-                    AstKind::PatternList { .. } | AstKind::PatternConstructor { .. }) => kind.clone(),
+                    AstKind::PatternList { .. } | AstKind::PatternConstructor { .. } |
+                    AstKind::PatternConstructorNamed { .. } | AstKind::PatternOr(_) |
+                    AstKind::PatternPin(_) | AstKind::PatternStringCons { .. } |
+                    AstKind::PatternMap { .. } | AstKind::PatternSet(_) |
+                    AstKind::PatternRange { .. } | AstKind::PatternUnsupported(_)) => kind.clone(),
 
             // FnDef - recursively process the body
-            AstKind::FnDef { name, params, body, return_type } => AstKind::FnDef {
+            AstKind::FnDef { name, params, body, return_type, is_pub } => AstKind::FnDef {
                 name: name.clone(),
                 params: params.clone(),
                 body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
                 return_type: return_type.clone(),
+                is_pub: *is_pub,
             },
 
             // Try/catch - recursively process body, arms, and finally
             AstKind::Try { body, catch_arms, finally } => AstKind::Try {
                 body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
-                catch_arms: catch_arms.iter().map(|(pat, arm_body)| {
+                catch_arms: catch_arms.iter().map(|(pat, guard, arm_body)| {
                     (self.substitute_splices_in_ast(pat, substitutions),
+                     guard.as_ref().map(|g| self.substitute_splices_in_ast(g, substitutions)),
                      self.substitute_splices_in_ast(arm_body, substitutions))
                 }).collect(),
                 finally: finally.as_ref().map(|f| Box::new(self.substitute_splices_in_ast(f, substitutions))),
@@ -4342,6 +4878,73 @@ impl Compiler {
     /// Evaluate an AST value at compile time to produce a String.
     /// Used for compile-time eval() in templates.
     /// Supports: String literals, string concatenation (++), and simple expressions.
+    /// Inside a splice (~expr), template parameters are compile-time data:
+    /// a BARE parameter name (e.g. `k` in `~eval(... ++ k.show())`) refers to
+    /// the substituted argument just like `~k` does. Replace such Vars
+    /// recursively; everything else is left for later passes.
+    fn substitute_template_vars(ast: &AstValue, substitutions: &HashMap<String, AstValue>) -> AstValue {
+        use value::AstKind;
+        let new_kind = match &ast.kind {
+            AstKind::Var(name) => {
+                if let Some(replacement) = substitutions.get(name) {
+                    return replacement.clone();
+                }
+                return ast.clone();
+            }
+            AstKind::BinOp { op, left, right } => AstKind::BinOp {
+                op: op.clone(),
+                left: Box::new(Self::substitute_template_vars(left, substitutions)),
+                right: Box::new(Self::substitute_template_vars(right, substitutions)),
+            },
+            AstKind::UnaryOp { op, operand } => AstKind::UnaryOp {
+                op: op.clone(),
+                operand: Box::new(Self::substitute_template_vars(operand, substitutions)),
+            },
+            AstKind::Call { func, args } => AstKind::Call {
+                func: Box::new(Self::substitute_template_vars(func, substitutions)),
+                args: args.iter()
+                    .map(|(n, a)| (n.clone(), Self::substitute_template_vars(a, substitutions)))
+                    .collect(),
+            },
+            AstKind::MethodCall { receiver, method, args } => AstKind::MethodCall {
+                receiver: Box::new(Self::substitute_template_vars(receiver, substitutions)),
+                method: method.clone(),
+                args: args.iter()
+                    .map(|a| Self::substitute_template_vars(a, substitutions))
+                    .collect(),
+            },
+            AstKind::FieldAccess { expr, field } => AstKind::FieldAccess {
+                expr: Box::new(Self::substitute_template_vars(expr, substitutions)),
+                field: field.clone(),
+            },
+            AstKind::Index { expr, index } => AstKind::Index {
+                expr: Box::new(Self::substitute_template_vars(expr, substitutions)),
+                index: Box::new(Self::substitute_template_vars(index, substitutions)),
+            },
+            _ => return ast.clone(),
+        };
+        let mut out = ast.clone();
+        out.kind = new_kind;
+        out
+    }
+
+    /// Render a compile-time value the way runtime show() would.
+    fn compile_time_show(&self, ast: &AstValue) -> Option<String> {
+        use value::AstKind;
+        let evaluated = self.compile_time_eval_to_ast(ast);
+        match &evaluated.kind {
+            AstKind::Int(n) => Some(n.to_string()),
+            AstKind::Float(f) => Some(if f.fract() == 0.0 && f.is_finite() {
+                format!("{:.1}", f)
+            } else {
+                format!("{}", f)
+            }),
+            AstKind::Bool(b) => Some(b.to_string()),
+            AstKind::String(s) => Some(format!("{:?}", s)),
+            _ => None,
+        }
+    }
+
     fn compile_time_eval_to_string(&self, ast: &AstValue) -> Option<String> {
         use value::AstKind;
 
@@ -4365,6 +4968,18 @@ impl Compiler {
             // Method call on string: s.toString()
             AstKind::MethodCall { receiver, method, args: _ } if method == "toString" => {
                 self.compile_time_eval_to_string(receiver)
+            }
+
+            // Compile-time show(x) / x.show(): render a literal the way the
+            // runtime would, so ~eval code strings can embed decorator args
+            // (e.g. show(~k)). A string is quoted, like runtime show.
+            AstKind::Call { func, args } if args.len() == 1
+                && matches!(&func.kind, AstKind::Var(n) if n == "show") =>
+            {
+                self.compile_time_show(&args[0].1)
+            }
+            AstKind::MethodCall { receiver, method, args } if method == "show" && args.is_empty() => {
+                self.compile_time_show(receiver)
             }
 
             // Field access on record: r.name, r.type
@@ -5173,6 +5788,7 @@ impl Compiler {
                         params,
                         body: Box::new(body),
                         return_type,
+                        is_pub: matches!(fn_def.visibility, Visibility::Public),
                     }));
                 }
                 Item::TypeDef(type_def) => {
@@ -5211,6 +5827,7 @@ impl Compiler {
                                 params,
                                 body: Box::new(body),
                                 return_type,
+                                is_pub: false,
                             })
                         })
                         .collect();
@@ -5249,8 +5866,14 @@ impl Compiler {
         use value::AstKind;
         use nostos_syntax::ast::{Ident, BinOp, UnaryOp};
 
-        // Use decorator span if we're inside a decorator expansion, otherwise use AST span
-        let span = if let Some((_, decorator_span, _)) = &self.current_decorator_context {
+        // Prefer the node's own source span (template or spliced caller code):
+        // HM inference stores types keyed by span, so giving every expanded
+        // node the decorator's span makes them all collide and corrupts
+        // type-directed dispatch. The decorator span is only a fallback for
+        // synthesized nodes that carry no span of their own.
+        let span = if ast.file_id != 0 || ast.start != 0 || ast.end != 0 {
+            Span { file_id: ast.file_id, start: ast.start, end: ast.end }
+        } else if let Some((_, decorator_span, _)) = &self.current_decorator_context {
             *decorator_span
         } else {
             Span { file_id: ast.file_id, start: ast.start, end: ast.end }
@@ -5341,6 +5964,28 @@ impl Compiler {
             }
 
             AstKind::FieldAccess { expr, field } => {
+                // A field access whose target is still a raw FnDef/TypeDef AST
+                // is an unresolved compile-time template field (e.g. ~fn.arity):
+                // substitution only rewrites the fields it knows, so name the
+                // mistake instead of dumping the AST.
+                if let AstKind::FnDef { .. } = &expr.kind {
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "unknown template field `~fn.{}`; available fields on a function parameter: name, params, body, returnType",
+                            field
+                        ),
+                        span,
+                    });
+                }
+                if let AstKind::TypeDef { .. } = &expr.kind {
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "unknown template field `~typeDef.{}`; available fields on a type parameter: name, typeParams, fields",
+                            field
+                        ),
+                        span,
+                    });
+                }
                 Expr::FieldAccess(
                     Box::new(self.ast_value_to_expr(expr)?),
                     Ident { node: field.clone(), span },
@@ -5428,12 +6073,16 @@ impl Compiler {
             AstKind::Try { body, catch_arms, finally } => {
                 let body_expr = self.ast_value_to_expr(body)?;
                 let arms: Result<Vec<_>, _> = catch_arms.iter()
-                    .map(|(pat, arm_body)| {
+                    .map(|(pat, guard, arm_body)| {
                         let pattern = self.ast_value_to_pattern(pat)?;
+                        let guard = match guard {
+                            Some(g) => Some(self.ast_value_to_expr(g)?),
+                            None => None,
+                        };
                         let body = self.ast_value_to_expr(arm_body)?;
                         Ok(MatchArm {
                             pattern,
-                            guard: None,
+                            guard,
                             body,
                             span,
                         })
@@ -5444,6 +6093,27 @@ impl Compiler {
                     None => None,
                 };
                 Expr::Try(Box::new(body_expr), arms?, finally_expr, span)
+            }
+
+            AstKind::Match { expr, arms } => {
+                let scrutinee = self.ast_value_to_expr(expr)?;
+                let match_arms: Result<Vec<_>, _> = arms.iter()
+                    .map(|(pat, guard, arm_body)| {
+                        let pattern = self.ast_value_to_pattern(pat)?;
+                        let guard = match guard {
+                            Some(g) => Some(self.ast_value_to_expr(g)?),
+                            None => None,
+                        };
+                        let body = self.ast_value_to_expr(arm_body)?;
+                        Ok(MatchArm {
+                            pattern,
+                            guard,
+                            body,
+                            span,
+                        })
+                    })
+                    .collect();
+                Expr::Match(Box::new(scrutinee), match_arms?, span)
             }
 
             AstKind::Throw(inner) => {
@@ -5523,6 +6193,7 @@ impl Compiler {
             AstKind::PatternLit(inner) => {
                 match &inner.kind {
                     AstKind::Int(n) => Ok(Pattern::Int(*n, span)),
+                    AstKind::Float(x) => Ok(Pattern::Float(*x, span)),
                     AstKind::Bool(b) => Ok(Pattern::Bool(*b, span)),
                     AstKind::String(s) => Ok(Pattern::String(s.clone(), span)),
                     AstKind::Char(c) => Ok(Pattern::Char(*c, span)),
@@ -5535,6 +6206,90 @@ impl Compiler {
             }
             // For variable AST nodes used as patterns, treat as pattern var
             AstKind::Var(name) => Ok(Pattern::Var(Ident { node: name.clone(), span })),
+            AstKind::PatternConstructorNamed { name, fields, has_rest } => {
+                let mut rec_fields: Vec<RecordPatternField> = Vec::new();
+                for (fname, fpat) in fields {
+                    rec_fields.push(RecordPatternField::Named(
+                        Ident { node: fname.clone(), span },
+                        self.ast_value_to_pattern(fpat)?,
+                    ));
+                }
+                if *has_rest {
+                    rec_fields.push(RecordPatternField::Rest(span));
+                }
+                Ok(Pattern::Variant(
+                    Ident { node: name.clone(), span },
+                    VariantPatternFields::Named(rec_fields),
+                    span,
+                ))
+            }
+            AstKind::PatternOr(pats) => {
+                let converted: Result<Vec<_>, _> = pats.iter()
+                    .map(|p| self.ast_value_to_pattern(p))
+                    .collect();
+                Ok(Pattern::Or(converted?, span))
+            }
+            AstKind::PatternPin(inner) => {
+                let expr = self.ast_value_to_expr(inner)?;
+                Ok(Pattern::Pin(Box::new(expr), span))
+            }
+            AstKind::PatternStringCons { parts, rest } => {
+                let rest_pat = self.ast_value_to_pattern(rest)?;
+                Ok(Pattern::StringCons(
+                    StringPattern::Cons(parts.clone(), Box::new(rest_pat)),
+                    span,
+                ))
+            }
+            AstKind::PatternMap { entries } => {
+                let mut converted = Vec::new();
+                for (k, v) in entries {
+                    converted.push((self.ast_value_to_expr(k)?, self.ast_value_to_pattern(v)?));
+                }
+                Ok(Pattern::Map(converted, span))
+            }
+            AstKind::PatternSet(items) => {
+                let converted: Result<Vec<_>, _> = items.iter()
+                    .map(|p| self.ast_value_to_pattern(p))
+                    .collect();
+                Ok(Pattern::Set(converted?, span))
+            }
+            AstKind::PatternRange { start, end, inclusive } => {
+                Ok(Pattern::Range(*start, *end, *inclusive, span))
+            }
+            AstKind::PatternUnsupported(what) => Err(CompileError::TypeError {
+                message: format!("this pattern form is not supported inside quote blocks yet: {}", what),
+                span,
+            }),
+            AstKind::PatternConstructor { name, args } => {
+                let fields = if args.is_empty() {
+                    VariantPatternFields::Unit
+                } else {
+                    let pats: Result<Vec<_>, _> = args.iter()
+                        .map(|a| self.ast_value_to_pattern(a))
+                        .collect();
+                    VariantPatternFields::Positional(pats?)
+                };
+                Ok(Pattern::Variant(Ident { node: name.clone(), span }, fields, span))
+            }
+            AstKind::PatternTuple(items) => {
+                let pats: Result<Vec<_>, _> = items.iter()
+                    .map(|i| self.ast_value_to_pattern(i))
+                    .collect();
+                Ok(Pattern::Tuple(pats?, span))
+            }
+            AstKind::PatternList { elements, rest } => {
+                if elements.is_empty() && rest.is_none() {
+                    return Ok(Pattern::List(ListPattern::Empty, span));
+                }
+                let pats: Result<Vec<_>, _> = elements.iter()
+                    .map(|e| self.ast_value_to_pattern(e))
+                    .collect();
+                let rest_pat = match rest {
+                    Some(r) => Some(Box::new(self.ast_value_to_pattern(r)?)),
+                    None => None,
+                };
+                Ok(Pattern::List(ListPattern::Cons(pats?, rest_pat), span))
+            }
             _ => Err(CompileError::TypeError {
                 message: format!("cannot convert AST node to pattern: {:?}", ast.kind),
                 span,
@@ -7711,9 +8466,37 @@ impl Compiler {
 
         // Evaluate the value (must be a compile-time constant literal)
         let value = self.eval_const_expr(&def.value)
-            .ok_or_else(|| CompileError::NotImplemented {
-                feature: format!("const value must be a literal (Int, Float, String, Bool, Char), got: {:?}", def.value),
-                span: def.span,
+            .ok_or_else(|| {
+                // Name unknown names directly instead of dumping the AST.
+                if let Some(unknown) = self.find_unknown_const_name(&def.value) {
+                    return CompileError::TypeError {
+                        message: format!(
+                            "unknown constant `{}` in const initializer",
+                            unknown
+                        ),
+                        span: def.span,
+                    };
+                }
+                // Describe the offending expression by kind, never by its
+                // AST debug dump (spans and node names are compiler internals).
+                let kind = match &def.value {
+                    Expr::Call(..) => "a function call",
+                    Expr::MethodCall(..) => "a method call",
+                    Expr::If(..) => "an `if` expression",
+                    Expr::Match(..) => "a `match` expression",
+                    Expr::Lambda(..) => "a lambda",
+                    Expr::Block(..) => "a block",
+                    Expr::Var(..) => "a variable reference",
+                    Expr::BinOp(..) => "an unsupported operation",
+                    _ => "an unsupported expression",
+                };
+                CompileError::TypeError {
+                    message: format!(
+                        "const value must be a compile-time constant expression (literals, consts, arithmetic, ++); this initializer is {}",
+                        kind
+                    ),
+                    span: def.span,
+                }
             })?;
 
         // Register the constant
@@ -7723,6 +8506,64 @@ impl Compiler {
         });
 
         Ok(())
+    }
+
+    /// Find the first capitalized bare name in a const initializer that does
+    /// not resolve to a constant, constructor or type - for error reporting.
+    fn find_unknown_const_name(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Record(name, fields, _) if fields.is_empty() => {
+                let resolved = self.resolve_name(&name.node);
+                let known = self.constants.contains_key(&resolved)
+                    || self.constants.contains_key(&name.node)
+                    || self.known_constructors.contains(&resolved)
+                    || self.known_constructors.contains(&name.node)
+                    || self.types.contains_key(&resolved)
+                    || self.types.contains_key(&name.node);
+                if known { None } else { Some(name.node.clone()) }
+            }
+            Expr::BinOp(l, _, r, _) => self
+                .find_unknown_const_name(l)
+                .or_else(|| self.find_unknown_const_name(r)),
+            Expr::UnaryOp(_, inner, _) => self.find_unknown_const_name(inner),
+            _ => None,
+        }
+    }
+
+    /// Look up a constant's literal value by (possibly unqualified) name.
+    fn lookup_const_value(&self, name: &str) -> Option<MvarInitValue> {
+        let resolved = self.resolve_name(name);
+        self.constants.get(&resolved)
+            .or_else(|| self.constants.get(name))
+            .map(|info| info.value.clone())
+    }
+
+    /// Fold a binary operation over two literal constant values.
+    fn fold_const_binop(l: &MvarInitValue, op: BinOp, r: &MvarInitValue) -> Option<MvarInitValue> {
+        use MvarInitValue as V;
+        Some(match (l, op, r) {
+            // Int arithmetic WRAPS at runtime; const folding must agree,
+            // or `const X = A + B` and `x = a + b` compute different values.
+            (V::Int(a), BinOp::Add, V::Int(b)) => V::Int(a.wrapping_add(*b)),
+            (V::Int(a), BinOp::Sub, V::Int(b)) => V::Int(a.wrapping_sub(*b)),
+            (V::Int(a), BinOp::Mul, V::Int(b)) => V::Int(a.wrapping_mul(*b)),
+            (V::Int(a), BinOp::Div, V::Int(b)) => V::Int(a.checked_div(*b)?),
+            (V::Int(a), BinOp::Mod, V::Int(b)) => V::Int(a.checked_rem(*b)?),
+            (V::Float(a), BinOp::Add, V::Float(b)) => V::Float(a + b),
+            (V::Float(a), BinOp::Sub, V::Float(b)) => V::Float(a - b),
+            (V::Float(a), BinOp::Mul, V::Float(b)) => V::Float(a * b),
+            (V::Float(a), BinOp::Div, V::Float(b)) => V::Float(a / b),
+            (V::String(a), BinOp::Concat, V::String(b)) => V::String(format!("{}{}", a, b)),
+            (V::Bool(a), BinOp::And, V::Bool(b)) => V::Bool(*a && *b),
+            (V::Bool(a), BinOp::Or, V::Bool(b)) => V::Bool(*a || *b),
+            (V::Int(a), BinOp::Eq, V::Int(b)) => V::Bool(a == b),
+            (V::Int(a), BinOp::NotEq, V::Int(b)) => V::Bool(a != b),
+            (V::Int(a), BinOp::Lt, V::Int(b)) => V::Bool(a < b),
+            (V::Int(a), BinOp::Gt, V::Int(b)) => V::Bool(a > b),
+            (V::Int(a), BinOp::LtEq, V::Int(b)) => V::Bool(a <= b),
+            (V::Int(a), BinOp::GtEq, V::Int(b)) => V::Bool(a >= b),
+            _ => return None,
+        })
     }
 
     /// Evaluate a constant expression to an MvarInitValue.
@@ -7792,9 +8633,30 @@ impl Compiler {
                 }
                 Some(MvarInitValue::Tuple(values))
             }
+            // A bare capitalized name may reference an earlier constant:
+            // const BASE = 2; const SCALED = BASE * 3
+            Expr::Record(type_name, fields, _) if fields.is_empty()
+                && self.lookup_const_value(&type_name.node).is_some() =>
+            {
+                self.lookup_const_value(&type_name.node)
+            }
             // Record constructor: TypeName { field1: val1, field2: val2 }
             // or positional: TypeName(val1, val2)
             Expr::Record(type_name, fields, _) => {
+                // A bare name that is neither a constant (checked above), a
+                // known constructor nor a known type is an error; returning a
+                // phantom Record value here would defer it to a misleading
+                // "constant value type not yet implemented".
+                if fields.is_empty() {
+                    let resolved = self.resolve_name(&type_name.node);
+                    let known = self.known_constructors.contains(&resolved)
+                        || self.known_constructors.contains(&type_name.node)
+                        || self.types.contains_key(&resolved)
+                        || self.types.contains_key(&type_name.node);
+                    if !known {
+                        return None;
+                    }
+                }
                 // Look up the type definition to get actual field names
                 let type_field_names: Option<Vec<String>> = self.types.get(&type_name.node)
                     .and_then(|info| {
@@ -7825,6 +8687,21 @@ impl Compiler {
                     }
                 }
                 Some(MvarInitValue::Record(type_name.node.clone(), field_values))
+            }
+            // Constant folding: arithmetic, comparison and concatenation of
+            // compile-time constants are themselves compile-time constants.
+            Expr::BinOp(left, op, right, _) => {
+                let l = self.eval_const_expr(left)?;
+                let r = self.eval_const_expr(right)?;
+                Self::fold_const_binop(&l, *op, &r)
+            }
+            Expr::UnaryOp(op, inner, _) => {
+                match (op, self.eval_const_expr(inner)?) {
+                    (UnaryOp::Neg, MvarInitValue::Int(n)) => Some(MvarInitValue::Int(-n)),
+                    (UnaryOp::Neg, MvarInitValue::Float(f)) => Some(MvarInitValue::Float(-f)),
+                    (UnaryOp::Not, MvarInitValue::Bool(b)) => Some(MvarInitValue::Bool(!b)),
+                    _ => None,
+                }
             }
             // Map literals: %{ key => value, ... }
             Expr::Map(pairs, _) => {
@@ -10203,6 +11080,7 @@ impl Compiler {
         if def.is_template {
             // Store template for later expansion
             let qualified_name = self.qualify_name(&def.name.node);
+            self.template_modules.insert(qualified_name.clone(), self.module_path.join("."));
             self.templates.insert(qualified_name, def.clone());
             return Ok(());
         }
@@ -11778,6 +12656,7 @@ impl Compiler {
                     let const_name = self.resolve_name(name);
                     if let Some(const_info) = self.constants.get(&const_name).cloned() {
                         self.check_const_visibility(&const_name, &const_info, Span { start: line, end: line, file_id: 0 })?;
+                        self.record_const_use(&const_name);
                         return self.emit_const_value(&const_info.value, line);
                     }
 
@@ -11795,6 +12674,7 @@ impl Compiler {
                     // Check if it's a top-level binding (compile expression inline)
                     let binding_name = self.resolve_name(name);
                     if let Some((binding, binding_module_path, binding_imports)) = self.top_level_bindings.get(&binding_name).cloned() {
+                        self.record_const_use(&binding_name);
                         // Check visibility before allowing access
                         self.check_binding_visibility(&binding_name, &binding, ident.span)?;
 
@@ -12039,7 +12919,9 @@ impl Compiler {
 
             // Match expression
             Expr::Match(scrutinee, arms, span) => {
-                self.compile_match(scrutinee, arms, is_tail, span.start)
+                // span_line, not span.start: this value is recorded as the
+                // instruction's source LINE and shown in runtime stack traces.
+                self.compile_match(scrutinee, arms, is_tail, self.span_line(*span))
             }
 
             // Block
@@ -12181,11 +13063,13 @@ impl Compiler {
                     // Check for constant
                     if let Some(const_info) = self.constants.get(&full_path).cloned() {
                         self.check_const_visibility(&full_path, &const_info, Span { start: line, end: line, file_id: 0 })?;
+                        self.record_const_use(&full_path);
                         return self.emit_const_value(&const_info.value, line);
                     }
 
                     // Check for top-level binding
                     if let Some((binding, binding_module_path, binding_imports)) = self.top_level_bindings.get(&full_path).cloned() {
+                        self.record_const_use(&full_path);
                         // Check visibility before allowing access
                         self.check_binding_visibility(&full_path, &binding, field.span)?;
 
@@ -12441,6 +13325,7 @@ impl Compiler {
                     let const_name = self.resolve_name(&type_name.node);
                     if let Some(const_info) = self.constants.get(&const_name).cloned() {
                         self.check_const_visibility(&const_name, &const_info, *span)?;
+                        self.record_const_use(&const_name);
                         return self.emit_const_value(&const_info.value, self.span_line(*span));
                     }
 
@@ -14552,6 +15437,9 @@ impl Compiler {
                     // args may be less than the total parameter count. Try to find the function
                     // by base name when arity-based lookup would fail due to defaults.
                     let has_named_args_here = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
+                    let named_arg_names_here: Vec<&str> = args.iter()
+                        .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                        .collect();
 
                     // Resolve to the correct function variant using signature matching
                     let call_name = if let Some(resolved) = self.resolve_function_call(&resolved_name, &arg_types) {
@@ -14568,59 +15456,46 @@ impl Compiler {
                             wildcard_key
                         } else if let Some(keys) = self.fn_asts_by_base.get(&resolved_name) {
                             let prefix = format!("{}/", resolved_name);
-                            let found = keys.iter()
-                                .find(|k| {
-                                    if let Some(suffix) = k.strip_prefix(&prefix) {
-                                        Self::count_signature_params(suffix) == arg_types.len()
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .cloned();
-                            // When named args are present, also try finding a function whose
-                            // parameter count is >= the number of provided args (has defaults).
-                            if found.is_none() && has_named_args_here {
-                                keys.iter()
-                                    .find(|k| {
-                                        if let Some(suffix) = k.strip_prefix(&prefix) {
-                                            Self::count_signature_params(suffix) >= arg_types.len()
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .cloned()
-                                    .unwrap_or(wildcard_key)
-                            } else {
-                                found.unwrap_or(wildcard_key)
-                            }
+                            // Deterministic candidate order, and when named args
+                            // are present the overload must actually HAVE those
+                            // parameters: picking by arity alone sent
+                            // zdef.fmt("c", n: 3) to the 2-param overload and the
+                            // named argument was rejected.
+                            let mut sorted_keys: Vec<&String> = keys.iter()
+                                .filter(|k| k.starts_with(&prefix))
+                                .collect();
+                            sorted_keys.sort();
+                            let arity_of = |k: &str| k.strip_prefix(&prefix)
+                                .map(|suffix| Self::count_signature_params(suffix))
+                                .unwrap_or(0);
+                            let name_fit = |k: &str| !has_named_args_here
+                                || self.overload_key_fits_named_call(k, &named_arg_names_here, arg_types.len());
+                            sorted_keys.iter()
+                                .find(|k| arity_of(k) == arg_types.len() && name_fit(k))
+                                .or_else(|| sorted_keys.iter()
+                                    .find(|k| arity_of(k) >= arg_types.len() && name_fit(k)))
+                                .map(|k| (*k).clone())
+                                .unwrap_or(wildcard_key)
                         } else {
                             // Also check compiled functions map
                             let prefix = format!("{}/", resolved_name);
-                            let found = self.functions.keys()
-                                .find(|k| {
-                                    if let Some(suffix) = k.strip_prefix(&prefix) {
-                                        Self::count_signature_params(suffix) == arg_types.len()
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .cloned();
-                            // When named args are present, also try finding a function whose
-                            // parameter count is >= the number of provided args (has defaults).
-                            if found.is_none() && has_named_args_here {
-                                self.functions.keys()
-                                    .find(|k| {
-                                        if let Some(suffix) = k.strip_prefix(&prefix) {
-                                            Self::count_signature_params(suffix) >= arg_types.len()
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .cloned()
-                                    .unwrap_or(wildcard_key)
-                            } else {
-                                found.unwrap_or(wildcard_key)
-                            }
+                            // Same selection as above over the compiled-functions
+                            // map: deterministic order, named args must fit.
+                            let mut sorted_keys: Vec<&String> = self.functions.keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .collect();
+                            sorted_keys.sort();
+                            let arity_of = |k: &str| k.strip_prefix(&prefix)
+                                .map(|suffix| Self::count_signature_params(suffix))
+                                .unwrap_or(0);
+                            let name_fit = |k: &str| !has_named_args_here
+                                || self.overload_key_fits_named_call(k, &named_arg_names_here, arg_types.len());
+                            sorted_keys.iter()
+                                .find(|k| arity_of(k) == arg_types.len() && name_fit(k))
+                                .or_else(|| sorted_keys.iter()
+                                    .find(|k| arity_of(k) >= arg_types.len() && name_fit(k)))
+                                .map(|k| (*k).clone())
+                                .unwrap_or(wildcard_key)
                         }
                     };
 
@@ -14635,8 +15510,10 @@ impl Compiler {
                         // Compile arguments, filling in defaults for missing parameters.
                         // Handle named arguments by reordering to match parameter positions.
                         let mut arg_regs = Vec::new();
-                        let param_defaults = self.get_function_param_defaults(&call_name);
-                        let param_names = self.get_function_param_names(&call_name);
+                        let named_arg_names: Vec<&str> = args.iter()
+                            .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                            .collect();
+                        let (param_names, param_defaults) = self.select_overload_params_for_call(&call_name, &named_arg_names, Some(args.len()));
                         let has_named_args_mod = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
                         let num_params = param_names.len().max(args.len());
 
@@ -15228,19 +16105,75 @@ impl Compiler {
                             }
                         };
 
+                        // A generic impl's method is a polymorphic stub: calling
+                        // it directly would hit empty bytecode. With a concrete
+                        // receiver, compile the monomorphized variant instead.
+                        let call_name = if self.polymorphic_fns.contains(&qualified_method)
+                            || self.polymorphic_fns.contains(&call_name)
+                        {
+                            let mono_args: Vec<String> = arg_types.iter()
+                                .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
+                                .collect();
+                            let poly_key = if self.fn_asts.contains_key(&qualified_method) {
+                                Some(qualified_method.clone())
+                            } else if self.fn_asts.contains_key(&call_name) {
+                                Some(call_name.clone())
+                            } else {
+                                None
+                            };
+                            match poly_key {
+                                Some(key) if mono_args.iter().any(|t| self.is_type_concrete(t)) => {
+                                    // Check the impl's when-bounds against the
+                                    // concrete type args HERE, so an unsatisfied
+                                    // bound is reported at the call site instead
+                                    // of as an unresolved method inside the impl.
+                                    if let Some(fd) = self.fn_asts.get(&key) {
+                                        if !fd.type_params.is_empty() {
+                                            let tps = fd.type_params.clone();
+                                            self.check_trait_bounds(&key, &tps, &arg_types, method.span)?;
+                                        }
+                                    }
+                                    let param_names_mono: Vec<String> = self.fn_asts.get(&key)
+                                        .map(|fd| fd.clauses[0].params.iter()
+                                            .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                                            .collect())
+                                        .unwrap_or_default();
+                                    match self.compile_monomorphized_variant(&key, &mono_args, &param_names_mono) {
+                                        Ok(mangled) => mangled,
+                                        Err(e) => {
+                                            if Self::is_mono_deferrable_error(&e) {
+                                                return Err(e);
+                                            }
+                                            call_name
+                                        }
+                                    }
+                                }
+                                _ => call_name,
+                            }
+                        } else {
+                            call_name
+                        };
+
                         // Compile arguments, filling in defaults for missing parameters.
                         // Handle named arguments by reordering to match parameter positions.
                         let mut arg_regs = Vec::new();
-                        let mut param_defaults = self.get_function_param_defaults(&call_name);
-                        let mut param_names = self.get_function_param_names(&call_name);
+                        let named_arg_names: Vec<&str> = args.iter()
+                            .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                            .collect();
+                        // +1: the receiver occupies the self slot.
+                        let (mut param_names, mut param_defaults) = self.select_overload_params_for_call(&call_name, &named_arg_names, Some(args.len() + 1));
                         let has_named_args = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
 
                         // If param names not found with full call_name (e.g., "App.Configurable.configure/App,Bool,Int"),
                         // try with just the method name or qualified_method base.
                         if param_names.is_empty() && has_named_args {
-                            param_names = self.get_function_param_names(&qualified_method);
+                            let (n1, d1) = self.select_overload_params_for_call(&qualified_method, &named_arg_names, Some(args.len() + 1));
+                            param_names = n1;
+                            if !param_names.is_empty() { param_defaults = d1; }
                             if param_names.is_empty() {
-                                param_names = self.get_function_param_names(&method.node);
+                                let (n2, d2) = self.select_overload_params_for_call(&method.node, &named_arg_names, Some(args.len() + 1));
+                                param_names = n2;
+                                if !param_names.is_empty() { param_defaults = d2; }
                             }
                             if !param_names.is_empty() && param_defaults.is_empty() {
                                 param_defaults = self.get_function_param_defaults(&qualified_method);
@@ -17377,12 +18310,18 @@ impl Compiler {
             let qualified_name = self.resolve_name(name);
             if let Some(template) = self.templates.get(&qualified_name).cloned() {
                 // Expand the template and compile the result
-                let expanded_expr = self.expand_template(&template, args)?;
+                if let Some(user) = self.current_function_name.clone() {
+                    self.record_template_use(&qualified_name, user);
+                }
+                let expanded_expr = self.expand_template(&template, &qualified_name, args)?;
                 return self.compile_expr_tail(&expanded_expr, is_tail);
             }
             // Also check unqualified name
             if let Some(template) = self.templates.get(name).cloned() {
-                let expanded_expr = self.expand_template(&template, args)?;
+                if let Some(user) = self.current_function_name.clone() {
+                    self.record_template_use(name, user);
+                }
+                let expanded_expr = self.expand_template(&template, name, args)?;
                 return self.compile_expr_tail(&expanded_expr, is_tail);
             }
         }
@@ -17575,8 +18514,11 @@ impl Compiler {
                 let provided_arg_types: Vec<Option<String>> = args.iter()
                     .map(|a| self.expr_type_info(Self::call_arg_expr(a)).display_name())
                     .collect();
-                let param_names = self.get_function_param_names(&effective_name);
-                let param_defaults = self.get_function_param_defaults_for_overload(&effective_name, &provided_arg_types);
+                let named_arg_names: Vec<&str> = args.iter()
+                    .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                    .collect();
+                let (param_names, param_defaults) = self.select_overload_params_for_call_typed(
+                    &effective_name, &named_arg_names, Some(args.len()), &provided_arg_types);
                 (param_names, param_defaults)
             } else {
                 (vec![], vec![])
@@ -18868,8 +19810,21 @@ impl Compiler {
                 })
                 .collect();
 
-            // Resolve the function call using signature-based overloading
-            let call_name = if let Some(resolved) = self.resolve_function_call(&resolved_name, &arg_types) {
+            // Resolve the CALL TARGET from the RESOLVED argument list (named
+            // args reordered, defaults filled in): those are the registers the
+            // call passes, so the overload must be picked with that arity.
+            // Using the raw args made fmt("b", n: 9) resolve with arity 2, tie
+            // between a 2- and a 3-param overload, and drop the named argument
+            // on the losing hash-order coin flip. Everything else keeps
+            // arg_types in RAW order, which the later checks rely on.
+            let resolved_order_arg_types: Vec<Option<String>> = if arg_exprs.len() != args.len() {
+                arg_exprs.iter()
+                    .map(|e| self.expr_type_info(e).display_name())
+                    .collect()
+            } else {
+                arg_types.clone()
+            };
+            let call_name = if let Some(resolved) = self.resolve_function_call(&resolved_name, &resolved_order_arg_types) {
                 resolved
             } else {
                 let call_arity = arg_types.len();
@@ -21819,20 +22774,128 @@ impl Compiler {
     /// Get parameter names for a function by name.
     /// Returns the name for each parameter, or None if it has no name (pattern).
     fn get_function_param_names(&self, fn_name: &str) -> Vec<Option<String>> {
+        self.get_function_param_names_for_call(fn_name, &[], None)
+    }
+
+    fn get_function_param_names_for_call(
+        &self,
+        fn_name: &str,
+        named_arg_names: &[&str],
+        total_args: Option<usize>,
+    ) -> Vec<Option<String>> {
+        self.select_overload_params_for_call(fn_name, named_arg_names, total_args).0
+    }
+
+    /// Parameter names AND defaults of `fn_name`, taken from ONE overload
+    /// selected to fit THIS call: every named argument must name one of the
+    /// candidate's parameters, and a candidate with exactly `total_args`
+    /// parameters is preferred over one with room to spare (defaults).
+    /// Candidates are scanned in sorted-key order; fn_asts is a HashMap, and
+    /// picking the first iterated overload made named-argument calls to an
+    /// overloaded function fail or succeed depending on hash order. Names and
+    /// defaults come from the same candidate so they can never pair up a
+    /// different overload's defaults with the chosen parameter order.
+    /// Does the overload stored under `key` accept a call with these named
+    /// argument names and this many provided args? Uses the fn_asts clause's
+    /// parameter names; a key without an AST only passes when no named
+    /// argument needs checking.
+    fn overload_key_fits_named_call(&self, key: &str, named_arg_names: &[&str], total_args: usize) -> bool {
+        match self.fn_asts.get(key) {
+            Some(def) if !def.clauses.is_empty() => {
+                let params = &def.clauses[0].params;
+                params.len() >= total_args
+                    && named_arg_names.iter().all(|n| params.iter().any(|p| {
+                        self.pattern_binding_name(&p.pattern).as_deref() == Some(*n)
+                    }))
+            }
+            _ => named_arg_names.is_empty(),
+        }
+    }
+
+    fn select_overload_params_for_call(
+        &self,
+        fn_name: &str,
+        named_arg_names: &[&str],
+        total_args: Option<usize>,
+    ) -> (Vec<Option<String>>, Vec<Option<Expr>>) {
+        self.select_overload_params_for_call_typed(fn_name, named_arg_names, total_args, &[])
+    }
+
+    /// Like select_overload_params_for_call, with the POSITIONAL argument
+    /// types of the call (where known) as a further preference among the
+    /// candidates that fit the call shape. One candidate supplies both names
+    /// and defaults, so a call can never pair one overload's parameter order
+    /// with another overload's defaults.
+    fn select_overload_params_for_call_typed(
+        &self,
+        fn_name: &str,
+        named_arg_names: &[&str],
+        total_args: Option<usize>,
+        provided_arg_types: &[Option<String>],
+    ) -> (Vec<Option<String>>, Vec<Option<Expr>>) {
         let resolved = self.resolve_name(fn_name);
         let prefix = format!("{}/", resolved);
 
-        // Try to find the function definition in fn_asts
-        for (key, def) in &self.fn_asts {
-            if key.starts_with(&prefix) || key == fn_name {
-                if !def.clauses.is_empty() {
-                    return def.clauses[0].params.iter()
-                        .map(|p| self.pattern_binding_name(&p.pattern))
-                        .collect();
+        type Cand = (Vec<Option<String>>, Vec<Option<Expr>>);
+        let mut candidates: Vec<(&String, Cand)> = self.fn_asts.iter()
+            .filter(|(key, def)| (key.starts_with(&prefix) || key.as_str() == fn_name)
+                && !def.clauses.is_empty())
+            .map(|(key, def)| {
+                let names: Vec<Option<String>> = def.clauses[0].params.iter()
+                    .map(|p| self.pattern_binding_name(&p.pattern))
+                    .collect();
+                let defaults: Vec<Option<Expr>> = def.clauses[0].params.iter()
+                    .map(|p| p.default.clone())
+                    .collect();
+                (key, (names, defaults))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(b.0));
+        if candidates.len() <= 1
+            || (named_arg_names.is_empty() && total_args.is_none() && provided_arg_types.is_empty())
+        {
+            return candidates.into_iter().next().map(|(_, c)| c).unwrap_or_default();
+        }
+
+        let fits = |names: &[Option<String>]| {
+            named_arg_names.iter().all(|n| {
+                names.iter().any(|p| p.as_deref() == Some(*n))
+            }) && total_args.map_or(true, |t| names.len() >= t)
+        };
+        // Score: fitting the call shape is mandatory (fall back to all when
+        // nothing fits); exact arity dominates; provided positional types
+        // matching the key's signature break remaining ties; sorted-key
+        // order makes the final pick deterministic.
+        let score = |key: &str, names: &[Option<String>]| -> i64 {
+            let mut sc = 0i64;
+            if let Some(t) = total_args {
+                if names.len() == t { sc += 100; }
+            }
+            let sig_part = key.find('/')
+                .map(|p| {
+                    let after = &key[p + 1..];
+                    after.split('#').next().unwrap_or(after)
+                })
+                .unwrap_or("");
+            let sig_types: Vec<&str> = if sig_part.is_empty() { vec![] } else { sig_part.split(',').collect() };
+            for (i, provided) in provided_arg_types.iter().enumerate() {
+                if let (Some(pt), Some(st)) = (provided.as_ref(), sig_types.get(i)) {
+                    if pt == st { sc += 1; }
                 }
             }
-        }
-        vec![]
+            sc
+        };
+        let fitting: Vec<&(&String, Cand)> = candidates.iter()
+            .filter(|(_, (names, _))| fits(names))
+            .collect();
+        let pool: Vec<&(&String, Cand)> = if fitting.is_empty() { candidates.iter().collect() } else { fitting };
+        pool.into_iter()
+            .max_by(|a, b| {
+                score(a.0, &a.1.0).cmp(&score(b.0, &b.1.0))
+                    .then_with(|| b.0.cmp(a.0)) // max_by keeps LAST on tie; invert key order so the sorted-first key wins
+            })
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
     }
 
     /// Get parameter defaults for a function by name.
@@ -26256,6 +27319,32 @@ scope_depth: self.block_depth,
         &self.mvars
     }
 
+    /// Get the compile-time constants (qualified name -> ConstInfo).
+    pub fn get_constants(&self) -> &HashMap<String, ConstInfo> {
+        &self.constants
+    }
+
+    /// Register a constant (used by scratch compilers to mirror project state).
+    pub fn register_constant(&mut self, name: String, info: ConstInfo) {
+        self.constants.insert(name, info);
+    }
+
+    /// Get the registered templates together with each one's defining module
+    /// (key -> (FnDef, defining module path, possibly empty)).
+    pub fn get_templates(&self) -> impl Iterator<Item = (&String, &FnDef, Option<&String>)> {
+        self.templates.iter().map(|(name, def)| {
+            (name, def, self.template_modules.get(name))
+        })
+    }
+
+    /// Register a template (used by scratch compilers to mirror project state).
+    pub fn register_template(&mut self, name: String, def: FnDef, def_module: Option<String>) {
+        if let Some(def_module) = def_module {
+            self.template_modules.insert(name.clone(), def_module);
+        }
+        self.templates.insert(name, def);
+    }
+
     /// Get the list of module init functions that need to be called at module load time.
     pub fn get_module_init_functions(&self) -> &[String] {
         &self.module_init_functions
@@ -26675,6 +27764,20 @@ scope_depth: self.block_depth,
         Ok(arg_reg)
     }
 
+    /// Convert a literal compile-time constant to a VM value, for use as a
+    /// pattern-match test constant. Composite initializers return None.
+    pub(crate) fn const_value_to_vm_value(value: &MvarInitValue) -> Option<Value> {
+        match value {
+            MvarInitValue::Unit => Some(Value::Unit),
+            MvarInitValue::Bool(b) => Some(Value::Bool(*b)),
+            MvarInitValue::Int(n) => Some(Value::Int64(*n)),
+            MvarInitValue::Float(f) => Some(Value::Float64(*f)),
+            MvarInitValue::String(s) => Some(Value::String(Arc::new(s.clone()))),
+            MvarInitValue::Char(c) => Some(Value::Char(*c)),
+            _ => None,
+        }
+    }
+
     /// Emit code to load a compile-time constant value.
     /// This inlines the constant at the usage site.
     fn emit_const_value(&mut self, value: &MvarInitValue, line: usize) -> Result<Reg, CompileError> {
@@ -26885,9 +27988,103 @@ scope_depth: self.block_depth,
         self.types.remove(name);
     }
 
+    /// Remove a compile-time constant by qualified name.
+    /// Used when a const definition is deleted from a module in the editor;
+    /// without this, reads of the deleted constant keep resolving.
+    pub fn remove_constant(&mut self, name: &str) {
+        self.constants.remove(name);
+        self.cached_hm_base_env = None;
+    }
+
+    /// Remove a module variable by qualified name (deleted mvar definitions).
+    pub fn remove_mvar(&mut self, name: &str) {
+        self.mvars.remove(name);
+        self.cached_hm_base_env = None;
+    }
+
+    /// Remove a template by qualified name (deleted template definitions).
+    /// Templates are registered under both the qualified and the short name;
+    /// the short alias is dropped only when it points at the same module.
+    pub fn remove_template(&mut self, name: &str) {
+        self.templates.remove(name);
+        self.template_modules.remove(name);
+        if let Some((module, short)) = name.rsplit_once('.') {
+            if self.template_modules.get(short).is_some_and(|m| m == module) {
+                self.templates.remove(short);
+                self.template_modules.remove(short);
+            }
+        }
+    }
+
     /// Remove a trait definition by name.
-    pub fn remove_trait(&mut self, name: &str) {
+    /// Whether a (possibly qualified) name is a registered trait.
+    pub fn is_trait(&self, name: &str) -> bool {
+        self.trait_defs.contains_key(name)
+            || name.rsplit('.').next().is_some_and(|b| b != name && self.trait_defs.contains_key(b))
+    }
+
+    /// Returns the base names of compiled impl methods that were removed,
+    /// so callers can mark their dependents stale.
+    pub fn remove_trait(&mut self, name: &str) -> Vec<String> {
+        let mut removed = Vec::new();
         self.trait_defs.remove(name);
+        self.trait_defs_ast.remove(name);
+        if let Some(bare) = name.rsplit('.').next() {
+            if bare != name {
+                self.trait_defs.remove(bare);
+                self.trait_defs_ast.remove(bare);
+            }
+            // Deleting a trait orphans its impls: deregister them too, or
+            // method dispatch keeps resolving against the deleted trait.
+            let bare = bare.to_string();
+            let pairs: Vec<(String, String)> = self.trait_impls.keys()
+                .filter(|(_, tr)| tr == name || tr.rsplit('.').next() == Some(bare.as_str()))
+                .cloned()
+                .collect();
+            for (ty, tr) in pairs {
+                removed.extend(self.remove_trait_impl_exact(&ty, &tr));
+            }
+        }
+        self.cached_hm_base_env = None;
+        removed
+    }
+
+    /// Remove a trait implementation given the implementing type's head
+    /// identifier and the trait name as written in source (either may be
+    /// unqualified). Deregisters dispatch info and the compiled methods.
+    pub fn remove_trait_impl(&mut self, ty_head: &str, trait_name: &str) -> Vec<String> {
+        let ty_bare = ty_head.rsplit('.').next().unwrap_or(ty_head);
+        let tr_bare = trait_name.rsplit('.').next().unwrap_or(trait_name);
+        let pairs: Vec<(String, String)> = self.trait_impls.keys()
+            .filter(|(ty, tr)| {
+                ty.rsplit('.').next() == Some(ty_bare)
+                    && tr.rsplit('.').next() == Some(tr_bare)
+            })
+            .cloned()
+            .collect();
+        let mut removed = Vec::new();
+        for (ty, tr) in pairs {
+            removed.extend(self.remove_trait_impl_exact(&ty, &tr));
+        }
+        removed
+    }
+
+    fn remove_trait_impl_exact(&mut self, ty: &str, tr: &str) -> Vec<String> {
+        self.trait_impls.remove(&(ty.to_string(), tr.to_string()));
+        if let Some(traits) = self.type_traits.get_mut(ty) {
+            traits.retain(|t| t != tr);
+        }
+        // Compiled impl methods live under keys containing "Type.Trait.".
+        let needle = format!("{}.{}.", ty, tr);
+        let bases: Vec<String> = self.functions.keys()
+            .filter(|k| k.contains(&needle))
+            .map(|k| k.split('/').next().unwrap_or(k).to_string())
+            .collect();
+        for base in &bases {
+            self.remove_function(base);
+        }
+        self.cached_hm_base_env = None;
+        bases
     }
 
     /// Convert a full function name to a display-friendly format.
@@ -26931,6 +28128,22 @@ scope_depth: self.block_depth,
             .collect()
     }
 
+    /// All trait-method UFCS signatures, for transfer into a scratch compiler.
+    pub fn get_trait_method_ufcs_signatures(&self) -> Vec<(String, nostos_types::FunctionType)> {
+        self.trait_method_ufcs_signatures.iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Register trait-method UFCS signatures copied from another compiler.
+    /// Carries the when-clause var_bounds that make conditional impls
+    /// (Pack[T]: Area when T: Area) checkable in the scratch compiler.
+    pub fn register_trait_method_ufcs_signatures(&mut self, sigs: Vec<(String, nostos_types::FunctionType)>) {
+        for (k, v) in sigs {
+            self.trait_method_ufcs_signatures.entry(k).or_insert(v);
+        }
+    }
+
     /// Register external trait implementations (for compile checking).
     pub fn register_external_trait_impls(&mut self, impls: Vec<(String, String, TraitImplInfo)>) {
         for (type_name, trait_name, info) in impls {
@@ -26949,6 +28162,7 @@ scope_depth: self.block_depth,
             type_name: type_name.to_string(),
             trait_name: trait_name.to_string(),
             method_names,
+            constraints: vec![],
         };
         self.trait_impls.insert((type_name.to_string(), trait_name.to_string()), info);
         self.type_traits
@@ -28473,6 +29687,15 @@ fn find_reassignments_in_expr(
                 find_reassignments_in_expr(f, mutable_vars, reassigned);
             }
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                find_reassignments_in_expr(&arm.body, mutable_vars, reassigned);
+            }
+            if let Some((timeout, body)) = after {
+                find_reassignments_in_expr(timeout, mutable_vars, reassigned);
+                find_reassignments_in_expr(body, mutable_vars, reassigned);
+            }
+        }
         // Don't recurse into lambdas - those are a different scope
         Expr::Lambda(_, _, _) => {}
         _ => {}
@@ -28582,6 +29805,23 @@ fn find_lambda_captures_in_expr(
             find_lambda_captures_in_expr(l, mutable_vars, captured);
             find_lambda_captures_in_expr(r, mutable_vars, captured);
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    find_lambda_captures_in_expr(guard, mutable_vars, captured);
+                }
+                find_lambda_captures_in_expr(&arm.body, mutable_vars, captured);
+            }
+            if let Some((timeout, body)) = after {
+                find_lambda_captures_in_expr(timeout, mutable_vars, captured);
+                find_lambda_captures_in_expr(body, mutable_vars, captured);
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            find_lambda_captures_in_expr(target, mutable_vars, captured);
+            find_lambda_captures_in_expr(msg, mutable_vars, captured);
+        }
+        Expr::Try_(inner, _) => find_lambda_captures_in_expr(inner, mutable_vars, captured),
         Expr::Match(scrutinee, arms, _) => {
             find_lambda_captures_in_expr(scrutinee, mutable_vars, captured);
             for arm in arms {
@@ -28720,6 +29960,23 @@ fn find_lambda_mutations_in_expr(
                 }
             }
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                find_lambda_mutations_in_expr(&arm.body, mutable_vars, mutated);
+                if let Some(guard) = &arm.guard {
+                    find_lambda_mutations_in_expr(guard, mutable_vars, mutated);
+                }
+            }
+            if let Some((timeout, body)) = after {
+                find_lambda_mutations_in_expr(timeout, mutable_vars, mutated);
+                find_lambda_mutations_in_expr(body, mutable_vars, mutated);
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            find_lambda_mutations_in_expr(target, mutable_vars, mutated);
+            find_lambda_mutations_in_expr(msg, mutable_vars, mutated);
+        }
+        Expr::Try_(inner, _) => find_lambda_mutations_in_expr(inner, mutable_vars, mutated),
         Expr::Try(body, catch_arms, finally, _) => {
             find_lambda_mutations_in_expr(body, mutable_vars, mutated);
             for arm in catch_arms {
@@ -28837,6 +30094,23 @@ fn find_mutations_inside_lambda(
                 find_mutations_inside_lambda(&arm.body, mutable_vars, mutated);
             }
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    find_mutations_inside_lambda(guard, mutable_vars, mutated);
+                }
+                find_mutations_inside_lambda(&arm.body, mutable_vars, mutated);
+            }
+            if let Some((timeout, body)) = after {
+                find_mutations_inside_lambda(timeout, mutable_vars, mutated);
+                find_mutations_inside_lambda(body, mutable_vars, mutated);
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            find_mutations_inside_lambda(target, mutable_vars, mutated);
+            find_mutations_inside_lambda(msg, mutable_vars, mutated);
+        }
+        Expr::Try_(inner, _) => find_mutations_inside_lambda(inner, mutable_vars, mutated),
         Expr::Try(body, catch_arms, finally, _) => {
             find_mutations_inside_lambda(body, mutable_vars, mutated);
             for arm in catch_arms {
@@ -29121,8 +30395,45 @@ fn load_stdlib_into_compiler(compiler: &mut Compiler, stdlib_path: &std::path::P
 }
 
 impl Compiler {
+    /// Reject capitalized plain bindings. Capitalized identifiers are
+    /// types/constructors in expression position, so such a binding could
+    /// never be referenced; without this check the first USE of the name
+    /// fails with a misleading "unknown type" / "not defined in module"
+    /// instead. Called both from compile_items (single-module path) and
+    /// from register_module_forward_declarations, so that in a multifile
+    /// project the real error is reported before use-stmt validation in a
+    /// dependent module can fail on the never-registered name.
+    pub(crate) fn validate_top_level_bindings(items: &[Item]) -> Result<(), CompileError> {
+        for item in items {
+            if let Item::Binding(binding) = item {
+                // A capitalized name parses as a constructor pattern, so check
+                // both pattern shapes.
+                let bound_name = match &binding.pattern {
+                    Pattern::Var(ident) => Some(&ident.node),
+                    Pattern::Variant(ident, VariantPatternFields::Unit, _) => Some(&ident.node),
+                    _ => None,
+                };
+                if let Some(name) = bound_name {
+                    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                        return Err(CompileError::TypeError {
+                            message: format!(
+                                "top-level binding `{}` must start with a lowercase letter; \
+                                 for a capitalized constant use `const {} = ...`",
+                                name, name
+                            ),
+                            span: binding.span,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Compile a list of items (can be called recursively for nested modules).
     fn compile_items(&mut self, items: &[Item]) -> Result<(), CompileError> {
+        Self::validate_top_level_bindings(items)?;
+
         // Pre-pass: collect names of local (inline) modules defined in this scope
         // This allows us to defer use statements that reference them
         let local_module_names: std::collections::HashSet<String> = items.iter()
@@ -30056,7 +31367,12 @@ impl Compiler {
                         });
                         let exists_as_type = self.type_visibility.contains_key(&qualified_name);
                         let exists_as_trait = self.trait_defs.contains_key(&qualified_name);
-                        let exists_as_constant = self.constants.contains_key(&qualified_name);
+                        let exists_as_constant = self.constants.contains_key(&qualified_name)
+                            // A const awaiting cross-module resolution still exists;
+                            // resolve_pending_const_defs reports it if truly broken.
+                            || self.pending_const_defs.iter().any(|(def, path, _)| {
+                                def.name.node == item.name.node && path.join(".") == module_path
+                            });
                         let exists_as_binding = self.top_level_bindings.contains_key(&qualified_name);
                         let exists_as_mvar = self.mvar_visibility.contains_key(&qualified_name);
                         if exists_as_mvar

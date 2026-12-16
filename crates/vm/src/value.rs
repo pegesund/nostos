@@ -274,7 +274,7 @@ pub enum AstKind {
     /// Match expression: match expr { arms }
     Match {
         expr: Box<AstValue>,
-        arms: Vec<(AstValue, AstValue)>, // (pattern, body)
+        arms: Vec<(AstValue, Option<AstValue>, AstValue)>, // (pattern, guard, body)
     },
     /// Let binding: let pattern = value
     Let {
@@ -316,6 +316,36 @@ pub enum AstKind {
         name: String,
         args: Vec<AstValue>,
     },
+    /// Constructor pattern with named fields: P { x: 1, y } (field order free)
+    PatternConstructorNamed {
+        name: String,
+        fields: Vec<(String, AstValue)>,
+        has_rest: bool,
+    },
+    /// Or pattern: 1 | 2 | 3
+    PatternOr(Vec<AstValue>),
+    /// Explicit pin pattern: ^expr (equality against an existing value)
+    PatternPin(Box<AstValue>),
+    /// String cons pattern: ["pre" | rest]
+    PatternStringCons {
+        parts: Vec<String>,
+        rest: Box<AstValue>,
+    },
+    /// Map pattern: %{key: pat, ...} (keys are expressions)
+    PatternMap {
+        entries: Vec<(AstValue, AstValue)>,
+    },
+    /// Set pattern: #{a, b}
+    PatternSet(Vec<AstValue>),
+    /// Range pattern: 1..5 / 1..=5
+    PatternRange {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    /// A source pattern form that quoting cannot represent yet; converting it
+    /// back to a pattern is an error (never a silent wildcard).
+    PatternUnsupported(String),
 
     // === Splice (for template expansion) ===
     /// Splice marker: ~expr (to be replaced during template expansion)
@@ -325,7 +355,7 @@ pub enum AstKind {
     /// Try/catch expression: try { body } catch { pattern -> expr }
     Try {
         body: Box<AstValue>,
-        catch_arms: Vec<(AstValue, AstValue)>,  // (pattern, body)
+        catch_arms: Vec<(AstValue, Option<AstValue>, AstValue)>,  // (pattern, guard, body)
         finally: Option<Box<AstValue>>,
     },
     /// Throw expression: throw expr
@@ -338,6 +368,9 @@ pub enum AstKind {
         params: Vec<(String, Option<String>)>, // (name, optional type)
         body: Box<AstValue>,
         return_type: Option<String>,
+        /// Whether the definition was written `pub` (kept so generated
+        /// functions keep their declared visibility).
+        is_pub: bool,
     },
 
     // === Type definition (for type decorators) ===
@@ -449,8 +482,11 @@ impl fmt::Display for AstValue {
             }
             AstKind::Match { expr, arms } => {
                 write!(f, "match {} {{ ", expr)?;
-                for (pat, body) in arms {
-                    write!(f, "{} -> {}, ", pat, body)?;
+                for (pat, guard, body) in arms {
+                    match guard {
+                        Some(g) => write!(f, "{} when {} -> {}, ", pat, g, body)?,
+                        None => write!(f, "{} -> {}, ", pat, body)?,
+                    }
                 }
                 write!(f, "}}")
             }
@@ -517,6 +553,48 @@ impl fmt::Display for AstValue {
                 }
                 write!(f, "]")
             }
+            AstKind::PatternConstructorNamed { name, fields, has_rest } => {
+                write!(f, "{} {{ ", name)?;
+                for (i, (fname, pat)) in fields.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}: {}", fname, pat)?;
+                }
+                if *has_rest { write!(f, ", _")?; }
+                write!(f, " }}")
+            }
+            AstKind::PatternPin(inner) => write!(f, "^{}", inner),
+            AstKind::PatternStringCons { parts, rest } => {
+                write!(f, "[")?;
+                for part in parts { write!(f, "\"{}\" | ", part)?; }
+                write!(f, "{}]", rest)
+            }
+            AstKind::PatternMap { entries } => {
+                write!(f, "%{{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                write!(f, "}}")
+            }
+            AstKind::PatternSet(items) => {
+                write!(f, "#{{")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", item)?;
+                }
+                write!(f, "}}")
+            }
+            AstKind::PatternOr(pats) => {
+                for (i, pat) in pats.iter().enumerate() {
+                    if i > 0 { write!(f, " | ")?; }
+                    write!(f, "{}", pat)?;
+                }
+                Ok(())
+            }
+            AstKind::PatternRange { start, end, inclusive } => {
+                write!(f, "{}..{}{}", start, if *inclusive { "=" } else { "" }, end)
+            }
+            AstKind::PatternUnsupported(what) => write!(f, "<unsupported pattern: {}>", what),
             AstKind::PatternConstructor { name, args } => {
                 write!(f, "{}", name)?;
                 if !args.is_empty() {
@@ -532,9 +610,12 @@ impl fmt::Display for AstValue {
             AstKind::Splice(inner) => write!(f, "~{}", inner),
             AstKind::Try { body, catch_arms, finally } => {
                 write!(f, "try {{ {} }} catch {{ ", body)?;
-                for (i, (pat, arm_body)) in catch_arms.iter().enumerate() {
+                for (i, (pat, guard, arm_body)) in catch_arms.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
-                    write!(f, "{} -> {}", pat, arm_body)?;
+                    match guard {
+                        Some(g) => write!(f, "{} when {} -> {}", pat, g, arm_body)?,
+                        None => write!(f, "{} -> {}", pat, arm_body)?,
+                    }
                 }
                 write!(f, " }}")?;
                 if let Some(fin) = finally {
@@ -543,7 +624,7 @@ impl fmt::Display for AstValue {
                 Ok(())
             }
             AstKind::Throw(inner) => write!(f, "throw {}", inner),
-            AstKind::FnDef { name, params, body, return_type } => {
+            AstKind::FnDef { name, params, body, return_type, .. } => {
                 write!(f, "{}(", name)?;
                 for (i, (pname, pty)) in params.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }

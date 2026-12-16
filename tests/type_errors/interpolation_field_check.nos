@@ -1,0 +1,9 @@
+# Expressions inside string interpolation are type-checked like any other
+# expression: a bad field access inside ${...} must fail at compile time,
+# not panic with GetField at runtime.
+# expect_error: has no field
+
+main() = {
+    s = "hi"
+    "${s.undefined_field}"
+}

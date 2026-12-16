@@ -1,0 +1,20 @@
+# Two bounded params on a conditional impl, including a nested conditional
+# impl as one of the args.
+# expect: "9;10"
+
+trait Area area(self) -> Int end
+
+type Rect = Rect { w: Int, h: Int }
+type Pack[T] = Pack { items: List[T] }
+type Duo[A, B] = Duo { left: A, right: B }
+
+Rect: Area area(self) = self.w * self.h end
+Pack[T]: Area when T: Area area(self) = self.items.map(x => x.area()).sum() end
+Duo[A, B]: Area when A: Area, B: Area area(self) = self.left.area() + self.right.area() end
+
+main() = {
+    inner1 = Pack(items: [Rect(w: 1, h: 2), Rect(w: 2, h: 3)])
+    nested = Pack(items: [inner1, Pack(items: [Rect(w: 1, h: 1)])])
+    d = Duo(left: Rect(w: 2, h: 3), right: Pack(items: [Rect(w: 1, h: 4)]))
+    "${nested.area()};${d.area()}"
+}

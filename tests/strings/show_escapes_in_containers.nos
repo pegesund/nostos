@@ -1,0 +1,11 @@
+# show() quotes strings inside containers; the quoted form must escape
+# quotes, backslashes and control characters so the output is unambiguous.
+# Map keys and list/tuple elements go through the same escaper.
+# expect: "["a\"b", "x\ty"];%{"k\"ey": 1};("n\nl", 1)"
+
+main() = {
+    l = show(["a\"b", "x\ty"])
+    m = show(%{"k\"ey": 1})
+    t = show(("n\nl", 1))
+    "${l};${m};${t}"
+}
