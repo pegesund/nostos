@@ -6487,6 +6487,7 @@ impl ReplEngine {
             // keeps reads of the deleted definition resolving.
             self.compiler.remove_constant(&qualified);
             self.compiler.remove_mvar(&qualified);
+            self.compiler.remove_template(&qualified);
         }
 
 
@@ -20690,6 +20691,38 @@ mod lsp_integration_tests {
         let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_template_delete_flags_users_in_editor() {
+        // Deleting a template must not leave it expandable: a dependent that
+        // still uses the decorator must fail to recompile.
+        let dir = create_temp_dir("template_delete");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub other() -> Int = 1\n\npub template logged(fn) = quote {\n    ~fn.body + 1\n}\n",
+        ).unwrap();
+        let main_src = "use ztpl.*\n\n@logged\ncalc(x: Int) -> Int = x * 10\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+
+        let new_ztpl = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("ztpl", new_ztpl);
+
+        let main_bust = "use ztpl.*\n\n@logged\ncalc(x: Int) -> Int = x * 10\n\nmain() = calc(4)\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_bust);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after ztpl.logged was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

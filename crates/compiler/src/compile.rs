@@ -27640,6 +27640,20 @@ scope_depth: self.block_depth,
         self.cached_hm_base_env = None;
     }
 
+    /// Remove a template by qualified name (deleted template definitions).
+    /// Templates are registered under both the qualified and the short name;
+    /// the short alias is dropped only when it points at the same module.
+    pub fn remove_template(&mut self, name: &str) {
+        self.templates.remove(name);
+        self.template_modules.remove(name);
+        if let Some((module, short)) = name.rsplit_once('.') {
+            if self.template_modules.get(short).is_some_and(|m| m == module) {
+                self.templates.remove(short);
+                self.template_modules.remove(short);
+            }
+        }
+    }
+
     /// Remove a trait definition by name.
     pub fn remove_trait(&mut self, name: &str) {
         self.trait_defs.remove(name);
