@@ -4162,6 +4162,7 @@ impl Compiler {
                         if fn_name == "eval" && args.len() == 1 {
                             // Compile-time eval: evaluate the argument to a string, then parse it
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let Some(code_string) = self.compile_time_eval_to_string(&arg) {
                                 // Parse the string as Nostos code
                                 if let Some(parsed_ast) = self.parse_code_to_ast(&code_string) {
@@ -4333,6 +4334,7 @@ impl Compiler {
                         // Handle ~eval(...) for compile-time code generation
                         if fn_name == "eval" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let Some(code_str) = self.compile_time_eval_to_string(&arg) {
                                 // Parse and return the AST
                                 if let Some(ast) = self.parse_code_to_ast(&code_str) {
@@ -4344,6 +4346,7 @@ impl Compiler {
                         // Useful for templates that need to reference parameters by name
                         if fn_name == "toVar" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let Some(var_name) = self.compile_time_eval_to_string(&arg) {
                                 return AstValue::new(AstKind::Var(var_name));
                             }
@@ -4352,6 +4355,7 @@ impl Compiler {
                         // Returns variable reference to the n-th parameter of the decorated function
                         if fn_name == "param" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             if let AstKind::Int(index) = &arg.kind {
                                 // Look up the 'fn' substitution (standard name for function decorators)
                                 if let Some(fn_ast) = substitutions.get("fn") {
@@ -4369,6 +4373,7 @@ impl Compiler {
                         // Runs the code using a fresh VM and returns the result as AST
                         if fn_name == "comptime" && args.len() == 1 {
                             let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                            let arg = Self::substitute_template_vars(&arg, substitutions);
                             // Try string first (for comptime("code"))
                             let code_str = if let Some(s) = self.compile_time_eval_to_string(&arg) {
                                 Some(s)
@@ -4460,6 +4465,7 @@ impl Compiler {
                     if fn_name == "eval" && args.len() == 1 {
                         // Compile-time eval: evaluate the argument to a string, then parse it
                         let arg = self.substitute_splices_in_ast(&args[0].1, substitutions);
+                        let arg = Self::substitute_template_vars(&arg, substitutions);
                         if let Some(code_string) = self.compile_time_eval_to_string(&arg) {
                             // Parse the string as Nostos code
                             if let Some(parsed_ast) = self.parse_code_to_ast(&code_string) {
@@ -4840,6 +4846,73 @@ impl Compiler {
     /// Evaluate an AST value at compile time to produce a String.
     /// Used for compile-time eval() in templates.
     /// Supports: String literals, string concatenation (++), and simple expressions.
+    /// Inside a splice (~expr), template parameters are compile-time data:
+    /// a BARE parameter name (e.g. `k` in `~eval(... ++ k.show())`) refers to
+    /// the substituted argument just like `~k` does. Replace such Vars
+    /// recursively; everything else is left for later passes.
+    fn substitute_template_vars(ast: &AstValue, substitutions: &HashMap<String, AstValue>) -> AstValue {
+        use value::AstKind;
+        let new_kind = match &ast.kind {
+            AstKind::Var(name) => {
+                if let Some(replacement) = substitutions.get(name) {
+                    return replacement.clone();
+                }
+                return ast.clone();
+            }
+            AstKind::BinOp { op, left, right } => AstKind::BinOp {
+                op: op.clone(),
+                left: Box::new(Self::substitute_template_vars(left, substitutions)),
+                right: Box::new(Self::substitute_template_vars(right, substitutions)),
+            },
+            AstKind::UnaryOp { op, operand } => AstKind::UnaryOp {
+                op: op.clone(),
+                operand: Box::new(Self::substitute_template_vars(operand, substitutions)),
+            },
+            AstKind::Call { func, args } => AstKind::Call {
+                func: Box::new(Self::substitute_template_vars(func, substitutions)),
+                args: args.iter()
+                    .map(|(n, a)| (n.clone(), Self::substitute_template_vars(a, substitutions)))
+                    .collect(),
+            },
+            AstKind::MethodCall { receiver, method, args } => AstKind::MethodCall {
+                receiver: Box::new(Self::substitute_template_vars(receiver, substitutions)),
+                method: method.clone(),
+                args: args.iter()
+                    .map(|a| Self::substitute_template_vars(a, substitutions))
+                    .collect(),
+            },
+            AstKind::FieldAccess { expr, field } => AstKind::FieldAccess {
+                expr: Box::new(Self::substitute_template_vars(expr, substitutions)),
+                field: field.clone(),
+            },
+            AstKind::Index { expr, index } => AstKind::Index {
+                expr: Box::new(Self::substitute_template_vars(expr, substitutions)),
+                index: Box::new(Self::substitute_template_vars(index, substitutions)),
+            },
+            _ => return ast.clone(),
+        };
+        let mut out = ast.clone();
+        out.kind = new_kind;
+        out
+    }
+
+    /// Render a compile-time value the way runtime show() would.
+    fn compile_time_show(&self, ast: &AstValue) -> Option<String> {
+        use value::AstKind;
+        let evaluated = self.compile_time_eval_to_ast(ast);
+        match &evaluated.kind {
+            AstKind::Int(n) => Some(n.to_string()),
+            AstKind::Float(f) => Some(if f.fract() == 0.0 && f.is_finite() {
+                format!("{:.1}", f)
+            } else {
+                format!("{}", f)
+            }),
+            AstKind::Bool(b) => Some(b.to_string()),
+            AstKind::String(s) => Some(format!("{:?}", s)),
+            _ => None,
+        }
+    }
+
     fn compile_time_eval_to_string(&self, ast: &AstValue) -> Option<String> {
         use value::AstKind;
 
@@ -4863,6 +4936,18 @@ impl Compiler {
             // Method call on string: s.toString()
             AstKind::MethodCall { receiver, method, args: _ } if method == "toString" => {
                 self.compile_time_eval_to_string(receiver)
+            }
+
+            // Compile-time show(x) / x.show(): render a literal the way the
+            // runtime would, so ~eval code strings can embed decorator args
+            // (e.g. show(~k)). A string is quoted, like runtime show.
+            AstKind::Call { func, args } if args.len() == 1
+                && matches!(&func.kind, AstKind::Var(n) if n == "show") =>
+            {
+                self.compile_time_show(&args[0].1)
+            }
+            AstKind::MethodCall { receiver, method, args } if method == "show" && args.is_empty() => {
+                self.compile_time_show(receiver)
             }
 
             // Field access on record: r.name, r.type

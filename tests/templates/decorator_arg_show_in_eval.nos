@@ -1,0 +1,23 @@
+# expect: "2;6;10;7"
+# Decorator args in ~eval code strings: show(~k), bare-name k.show()
+# (inside a splice a bare template-param name is compile-time data),
+# and stacked decorators each generating a sibling function.
+
+template times(fn, k: Int) = quote {
+    ~fn
+    ~eval("pub " ++ ~fn.name ++ "_x" ++ show(~k) ++ "(v: Int) -> Int = " ++ ~fn.name ++ "(v) * " ++ show(~k))
+}
+
+template getter(fn, k) = quote {
+    ~eval("getK() -> Int = " ++ k.show())
+    ~fn
+}
+
+@times(3)
+@times(5)
+base(x: Int) -> Int = x + 1
+
+@getter(7)
+other(x: Int) -> Int = x
+
+main() = "${base(1)};${base_x3(1)};${base_x5(1)};${getK()}"
