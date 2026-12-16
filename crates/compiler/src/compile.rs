@@ -1515,6 +1515,11 @@ pub struct Compiler {
     /// Counter for generating unique identifiers in templates (gensym)
     /// Uses Cell for interior mutability since substitute_splices_in_ast takes &self
     gensym_counter: std::cell::Cell<u64>,
+    /// Set when ~eval in a template quote evaluates its argument to a string
+    /// but that string fails to PARSE as Nostos code. Without surfacing this,
+    /// the ~eval silently degrades into a runtime eval call with unresolved
+    /// splices, and the author sees an unrelated "unknown variable" error.
+    template_eval_error: std::cell::RefCell<Option<String>>,
     /// Cached base TypeEnv for try_hm_inference. Built lazily on first use per compilation pass.
     /// Contains everything stable during Pass 2: standard_env, types, traits, impls, builtins,
     /// mvars, top_level_bindings, pending_fn_signatures. Excludes volatile parts: self.functions,
@@ -1859,6 +1864,7 @@ impl Compiler {
             trait_method_ufcs_signatures: HashMap::new(),
             generated_items: Vec::new(),
             gensym_counter: std::cell::Cell::new(0),
+            template_eval_error: std::cell::RefCell::new(None),
             cached_hm_base_env: None,
         };
 
@@ -2623,6 +2629,7 @@ impl Compiler {
             trait_method_ufcs_signatures: HashMap::new(),
             generated_items: Vec::new(),
             gensym_counter: std::cell::Cell::new(0),
+            template_eval_error: std::cell::RefCell::new(None),
             cached_hm_base_env: None,
         };
 
@@ -3158,6 +3165,7 @@ impl Compiler {
             // Get the template body and expand it
             let template_body = &template.clauses[0].body;
 
+            self.template_eval_error.borrow_mut().take();
             let expanded_ast = if let Expr::Quote(inner, _) = template_body {
                 let quote_ast = self.hygienize_template_ast(
                     &self.expr_to_ast_value(inner),
@@ -3168,6 +3176,9 @@ impl Compiler {
                 // For non-quote bodies, try to evaluate as AST
                 self.expr_to_ast_value(template_body)
             };
+            if let Some(msg) = self.template_eval_error.borrow_mut().take() {
+                return Err(CompileError::TypeError { message: msg, span: decorator.span });
+            }
 
             // Process the result
             match &expanded_ast.kind {
@@ -3784,7 +3795,11 @@ impl Compiler {
                 &self.expr_to_ast_value(inner),
                 template_key,
             );
+            self.template_eval_error.borrow_mut().take();
             let expanded_ast = self.substitute_splices_in_ast(&quote_ast, &substitutions);
+            if let Some(msg) = self.template_eval_error.borrow_mut().take() {
+                return Err(CompileError::TypeError { message: msg, span: template.name.span });
+            }
             // Convert back to Expr
             self.ast_value_to_expr(&expanded_ast)
         } else {
@@ -3903,7 +3918,11 @@ impl Compiler {
                         &self.expr_to_ast_value(inner),
                         &template_name,
                     );
+                    self.template_eval_error.borrow_mut().take();
                     let expanded_ast = self.substitute_splices_in_ast(&quote_ast, &substitutions);
+                    if let Some(msg) = self.template_eval_error.borrow_mut().take() {
+                        return Err(CompileError::TypeError { message: msg, span: decorator.span });
+                    }
                     // Extract body expression and any generated functions
                     self.extract_body_and_generated_fns(&expanded_ast, decorator, &current_def.name.node)?
                 } else {
@@ -4168,6 +4187,8 @@ impl Compiler {
                                 if let Some(parsed_ast) = self.parse_code_to_ast(&code_string) {
                                     return parsed_ast;
                                 }
+                                self.template_eval_error.borrow_mut().get_or_insert_with(|| format!(
+                                    "~eval generated code that does not parse: {}", code_string));
                             }
                         }
                     }
@@ -4340,6 +4361,8 @@ impl Compiler {
                                 if let Some(ast) = self.parse_code_to_ast(&code_str) {
                                     return ast;
                                 }
+                                self.template_eval_error.borrow_mut().get_or_insert_with(|| format!(
+                                    "~eval generated code that does not parse: {}", code_str));
                             }
                         }
                         // Handle ~toVar("name") for converting string to variable reference
@@ -4471,6 +4494,8 @@ impl Compiler {
                             if let Some(parsed_ast) = self.parse_code_to_ast(&code_string) {
                                 return parsed_ast;
                             }
+                            self.template_eval_error.borrow_mut().get_or_insert_with(|| format!(
+                                "~eval generated code that does not parse: {}", code_string));
                         }
                     }
                 }
