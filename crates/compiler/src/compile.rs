@@ -15941,6 +15941,16 @@ impl Compiler {
                             };
                             match poly_key {
                                 Some(key) if mono_args.iter().any(|t| self.is_type_concrete(t)) => {
+                                    // Check the impl's when-bounds against the
+                                    // concrete type args HERE, so an unsatisfied
+                                    // bound is reported at the call site instead
+                                    // of as an unresolved method inside the impl.
+                                    if let Some(fd) = self.fn_asts.get(&key) {
+                                        if !fd.type_params.is_empty() {
+                                            let tps = fd.type_params.clone();
+                                            self.check_trait_bounds(&key, &tps, &arg_types, method.span)?;
+                                        }
+                                    }
                                     let param_names_mono: Vec<String> = self.fn_asts.get(&key)
                                         .map(|fd| fd.clauses[0].params.iter()
                                             .filter_map(|p| self.pattern_binding_name(&p.pattern))

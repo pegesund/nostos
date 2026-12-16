@@ -1,0 +1,11 @@
+# An unsatisfied when-bound must be reported at the CALL SITE, naming the
+# offending type and trait, not as an unresolved method inside the impl.
+# expect_error: String does not implement Area
+
+use ztrait.*
+use zpair.*
+
+main() = {
+    d = Duo(left: Rect(w: 2, h: 3), right: "oops")
+    d.area()
+}

@@ -1,0 +1,1 @@
+pub trait Area area(self) -> Int end

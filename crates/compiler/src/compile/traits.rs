@@ -937,11 +937,14 @@ impl Compiler {
             if modified_def.type_params.is_empty() && !impl_type_param_names.is_empty() {
                 modified_def.type_params = impl_type_param_names.iter().map(|p| {
                     let constraints = impl_def.when_clause.iter()
-                        .find(|(n, _)| n.node == p.node)
+                        .find(|(n, _)| n.node.eq_ignore_ascii_case(&p.node))
                         .map(|(_, cs)| cs.clone())
                         .unwrap_or_default();
+                    // The injected self annotation writes the params in
+                    // lowercase (Duo[a, b]); the type params must match it
+                    // for call-site bound checks to map args to params.
                     nostos_syntax::ast::TypeParam {
-                        name: p.clone(),
+                        name: nostos_syntax::Spanned::new(p.node.to_lowercase(), p.span),
                         constraints,
                     }
                 }).collect();
