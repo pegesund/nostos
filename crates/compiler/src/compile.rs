@@ -3710,7 +3710,7 @@ impl Compiler {
     }
 
     /// Record that the function currently being compiled inlined the value of
-    /// the constant `const_name`.
+    /// the constant or top-level binding `const_name`.
     fn record_const_use(&mut self, const_name: &str) {
         if let Some(user) = self.current_function_name.as_deref() {
             // current_function_name may carry an overload suffix (calc/Int);
@@ -12464,6 +12464,7 @@ impl Compiler {
                     // Check if it's a top-level binding (compile expression inline)
                     let binding_name = self.resolve_name(name);
                     if let Some((binding, binding_module_path, binding_imports)) = self.top_level_bindings.get(&binding_name).cloned() {
+                        self.record_const_use(&binding_name);
                         // Check visibility before allowing access
                         self.check_binding_visibility(&binding_name, &binding, ident.span)?;
 
@@ -12858,6 +12859,7 @@ impl Compiler {
 
                     // Check for top-level binding
                     if let Some((binding, binding_module_path, binding_imports)) = self.top_level_bindings.get(&full_path).cloned() {
+                        self.record_const_use(&full_path);
                         // Check visibility before allowing access
                         self.check_binding_visibility(&full_path, &binding, field.span)?;
 

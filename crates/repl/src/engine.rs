@@ -2895,7 +2895,8 @@ impl ReplEngine {
         for item in &module.items {
             match item {
                 Item::FnDef(_) | Item::TypeDef(_) | Item::MvarDef(_) |
-                Item::TraitDef(_) | Item::TraitImpl(_) | Item::ConstDef(_) => return true,
+                Item::TraitDef(_) | Item::TraitImpl(_) | Item::ConstDef(_) |
+                Item::Binding(_) => return true,
                 _ => {}
             }
         }
@@ -20707,6 +20708,33 @@ mod lsp_integration_tests {
         assert!(
             status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
             "changing the const's type must surface an error in the dependent, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_binding_edit_updates_dependents_in_editor() {
+        // Top-level bindings are compiled inline at their use sites, like
+        // constants. Editing one must reach dependents: changing its type
+        // must surface an error in the dependent module after recheck.
+        let dir = create_temp_dir("binding_edit_dependents");
+        std::fs::write(dir.join("zb.nos"), "pub rate = 2\n").unwrap();
+        let main_src = "use zb.{rate}\n\ncalc(x: Int) -> Int = x * rate\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        let edited = "pub rate = \"two\"\n";
+        let _ = engine.recompile_module_with_content("zb", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "changing the binding's type must surface an error in the dependent, got {:?}", status
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
