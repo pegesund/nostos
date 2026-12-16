@@ -27626,6 +27626,20 @@ scope_depth: self.block_depth,
         self.types.remove(name);
     }
 
+    /// Remove a compile-time constant by qualified name.
+    /// Used when a const definition is deleted from a module in the editor;
+    /// without this, reads of the deleted constant keep resolving.
+    pub fn remove_constant(&mut self, name: &str) {
+        self.constants.remove(name);
+        self.cached_hm_base_env = None;
+    }
+
+    /// Remove a module variable by qualified name (deleted mvar definitions).
+    pub fn remove_mvar(&mut self, name: &str) {
+        self.mvars.remove(name);
+        self.cached_hm_base_env = None;
+    }
+
     /// Remove a trait definition by name.
     pub fn remove_trait(&mut self, name: &str) {
         self.trait_defs.remove(name);

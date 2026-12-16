@@ -6482,6 +6482,11 @@ impl ReplEngine {
         for fn_name in &to_delete {
             let qualified = format!("{}{}", prefix, fn_name);
             self.compiler.remove_type(&qualified);
+            // The deleted name may have been a constant or an mvar: those
+            // registries are keyed by qualified name too, and a stale entry
+            // keeps reads of the deleted definition resolving.
+            self.compiler.remove_constant(&qualified);
+            self.compiler.remove_mvar(&qualified);
         }
 
 
@@ -20725,6 +20730,90 @@ mod lsp_integration_tests {
             "re-expansion with the edited template must surface the type error, got {:?}", status
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_const_delete_flags_users_in_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("zc.nos"),
+            "pub const RATE = 3\n\npub other() -> Int = 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.nos"),
+            "use zc.*\n\ncalc(x: Int) -> Int = x * RATE\n\nmain() = calc(2)\n",
+        )
+        .unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+
+        // Delete the const from zc: calc's RATE read must become an error.
+        let new_zc = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("zc", new_zc);
+
+        let status = engine.get_all_compile_status();
+        let main_bad = status
+            .iter()
+            .any(|(n, s)| n.starts_with("main.") && (s.contains("rror") || s.contains("tale")));
+        assert!(
+            main_bad,
+            "deleting zc.RATE should flag main.calc, got: {:?}",
+            status
+        );
+
+        // The deleted const must be truly gone: recompiling main (unchanged
+        // content, bust comment to defeat the hash check) must now error on
+        // the RATE read, not silently resolve a stale registration.
+        let main_src = "use zc.*\n\ncalc(x: Int) -> Int = x * RATE\n\nmain() = calc(2)\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after zc.RATE was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
+    }
+
+    #[test]
+    fn test_mvar_delete_flags_users_in_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("zm.nos"),
+            "pub mvar counter: Int = 0\n\npub other() -> Int = 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.nos"),
+            "use zm.*\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(2)\n",
+        )
+        .unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+
+        let new_zm = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("zm", new_zm);
+
+        // The deleted mvar must be truly gone: recompiling main must error on
+        // the counter read, not silently resolve a stale registration.
+        let main_src = "use zm.*\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(2)\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after zm.counter was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
     }
 
     #[test]
