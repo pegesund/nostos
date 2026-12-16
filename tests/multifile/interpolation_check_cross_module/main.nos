@@ -1,0 +1,9 @@
+# A bad field access on a generic result inside interpolation must be a
+# compile-time error cross-module too.
+# expect_error: has no field
+use zbox.*
+
+main() = {
+    b = wrap("x")
+    "${b.value.value}"
+}

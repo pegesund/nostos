@@ -7821,7 +7821,19 @@ impl<'a> InferCtx<'a> {
             // Other literals
             Expr::Bool(_, _) => Ok(Type::Bool),
             Expr::Char(_, _) => Ok(Type::Char),
-            Expr::String(_, _) => Ok(Type::String),
+            // An interpolated string's segments are real expressions: infer
+            // each one (any showable type goes, so the result is unused) so
+            // bad field accesses and calls inside ${...} fail at compile time.
+            Expr::String(lit, _) => {
+                if let nostos_syntax::ast::StringLit::Interpolated(parts) = lit {
+                    for part in parts {
+                        if let nostos_syntax::ast::StringPart::Expr(e) = part {
+                            self.infer_expr(e)?;
+                        }
+                    }
+                }
+                Ok(Type::String)
+            }
             Expr::Unit(_) => Ok(Type::Unit),
 
             // Wildcard is only valid in pattern contexts, not as a standalone expression

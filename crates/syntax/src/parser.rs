@@ -379,7 +379,17 @@ fn any_ident() -> impl Parser<Token, Ident, Error = Simple<Token>> + Clone {
 }
 
 /// Parse a string into a StringLit, handling `${expr}` interpolation.
-fn parse_string_lit(s: &str) -> StringLit {
+/// `base` is the byte offset of the string's content in the source file
+/// (the token start plus the opening quote). Interpolation segments are
+/// parsed standalone, so without rebasing every segment's spans would start
+/// at 0 and collide across segments — two `${x.m()}` calls in one module
+/// would share a span, corrupting span-keyed method-resolution tables. The
+/// segment text is padded with `base + segment offset` blanks before
+/// parsing, which the lexer skips, so token spans land at (near-)real file
+/// positions. Escape decoding in literal runs can shift the offset slightly;
+/// spans stay unique and identical across compiler phases, which is what
+/// correctness needs.
+fn parse_string_lit(s: &str, base: usize) -> StringLit {
     if !s.contains("${") {
         return StringLit::Plain(s.to_string());
     }
@@ -451,8 +461,10 @@ fn parse_string_lit(s: &str) -> StringLit {
             if depth == 0 {
                 // Successfully found matching brace
                 let expr_str = &remaining[expr_start..end];
-                // Parse the expression
-                let (parsed_expr, errors) = crate::parser::parse_expr(expr_str);
+                // Parse the expression, rebased to its position in the file.
+                let consumed = s.len() - remaining.len();
+                let padded = format!("{}{}", " ".repeat(base + consumed + expr_start), expr_str);
+                let (parsed_expr, errors) = crate::parser::parse_expr(&padded);
                 if let Some(expr) = parsed_expr {
                     if errors.is_empty() {
                         parts.push(StringPart::Expr(expr));
@@ -969,8 +981,11 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
             _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
         });
 
-        let string = filter_map(|span, tok| match tok {
-            Token::String(s) | Token::SingleQuoteString(s) => Ok(Expr::String(parse_string_lit(&s), to_span(span))),
+        let string = filter_map(|span: std::ops::Range<usize>, tok| match tok {
+            Token::String(s) | Token::SingleQuoteString(s) => {
+                let base = span.start + 1;
+                Ok(Expr::String(parse_string_lit(&s, base), to_span(span)))
+            }
             _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
         });
 
