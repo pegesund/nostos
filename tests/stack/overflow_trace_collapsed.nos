@@ -1,0 +1,7 @@
+# A stack overflow's trace collapses runs of identical frames to one line
+# plus a repeat count instead of printing tens of thousands of lines.
+# expect_error: more times
+
+deep(n: Int) -> Int = if n == 0 then 0 else 1 + deep(n - 1)
+
+main() = deep(100000)
