@@ -30154,12 +30154,15 @@ fn load_stdlib_into_compiler(compiler: &mut Compiler, stdlib_path: &std::path::P
 }
 
 impl Compiler {
-    /// Compile a list of items (can be called recursively for nested modules).
-    fn compile_items(&mut self, items: &[Item]) -> Result<(), CompileError> {
-        // Pre-pass: reject capitalized plain bindings up front. Capitalized
-        // identifiers are types/constructors in expression position, so such a
-        // binding could never be referenced; without this check the first USE
-        // of the name fails with a misleading "unknown type" instead.
+    /// Reject capitalized plain bindings. Capitalized identifiers are
+    /// types/constructors in expression position, so such a binding could
+    /// never be referenced; without this check the first USE of the name
+    /// fails with a misleading "unknown type" / "not defined in module"
+    /// instead. Called both from compile_items (single-module path) and
+    /// from register_module_forward_declarations, so that in a multifile
+    /// project the real error is reported before use-stmt validation in a
+    /// dependent module can fail on the never-registered name.
+    pub(crate) fn validate_top_level_bindings(items: &[Item]) -> Result<(), CompileError> {
         for item in items {
             if let Item::Binding(binding) = item {
                 // A capitalized name parses as a constructor pattern, so check
@@ -30183,6 +30186,12 @@ impl Compiler {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Compile a list of items (can be called recursively for nested modules).
+    fn compile_items(&mut self, items: &[Item]) -> Result<(), CompileError> {
+        Self::validate_top_level_bindings(items)?;
 
         // Pre-pass: collect names of local (inline) modules defined in this scope
         // This allows us to defer use statements that reference them

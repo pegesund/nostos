@@ -3375,7 +3375,7 @@ impl<'a> InferCtx<'a> {
                             if let Some((_, actual_ty, _)) =
                                 rec.fields.iter().find(|(n, _, _)| n == &field)
                             {
-                                self.unify_types(actual_ty, &expected_ty)?;
+                                self.unify_types(&expected_ty, actual_ty)?;
                             } else {
                                 return Err(TypeError::NoSuchField {
                                     ty: resolved.display(),
@@ -3400,7 +3400,7 @@ impl<'a> InferCtx<'a> {
                                                 .zip(args.iter().cloned())
                                                 .collect();
                                             let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                            self.unify_types(&substituted_ty, &expected_ty)?;
+                                            self.unify_types(&expected_ty, &substituted_ty)?;
                                             deferred_count = 0; // Made progress
                                         } else {
                                             return Err(TypeError::NoSuchField {
@@ -3424,7 +3424,7 @@ impl<'a> InferCtx<'a> {
                                                         .zip(args.iter().cloned())
                                                         .collect();
                                                     let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                                    self.unify_types(&substituted_ty, &expected_ty)?;
+                                                    self.unify_types(&expected_ty, &substituted_ty)?;
                                                     deferred_count = 0; // Made progress
                                                 } else {
                                                     return Err(TypeError::NoSuchField {
@@ -3443,7 +3443,7 @@ impl<'a> InferCtx<'a> {
                                                             .zip(args.iter().cloned())
                                                             .collect();
                                                         let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                                        self.unify_types(&substituted_ty, &expected_ty)?;
+                                                        self.unify_types(&expected_ty, &substituted_ty)?;
                                                         deferred_count = 0; // Made progress
                                                     } else {
                                                         return Err(TypeError::NoSuchField {
@@ -3510,7 +3510,7 @@ impl<'a> InferCtx<'a> {
                             // Handle tuple field access like .0, .1, etc.
                             if let Ok(idx) = field.parse::<usize>() {
                                 if idx < elems.len() {
-                                    self.unify_types(&elems[idx], &expected_ty)?;
+                                    self.unify_types(&expected_ty, &elems[idx])?;
                                     deferred_count = 0; // Made progress
                                 } else {
                                     return Err(TypeError::NoSuchField {
@@ -3867,7 +3867,7 @@ impl<'a> InferCtx<'a> {
             match &resolved {
                 Type::Record(rec) => {
                     if let Some((_, actual_ty, _)) = rec.fields.iter().find(|(n, _, _)| n == &field) {
-                        self.unify_types(actual_ty, &expected_ty)?;
+                        self.unify_types(&expected_ty, actual_ty)?;
                     } else {
                         return Err(TypeError::NoSuchField {
                             ty: resolved.display(),
@@ -3886,7 +3886,7 @@ impl<'a> InferCtx<'a> {
                                         .zip(args.iter().cloned())
                                         .collect();
                                     let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                    self.unify_types(&substituted_ty, &expected_ty)?;
+                                    self.unify_types(&expected_ty, &substituted_ty)?;
                                 } else {
                                     return Err(TypeError::NoSuchField {
                                         ty: resolved.display(),
@@ -3906,7 +3906,7 @@ impl<'a> InferCtx<'a> {
                                                 .zip(args.iter().cloned())
                                                 .collect();
                                             let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                            self.unify_types(&substituted_ty, &expected_ty)?;
+                                            self.unify_types(&expected_ty, &substituted_ty)?;
                                         } else {
                                             return Err(TypeError::NoSuchField {
                                                 ty: resolved.display(),
@@ -3924,7 +3924,7 @@ impl<'a> InferCtx<'a> {
                                                     .zip(args.iter().cloned())
                                                     .collect();
                                                 let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                                self.unify_types(&substituted_ty, &expected_ty)?;
+                                                self.unify_types(&expected_ty, &substituted_ty)?;
                                             } else {
                                                 return Err(TypeError::NoSuchField {
                                                     ty: resolved.display(),
@@ -3975,7 +3975,7 @@ impl<'a> InferCtx<'a> {
                 Type::Tuple(elems) => {
                     if let Ok(idx) = field.parse::<usize>() {
                         if idx < elems.len() {
-                            self.unify_types(&elems[idx], &expected_ty)?;
+                            self.unify_types(&expected_ty, &elems[idx])?;
                         } else {
                             return Err(TypeError::NoSuchField {
                                 ty: resolved.display(),

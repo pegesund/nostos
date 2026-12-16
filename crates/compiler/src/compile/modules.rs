@@ -3391,6 +3391,14 @@ impl Compiler {
         // Set module path for qualified name generation
         let old_module_path = std::mem::replace(&mut self.module_path, module_path);
 
+        // Reject invalid top-level bindings now, so a multifile project
+        // reports the real error here instead of a misleading "not defined
+        // in module" at a dependent module's use statement.
+        if let Err(e) = Self::validate_top_level_bindings(&module.items) {
+            self.module_path = old_module_path;
+            return Err(e);
+        }
+
         // Register all public function names
         for item in &module.items {
             if let Item::FnDef(fn_def) = item {

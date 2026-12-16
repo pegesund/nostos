@@ -1,0 +1,13 @@
+# expect_error: expected `String`, found `Int`
+# Same provenance rule for annotations: the annotation is what is
+# expected, the field's actual type is what was found.
+
+type User = { name: String, age: Int }
+
+mk() -> User = User(name: "bo", age: 44)
+
+main() = {
+    u = mk()
+    x: String = u.age
+    x
+}
