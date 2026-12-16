@@ -2339,9 +2339,11 @@ impl Heap {
             (GcValue::UInt16(a), GcValue::UInt16(b)) => Some(a.cmp(b)),
             (GcValue::UInt32(a), GcValue::UInt32(b)) => Some(a.cmp(b)),
             (GcValue::UInt64(a), GcValue::UInt64(b)) => Some(a.cmp(b)),
-            // Floats
-            (GcValue::Float32(a), GcValue::Float32(b)) => a.partial_cmp(b),
-            (GcValue::Float64(a), GcValue::Float64(b)) => a.partial_cmp(b),
+            // Floats: total order so NaN is sortable (it sorts after +inf)
+            // instead of making generic comparison fail. Direct <(/>) on
+            // floats keeps IEEE semantics via the typed comparison path.
+            (GcValue::Float32(a), GcValue::Float32(b)) => Some(a.total_cmp(b)),
+            (GcValue::Float64(a), GcValue::Float64(b)) => Some(a.total_cmp(b)),
             // Decimal
             (GcValue::Decimal(a), GcValue::Decimal(b)) => a.partial_cmp(b),
             // Char
