@@ -11463,7 +11463,10 @@ impl AsyncProcess {
                                                 let val = self.json_variant_to_string(&tuple.items[1])?;
                                                 let escaped_key = key
                                                     .replace('\\', "\\\\")
-                                                    .replace('"', "\\\"");
+                                                    .replace('"', "\\\"")
+                                                    .replace('\n', "\\n")
+                                                    .replace('\r', "\\r")
+                                                    .replace('\t', "\\t");
                                                 return Ok(format!("\"{}\":{}", escaped_key, val));
                                             }
                                         }

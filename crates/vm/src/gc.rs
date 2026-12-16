@@ -652,7 +652,7 @@ impl GcMapKey {
             GcMapKey::UInt16(i) => i.to_string(),
             GcMapKey::UInt32(i) => i.to_string(),
             GcMapKey::UInt64(i) => i.to_string(),
-            GcMapKey::String(s) => format!("\"{}\"", s),
+            GcMapKey::String(s) => format!("\"{}\"", crate::shared_types::escape_shown_string(s)),
             GcMapKey::Record { type_name, field_names, fields } => {
                 let fields_str: Vec<_> = field_names.iter().zip(fields.iter())
                     .map(|(n, v)| format!("{}: {}", n, v.show()))
@@ -2443,8 +2443,7 @@ impl Heap {
         match value {
             GcValue::String(ptr) => {
                 if let Some(s) = self.get_string(*ptr) {
-                    let escaped = s.data.replace('\\', "\\\\").replace('"', "\\\"");
-                    format!("\"{}\"", escaped)
+                    format!("\"{}\"", crate::shared_types::escape_shown_string(&s.data))
                 } else {
                     "<invalid string>".to_string()
                 }
