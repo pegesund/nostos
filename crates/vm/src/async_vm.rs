@@ -14249,7 +14249,11 @@ impl AsyncVM {
                 };
                 match (s, sub) {
                     (Some(s), Some(sub)) => {
-                        let idx = s.find(&sub).map(|i| i as i64).unwrap_or(-1);
+                        // find() gives a BYTE offset; the string API counts
+                        // CHARS (length/substring/charAt), so convert.
+                        let idx = s.find(&sub)
+                            .map(|i| s[..i].chars().count() as i64)
+                            .unwrap_or(-1);
                         Ok(GcValue::Int64(idx))
                     },
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
@@ -14272,7 +14276,10 @@ impl AsyncVM {
                 };
                 match (s, sub) {
                     (Some(s), Some(sub)) => {
-                        let idx = s.rfind(&sub).map(|i| i as i64).unwrap_or(-1);
+                        // rfind() gives a BYTE offset; convert to a char index.
+                        let idx = s.rfind(&sub)
+                            .map(|i| s[..i].chars().count() as i64)
+                            .unwrap_or(-1);
                         Ok(GcValue::Int64(idx))
                     },
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
