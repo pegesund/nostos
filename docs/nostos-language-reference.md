@@ -4605,6 +4605,11 @@ pub type User = { name: String, email: String }
 # Public constant
 pub const MAX_USERS = 100
 
+# Constants fold at compile time and may reference earlier constants
+const BASE = 2
+const SCALED = BASE * 3 + 1          # 7
+const GREETING = "hel" ++ "lo"       # "hello"
+
 # Public trait
 pub trait Serializable
     serialize(self) -> String

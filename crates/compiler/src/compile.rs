@@ -8265,9 +8265,23 @@ impl Compiler {
 
         // Evaluate the value (must be a compile-time constant literal)
         let value = self.eval_const_expr(&def.value)
-            .ok_or_else(|| CompileError::NotImplemented {
-                feature: format!("const value must be a literal (Int, Float, String, Bool, Char), got: {:?}", def.value),
-                span: def.span,
+            .ok_or_else(|| {
+                // Name unknown names directly instead of dumping the AST.
+                if let Expr::Record(name, fields, _) = &def.value {
+                    if fields.is_empty() {
+                        return CompileError::TypeError {
+                            message: format!(
+                                "unknown constant `{}` in const initializer",
+                                name.node
+                            ),
+                            span: def.span,
+                        };
+                    }
+                }
+                CompileError::NotImplemented {
+                    feature: format!("const value must be a compile-time constant expression (literals, consts, arithmetic, ++), got: {:?}", def.value),
+                    span: def.span,
+                }
             })?;
 
         // Register the constant
@@ -8277,6 +8291,40 @@ impl Compiler {
         });
 
         Ok(())
+    }
+
+    /// Look up a constant's literal value by (possibly unqualified) name.
+    fn lookup_const_value(&self, name: &str) -> Option<MvarInitValue> {
+        let resolved = self.resolve_name(name);
+        self.constants.get(&resolved)
+            .or_else(|| self.constants.get(name))
+            .map(|info| info.value.clone())
+    }
+
+    /// Fold a binary operation over two literal constant values.
+    fn fold_const_binop(l: &MvarInitValue, op: BinOp, r: &MvarInitValue) -> Option<MvarInitValue> {
+        use MvarInitValue as V;
+        Some(match (l, op, r) {
+            (V::Int(a), BinOp::Add, V::Int(b)) => V::Int(a.checked_add(*b)?),
+            (V::Int(a), BinOp::Sub, V::Int(b)) => V::Int(a.checked_sub(*b)?),
+            (V::Int(a), BinOp::Mul, V::Int(b)) => V::Int(a.checked_mul(*b)?),
+            (V::Int(a), BinOp::Div, V::Int(b)) => V::Int(a.checked_div(*b)?),
+            (V::Int(a), BinOp::Mod, V::Int(b)) => V::Int(a.checked_rem(*b)?),
+            (V::Float(a), BinOp::Add, V::Float(b)) => V::Float(a + b),
+            (V::Float(a), BinOp::Sub, V::Float(b)) => V::Float(a - b),
+            (V::Float(a), BinOp::Mul, V::Float(b)) => V::Float(a * b),
+            (V::Float(a), BinOp::Div, V::Float(b)) => V::Float(a / b),
+            (V::String(a), BinOp::Concat, V::String(b)) => V::String(format!("{}{}", a, b)),
+            (V::Bool(a), BinOp::And, V::Bool(b)) => V::Bool(*a && *b),
+            (V::Bool(a), BinOp::Or, V::Bool(b)) => V::Bool(*a || *b),
+            (V::Int(a), BinOp::Eq, V::Int(b)) => V::Bool(a == b),
+            (V::Int(a), BinOp::NotEq, V::Int(b)) => V::Bool(a != b),
+            (V::Int(a), BinOp::Lt, V::Int(b)) => V::Bool(a < b),
+            (V::Int(a), BinOp::Gt, V::Int(b)) => V::Bool(a > b),
+            (V::Int(a), BinOp::LtEq, V::Int(b)) => V::Bool(a <= b),
+            (V::Int(a), BinOp::GtEq, V::Int(b)) => V::Bool(a >= b),
+            _ => return None,
+        })
     }
 
     /// Evaluate a constant expression to an MvarInitValue.
@@ -8346,9 +8394,30 @@ impl Compiler {
                 }
                 Some(MvarInitValue::Tuple(values))
             }
+            // A bare capitalized name may reference an earlier constant:
+            // const BASE = 2; const SCALED = BASE * 3
+            Expr::Record(type_name, fields, _) if fields.is_empty()
+                && self.lookup_const_value(&type_name.node).is_some() =>
+            {
+                self.lookup_const_value(&type_name.node)
+            }
             // Record constructor: TypeName { field1: val1, field2: val2 }
             // or positional: TypeName(val1, val2)
             Expr::Record(type_name, fields, _) => {
+                // A bare name that is neither a constant (checked above), a
+                // known constructor nor a known type is an error; returning a
+                // phantom Record value here would defer it to a misleading
+                // "constant value type not yet implemented".
+                if fields.is_empty() {
+                    let resolved = self.resolve_name(&type_name.node);
+                    let known = self.known_constructors.contains(&resolved)
+                        || self.known_constructors.contains(&type_name.node)
+                        || self.types.contains_key(&resolved)
+                        || self.types.contains_key(&type_name.node);
+                    if !known {
+                        return None;
+                    }
+                }
                 // Look up the type definition to get actual field names
                 let type_field_names: Option<Vec<String>> = self.types.get(&type_name.node)
                     .and_then(|info| {
@@ -8379,6 +8448,21 @@ impl Compiler {
                     }
                 }
                 Some(MvarInitValue::Record(type_name.node.clone(), field_values))
+            }
+            // Constant folding: arithmetic, comparison and concatenation of
+            // compile-time constants are themselves compile-time constants.
+            Expr::BinOp(left, op, right, _) => {
+                let l = self.eval_const_expr(left)?;
+                let r = self.eval_const_expr(right)?;
+                Self::fold_const_binop(&l, *op, &r)
+            }
+            Expr::UnaryOp(op, inner, _) => {
+                match (op, self.eval_const_expr(inner)?) {
+                    (UnaryOp::Neg, MvarInitValue::Int(n)) => Some(MvarInitValue::Int(-n)),
+                    (UnaryOp::Neg, MvarInitValue::Float(f)) => Some(MvarInitValue::Float(-f)),
+                    (UnaryOp::Not, MvarInitValue::Bool(b)) => Some(MvarInitValue::Bool(!b)),
+                    _ => None,
+                }
             }
             // Map literals: %{ key => value, ... }
             Expr::Map(pairs, _) => {
