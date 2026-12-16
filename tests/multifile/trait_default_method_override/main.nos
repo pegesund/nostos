@@ -1,0 +1,18 @@
+# expect: "hei p1!;HEI p2?;hei p1!!;HEI p2??;hei p1*"
+# A named-arg call to a trait-declared default method used to unify the
+# receiver with ANOTHER impl's override ("expected ztr.P2, found ztr.P1"):
+# the HM named-arg overload candidates mixed every type's impl keys, and
+# the sorted-first key won regardless of the receiver. Candidates whose
+# base names a different known type than the receiver are now excluded.
+use ztr.*
+
+main() = {
+    a = P1
+    b = P2
+    r1 = a.hello()
+    r2 = b.hello()
+    r3 = a.hello(excl: "!!")
+    r4 = b.hello(excl: "??")
+    r5 = P1.hello(excl: "*")
+    "${r1};${r2};${r3};${r4};${r5}"
+}

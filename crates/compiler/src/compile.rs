@@ -13513,8 +13513,29 @@ impl Compiler {
             // Method call (UFCS) or module-qualified function call
             Expr::MethodCall(obj, method, args, _span) => {
                 // Check if this is a module-qualified call (e.g., Math.add(1, 2))
-                // by checking if the object looks like a module path
-                if let Some(module_path) = self.extract_module_path(obj) {
+                // by checking if the object looks like a module path.
+                // `P1.hello()` where P1 is a UNIT CONSTRUCTOR with a trait
+                // method `hello` is a method call on that value, not a
+                // module-qualified call: trait impl keys register the "P1."
+                // function prefix, which made the type look like a module and
+                // sent the call down the qualified path ("unknown function
+                // `P1.hello`" / arity errors counting self).
+                let module_path_opt = self.extract_module_path(obj).filter(|mp| {
+                    if mp.contains('.') {
+                        return true;
+                    }
+                    let ctor = if self.known_constructors.contains(mp) {
+                        Some(mp.clone())
+                    } else {
+                        let resolved = self.resolve_name(mp);
+                        self.known_constructors.contains(&resolved).then_some(resolved)
+                    };
+                    let is_unit_ctor_method = ctor
+                        .and_then(|c| self.find_type_for_constructor(&c))
+                        .is_some_and(|t| self.find_trait_method(&t, &method.node).is_some());
+                    !is_unit_ctor_method
+                });
+                if let Some(module_path) = module_path_opt {
                     // It's a module-qualified call: Module.function(args)
                     let qualified_name = format!("{}.{}", module_path, method.node);
 

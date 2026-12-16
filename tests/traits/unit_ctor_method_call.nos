@@ -1,0 +1,23 @@
+# expect: "p1;hei p1!;hei p1!!"
+# Calling a trait method directly on a UNIT CONSTRUCTOR (P1.name()) was
+# compiled as a module-qualified call because trait impl keys register
+# the "P1." function prefix: impl-defined methods got arity errors
+# counting self ("expects 1 argument, but 0 were provided") and
+# trait-declared default methods were "unknown function `P1.hello`".
+trait Greet
+    name(self) -> String
+    hello(self, excl: String = "!") -> String = "hei " ++ self.name() ++ excl
+end
+
+type P1 = P1
+
+P1: Greet
+    name(self) = "p1"
+end
+
+main() = {
+    r1 = P1.name()
+    r2 = P1.hello()
+    r3 = P1.hello(excl: "!!")
+    "${r1};${r2};${r3}"
+}

@@ -5455,6 +5455,31 @@ impl<'a> InferCtx<'a> {
                                 || base.rsplit('.').next() == Some(call.method_name.as_str())
                         })
                         .collect();
+                    // The receiver's type restricts the candidates: a trait
+                    // impl key embeds its implementing type ("ztr.P2.ztr.
+                    // Greet.hello"), and picking another type's override for
+                    // this receiver unifies the receiver with that type
+                    // ("expected ztr.P2, found ztr.P1"). Keep a candidate only
+                    // when every path component that names a KNOWN type is the
+                    // receiver's type; keys without any type component (plain
+                    // module functions) always stay. If the filter would drop
+                    // everything, keep the original set.
+                    {
+                        let recv_base = type_name.split('[').next().unwrap_or(&type_name);
+                        let filtered: Vec<&String> = candidate_keys.iter()
+                            .filter(|k| {
+                                let base = k.split('/').next().unwrap_or(k);
+                                base.split('.').all(|comp| {
+                                    let c = comp.split('[').next().unwrap_or(comp);
+                                    c == recv_base || self.env.lookup_type(c).is_none()
+                                })
+                            })
+                            .copied()
+                            .collect();
+                        if !filtered.is_empty() {
+                            candidate_keys = filtered;
+                        }
+                    }
                     candidate_keys.sort();
                     let fits = |k: &str| -> Option<usize> {
                         let names = self.env.function_param_names_by_key.get(k)?;
