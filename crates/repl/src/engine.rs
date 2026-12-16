@@ -20790,6 +20790,49 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_type_decorator_field_removal_in_editor() {
+        // A type decorator generates one setter per field. Removing a field
+        // in an edit must drop the generated setter: a dependent still
+        // calling it has to be flagged.
+        let dir = create_temp_dir("type_decorator_edit");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub template withSetters(typeDef) = quote {\n    ~typeDef\n    ~typeDef.fields.map(f => eval(\"pub set_\" ++ f.name ++ \"(r: \" ++ ~typeDef.name ++ \", v: \" ++ f.ty ++ \") = \" ++ ~typeDef.name ++ \"(\" ++ f.name ++ \": v)\"))\n}\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("zshape.nos"),
+            "use ztpl.*\n\n@withSetters\npub type Config = Config { value: Int, extra: Int }\n",
+        ).unwrap();
+        let main_src = "use zshape.*\n\nmain() = set_extra(Config(value: 1, extra: 2), 9).extra\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "decorated type project must load cleanly: {:?}", status
+        );
+
+        // Remove the `extra` field: set_extra must disappear.
+        let new_zshape = "use ztpl.*\n\n@withSetters\npub type Config = Config { value: Int }\n";
+        let _ = engine.recompile_module_with_content("zshape", new_zshape);
+
+        // The ctor call uses only the remaining field, so the ONLY error
+        // source is the stale generated setter itself.
+        let main_bust = "use zshape.*\n\nmain() = set_extra(Config(value: 1), 9).value\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_bust);
+        let status = engine.get_all_compile_status();
+        let flagged = res.is_err()
+            || status.iter().any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            flagged,
+            "calling the setter of a removed field must fail, got res={:?} status={:?}",
+            res, status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_conditional_impl_in_editor_paths() {
         // A conditional generic impl (Pack[T]: Area when T: Area) must load,
         // live-check and recompile cleanly in the editor paths, and a call

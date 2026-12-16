@@ -8308,8 +8308,24 @@ impl Compiler {
                         span: def.span,
                     };
                 }
-                CompileError::NotImplemented {
-                    feature: format!("const value must be a compile-time constant expression (literals, consts, arithmetic, ++), got: {:?}", def.value),
+                // Describe the offending expression by kind, never by its
+                // AST debug dump (spans and node names are compiler internals).
+                let kind = match &def.value {
+                    Expr::Call(..) => "a function call",
+                    Expr::MethodCall(..) => "a method call",
+                    Expr::If(..) => "an `if` expression",
+                    Expr::Match(..) => "a `match` expression",
+                    Expr::Lambda(..) => "a lambda",
+                    Expr::Block(..) => "a block",
+                    Expr::Var(..) => "a variable reference",
+                    Expr::BinOp(..) => "an unsupported operation",
+                    _ => "an unsupported expression",
+                };
+                CompileError::TypeError {
+                    message: format!(
+                        "const value must be a compile-time constant expression (literals, consts, arithmetic, ++); this initializer is {}",
+                        kind
+                    ),
                     span: def.span,
                 }
             })?;
@@ -8357,9 +8373,11 @@ impl Compiler {
     fn fold_const_binop(l: &MvarInitValue, op: BinOp, r: &MvarInitValue) -> Option<MvarInitValue> {
         use MvarInitValue as V;
         Some(match (l, op, r) {
-            (V::Int(a), BinOp::Add, V::Int(b)) => V::Int(a.checked_add(*b)?),
-            (V::Int(a), BinOp::Sub, V::Int(b)) => V::Int(a.checked_sub(*b)?),
-            (V::Int(a), BinOp::Mul, V::Int(b)) => V::Int(a.checked_mul(*b)?),
+            // Int arithmetic WRAPS at runtime; const folding must agree,
+            // or `const X = A + B` and `x = a + b` compute different values.
+            (V::Int(a), BinOp::Add, V::Int(b)) => V::Int(a.wrapping_add(*b)),
+            (V::Int(a), BinOp::Sub, V::Int(b)) => V::Int(a.wrapping_sub(*b)),
+            (V::Int(a), BinOp::Mul, V::Int(b)) => V::Int(a.wrapping_mul(*b)),
             (V::Int(a), BinOp::Div, V::Int(b)) => V::Int(a.checked_div(*b)?),
             (V::Int(a), BinOp::Mod, V::Int(b)) => V::Int(a.checked_rem(*b)?),
             (V::Float(a), BinOp::Add, V::Float(b)) => V::Float(a + b),
