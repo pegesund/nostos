@@ -20790,6 +20790,20 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_interpolation_type_error_in_live_check() {
+        // Expressions inside ${...} are type-checked; the editor's live
+        // check path must report a bad field access there.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let good = "main() = {\n    s = \"hi\"\n    \"${s.length()}\"\n}\n";
+        assert!(engine.check_module_compiles("", good).is_ok());
+        let bad = "main() = {\n    s = \"hi\"\n    \"${s.undefined_field}\"\n}\n";
+        let res = engine.check_module_compiles("", bad);
+        assert!(res.is_err(), "bad interpolation must fail live check");
+        let msg = format!("{:?}", res.as_ref().unwrap_err());
+        assert!(msg.contains("undefined_field"), "error should name the field: {}", msg);
+    }
+
+    #[test]
     fn test_type_decorator_field_removal_in_editor() {
         // A type decorator generates one setter per field. Removing a field
         // in an edit must drop the generated setter: a dependent still
