@@ -6433,6 +6433,26 @@ impl ReplEngine {
             self.compiler.remove_function(&qualified);
         }
 
+        // Templates are expanded into their users at compile time, so a
+        // changed or deleted template leaves every user holding the OLD
+        // expansion. Mark those users stale so their modules re-expand.
+        for fn_name in to_delete.iter().chain(to_add_or_update.iter()) {
+            let qualified = format!("{}{}", prefix, fn_name);
+            for user in self.compiler.get_template_users(&qualified) {
+                if self.compile_status.get(&user).is_some_and(|st| st.is_ok()) {
+                    eprintln!("LSP: Template {} changed, marking user {} stale", qualified, user);
+                    self.compile_status.insert(
+                        user.clone(),
+                        CompileStatus::Stale {
+                            reason: format!("template {} changed", qualified),
+                            depends_on: vec![qualified.clone()],
+                        },
+                    );
+                }
+                self.mark_dependents_stale(&user, &format!("template {} changed", qualified));
+            }
+        }
+
         // Update hashes
         let mut new_hashes = HashMap::new();
         for (name, source) in &new_sources {
@@ -20577,6 +20597,45 @@ mod lsp_integration_tests {
         let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_template_edit_reexpands_dependents_in_editor() {
+        // Editing a template must re-expand modules that use it: the old
+        // expansion is baked into the dependent's compiled code, so a stale
+        // dependent silently keeps the previous template behavior.
+        let dir = create_temp_dir("template_edit_reexpand");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub template logged(fn) = quote {\n    (~fn.body) * 2\n}\n",
+        ).unwrap();
+        let main_src = "use ztpl.{logged}\n\n@logged\ncalc(x: Int) -> Int = x + 1\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        // Edit the template so the expansion no longer satisfies calc's
+        // `-> Int` annotation; main must be re-expanded and turn into an error.
+        let edited = "pub template logged(fn) = quote {\n    \"oops\"\n}\n";
+        let _ = engine.recompile_module_with_content("ztpl", edited);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main.calc") && (s.contains("Stale") || s.contains("Error"))),
+            "editing the template must mark its users stale, got {:?}", status
+        );
+        // Rechecking main (same content) must re-expand with the new template
+        // and surface the type error.
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && s.contains("Error")),
+            "re-expansion with the edited template must surface the type error, got {:?}", status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

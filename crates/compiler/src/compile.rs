@@ -1480,6 +1480,10 @@ pub struct Compiler {
     /// the module the template was defined in (hygiene), so a template can
     /// call its own module's helpers when expanded in another module.
     template_modules: HashMap<String, String>,
+    /// Which functions were compiled using each template (canonical template
+    /// name -> qualified user function names). Lets the editor re-expand
+    /// dependents when a template's body changes.
+    template_users: HashMap<String, HashSet<String>>,
     /// Current decorator expansion context (for error messages)
     /// Contains (decorator_name, decorator_span, template_span) when inside apply_decorators
     current_decorator_context: Option<(String, Span, Span)>,
@@ -1836,6 +1840,7 @@ impl Compiler {
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             template_modules: HashMap::new(),
+            template_users: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -2597,6 +2602,7 @@ impl Compiler {
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             template_modules: HashMap::new(),
+            template_users: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -3093,6 +3099,7 @@ impl Compiler {
                     message: format!("decorator template '{}' not found", decorator.name.node),
                     span: decorator.span,
                 })?;
+            self.record_template_use(&template_name, self.qualify_name(&type_def.name.node));
 
             // Get template parameters
             let params: Vec<String> = template.clauses[0].params.iter()
@@ -3664,6 +3671,32 @@ impl Compiler {
         AstValue::with_span(kind, ast.file_id, ast.start, ast.end)
     }
 
+    /// Record that `user_fn` (qualified) was compiled via `template_key`.
+    /// The key is canonicalized to defining-module.name so the editor can
+    /// find users when the template's module is edited.
+    fn record_template_use(&mut self, template_key: &str, user_fn: String) {
+        let canonical = if template_key.contains('.') {
+            template_key.to_string()
+        } else if let Some(def_module) = self.template_modules.get(template_key) {
+            if def_module.is_empty() {
+                template_key.to_string()
+            } else {
+                format!("{}.{}", def_module, template_key)
+            }
+        } else {
+            template_key.to_string()
+        };
+        self.template_users.entry(canonical).or_default().insert(user_fn);
+    }
+
+    /// Qualified names of the functions compiled via this template.
+    pub fn get_template_users(&self, template_name: &str) -> Vec<String> {
+        self.template_users
+            .get(template_name)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     fn expand_template(&self, template: &FnDef, template_key: &str, args: &[CallArg]) -> Result<Expr, CompileError> {
         // Get template parameters
         let params: Vec<String> = template.clauses[0].params.iter()
@@ -3736,6 +3769,7 @@ impl Compiler {
                     message: format!("decorator template '{}' not found", decorator.name.node),
                     span: decorator.span,
                 })?;
+            self.record_template_use(&template_name, self.qualify_name(&def.name.node));
 
             // Set decorator context for error messages
             self.current_decorator_context = Some((
@@ -17883,11 +17917,17 @@ impl Compiler {
             let qualified_name = self.resolve_name(name);
             if let Some(template) = self.templates.get(&qualified_name).cloned() {
                 // Expand the template and compile the result
+                if let Some(user) = self.current_function_name.clone() {
+                    self.record_template_use(&qualified_name, user);
+                }
                 let expanded_expr = self.expand_template(&template, &qualified_name, args)?;
                 return self.compile_expr_tail(&expanded_expr, is_tail);
             }
             // Also check unqualified name
             if let Some(template) = self.templates.get(name).cloned() {
+                if let Some(user) = self.current_function_name.clone() {
+                    self.record_template_use(name, user);
+                }
                 let expanded_expr = self.expand_template(&template, name, args)?;
                 return self.compile_expr_tail(&expanded_expr, is_tail);
             }
