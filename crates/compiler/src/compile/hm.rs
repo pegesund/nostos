@@ -221,6 +221,15 @@ impl Compiler {
             env.nonlocal_bindings.insert(mvar_name.clone());
         }
 
+        // Register compile-time constants under their qualified names, typed
+        // by their literal value. Without this, HM has no type for a const
+        // read and errors like `Int * STRING_CONST` surface only at runtime.
+        for (const_name, const_info) in &self.constants {
+            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            env.bindings.insert(const_name.clone(), (const_type, false));
+            env.nonlocal_bindings.insert(const_name.clone());
+        }
+
         // Register top-level bindings (expensive: involves InferCtx)
         // Lambda bindings are NOT registered here - they are registered via ctx.infer_binding()
         // in try_hm_inference and type_check_fn for proper let-polymorphism support.
@@ -477,6 +486,43 @@ impl Compiler {
                     let mvar_type = self.type_name_to_type(&mvar_info.type_name);
                     env.bindings.insert(local_name.clone(), (mvar_type, true));
                     env.nonlocal_bindings.insert(local_name.clone());
+                }
+            }
+        }
+
+        // Constants: short names for the current module's own consts, and for
+        // consts imported with `use module.{NAME}` / `use module.*`, mirroring
+        // the mvar handling above.
+        {
+            let current_prefix = if self.module_path.is_empty() {
+                String::new()
+            } else {
+                format!("{}.", self.module_path.join("."))
+            };
+            for (const_name, const_info) in &self.constants {
+                let is_current_module = if current_prefix.is_empty() {
+                    !const_name.contains('.')
+                } else {
+                    const_name.starts_with(&current_prefix)
+                };
+                if is_current_module {
+                    if let Some(dot_pos) = const_name.rfind('.') {
+                        let local_name = &const_name[dot_pos + 1..];
+                        if !env.bindings.contains_key(local_name) {
+                            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                            env.bindings.insert(local_name.to_string(), (const_type, false));
+                            env.nonlocal_bindings.insert(local_name.to_string());
+                        }
+                    }
+                }
+            }
+            for (local_name, qualified) in &self.imports {
+                if let Some(const_info) = self.constants.get(qualified) {
+                    if !env.bindings.contains_key(local_name) {
+                        let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                        env.bindings.insert(local_name.clone(), (const_type, false));
+                        env.nonlocal_bindings.insert(local_name.clone());
+                    }
                 }
             }
         }

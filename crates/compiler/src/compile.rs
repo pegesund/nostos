@@ -1480,10 +1480,10 @@ pub struct Compiler {
     /// the module the template was defined in (hygiene), so a template can
     /// call its own module's helpers when expanded in another module.
     template_modules: HashMap<String, String>,
-    /// Which functions were compiled using each template (canonical template
-    /// name -> qualified user function names). Lets the editor re-expand
-    /// dependents when a template's body changes.
-    template_users: HashMap<String, HashSet<String>>,
+    /// Which functions were compiled using each compile-time-baked definition
+    /// (canonical template or constant name -> qualified user function names).
+    /// Lets the editor re-expand dependents when the definition changes.
+    compile_time_users: HashMap<String, HashSet<String>>,
     /// Current decorator expansion context (for error messages)
     /// Contains (decorator_name, decorator_span, template_span) when inside apply_decorators
     current_decorator_context: Option<(String, Span, Span)>,
@@ -1840,7 +1840,7 @@ impl Compiler {
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             template_modules: HashMap::new(),
-            template_users: HashMap::new(),
+            compile_time_users: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -2602,7 +2602,7 @@ impl Compiler {
             literal_mvar_defs: HashMap::new(),
             templates: HashMap::new(),
             template_modules: HashMap::new(),
-            template_users: HashMap::new(),
+            compile_time_users: HashMap::new(),
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -3671,9 +3671,10 @@ impl Compiler {
         AstValue::with_span(kind, ast.file_id, ast.start, ast.end)
     }
 
-    /// Record that `user_fn` (qualified) was compiled via `template_key`.
-    /// The key is canonicalized to defining-module.name so the editor can
-    /// find users when the template's module is edited.
+    /// Record that `user_fn` (qualified) was compiled using the compile-time
+    /// definition `template_key` (a template or constant). The key is
+    /// canonicalized to defining-module.name so the editor can find users
+    /// when the definition's module is edited.
     fn record_template_use(&mut self, template_key: &str, user_fn: String) {
         let canonical = if template_key.contains('.') {
             template_key.to_string()
@@ -3686,15 +3687,30 @@ impl Compiler {
         } else {
             template_key.to_string()
         };
-        self.template_users.entry(canonical).or_default().insert(user_fn);
+        self.compile_time_users.entry(canonical).or_default().insert(user_fn);
     }
 
-    /// Qualified names of the functions compiled via this template.
-    pub fn get_template_users(&self, template_name: &str) -> Vec<String> {
-        self.template_users
-            .get(template_name)
+    /// Qualified names of the functions compiled using this compile-time
+    /// definition (template or constant).
+    pub fn get_compile_time_users(&self, name: &str) -> Vec<String> {
+        self.compile_time_users
+            .get(name)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Record that the function currently being compiled inlined the value of
+    /// the constant `const_name`.
+    fn record_const_use(&mut self, const_name: &str) {
+        if let Some(user) = self.current_function_name.as_deref() {
+            // current_function_name may carry an overload suffix (calc/Int);
+            // editor status and the call graph key by the base name.
+            let base = user.split('/').next().unwrap_or(user).to_string();
+            self.compile_time_users
+                .entry(const_name.to_string())
+                .or_default()
+                .insert(base);
+        }
     }
 
     fn expand_template(&self, template: &FnDef, template_key: &str, args: &[CallArg]) -> Result<Expr, CompileError> {
@@ -12316,6 +12332,7 @@ impl Compiler {
                     let const_name = self.resolve_name(name);
                     if let Some(const_info) = self.constants.get(&const_name).cloned() {
                         self.check_const_visibility(&const_name, &const_info, Span { start: line, end: line, file_id: 0 })?;
+                        self.record_const_use(&const_name);
                         return self.emit_const_value(&const_info.value, line);
                     }
 
@@ -12721,6 +12738,7 @@ impl Compiler {
                     // Check for constant
                     if let Some(const_info) = self.constants.get(&full_path).cloned() {
                         self.check_const_visibility(&full_path, &const_info, Span { start: line, end: line, file_id: 0 })?;
+                        self.record_const_use(&full_path);
                         return self.emit_const_value(&const_info.value, line);
                     }
 
@@ -12981,6 +12999,7 @@ impl Compiler {
                     let const_name = self.resolve_name(&type_name.node);
                     if let Some(const_info) = self.constants.get(&const_name).cloned() {
                         self.check_const_visibility(&const_name, &const_info, *span)?;
+                        self.record_const_use(&const_name);
                         return self.emit_const_value(&const_info.value, self.span_line(*span));
                     }
 

@@ -2895,7 +2895,7 @@ impl ReplEngine {
         for item in &module.items {
             match item {
                 Item::FnDef(_) | Item::TypeDef(_) | Item::MvarDef(_) |
-                Item::TraitDef(_) | Item::TraitImpl(_) => return true,
+                Item::TraitDef(_) | Item::TraitImpl(_) | Item::ConstDef(_) => return true,
                 _ => {}
             }
         }
@@ -6317,6 +6317,7 @@ impl ReplEngine {
     /// changes the hash and forces recompilation (to update error line numbers)
     fn extract_function_sources(input: &str, module: &nostos_syntax::Module) -> HashMap<String, String> {
         use nostos_syntax::offset_to_line_col;
+        use nostos_syntax::ast::{Item, Pattern};
         let mut sources = HashMap::new();
         for fn_def in Self::get_fn_defs(module) {
             let fn_name = fn_def.name.node.clone();
@@ -6330,6 +6331,32 @@ impl ReplEngine {
                 // This ensures error line numbers are recalculated after whitespace changes
                 let source_with_line = format!("__line{}__\n{}", line, source);
                 sources.insert(fn_name, source_with_line);
+            }
+        }
+        // Non-function definitions (constants, types, mvars) must take part in
+        // the diff too, or an edit that only touches one of them is dropped
+        // ("no changes") and the live compiler keeps the old definition.
+        for item in &module.items {
+            let (name, span) = match item {
+                Item::Binding(binding) => {
+                    let name = match &binding.pattern {
+                        Pattern::Var(ident) => Some(ident.node.clone()),
+                        // A capitalized constant parses as a unit-variant pattern.
+                        Pattern::Variant(ident, _, _) => Some(ident.node.clone()),
+                        _ => None,
+                    };
+                    (name, binding.span)
+                }
+                Item::TypeDef(type_def) => (Some(type_def.name.node.clone()), type_def.span),
+                Item::MvarDef(mvar) => (Some(mvar.name.node.clone()), mvar.span),
+                Item::ConstDef(const_def) => (Some(const_def.name.node.clone()), const_def.span),
+                _ => (None, nostos_syntax::ast::Span { file_id: 0, start: 0, end: 0 }),
+            };
+            if let Some(name) = name {
+                if span.end <= input.len() && span.start < span.end {
+                    let source = input[span.start..span.end].to_string();
+                    sources.entry(name).or_insert(source);
+                }
             }
         }
         sources
@@ -6433,25 +6460,6 @@ impl ReplEngine {
             self.compiler.remove_function(&qualified);
         }
 
-        // Templates are expanded into their users at compile time, so a
-        // changed or deleted template leaves every user holding the OLD
-        // expansion. Mark those users stale so their modules re-expand.
-        for fn_name in to_delete.iter().chain(to_add_or_update.iter()) {
-            let qualified = format!("{}{}", prefix, fn_name);
-            for user in self.compiler.get_template_users(&qualified) {
-                if self.compile_status.get(&user).is_some_and(|st| st.is_ok()) {
-                    eprintln!("LSP: Template {} changed, marking user {} stale", qualified, user);
-                    self.compile_status.insert(
-                        user.clone(),
-                        CompileStatus::Stale {
-                            reason: format!("template {} changed", qualified),
-                            depends_on: vec![qualified.clone()],
-                        },
-                    );
-                }
-                self.mark_dependents_stale(&user, &format!("template {} changed", qualified));
-            }
-        }
 
         // Update hashes
         let mut new_hashes = HashMap::new();
@@ -6640,6 +6648,36 @@ impl ReplEngine {
                 // Update last_known_signatures for future comparisons
                 if let Some(sig) = new_sig {
                     self.last_known_signatures.insert(qualified, sig);
+                } else {
+                    // Not a function: a changed constant, type or mvar. Its
+                    // definition is baked into dependents at compile time, so
+                    // mark them stale for re-expansion.
+                    self.mark_dependents_stale(
+                        &qualified,
+                        &format!("{} changed", qualified),
+                    );
+                }
+            }
+
+            // Templates and constants are baked into their users at compile
+            // time, so a changed or deleted definition leaves every user
+            // holding the OLD expansion/value. This must run AFTER
+            // eval_in_module, whose try_clear_stale would otherwise clear
+            // these marks again.
+            for fn_name in to_delete.iter().chain(to_add_or_update.iter()) {
+                let qualified = format!("{}{}", prefix, fn_name);
+                for user in self.compiler.get_compile_time_users(&qualified) {
+                    if self.compile_status.get(&user).is_some_and(|st| st.is_ok()) {
+                        eprintln!("LSP: {} changed, marking user {} stale", qualified, user);
+                        self.compile_status.insert(
+                            user.clone(),
+                            CompileStatus::Stale {
+                                reason: format!("{} changed", qualified),
+                                depends_on: vec![qualified.clone()],
+                            },
+                        );
+                    }
+                    self.mark_dependents_stale(&user, &format!("{} changed", qualified));
                 }
             }
         }
@@ -20635,6 +20673,34 @@ mod lsp_integration_tests {
         assert!(
             status.iter().any(|(n, s)| n.contains("main") && s.contains("Error")),
             "re-expansion with the edited template must surface the type error, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_const_edit_updates_dependents_in_editor() {
+        // Cross-module constants: editing `pub const` in zc must not leave a
+        // dependent module computing with the old value or type. Changing the
+        // const's TYPE must surface an error in the dependent after recheck.
+        let dir = create_temp_dir("const_edit_dependents");
+        std::fs::write(dir.join("zc.nos"), "pub const FACTOR = 100\n").unwrap();
+        let main_src = "use zc.{FACTOR}\n\ncalc(x: Int) -> Int = x * FACTOR\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        // Change the constant's type: Int -> String.
+        let edited = "pub const FACTOR = \"hundred\"\n";
+        let _ = engine.recompile_module_with_content("zc", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "changing the const's type must surface an error in the dependent, got {:?}", status
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

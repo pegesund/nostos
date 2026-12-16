@@ -8998,6 +8998,17 @@ impl<'a> InferCtx<'a> {
 
                         Ok(ret_ty)
                     }
+                } else if fields.is_empty() {
+                    // A bare capitalized identifier parses as a unit Record.
+                    // It may be a compile-time constant or other capitalized
+                    // binding registered in the environment.
+                    if let Some((ty, _)) = self.env.lookup(&resolved_type_name) {
+                        Ok(ty.clone())
+                    } else if let Some((ty, _)) = self.env.lookup(type_name) {
+                        Ok(ty.clone())
+                    } else {
+                        Err(TypeError::UnknownType(resolved_type_name.clone()))
+                    }
                 } else {
                     Err(TypeError::UnknownType(resolved_type_name.clone()))
                 }
