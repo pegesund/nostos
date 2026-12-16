@@ -15923,6 +15923,45 @@ impl Compiler {
                             }
                         };
 
+                        // A generic impl's method is a polymorphic stub: calling
+                        // it directly would hit empty bytecode. With a concrete
+                        // receiver, compile the monomorphized variant instead.
+                        let call_name = if self.polymorphic_fns.contains(&qualified_method)
+                            || self.polymorphic_fns.contains(&call_name)
+                        {
+                            let mono_args: Vec<String> = arg_types.iter()
+                                .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
+                                .collect();
+                            let poly_key = if self.fn_asts.contains_key(&qualified_method) {
+                                Some(qualified_method.clone())
+                            } else if self.fn_asts.contains_key(&call_name) {
+                                Some(call_name.clone())
+                            } else {
+                                None
+                            };
+                            match poly_key {
+                                Some(key) if mono_args.iter().any(|t| self.is_type_concrete(t)) => {
+                                    let param_names_mono: Vec<String> = self.fn_asts.get(&key)
+                                        .map(|fd| fd.clauses[0].params.iter()
+                                            .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                                            .collect())
+                                        .unwrap_or_default();
+                                    match self.compile_monomorphized_variant(&key, &mono_args, &param_names_mono) {
+                                        Ok(mangled) => mangled,
+                                        Err(e) => {
+                                            if Self::is_mono_deferrable_error(&e) {
+                                                return Err(e);
+                                            }
+                                            call_name
+                                        }
+                                    }
+                                }
+                                _ => call_name,
+                            }
+                        } else {
+                            call_name
+                        };
+
                         // Compile arguments, filling in defaults for missing parameters.
                         // Handle named arguments by reordering to match parameter positions.
                         let mut arg_regs = Vec::new();

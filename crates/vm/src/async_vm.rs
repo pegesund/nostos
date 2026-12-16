@@ -645,6 +645,48 @@ impl AsyncProcess {
             })
             .collect();
         matches.sort();
+        // A bare method name may be a trait-impl method, whose key is
+        // "<Type>.<Trait>.<method>/<sig>" (e.g. zbox.Rect.ztrait.Area.area/Rect):
+        // match on the ".<method>/" form, requiring the receiver's base type to
+        // appear as a segment of the key's type-and-trait path.
+        if matches.is_empty() && !func_name.contains('.') && !type_parts.is_empty() {
+            let dotted = format!(".{}/", func_name);
+            let recv_base = type_parts[0].split('[').next().unwrap_or("").trim();
+            let recv_last = recv_base.rsplit('.').next().unwrap_or(recv_base);
+            matches = funcs.keys()
+                .filter(|key| {
+                    let Some(slash) = key.find('/') else { return false };
+                    let (name_part, sig) = key.split_at(slash);
+                    if !name_part.ends_with(&dotted[..dotted.len() - 1]) {
+                        return false;
+                    }
+                    // The implementing type must occur on the path.
+                    let impl_path = &name_part[..name_part.len() - func_name.len() - 1];
+                    if !impl_path.split('.').any(|seg| {
+                        let seg_base = seg.split('[').next().unwrap_or(seg);
+                        seg_base == recv_last
+                    }) {
+                        return false;
+                    }
+                    let sig = &sig[1..];
+                    let params = if sig.is_empty() { Vec::new() } else { split_top_level(sig) };
+                    if params.len() != type_parts.len() {
+                        return false;
+                    }
+                    params.iter().zip(type_parts.iter()).all(|(param, arg)| {
+                        if *param == "_" {
+                            return true;
+                        }
+                        let param_base = param.split('[').next().unwrap_or(param).trim();
+                        let arg_base = arg.split('[').next().unwrap_or(arg).trim();
+                        param_base == arg_base
+                            || param_base.ends_with(&format!(".{}", arg_base))
+                            || arg_base.ends_with(&format!(".{}", param_base))
+                    })
+                })
+                .collect();
+            matches.sort();
+        }
         match matches.len() {
             1 => Ok(funcs[matches[0]].clone()),
             0 => Err(RuntimeError::Panic(format!("Unknown function: {}", func_name))),
