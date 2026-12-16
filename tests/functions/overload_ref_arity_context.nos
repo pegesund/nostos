@@ -1,0 +1,13 @@
+# expect: "hei yo;hei;heia x"
+# A reference to a function with 0/1/2-arity overloads takes its arity
+# from the context it flows into.
+
+greet() -> String = "hei"
+greet(name: String) -> String = "hei " ++ name
+greet(name: String, suffix: String) -> String = "hei" ++ suffix ++ " " ++ name
+
+apply1(f, x) = f(x)
+apply0(f) = f()
+apply2(f, a, b) = f(a, b)
+
+main() = "${apply1(greet, "yo")};${apply0(greet)};${apply2(greet, "x", "a")}"

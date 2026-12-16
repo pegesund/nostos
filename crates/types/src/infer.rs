@@ -7897,7 +7897,29 @@ impl<'a> InferCtx<'a> {
                             }).count()
                         });
 
-                    if typed_overload_count > 1 {
+                    // Collect the DISTINCT ARITIES of all overloads (typed and
+                    // wildcard alike): a bare reference like `apply1(greet, x)`
+                    // must take its arity from the calling context when the
+                    // overloads disagree, not from whichever overload happens
+                    // to sit under the bare name.
+                    let overload_arities: std::collections::HashSet<usize> = self.env.functions_by_base
+                        .get(lookup_name)
+                        .map(|keys| {
+                            keys.iter()
+                                .filter_map(|k| self.env.functions.get(k))
+                                .map(|f| f.params.len())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if overload_arities.len() > 1 {
+                        // Overloads with DIFFERENT arities: even the parameter
+                        // count must come from the context, so hand back a bare
+                        // fresh var and let unification give it its shape. The
+                        // compilation phase selects the overload from the
+                        // resolved type.
+                        Ok(self.fresh())
+                    } else if typed_overload_count > 1 {
                         // Multiple typed overloads exist - return a fresh function type
                         // so the calling context can constrain the params/return via unification.
                         // The compilation phase will then use the resolved types to select

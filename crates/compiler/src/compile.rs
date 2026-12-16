@@ -15513,7 +15513,10 @@ impl Compiler {
                         // Handle named arguments by reordering to match parameter positions.
                         let mut arg_regs = Vec::new();
                         let param_defaults = self.get_function_param_defaults(&call_name);
-                        let param_names = self.get_function_param_names(&call_name);
+                        let named_arg_names: Vec<&str> = args.iter()
+                            .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                            .collect();
+                        let param_names = self.get_function_param_names_for_call(&call_name, &named_arg_names, Some(args.len()));
                         let has_named_args_mod = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
                         let num_params = param_names.len().max(args.len());
 
@@ -16158,15 +16161,19 @@ impl Compiler {
                         // Handle named arguments by reordering to match parameter positions.
                         let mut arg_regs = Vec::new();
                         let mut param_defaults = self.get_function_param_defaults(&call_name);
-                        let mut param_names = self.get_function_param_names(&call_name);
+                        let named_arg_names: Vec<&str> = args.iter()
+                            .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                            .collect();
+                        // +1: the receiver occupies the self slot.
+                        let mut param_names = self.get_function_param_names_for_call(&call_name, &named_arg_names, Some(args.len() + 1));
                         let has_named_args = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
 
                         // If param names not found with full call_name (e.g., "App.Configurable.configure/App,Bool,Int"),
                         // try with just the method name or qualified_method base.
                         if param_names.is_empty() && has_named_args {
-                            param_names = self.get_function_param_names(&qualified_method);
+                            param_names = self.get_function_param_names_for_call(&qualified_method, &named_arg_names, Some(args.len() + 1));
                             if param_names.is_empty() {
-                                param_names = self.get_function_param_names(&method.node);
+                                param_names = self.get_function_param_names_for_call(&method.node, &named_arg_names, Some(args.len() + 1));
                             }
                             if !param_names.is_empty() && param_defaults.is_empty() {
                                 param_defaults = self.get_function_param_defaults(&qualified_method);
@@ -18507,7 +18514,10 @@ impl Compiler {
                 let provided_arg_types: Vec<Option<String>> = args.iter()
                     .map(|a| self.expr_type_info(Self::call_arg_expr(a)).display_name())
                     .collect();
-                let param_names = self.get_function_param_names(&effective_name);
+                let named_arg_names: Vec<&str> = args.iter()
+                    .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                    .collect();
+                let param_names = self.get_function_param_names_for_call(&effective_name, &named_arg_names, Some(args.len()));
                 let param_defaults = self.get_function_param_defaults_for_overload(&effective_name, &provided_arg_types);
                 (param_names, param_defaults)
             } else {
@@ -22751,20 +22761,55 @@ impl Compiler {
     /// Get parameter names for a function by name.
     /// Returns the name for each parameter, or None if it has no name (pattern).
     fn get_function_param_names(&self, fn_name: &str) -> Vec<Option<String>> {
+        self.get_function_param_names_for_call(fn_name, &[], None)
+    }
+
+    /// Parameter names of `fn_name`, selected to fit THIS call when the name
+    /// is overloaded: every named argument must name one of the candidate's
+    /// parameters, and a candidate with exactly `total_args` parameters is
+    /// preferred over one with room to spare (defaults). Candidates are
+    /// scanned in sorted-key order; fn_asts is a HashMap, and picking the
+    /// first iterated overload made named-argument calls to an overloaded
+    /// function fail or succeed depending on hash order.
+    fn get_function_param_names_for_call(
+        &self,
+        fn_name: &str,
+        named_arg_names: &[&str],
+        total_args: Option<usize>,
+    ) -> Vec<Option<String>> {
         let resolved = self.resolve_name(fn_name);
         let prefix = format!("{}/", resolved);
 
-        // Try to find the function definition in fn_asts
-        for (key, def) in &self.fn_asts {
-            if key.starts_with(&prefix) || key == fn_name {
-                if !def.clauses.is_empty() {
-                    return def.clauses[0].params.iter()
-                        .map(|p| self.pattern_binding_name(&p.pattern))
-                        .collect();
-                }
+        let mut candidates: Vec<(&String, Vec<Option<String>>)> = self.fn_asts.iter()
+            .filter(|(key, def)| (key.starts_with(&prefix) || key.as_str() == fn_name)
+                && !def.clauses.is_empty())
+            .map(|(key, def)| {
+                let names: Vec<Option<String>> = def.clauses[0].params.iter()
+                    .map(|p| self.pattern_binding_name(&p.pattern))
+                    .collect();
+                (key, names)
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(b.0));
+        if candidates.len() <= 1 || (named_arg_names.is_empty() && total_args.is_none()) {
+            return candidates.into_iter().next().map(|(_, names)| names).unwrap_or_default();
+        }
+
+        let fits = |names: &[Option<String>]| {
+            named_arg_names.iter().all(|n| {
+                names.iter().any(|p| p.as_deref() == Some(*n))
+            }) && total_args.map_or(true, |t| names.len() >= t)
+        };
+        // Exact arity first, then a candidate with defaults to spare.
+        if let Some(t) = total_args {
+            if let Some((_, names)) = candidates.iter().find(|(_, names)| names.len() == t && fits(names)) {
+                return names.clone();
             }
         }
-        vec![]
+        if let Some((_, names)) = candidates.iter().find(|(_, names)| fits(names)) {
+            return names.clone();
+        }
+        candidates.into_iter().next().map(|(_, names)| names).unwrap_or_default()
     }
 
     /// Get parameter defaults for a function by name.
