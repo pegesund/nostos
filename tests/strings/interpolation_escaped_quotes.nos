@@ -1,0 +1,9 @@
+# Escaped quotes and escapes inside a nested string literal in an
+# interpolation segment: the lexer hands the segment to the parser raw,
+# so \" still marks an escaped quote, not the end of the nested literal.
+# expect: "a'b;x"y;2;true"
+
+main() = {
+    s = "x\"y"
+    "${"a'b"};${s};${s.replace("\"", "").length()};${s.contains("\"")}"
+}

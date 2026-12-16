@@ -231,14 +231,33 @@ pub parse_value(chars) = {
 
 # --- Stringify helpers ---
 
+# Escape one char for a JSON string literal: the inverse of unescape_char.
+pub escape_json_char(c) = match c {
+    '"' -> "\\\""
+    '\\' -> "\\\\"
+    '\n' -> "\\n"
+    '\t' -> "\\t"
+    '\r' -> "\\r"
+    '\x08' -> "\\b"
+    '\x0C' -> "\\f"
+    _ -> String.from_chars([c])
+}
+
+pub escape_json_chars(chars, acc) = match chars {
+    [] -> acc
+    [c | rest] -> escape_json_chars(rest, acc ++ escape_json_char(c))
+}
+
+pub escape_json_string(s) = escape_json_chars(String.chars(s), "")
+
 pub stringify_array([], acc) = acc
 pub stringify_array([x], acc) = acc ++ stringify(x)
 pub stringify_array([x | rest], acc) = stringify_array(rest, acc ++ stringify(x) ++ ",")
 
 pub stringify_object([], acc) = acc
-pub stringify_object([(k, v)], acc) = acc ++ "\"" ++ k ++ "\":" ++ stringify(v)
+pub stringify_object([(k, v)], acc) = acc ++ "\"" ++ escape_json_string(k) ++ "\":" ++ stringify(v)
 pub stringify_object([(k, v) | rest], acc) =
-    stringify_object(rest, acc ++ "\"" ++ k ++ "\":" ++ stringify(v) ++ ",")
+    stringify_object(rest, acc ++ "\"" ++ escape_json_string(k) ++ "\":" ++ stringify(v) ++ ",")
 
 pub stringify(json) -> String = match json {
     Null -> "null"
@@ -246,7 +265,7 @@ pub stringify(json) -> String = match json {
     Bool(false) -> "false"
     Number(n) -> show(n)
     Integer(n) -> show(n)
-    String(s) -> "\"" ++ s ++ "\""
+    String(s) -> "\"" ++ escape_json_string(s) ++ "\""
     Array(items) -> "[" ++ stringify_array(items, "") ++ "]"
     Object(pairs) -> "{" ++ stringify_object(pairs, "") ++ "}"
 
