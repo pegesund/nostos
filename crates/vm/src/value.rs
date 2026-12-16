@@ -324,6 +324,8 @@ pub enum AstKind {
     },
     /// Or pattern: 1 | 2 | 3
     PatternOr(Vec<AstValue>),
+    /// Explicit pin pattern: ^expr (equality against an existing value)
+    PatternPin(Box<AstValue>),
     /// Range pattern: 1..5 / 1..=5
     PatternRange {
         start: i64,
@@ -546,6 +548,7 @@ impl fmt::Display for AstValue {
                 if *has_rest { write!(f, ", _")?; }
                 write!(f, " }}")
             }
+            AstKind::PatternPin(inner) => write!(f, "^{}", inner),
             AstKind::PatternOr(pats) => {
                 for (i, pat) in pats.iter().enumerate() {
                     if i > 0 { write!(f, " | ")?; }

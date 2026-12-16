@@ -2986,6 +2986,9 @@ impl Compiler {
             Pattern::Or(pats, _) => AstKind::PatternOr(
                 pats.iter().map(|p| self.pattern_to_ast_value(p)).collect()
             ),
+            Pattern::Pin(expr, _) => AstKind::PatternPin(
+                Box::new(self.expr_to_ast_value(expr))
+            ),
             Pattern::Range(start, end, inclusive, _) => AstKind::PatternRange {
                 start: *start,
                 end: *end,
@@ -4612,6 +4615,7 @@ impl Compiler {
                     AstKind::PatternLit(_) | AstKind::PatternTuple(_) |
                     AstKind::PatternList { .. } | AstKind::PatternConstructor { .. } |
                     AstKind::PatternConstructorNamed { .. } | AstKind::PatternOr(_) |
+                    AstKind::PatternPin(_) |
                     AstKind::PatternRange { .. } | AstKind::PatternUnsupported(_)) => kind.clone(),
 
             // FnDef - recursively process the body
@@ -5913,6 +5917,10 @@ impl Compiler {
                     .map(|p| self.ast_value_to_pattern(p))
                     .collect();
                 Ok(Pattern::Or(converted?, span))
+            }
+            AstKind::PatternPin(inner) => {
+                let expr = self.ast_value_to_expr(inner)?;
+                Ok(Pattern::Pin(Box::new(expr), span))
             }
             AstKind::PatternRange { start, end, inclusive } => {
                 Ok(Pattern::Range(*start, *end, *inclusive, span))

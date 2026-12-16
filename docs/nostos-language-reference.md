@@ -1496,7 +1496,9 @@ match n {
 
 # Variable pinning (Erlang-style): a pattern variable that names an existing
 # IMMUTABLE local is an equality test against that local, not a new binding.
+# The explicit form `^v` always pins, and reads clearer:
 v = 5
+match 10 { ^v -> "same", _ -> "different" }  # "different"
 match 10 { v -> "same", _ -> "different" }   # "different" (10 != 5)
 match (3, 3) { (x, x) -> "eq", _ -> "ne" }   # "eq": second x pins the first
 
