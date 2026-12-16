@@ -29641,6 +29641,23 @@ fn find_lambda_mutations_in_expr(
                 }
             }
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                find_lambda_mutations_in_expr(&arm.body, mutable_vars, mutated);
+                if let Some(guard) = &arm.guard {
+                    find_lambda_mutations_in_expr(guard, mutable_vars, mutated);
+                }
+            }
+            if let Some((timeout, body)) = after {
+                find_lambda_mutations_in_expr(timeout, mutable_vars, mutated);
+                find_lambda_mutations_in_expr(body, mutable_vars, mutated);
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            find_lambda_mutations_in_expr(target, mutable_vars, mutated);
+            find_lambda_mutations_in_expr(msg, mutable_vars, mutated);
+        }
+        Expr::Try_(inner, _) => find_lambda_mutations_in_expr(inner, mutable_vars, mutated),
         Expr::Try(body, catch_arms, finally, _) => {
             find_lambda_mutations_in_expr(body, mutable_vars, mutated);
             for arm in catch_arms {
@@ -29758,6 +29775,23 @@ fn find_mutations_inside_lambda(
                 find_mutations_inside_lambda(&arm.body, mutable_vars, mutated);
             }
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    find_mutations_inside_lambda(guard, mutable_vars, mutated);
+                }
+                find_mutations_inside_lambda(&arm.body, mutable_vars, mutated);
+            }
+            if let Some((timeout, body)) = after {
+                find_mutations_inside_lambda(timeout, mutable_vars, mutated);
+                find_mutations_inside_lambda(body, mutable_vars, mutated);
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            find_mutations_inside_lambda(target, mutable_vars, mutated);
+            find_mutations_inside_lambda(msg, mutable_vars, mutated);
+        }
+        Expr::Try_(inner, _) => find_mutations_inside_lambda(inner, mutable_vars, mutated),
         Expr::Try(body, catch_arms, finally, _) => {
             find_mutations_inside_lambda(body, mutable_vars, mutated);
             for arm in catch_arms {
