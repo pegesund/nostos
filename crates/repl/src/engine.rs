@@ -6380,6 +6380,33 @@ impl ReplEngine {
         sources
     }
 
+    /// Mark every function in `module_name` and in modules importing it as
+    /// stale. Used for definitions whose use leaves no call-graph edge
+    /// (types, traits, impls): only a coarse sweep reaches their dependents.
+    fn mark_module_and_importers_stale(&mut self, module_name: &str, qualified: &str) {
+        let mut scopes: Vec<String> = self.compiler.modules_importing(module_name);
+        scopes.push(module_name.to_string());
+        for scope in scopes {
+            let scope_prefix = format!("{}.", scope);
+            let targets: Vec<String> = self.compile_status.keys()
+                .filter(|k| k.starts_with(&scope_prefix))
+                .cloned()
+                .collect();
+            for target in targets {
+                if self.compile_status.get(&target).is_some_and(|st| st.is_ok()) {
+                    eprintln!("LSP: trait item {} changed, marking {} stale", qualified, target);
+                    self.compile_status.insert(
+                        target,
+                        CompileStatus::Stale {
+                            reason: format!("{} changed", qualified),
+                            depends_on: vec![qualified.to_string()],
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     /// Diff old and new function sources, returning (to_delete, to_add_or_update)
     fn diff_module_functions(
         old_hashes: &HashMap<String, u64>,
@@ -6515,27 +6542,41 @@ impl ReplEngine {
             // has no edge to the impl: coarsely mark every function in this
             // module and in modules importing it stale, like type edits do.
             if was_trait_item {
-                let mut scopes: Vec<String> = self.compiler.modules_importing(module_name);
-                scopes.push(module_name.to_string());
-                for scope in scopes {
-                    let scope_prefix = format!("{}.", scope);
-                    let targets: Vec<String> = self.compile_status.keys()
-                        .filter(|k| k.starts_with(&scope_prefix))
-                        .cloned()
-                        .collect();
-                    for target in targets {
-                        if self.compile_status.get(&target).is_some_and(|st| st.is_ok()) {
-                            eprintln!("LSP: trait item {} deleted, marking {} stale", qualified, target);
-                            self.compile_status.insert(
-                                target,
-                                CompileStatus::Stale {
-                                    reason: format!("{} was deleted", qualified),
-                                    depends_on: vec![qualified.clone()],
-                                },
-                            );
+                self.mark_module_and_importers_stale(module_name, &qualified);
+            }
+        }
+
+        // A changed trait or impl must be deregistered before the module is
+        // re-evaluated, or the new impl compiles against the OLD trait
+        // definition; dependents need the same coarse invalidation as above.
+        {
+            let mut changed_trait_items: Vec<String> = Vec::new();
+            for item in &module.items {
+                match item {
+                    nostos_syntax::ast::Item::TraitDef(trait_def)
+                        if to_add_or_update.iter().any(|n| n == &trait_def.name.node) =>
+                    {
+                        let qualified = format!("{}{}", prefix, trait_def.name.node);
+                        self.compiler.remove_trait(&qualified);
+                        changed_trait_items.push(qualified);
+                    }
+                    nostos_syntax::ast::Item::TraitImpl(trait_impl) => {
+                        let ty_head = match &trait_impl.ty {
+                            nostos_syntax::TypeExpr::Name(ident) => ident.node.clone(),
+                            nostos_syntax::TypeExpr::Generic(ident, _) => ident.node.clone(),
+                            _ => continue,
+                        };
+                        let key = format!("{}:{}", ty_head, trait_impl.trait_name.node);
+                        if to_add_or_update.iter().any(|n| n == &key) {
+                            self.compiler.remove_trait_impl(&ty_head, &trait_impl.trait_name.node);
+                            changed_trait_items.push(format!("{}{}", prefix, key));
                         }
                     }
+                    _ => {}
                 }
+            }
+            for qualified in changed_trait_items {
+                self.mark_module_and_importers_stale(module_name, &qualified);
             }
         }
 
@@ -20740,6 +20781,43 @@ mod lsp_integration_tests {
         let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trait_impl_signature_edit_flags_users_in_editor() {
+        // Changing an impl method's return type must reach dependents: main
+        // adds the result to an Int, so a String-returning triple is an error.
+        let dir = create_temp_dir("trait_impl_edit");
+        std::fs::write(
+            dir.join("ztr.nos"),
+            "pub trait Triple triple(self) -> Int end\n\nInt: Triple triple(self) = self * 3 end\n\npub other() -> Int = 1\n",
+        ).unwrap();
+        let main_src = "use ztr.*\n\nmain() = 7.triple() + 1\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "trait project must load cleanly: {:?}", status
+        );
+
+        // The trait and impl change together: triple now returns String.
+        let new_ztr = "pub trait Triple triple(self) -> String end\n\nInt: Triple triple(self) = \"x\" end\n\npub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("ztr", new_ztr);
+
+        let res = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "main must be flagged after triple's return type changed, got res={:?} status={:?}",
+            res, status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
