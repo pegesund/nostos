@@ -13057,7 +13057,7 @@ impl Compiler {
             }
 
             // Field access - or mvar/const read if the path is a known mvar/const
-            Expr::FieldAccess(obj, field, _) => {
+            Expr::FieldAccess(obj, field, fa_span) => {
                 // Check if this is an mvar or const access (e.g., demo.panel.panelCursor, Math.pi)
                 // by extracting the full path and checking if it's registered
                 if let Some(module_path) = self.extract_module_path(obj) {
@@ -13127,11 +13127,43 @@ impl Compiler {
                         }
                         return Ok(dst);
                     } else {
-                        // Try with signature suffix (new naming convention: name/param_types)
+                        // Try with signature suffix (new naming convention: name/param_types).
+                        // With several overloads under the prefix, selecting "any first
+                        // match" loads whichever overload HashMap order serves (the
+                        // 3-param one called with 2 args left its third parameter as
+                        // unit). Select from the HM-inferred type like the bare-name
+                        // path does, with deterministic sorted fallback.
                         let prefix = format!("{}/", full_path);
-                        let func_key = self.functions.keys()
-                            .find(|k| k.starts_with(&prefix))
-                            .cloned();
+                        let matching_keys: Vec<String> = self.functions.keys()
+                            .filter(|k| k.starts_with(&prefix))
+                            .cloned()
+                            .collect();
+                        let func_key = if matching_keys.len() > 1 {
+                            let inferred = self.inferred_expr_types.get(fa_span);
+                            if let Some(nostos_types::Type::Function(ft)) = inferred {
+                                if ft.params.iter().all(|t| t.is_concrete()) {
+                                    let param_types: Vec<String> = ft.params.iter()
+                                        .map(|t| t.display())
+                                        .collect();
+                                    let expected_key = format!("{}/{}", full_path, param_types.join(","));
+                                    if matching_keys.contains(&expected_key) {
+                                        Some(expected_key)
+                                    } else {
+                                        let arg_types: Vec<Option<String>> = param_types.iter()
+                                            .map(|t| Some(t.clone()))
+                                            .collect();
+                                        self.resolve_function_call(&full_path, &arg_types)
+                                            .or_else(|| matching_keys.into_iter().min())
+                                    }
+                                } else {
+                                    matching_keys.into_iter().min()
+                                }
+                            } else {
+                                matching_keys.into_iter().min()
+                            }
+                        } else {
+                            matching_keys.into_iter().next()
+                        };
                         if let Some(key) = func_key {
                             let func = self.functions.get(&key)
                                 .expect("function key was just found in functions map")

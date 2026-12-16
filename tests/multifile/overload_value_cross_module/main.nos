@@ -1,0 +1,20 @@
+# expect: "c-V;a-T;b-U-5;s!W"
+# A module-qualified OVERLOADED function used as a first-class value
+# (g = zfmt.fmt) used to load whichever overload a HashMap scan hit
+# first: the 3-param overload called with 2 args left its third
+# parameter as unit and printed "c-V-()". Both the HM FieldAccess
+# fallback and the compiler's qualified-reference loader now take the
+# overload from the calling context, like the bare-name path does.
+use zfmt.*
+
+apply2(f, x, y) = f(x, y)
+apply3(f, x, y, z) = f(x, y, z)
+
+main() = {
+    g = zfmt.fmt
+    r1 = g("c", "V")
+    r2 = apply2(zfmt.fmt, "a", "T")
+    r3 = apply3(zfmt.fmt, "b", "U", 5)
+    r4 = apply2(zfmt.single, "s", "W")
+    "${r1};${r2};${r3};${r4}"
+}

@@ -9128,16 +9128,44 @@ impl<'a> InferCtx<'a> {
                     }
                     // Fallback: try arity-suffixed lookup for module-qualified functions.
                     // Functions are registered as "Module.func/_" (with arity suffix) but
-                    // FieldAccess references use bare "Module.func". Search for any arity
-                    // match so module functions can be used as first-class values and in
-                    // pipeline operators (|>).
+                    // FieldAccess references use bare "Module.func". When the name is
+                    // OVERLOADED, mirror the bare-name Var arm: never pick an arbitrary
+                    // overload (`g = zfmt.fmt; g("a", "T")` used to load whichever
+                    // overload a HashMap `find` hit, calling the 3-param one with 2 args
+                    // and leaving the third parameter as unit). Instead let the calling
+                    // context shape the type; the compile phase selects the overload
+                    // from the resolved type.
                     {
                         let prefix = format!("{}/", qualified_name);
-                        let found = self.env.functions.iter()
-                            .find(|(k, _)| k.starts_with(&prefix))
-                            .map(|(_, v)| v.clone());
-                        if let Some(fn_type) = found {
+                        let mut matches: Vec<&FunctionType> = self.env.functions.iter()
+                            .filter(|(k, _)| k.starts_with(&prefix))
+                            .map(|(_, v)| v)
+                            .collect();
+                        if matches.len() == 1 {
+                            let fn_type = matches.pop().expect("len checked").clone();
                             return Ok(self.instantiate_function(&fn_type));
+                        }
+                        if matches.len() > 1 {
+                            let arities: std::collections::HashSet<usize> =
+                                matches.iter().map(|f| f.params.len()).collect();
+                            if arities.len() > 1 {
+                                // Different arities: even the parameter count must
+                                // come from the context.
+                                return Ok(self.fresh());
+                            }
+                            // Same arity: a fresh function type of that arity so the
+                            // context constrains the parameter types.
+                            let arity = matches[0].params.len();
+                            let required_params = matches[0].required_params;
+                            let fresh_params: Vec<Type> = (0..arity).map(|_| self.fresh()).collect();
+                            let fresh_ret = self.fresh();
+                            return Ok(Type::Function(FunctionType {
+                                type_params: vec![],
+                                params: fresh_params,
+                                ret: Box::new(fresh_ret),
+                                required_params,
+                                var_bounds: vec![],
+                            }));
                         }
                     }
                     // Also check if this is a module-qualified constructor (e.g., MyModule.Blank)
