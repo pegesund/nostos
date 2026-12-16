@@ -1,0 +1,4 @@
+# A negative index error must report the signed value, not its usize wrap.
+# expect_error: Index -1 out of bounds
+
+main() = [10, 20, 30][-1]

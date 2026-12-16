@@ -5701,6 +5701,11 @@ impl AsyncProcess {
                     continue 'instruction_loop;
                 }
                 let idx_val = match reg!(idx) {
+                    // Report the signed value: `as usize` would turn -1 into
+                    // 18446744073709551615 in the error message.
+                    GcValue::Int64(i) if i < 0 => {
+                        return Err(RuntimeError::Panic(format!("Index {} out of bounds", i)))
+                    }
                     GcValue::Int64(i) => i as usize,
                     _ => return Err(RuntimeError::Panic("Index: index must be Int64".into())),
                 };
