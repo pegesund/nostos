@@ -1,0 +1,9 @@
+# expect: "hello world!"
+# Buffer.toString()'s String type flows into further string operations.
+
+main() = {
+    var buf = Buffer.new()
+    buf = buf.append("hello ")
+    buf = buf.append("world")
+    buf.toString() ++ "!"
+}

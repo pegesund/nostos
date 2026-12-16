@@ -1,0 +1,4 @@
+use ztrait.*
+use ztype.*
+
+Rect: Area area(self) = self.w * self.h end

@@ -1,0 +1,14 @@
+# makeRecordByName/makeVariantByName take a Map of native field values; the
+# signature is generic in the value type, so a homogeneous typed map (here
+# Map[String, Int]) must typecheck - it used to demand Map[String, Json].
+# expect: "3;5"
+
+type P = { a: Int, b: Int }
+type V = On { level: Int } | Off
+
+main() = {
+    p: P = makeRecordByName("P", %{"a": 1, "b": 2})
+    v: V = makeVariantByName("V", "On", %{"level": 5})
+    lv = match v { On(level) -> level, Off -> 0 }
+    "${p.a + p.b};${lv}"
+}

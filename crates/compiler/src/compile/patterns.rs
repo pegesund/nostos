@@ -482,27 +482,20 @@ impl Compiler {
     /// Returns Ok(()) if exhaustive, Err with missing patterns otherwise.
     /// Uses structural Type when available for more reliable checking.
     pub(super) fn check_match_exhaustiveness(&self, scrut_type: &str, scrut_type_structural: Option<&nostos_types::Type>, arms: &[MatchArm], span: Span) -> Result<(), CompileError> {
-        // Check for wildcard or variable pattern (catches all)
+        // Check for wildcard or variable pattern (catches all).
+        // A guarded arm never counts: the guard can fail at runtime.
         for arm in arms {
-            if self.pattern_is_catch_all(&arm.pattern) {
+            if arm.guard.is_none() && self.pattern_is_catch_all(&arm.pattern) {
                 return Ok(());
             }
         }
 
         // Check for Bool type
         if scrut_type == "Bool" {
-            // Helper to check if a pattern covers a specific bool value (including inside Or patterns)
-            fn pattern_covers_bool(pattern: &Pattern, target: bool) -> bool {
-                match pattern {
-                    Pattern::Bool(b, _) => *b == target,
-                    Pattern::Or(patterns, _) => patterns.iter().any(|p| pattern_covers_bool(p, target)),
-                    Pattern::Var(_) | Pattern::Wildcard(_) => true,
-                    _ => false,
-                }
-            }
-
-            let has_true = arms.iter().any(|arm| pattern_covers_bool(&arm.pattern, true));
-            let has_false = arms.iter().any(|arm| pattern_covers_bool(&arm.pattern, false));
+            let has_true = arms.iter().any(|arm|
+                arm.guard.is_none() && self.pattern_covers_bool(&arm.pattern, true));
+            let has_false = arms.iter().any(|arm|
+                arm.guard.is_none() && self.pattern_covers_bool(&arm.pattern, false));
 
             if !has_true || !has_false {
                 let mut missing = Vec::new();
@@ -572,18 +565,10 @@ impl Compiler {
         let is_option = scrut_type_structural.map(|ty| self.as_option_type(ty).is_some()).unwrap_or(false)
             || scrut_type.starts_with("Option[") || scrut_type == "Option";
         if is_option {
-            // Helper to check if a pattern covers a specific variant (including inside Or patterns)
-            fn pattern_covers_variant(pattern: &Pattern, variant_name: &str) -> bool {
-                match pattern {
-                    Pattern::Variant(ident, _, _) => ident.node == variant_name,
-                    Pattern::Or(patterns, _) => patterns.iter().any(|p| pattern_covers_variant(p, variant_name)),
-                    Pattern::Var(_) | Pattern::Wildcard(_) => true,
-                    _ => false,
-                }
-            }
-
-            let has_some = arms.iter().any(|arm| pattern_covers_variant(&arm.pattern, "Some"));
-            let has_none = arms.iter().any(|arm| pattern_covers_variant(&arm.pattern, "None"));
+            let has_some = arms.iter().any(|arm|
+                arm.guard.is_none() && self.pattern_covers_variant(&arm.pattern, "Some"));
+            let has_none = arms.iter().any(|arm|
+                arm.guard.is_none() && self.pattern_covers_variant(&arm.pattern, "None"));
 
             if !has_some || !has_none {
                 let mut missing = Vec::new();
@@ -601,17 +586,10 @@ impl Compiler {
         let is_result = scrut_type_structural.map(|ty| self.as_result_type(ty).is_some()).unwrap_or(false)
             || scrut_type.starts_with("Result[") || scrut_type == "Result";
         if is_result {
-            fn pattern_covers_variant(pattern: &Pattern, variant_name: &str) -> bool {
-                match pattern {
-                    Pattern::Variant(ident, _, _) => ident.node == variant_name,
-                    Pattern::Or(patterns, _) => patterns.iter().any(|p| pattern_covers_variant(p, variant_name)),
-                    Pattern::Var(_) | Pattern::Wildcard(_) => true,
-                    _ => false,
-                }
-            }
-
-            let has_ok = arms.iter().any(|arm| pattern_covers_variant(&arm.pattern, "Ok"));
-            let has_err = arms.iter().any(|arm| pattern_covers_variant(&arm.pattern, "Err"));
+            let has_ok = arms.iter().any(|arm|
+                arm.guard.is_none() && self.pattern_covers_variant(&arm.pattern, "Ok"));
+            let has_err = arms.iter().any(|arm|
+                arm.guard.is_none() && self.pattern_covers_variant(&arm.pattern, "Err"));
 
             if !has_ok || !has_err {
                 let mut missing = Vec::new();
@@ -631,12 +609,49 @@ impl Compiler {
     }
 
     /// Check if a pattern catches all values (wildcard or variable binding).
+    /// A variable that names an existing immutable local is a PIN (equality
+    /// test), which can fail, so it is NOT a catch-all; a mutable local is
+    /// rebound by the match and still catches everything.
     pub(super) fn pattern_is_catch_all(&self, pattern: &Pattern) -> bool {
         match pattern {
             Pattern::Wildcard(_) => true,
-            Pattern::Var(_) => true,
+            Pattern::Var(ident) => match self.locals.get(&ident.node) {
+                Some(info) => info.mutable,
+                None => true,
+            },
             Pattern::Or(patterns, _) => patterns.iter().any(|p| self.pattern_is_catch_all(p)),
             Pattern::TypeAnnotated(inner, _, _) => self.pattern_is_catch_all(inner),
+            _ => false,
+        }
+    }
+
+    /// Does this pattern cover the given variant constructor? Pin-aware: a
+    /// variable naming an existing immutable local is an equality test, not a
+    /// catch-all.
+    fn pattern_covers_variant(&self, pattern: &Pattern, variant_name: &str) -> bool {
+        match pattern {
+            Pattern::Variant(ident, _, _) => ident.node == variant_name,
+            Pattern::Or(patterns, _) => patterns.iter().any(|p| self.pattern_covers_variant(p, variant_name)),
+            Pattern::Wildcard(_) => true,
+            Pattern::Var(ident) => match self.locals.get(&ident.node) {
+                Some(info) => info.mutable,
+                None => true,
+            },
+            _ => false,
+        }
+    }
+
+    /// Does this pattern cover the given Bool value? Pin-aware like
+    /// pattern_covers_variant.
+    fn pattern_covers_bool(&self, pattern: &Pattern, target: bool) -> bool {
+        match pattern {
+            Pattern::Bool(b, _) => *b == target,
+            Pattern::Or(patterns, _) => patterns.iter().any(|p| self.pattern_covers_bool(p, target)),
+            Pattern::Wildcard(_) => true,
+            Pattern::Var(ident) => match self.locals.get(&ident.node) {
+                Some(info) => info.mutable,
+                None => true,
+            },
             _ => false,
         }
     }
@@ -933,6 +948,23 @@ impl Compiler {
             Pattern::Variant(ctor, fields, _) => {
                 // Resolve constructor name through imports (handles aliases like JInt -> stdlib.json.Integer)
                 let resolved_ctor = self.resolve_name(&ctor.node);
+                // A capitalized unit pattern that names a compile-time constant
+                // (and no constructor) matches by equality, like a literal.
+                if matches!(fields, VariantPatternFields::Unit)
+                    && !self.known_constructors.contains(&resolved_ctor)
+                    && !self.known_constructors.contains(&ctor.node)
+                {
+                    let const_info = self.constants.get(&resolved_ctor)
+                        .or_else(|| self.constants.get(&ctor.node))
+                        .cloned();
+                    if let Some(const_info) = const_info {
+                        if let Some(value) = Self::const_value_to_vm_value(&const_info.value) {
+                            let const_idx = self.chunk.add_constant(value);
+                            self.chunk.emit(Instruction::TestConst(success_reg, scrut_reg, const_idx), 0);
+                            return Ok((success_reg, bindings));
+                        }
+                    }
+                }
                 // Store constructor name in constants for exact string matching
                 // Use local constructor name (without module path) to match how variants are created
                 // Variants are created with local tags, so patterns must also use local tags

@@ -1,12 +1,12 @@
 # expect: 42
 # Tuple pair patterns
 
-swap((a, b)) = (b, a)
+mySwap((a, b)) = (b, a)
 myFst((a, _)) = a
 mySnd((_, b)) = b
 
 main() = {
-    assert_eq((2, 1), swap((1, 2)))
+    assert_eq((2, 1), mySwap((1, 2)))
     assert_eq(10, myFst((10, 20)))
     assert_eq(20, mySnd((10, 20)))
     # Also verify stdlib fst/snd work

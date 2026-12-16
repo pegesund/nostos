@@ -1,0 +1,10 @@
+# expect_error: type mismatch
+# floor returns Int; annotating the result as Float must be rejected.
+# (The numeric method path used to skip unifying builtin return types,
+# so this compiled and produced an Int at runtime despite the Float type.)
+
+main() = {
+    x: Float = 3.14.floor()
+    println(show(x))
+    0
+}

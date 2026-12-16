@@ -1,0 +1,9 @@
+# expect: 2
+# merge is a method alias for Map.union: the RESULT type must infer
+# (mg.size() used to fail with "cannot resolve trait method size"
+# because only the codegen knew the alias, not the type environment).
+
+main() = {
+    mg = %{"a": 1}.merge(%{"b": 2})
+    mg.size()
+}

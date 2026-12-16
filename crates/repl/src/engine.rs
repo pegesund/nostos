@@ -2895,7 +2895,8 @@ impl ReplEngine {
         for item in &module.items {
             match item {
                 Item::FnDef(_) | Item::TypeDef(_) | Item::MvarDef(_) |
-                Item::TraitDef(_) | Item::TraitImpl(_) => return true,
+                Item::TraitDef(_) | Item::TraitImpl(_) | Item::ConstDef(_) |
+                Item::Binding(_) => return true,
                 _ => {}
             }
         }
@@ -5217,6 +5218,21 @@ impl ReplEngine {
             self.compiler.pre_register_module_type_names(&parsed.module, parsed.components.clone());
         }
 
+        // Pass 1.5a3: Pre-register top-level pub bindings and consts from ALL
+        // modules, so that `use module.{NAME}` statements validated during
+        // Pass 1.5b resolve them regardless of module ordering (mirrors the
+        // CLI's project-load pipeline).
+        for parsed in &parsed_modules {
+            self.compiler.pre_register_module_bindings(&parsed.module, parsed.components.clone());
+        }
+
+        // Pass 1.5a4: Pre-register decorator-generated function names from ALL
+        // modules (templates are all known after Pass 1.5a3), so that use
+        // statements validated in Pass 1.5b can resolve them.
+        for parsed in &parsed_modules {
+            self.compiler.pre_register_decorator_generated_fns(&parsed.module, parsed.components.clone());
+        }
+
         // Pass 1.5b: Pre-register metadata (use stmts, traits, trait impls) from ALL modules
         // before compiling any function bodies. This ensures trait methods from module A
         // are visible when compiling trait impl bodies in module B, regardless of
@@ -5235,6 +5251,12 @@ impl ReplEngine {
                 }
                 return Err(error_msg);
             }
+        }
+
+        // A const that referenced a module processed later has been retried;
+        // anything still pending is genuinely unresolvable - report it.
+        if let Err(e) = self.compiler.resolve_pending_const_defs() {
+            return Err(format!("{}", e));
         }
 
         // Pass 1.75: Forward declare ALL functions from ALL modules.
@@ -6309,6 +6331,7 @@ impl ReplEngine {
     /// changes the hash and forces recompilation (to update error line numbers)
     fn extract_function_sources(input: &str, module: &nostos_syntax::Module) -> HashMap<String, String> {
         use nostos_syntax::offset_to_line_col;
+        use nostos_syntax::ast::{Item, Pattern};
         let mut sources = HashMap::new();
         for fn_def in Self::get_fn_defs(module) {
             let fn_name = fn_def.name.node.clone();
@@ -6324,7 +6347,71 @@ impl ReplEngine {
                 sources.insert(fn_name, source_with_line);
             }
         }
+        // Non-function definitions (constants, types, mvars) must take part in
+        // the diff too, or an edit that only touches one of them is dropped
+        // ("no changes") and the live compiler keeps the old definition.
+        for item in &module.items {
+            let (name, span) = match item {
+                Item::Binding(binding) => {
+                    let name = match &binding.pattern {
+                        Pattern::Var(ident) => Some(ident.node.clone()),
+                        // A capitalized constant parses as a unit-variant pattern.
+                        Pattern::Variant(ident, _, _) => Some(ident.node.clone()),
+                        _ => None,
+                    };
+                    (name, binding.span)
+                }
+                Item::TypeDef(type_def) => (Some(type_def.name.node.clone()), type_def.span),
+                Item::MvarDef(mvar) => (Some(mvar.name.node.clone()), mvar.span),
+                Item::ConstDef(const_def) => (Some(const_def.name.node.clone()), const_def.span),
+                Item::TraitDef(trait_def) => (Some(trait_def.name.node.clone()), trait_def.span),
+                Item::TraitImpl(trait_impl) => {
+                    // Impls have no name of their own: key them by the
+                    // implementing type's head identifier plus the trait.
+                    let ty_head = match &trait_impl.ty {
+                        nostos_syntax::TypeExpr::Name(ident) => ident.node.clone(),
+                        nostos_syntax::TypeExpr::Generic(ident, _) => ident.node.clone(),
+                        other => format!("{:?}", std::mem::discriminant(other)),
+                    };
+                    (Some(format!("{}:{}", ty_head, trait_impl.trait_name.node)), trait_impl.span)
+                }
+                _ => (None, nostos_syntax::ast::Span { file_id: 0, start: 0, end: 0 }),
+            };
+            if let Some(name) = name {
+                if span.end <= input.len() && span.start < span.end {
+                    let source = input[span.start..span.end].to_string();
+                    sources.entry(name).or_insert(source);
+                }
+            }
+        }
         sources
+    }
+
+    /// Mark every function in `module_name` and in modules importing it as
+    /// stale. Used for definitions whose use leaves no call-graph edge
+    /// (types, traits, impls): only a coarse sweep reaches their dependents.
+    fn mark_module_and_importers_stale(&mut self, module_name: &str, qualified: &str) {
+        let mut scopes: Vec<String> = self.compiler.modules_importing(module_name);
+        scopes.push(module_name.to_string());
+        for scope in scopes {
+            let scope_prefix = format!("{}.", scope);
+            let targets: Vec<String> = self.compile_status.keys()
+                .filter(|k| k.starts_with(&scope_prefix))
+                .cloned()
+                .collect();
+            for target in targets {
+                if self.compile_status.get(&target).is_some_and(|st| st.is_ok()) {
+                    eprintln!("LSP: trait item {} changed, marking {} stale", qualified, target);
+                    self.compile_status.insert(
+                        target,
+                        CompileStatus::Stale {
+                            reason: format!("{} changed", qualified),
+                            depends_on: vec![qualified.to_string()],
+                        },
+                    );
+                }
+            }
+        }
     }
 
     /// Diff old and new function sources, returning (to_delete, to_add_or_update)
@@ -6424,6 +6511,82 @@ impl ReplEngine {
             eprintln!("LSP: Removing old version before update: {}", qualified);
             self.compiler.remove_function(&qualified);
         }
+
+        // A changed or deleted type definition must be deregistered, or
+        // compile_type_def's idempotency skip keeps the OLD definition and
+        // dependents keep compiling against it.
+        for item in &module.items {
+            if let nostos_syntax::ast::Item::TypeDef(type_def) = item {
+                if to_add_or_update.iter().any(|n| n == &type_def.name.node) {
+                    let qualified = format!("{}{}", prefix, type_def.name.node);
+                    eprintln!("LSP: Removing old type before update: {}", qualified);
+                    self.compiler.remove_type(&qualified);
+                }
+            }
+        }
+        for fn_name in &to_delete {
+            let qualified = format!("{}{}", prefix, fn_name);
+            self.compiler.remove_type(&qualified);
+            // The deleted name may have been a constant or an mvar: those
+            // registries are keyed by qualified name too, and a stale entry
+            // keeps reads of the deleted definition resolving.
+            self.compiler.remove_constant(&qualified);
+            self.compiler.remove_mvar(&qualified);
+            self.compiler.remove_template(&qualified);
+            // "Type:Trait" marks a deleted trait impl (see
+            // extract_function_sources); a deleted trait drops its impls too.
+            let was_trait_item = fn_name.contains(':') || self.compiler.is_trait(&qualified);
+            let removed_methods = if let Some((ty_head, trait_name)) = fn_name.split_once(':') {
+                self.compiler.remove_trait_impl(ty_head, trait_name)
+            } else {
+                self.compiler.remove_trait(&qualified)
+            };
+            for base in removed_methods {
+                self.compile_status.remove(&base);
+                self.mark_dependents_stale(&base, &format!("{} was deleted", base));
+            }
+            // Trait method calls dispatch by method name, so the call graph
+            // has no edge to the impl: coarsely mark every function in this
+            // module and in modules importing it stale, like type edits do.
+            if was_trait_item {
+                self.mark_module_and_importers_stale(module_name, &qualified);
+            }
+        }
+
+        // A changed trait or impl must be deregistered before the module is
+        // re-evaluated, or the new impl compiles against the OLD trait
+        // definition; dependents need the same coarse invalidation as above.
+        {
+            let mut changed_trait_items: Vec<String> = Vec::new();
+            for item in &module.items {
+                match item {
+                    nostos_syntax::ast::Item::TraitDef(trait_def)
+                        if to_add_or_update.iter().any(|n| n == &trait_def.name.node) =>
+                    {
+                        let qualified = format!("{}{}", prefix, trait_def.name.node);
+                        self.compiler.remove_trait(&qualified);
+                        changed_trait_items.push(qualified);
+                    }
+                    nostos_syntax::ast::Item::TraitImpl(trait_impl) => {
+                        let ty_head = match &trait_impl.ty {
+                            nostos_syntax::TypeExpr::Name(ident) => ident.node.clone(),
+                            nostos_syntax::TypeExpr::Generic(ident, _) => ident.node.clone(),
+                            _ => continue,
+                        };
+                        let key = format!("{}:{}", ty_head, trait_impl.trait_name.node);
+                        if to_add_or_update.iter().any(|n| n == &key) {
+                            self.compiler.remove_trait_impl(&ty_head, &trait_impl.trait_name.node);
+                            changed_trait_items.push(format!("{}{}", prefix, key));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for qualified in changed_trait_items {
+                self.mark_module_and_importers_stale(module_name, &qualified);
+            }
+        }
+
 
         // Update hashes
         let mut new_hashes = HashMap::new();
@@ -6612,6 +6775,62 @@ impl ReplEngine {
                 // Update last_known_signatures for future comparisons
                 if let Some(sig) = new_sig {
                     self.last_known_signatures.insert(qualified, sig);
+                } else {
+                    // Not a function: a changed constant, type or mvar. Its
+                    // definition is baked into dependents at compile time, so
+                    // mark them stale for re-expansion.
+                    self.mark_dependents_stale(
+                        &qualified,
+                        &format!("{} changed", qualified),
+                    );
+                }
+            }
+
+            // Templates and constants are baked into their users at compile
+            // time, so a changed or deleted definition leaves every user
+            // holding the OLD expansion/value. This must run AFTER
+            // eval_in_module, whose try_clear_stale would otherwise clear
+            // these marks again.
+            for fn_name in to_delete.iter().chain(to_add_or_update.iter()) {
+                let qualified = format!("{}{}", prefix, fn_name);
+                for user in self.compiler.get_compile_time_users(&qualified) {
+                    if self.compile_status.get(&user).is_some_and(|st| st.is_ok()) {
+                        eprintln!("LSP: {} changed, marking user {} stale", qualified, user);
+                        self.compile_status.insert(
+                            user.clone(),
+                            CompileStatus::Stale {
+                                reason: format!("{} changed", qualified),
+                                depends_on: vec![qualified.clone()],
+                            },
+                        );
+                    }
+                    self.mark_dependents_stale(&user, &format!("{} changed", qualified));
+                }
+
+                // Types and mvars have no call-graph edges and no per-use
+                // tracking: invalidate every function in modules importing
+                // this one, so their next recheck recompiles against the
+                // new definition.
+                if self.compiler.is_type_or_mvar(&qualified) {
+                    for importer in self.compiler.modules_importing(module_name) {
+                        let importer_prefix = format!("{}.", importer);
+                        let targets: Vec<String> = self.compile_status.keys()
+                            .filter(|k| k.starts_with(&importer_prefix))
+                            .cloned()
+                            .collect();
+                        for target in targets {
+                            if self.compile_status.get(&target).is_some_and(|st| st.is_ok()) {
+                                eprintln!("LSP: {} changed, marking importer fn {} stale", qualified, target);
+                                self.compile_status.insert(
+                                    target,
+                                    CompileStatus::Stale {
+                                        reason: format!("{} changed", qualified),
+                                        depends_on: vec![qualified.clone()],
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -8181,6 +8400,25 @@ impl ReplEngine {
             }
         }
 
+        // Mirror project constants: `use module.{CONST}` validates against the
+        // scratch compiler's constant table, and const references must compile.
+        for (name, info) in self.compiler.get_constants() {
+            if !name.starts_with("stdlib.") {
+                check_compiler.register_constant(name.clone(), info.clone());
+            }
+        }
+
+        // Mirror project templates (with their defining modules, so template
+        // hygiene resolves their helpers correctly): decorators in the edited
+        // module must expand against templates from other modules.
+        let mirrored_templates: Vec<_> = self.compiler.get_templates()
+            .filter(|(name, _, _)| !name.starts_with("stdlib."))
+            .map(|(name, def, mo)| (name.clone(), def.clone(), mo.cloned()))
+            .collect();
+        for (name, def, def_module) in mirrored_templates {
+            check_compiler.register_template(name, def, def_module);
+        }
+
         // Register external types from the main compiler
         for (name, type_val) in self.compiler.get_all_types() {
             check_compiler.register_external_type(&name, &type_val);
@@ -8198,6 +8436,11 @@ impl ReplEngine {
         // This is critical for operators on extension types (e.g., Vec + Vec)
         let trait_impls = self.compiler.get_all_trait_impls();
         check_compiler.register_external_trait_impls(trait_impls);
+        // UFCS signatures carry the when-clause bounds (var_bounds); without
+        // them a conditional impl's method checks clean on any type args.
+        check_compiler.register_trait_method_ufcs_signatures(
+            self.compiler.get_trait_method_ufcs_signatures(),
+        );
 
         // Register known modules (so Module.func calls are recognized)
         for module in self.compiler.get_known_modules() {
@@ -18659,7 +18902,7 @@ pub vec(data) -> Vec = Vec(data)
         // Step 1: Load a file with a type definition and a function
         let temp_dir = std::env::temp_dir();
         let file_path = temp_dir.join("line_test.nos");
-        let full_file = r#"type Counter = { count: Int }
+        let full_file = r#"var type Counter = { count: Int }
 
 increment(c: Counter) = {
     c.count = c.count + 1
@@ -20517,6 +20760,530 @@ mod lsp_integration_tests {
         let mut f = std::fs::File::create(temp_dir.join("nostos.toml")).unwrap();
         writeln!(f, "[project]\nname = \"test\"").unwrap();
         temp_dir
+    }
+
+    #[test]
+    fn test_cross_module_const_import_in_editor() {
+        // pub consts must be importable (selective and wildcard) in the LSP
+        // engine paths regardless of module order: the module defining them
+        // ("zcfg") sorts after the importing module ("main").
+        let dir = create_temp_dir("const_import");
+        std::fs::write(dir.join("zcfg.nos"), "pub const LIMIT = 100\npub const PI = 3.14\n").unwrap();
+        let main_src = "use zcfg.{LIMIT}\n\nmain() = LIMIT + 1\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "selective const import must work in editor paths, got {:?}", diags);
+        let edited = "use zcfg.*\n\nmain() = LIMIT + 2\n";
+        let recompile = engine.recompile_module_with_content("main", edited);
+        assert!(recompile.is_ok(), "wildcard const import must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cross_module_template_hygiene_in_editor() {
+        // A template calling its own module's helper/constant must expand
+        // correctly in the editor paths too (load, live check, recompile),
+        // under selective import and with a name collision in the target.
+        let dir = create_temp_dir("template_hygiene");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub bump(n: Int) -> Int = n + 7\npub const FACTOR = 100\n\npub template logged(fn) = quote {\n    bump(~fn.body) * FACTOR\n}\n",
+        ).unwrap();
+        let main_src = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 10\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "template hygiene project reported errors: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "decorated fn must be clean in live check, got {:?}", diags);
+        // Edit path: change the decorated function, template must still expand.
+        let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
+        let recompile = engine.recompile_module_with_content("main", edited);
+        assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fn_decorator_generated_fn_importable() {
+        // A fn decorator that splices ~fn plus an ~eval-generated sibling
+        // function: the generated function must be importable from another
+        // module (wildcard and named) in the LSP's load_directory path.
+        let dir = create_temp_dir("fn_decorator_generated_export");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub template logged(fn) = quote {\n    ~fn\n    ~eval(\"pub \" ++ ~fn.name ++ \"_logged(x: Int) -> Int = { r = \" ++ ~fn.name ++ \"(x); r }\")\n}\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("zmid.nos"),
+            "use ztpl.*\n\n@logged\npub double(x: Int) -> Int = x * 2\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("main.nos"),
+            "use zmid.*\nuse zmid.{double_logged}\n\nmain() = \"${double_logged(21)};${double(5)}\"\n",
+        ).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, st)| st.contains("Error")),
+            "generated fn import must compile cleanly, got {:?}",
+            status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_interpolation_type_error_in_live_check() {
+        // Expressions inside ${...} are type-checked; the editor's live
+        // check path must report a bad field access there.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let good = "main() = {\n    s = \"hi\"\n    \"${s.length()}\"\n}\n";
+        assert!(engine.check_module_compiles("", good).is_ok());
+        let bad = "main() = {\n    s = \"hi\"\n    \"${s.undefined_field}\"\n}\n";
+        let res = engine.check_module_compiles("", bad);
+        assert!(res.is_err(), "bad interpolation must fail live check");
+        let msg = format!("{:?}", res.as_ref().unwrap_err());
+        assert!(msg.contains("undefined_field"), "error should name the field: {}", msg);
+    }
+
+    #[test]
+    fn test_type_decorator_field_removal_in_editor() {
+        // A type decorator generates one setter per field. Removing a field
+        // in an edit must drop the generated setter: a dependent still
+        // calling it has to be flagged.
+        let dir = create_temp_dir("type_decorator_edit");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub template withSetters(typeDef) = quote {\n    ~typeDef\n    ~typeDef.fields.map(f => eval(\"pub set_\" ++ f.name ++ \"(r: \" ++ ~typeDef.name ++ \", v: \" ++ f.ty ++ \") = \" ++ ~typeDef.name ++ \"(\" ++ f.name ++ \": v)\"))\n}\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("zshape.nos"),
+            "use ztpl.*\n\n@withSetters\npub type Config = Config { value: Int, extra: Int }\n",
+        ).unwrap();
+        let main_src = "use zshape.*\n\nmain() = set_extra(Config(value: 1, extra: 2), 9).extra\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "decorated type project must load cleanly: {:?}", status
+        );
+
+        // Remove the `extra` field: set_extra must disappear.
+        let new_zshape = "use ztpl.*\n\n@withSetters\npub type Config = Config { value: Int }\n";
+        let _ = engine.recompile_module_with_content("zshape", new_zshape);
+
+        // The ctor call uses only the remaining field, so the ONLY error
+        // source is the stale generated setter itself.
+        let main_bust = "use zshape.*\n\nmain() = set_extra(Config(value: 1), 9).value\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_bust);
+        let status = engine.get_all_compile_status();
+        let flagged = res.is_err()
+            || status.iter().any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            flagged,
+            "calling the setter of a removed field must fail, got res={:?} status={:?}",
+            res, status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_conditional_impl_in_editor_paths() {
+        // A conditional generic impl (Pack[T]: Area when T: Area) must load,
+        // live-check and recompile cleanly in the editor paths, and a call
+        // violating the bound must produce a diagnostic at the call.
+        let dir = create_temp_dir("conditional_impl");
+        std::fs::write(
+            dir.join("zarea.nos"),
+            "pub trait Area area(self) -> Int end\n\npub type Rect = Rect { w: Int, h: Int }\npub type Pack[T] = Pack { items: List[T] }\n\nRect: Area area(self) = self.w * self.h end\nPack[T]: Area when T: Area area(self) = self.items.map(x => x.area()).sum() end\n",
+        ).unwrap();
+        let main_src = "use zarea.*\n\nmain() = Pack(items: [Rect(w: 1, h: 2), Rect(w: 2, h: 3)]).area()\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "conditional impl project must load cleanly: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "live check must be clean, got {:?}", diags);
+
+        // Violating the bound in an edit must produce a diagnostic.
+        let bad_src = "use zarea.*\n\nmain() = Pack(items: [\"a\", \"b\"]).area()\n";
+        let diags = engine.check_module_diagnostics("main", bad_src);
+        assert!(
+            !diags.is_empty(),
+            "bound violation must be diagnosed in live check"
+        );
+        let res = engine.recompile_module_with_content("main", bad_src);
+        let status = engine.get_all_compile_status();
+        let flagged = res.is_err()
+            || status.iter().any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(flagged, "bound violation must fail the edit path, got res={:?} status={:?}", res, status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trait_impl_signature_edit_flags_users_in_editor() {
+        // Changing an impl method's return type must reach dependents: main
+        // adds the result to an Int, so a String-returning triple is an error.
+        let dir = create_temp_dir("trait_impl_edit");
+        std::fs::write(
+            dir.join("ztr.nos"),
+            "pub trait Triple triple(self) -> Int end\n\nInt: Triple triple(self) = self * 3 end\n\npub other() -> Int = 1\n",
+        ).unwrap();
+        let main_src = "use ztr.*\n\nmain() = 7.triple() + 1\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "trait project must load cleanly: {:?}", status
+        );
+
+        // The trait and impl change together: triple now returns String.
+        let new_ztr = "pub trait Triple triple(self) -> String end\n\nInt: Triple triple(self) = \"x\" end\n\npub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("ztr", new_ztr);
+
+        let res = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "main must be flagged after triple's return type changed, got res={:?} status={:?}",
+            res, status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trait_delete_flags_users_in_editor() {
+        // Deleting a trait (and its impl) must not leave the method
+        // dispatchable: a dependent calling it must fail to recompile.
+        let dir = create_temp_dir("trait_delete");
+        std::fs::write(
+            dir.join("ztr.nos"),
+            "pub trait Triple triple(self) -> Int end\n\nInt: Triple triple(self) = self * 3 end\n\npub other() -> Int = 1\n",
+        ).unwrap();
+        let main_src = "use ztr.*\n\nmain() = 7.triple()\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "trait project must load cleanly: {:?}", status
+        );
+
+        let new_ztr = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("ztr", new_ztr);
+
+        let main_bust = "use ztr.*\n\nmain() = 7.triple()\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_bust);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after ztr.Triple was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_template_delete_flags_users_in_editor() {
+        // Deleting a template must not leave it expandable: a dependent that
+        // still uses the decorator must fail to recompile.
+        let dir = create_temp_dir("template_delete");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub other() -> Int = 1\n\npub template logged(fn) = quote {\n    ~fn.body + 1\n}\n",
+        ).unwrap();
+        let main_src = "use ztpl.*\n\n@logged\ncalc(x: Int) -> Int = x * 10\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+
+        let new_ztpl = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("ztpl", new_ztpl);
+
+        let main_bust = "use ztpl.*\n\n@logged\ncalc(x: Int) -> Int = x * 10\n\nmain() = calc(4)\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_bust);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after ztpl.logged was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_template_edit_reexpands_dependents_in_editor() {
+        // Editing a template must re-expand modules that use it: the old
+        // expansion is baked into the dependent's compiled code, so a stale
+        // dependent silently keeps the previous template behavior.
+        let dir = create_temp_dir("template_edit_reexpand");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub template logged(fn) = quote {\n    (~fn.body) * 2\n}\n",
+        ).unwrap();
+        let main_src = "use ztpl.{logged}\n\n@logged\ncalc(x: Int) -> Int = x + 1\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        // Edit the template so the expansion no longer satisfies calc's
+        // `-> Int` annotation; main must be re-expanded and turn into an error.
+        let edited = "pub template logged(fn) = quote {\n    \"oops\"\n}\n";
+        let _ = engine.recompile_module_with_content("ztpl", edited);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main.calc") && (s.contains("Stale") || s.contains("Error"))),
+            "editing the template must mark its users stale, got {:?}", status
+        );
+        // Rechecking main (same content) must re-expand with the new template
+        // and surface the type error.
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && s.contains("Error")),
+            "re-expansion with the edited template must surface the type error, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_const_delete_flags_users_in_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("zc.nos"),
+            "pub const RATE = 3\n\npub other() -> Int = 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.nos"),
+            "use zc.*\n\ncalc(x: Int) -> Int = x * RATE\n\nmain() = calc(2)\n",
+        )
+        .unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+
+        // Delete the const from zc: calc's RATE read must become an error.
+        let new_zc = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("zc", new_zc);
+
+        let status = engine.get_all_compile_status();
+        let main_bad = status
+            .iter()
+            .any(|(n, s)| n.starts_with("main.") && (s.contains("rror") || s.contains("tale")));
+        assert!(
+            main_bad,
+            "deleting zc.RATE should flag main.calc, got: {:?}",
+            status
+        );
+
+        // The deleted const must be truly gone: recompiling main (unchanged
+        // content, bust comment to defeat the hash check) must now error on
+        // the RATE read, not silently resolve a stale registration.
+        let main_src = "use zc.*\n\ncalc(x: Int) -> Int = x * RATE\n\nmain() = calc(2)\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after zc.RATE was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
+    }
+
+    #[test]
+    fn test_mvar_delete_flags_users_in_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("zm.nos"),
+            "pub mvar counter: Int = 0\n\npub other() -> Int = 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.nos"),
+            "use zm.*\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(2)\n",
+        )
+        .unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+
+        let new_zm = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("zm", new_zm);
+
+        // The deleted mvar must be truly gone: recompiling main must error on
+        // the counter read, not silently resolve a stale registration.
+        let main_src = "use zm.*\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(2)\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after zm.counter was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
+    }
+
+    #[test]
+    fn test_const_edit_updates_dependents_in_editor() {
+        // Cross-module constants: editing `pub const` in zc must not leave a
+        // dependent module computing with the old value or type. Changing the
+        // const's TYPE must surface an error in the dependent after recheck.
+        let dir = create_temp_dir("const_edit_dependents");
+        std::fs::write(dir.join("zc.nos"), "pub const FACTOR = 100\n").unwrap();
+        let main_src = "use zc.{FACTOR}\n\ncalc(x: Int) -> Int = x * FACTOR\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        // Change the constant's type: Int -> String.
+        let edited = "pub const FACTOR = \"hundred\"\n";
+        let _ = engine.recompile_module_with_content("zc", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "changing the const's type must surface an error in the dependent, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_binding_edit_updates_dependents_in_editor() {
+        // Top-level bindings are compiled inline at their use sites, like
+        // constants. Editing one must reach dependents: changing its type
+        // must surface an error in the dependent module after recheck.
+        let dir = create_temp_dir("binding_edit_dependents");
+        std::fs::write(dir.join("zb.nos"), "pub rate = 2\n").unwrap();
+        let main_src = "use zb.{rate}\n\ncalc(x: Int) -> Int = x * rate\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        let edited = "pub rate = \"two\"\n";
+        let _ = engine.recompile_module_with_content("zb", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "changing the binding's type must surface an error in the dependent, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mvar_type_edit_updates_dependents_in_editor() {
+        // Changing an mvar's declared type must surface in modules that read it.
+        let dir = create_temp_dir("mvar_edit_dependents");
+        std::fs::write(dir.join("zm.nos"), "pub mvar counter: Int = 0\n").unwrap();
+        let main_src = "use zm.{counter}\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        let edited = "pub mvar counter: String = \"x\"\n";
+        let _ = engine.recompile_module_with_content("zm", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "changing the mvar's type must surface an error in the dependent, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_type_field_edit_updates_dependents_in_editor() {
+        // Renaming a record field in module A must surface an error in a
+        // module that constructs the record with the old field name.
+        let dir = create_temp_dir("typedef_edit_dependents");
+        std::fs::write(dir.join("zt.nos"), "pub type Point = { x: Int, y: Int }\n").unwrap();
+        let main_src = "use zt.{Point}\n\nmk() -> Point = Point(x: 1, y: 2)\n\nmain() = mk().x\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        let edited = "pub type Point = { px: Int, py: Int }\n";
+        let _ = engine.recompile_module_with_content("zt", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "renaming the record's fields must surface an error in the dependent, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_imported_mvar_type_error_in_live_check() {
+        // The live-diagnostics path (scratch compiler) must also see imported
+        // mvar types: Int + String-mvar is a diagnostic, not a clean pass.
+        let dir = create_temp_dir("mvar_live_check");
+        std::fs::write(dir.join("zm.nos"), "pub mvar counter: String = \"x\"\n").unwrap();
+        let good_src = "use zm.{counter}\n\nmain() = counter\n";
+        std::fs::write(dir.join("main.nos"), good_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let bad_src = "use zm.{counter}\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(4)\n";
+        let diags = engine.check_module_diagnostics("main", bad_src);
+        assert!(
+            diags.iter().any(|d| d.message.contains("Int") || d.message.contains("String")),
+            "live check must flag Int + String-mvar, got {:?}", diags
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

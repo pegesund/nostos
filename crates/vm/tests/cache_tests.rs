@@ -320,7 +320,13 @@ fn test_dependency_graph_tracking() {
     // Verify the manifest structure exists
     let manifest = cache.manifest();
     assert_eq!(manifest.format_version, CACHE_FORMAT_VERSION);
-    assert_eq!(manifest.compiler_version, "test-0.1.0");
+    // The cache stamps the version with the running binary's mtime so a
+    // rebuilt binary with an unchanged version string still invalidates.
+    assert!(
+        manifest.compiler_version.starts_with("test-0.1.0+"),
+        "version should be stamped: {}",
+        manifest.compiler_version
+    );
     assert!(manifest.dependency_graph.is_empty(), "Should start with empty graph");
 
     // TODO: When modules are cached, dependency graph should be populated

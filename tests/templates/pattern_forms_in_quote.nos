@@ -1,0 +1,33 @@
+# expect: "small;big;5;304;low;high"
+# Pattern forms through the quote -> AST -> expr roundtrip:
+# - or-patterns kept their branches (regression: silently became wildcard)
+# - named-field constructor patterns kept their FIELD NAMES (regression:
+#   positionalized, so P { y: 7, x } matched x against 7)
+# - range patterns survive
+type P = P { x: Int, y: Int }
+
+template ors(fn) = quote {
+    match ~fn.body { 1 | 2 | 3 -> "small", _ -> "big" }
+}
+
+template named(fn) = quote {
+    match ~fn.body {
+        P { y: 7, x } -> x
+        P { x, y } -> x * 100 + y
+    }
+}
+
+template ranges(fn) = quote {
+    match ~fn.body { 1..=5 -> "low", _ -> "high" }
+}
+
+@ors
+f(x: Int) = x
+
+@named
+g(a: Int, b: Int) = P(x: a, y: b)
+
+@ranges
+h(x: Int) = x
+
+main() = "${f(2)};${f(9)};${g(5, 7)};${g(3, 4)};${h(3)};${h(9)}"

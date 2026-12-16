@@ -1,0 +1,17 @@
+# expect: "world;?;1;-1"
+# String-cons and map patterns through the quote -> AST -> expr roundtrip.
+template strm(fn) = quote {
+    match ~fn.body { ["hello " | rest] -> rest, _ -> "?" }
+}
+
+template mapm(fn) = quote {
+    match ~fn.body { %{"k": v} -> v, _ -> -1 }
+}
+
+@strm
+f(s: String) = s
+
+@mapm
+g(m: Map[String, Int]) = m
+
+main() = "${f("hello world")};${f("bye")};${g(%{"k": 1})};${g(%{"x": 9})}"

@@ -1,0 +1,21 @@
+# expect: "80;200;-1;21"
+# match expressions inside quote bodies: constructor patterns, guards
+# (including a guard calling the template module's own helper), tuple and
+# list patterns must all survive the quote -> AST -> expr roundtrip.
+# NB: pattern vars in the quote pin like everywhere else, so the decorated
+# fn's param is named k to keep the template's x/v patterns fresh.
+use ztpl.{dispatch, shapes}
+
+@dispatch
+calc(x: Int) -> Int = x * 10
+
+@shapes
+sum10(k: Int) -> Int = k + 6
+
+main() = {
+    a = calc(4)        # Go(40), guard false -> 80
+    b = calc(20)       # Go(200), guard true -> 200
+    c = calc(0 - 1)    # Halt -> -1
+    d = sum10(4)       # pair-match 10 + list-match 11 = 21
+    "${a};${b};${c};${d}"
+}

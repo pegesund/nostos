@@ -37,6 +37,18 @@ impl Compiler {
             })
             .unwrap();
         let (_fn_name, error, source_name, source) = best_error;
+        // The error is recorded against the function that failed to compile,
+        // but its span may point into a DIFFERENT file (e.g. the call site in
+        // main.nos of a monomorphization that failed inside lib.nos). Rendering
+        // a span against the wrong source drops the location box entirely, so
+        // re-attribute by the span's file_id when we know that file.
+        let (source_name, source) = {
+            let fid = error.span().file_id;
+            match self.file_id_sources.get(&fid) {
+                Some((n, s)) if fid != 0 && n != &source_name => (n.clone(), s.clone()),
+                _ => (source_name, source),
+            }
+        };
         Err((error, source_name, source))
     }
 
@@ -762,6 +774,14 @@ impl Compiler {
                 env.bind(mvar_name.clone(), mvar_type, true);
             }
 
+            // Register compile-time constants (qualified) so const reads and
+            // const patterns resolve in this phase too.
+            for (const_name, const_info) in &self.constants {
+                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                env.constant_types.insert(const_name.clone(), const_type.clone());
+                env.bind(const_name.clone(), const_type, false);
+            }
+
             // Module prefixes this module's `use` statements brought into scope,
             // for import-aware constructor resolution.
             {
@@ -1092,6 +1112,22 @@ impl Compiler {
                                 && !short_mvars.iter().any(|(s, _)| s == short)
                             {
                                 short_mvars.push((short.clone(), qualified.clone()));
+                            }
+                            // Imported constants, under their short names.
+                            if let Some(const_info) = self.constants.get(qualified) {
+                                if !ctx.env.bindings.contains_key(short.as_str()) {
+                                    let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                    ctx.env.bind(short.clone(), const_type, false);
+                                }
+                            }
+                        }
+                    }
+                    // The module's own constants, under their short names.
+                    for (const_name, const_info) in &self.constants {
+                        if let Some(rest) = const_name.strip_prefix(&mvar_prefix) {
+                            if !rest.contains('.') && !ctx.env.bindings.contains_key(rest) {
+                                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                ctx.env.bind(rest.to_string(), const_type, false);
                             }
                         }
                     }
@@ -3068,6 +3104,97 @@ impl Compiler {
             ));
         }
 
+        // Stale-stub repair pass: a compiled (non-empty) function must not hold a
+        // CallDirect/TailCallDirect to a function that ended up as an empty stub
+        // (abandoned to monomorphization). This happens when a concrete caller is
+        // compiled early and its callee is abandoned later: the earlier passes skip
+        // stdlib callers, so a cached stdlib function could keep a direct call to a
+        // stub and panic at runtime with "failed to compile (empty bytecode)".
+        // Repair is damage-scoped: only functions that actually reference an empty
+        // stub are recompiled, and a recompile is never allowed to make things
+        // worse (if it yields an empty stub itself, the original is restored).
+        for _repair_round in 0..3 {
+            let mut violators: Vec<String> = Vec::new();
+            for (fn_name, func) in self.functions.iter() {
+                if func.code.code.is_empty() {
+                    continue;
+                }
+                let mut chunks: Vec<&Chunk> = vec![&func.code];
+                let mut found = false;
+                while let Some(chunk) = chunks.pop() {
+                    for instr in &chunk.code {
+                        let idx = match instr {
+                            Instruction::CallDirect(_, idx, _) => Some(*idx),
+                            Instruction::TailCallDirect(idx, _) => Some(*idx),
+                            _ => None,
+                        };
+                        if let Some(idx) = idx {
+                            if let Some(callee_name) = self.function_list.get(idx as usize) {
+                                if self.functions.get(callee_name)
+                                    .map(|f| f.code.code.is_empty())
+                                    .unwrap_or(false)
+                                {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if found { break; }
+                    for constant in &chunk.constants {
+                        if let Value::Function(fv) = constant {
+                            chunks.push(&fv.code);
+                        }
+                    }
+                }
+                if found {
+                    violators.push(fn_name.clone());
+                }
+            }
+            if violators.is_empty() {
+                break;
+            }
+            let mut progress = false;
+            for fn_name in violators {
+                // Monomorphized variants have no AST entry of their own; use the base.
+                let Some(fn_def) = self.fn_asts.get(&fn_name).cloned() else { continue };
+                let Some((source_name, source)) = self.fn_sources.get(&fn_name).cloned() else { continue };
+                let fn_base = fn_name.split('/').next().unwrap_or(&fn_name);
+                let module_path: Vec<String> = fn_base.split('.')
+                    .take(fn_base.matches('.').count())
+                    .map(|s| s.to_string())
+                    .collect();
+                let prev = self.functions.get(&fn_name).cloned();
+                let was_poly = self.polymorphic_fns.contains(&fn_name);
+
+                let saved_path = std::mem::replace(&mut self.module_path, module_path);
+                let saved_source = std::mem::replace(&mut self.current_source, Some(source));
+                let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name));
+                let compile_result = self.compile_fn_def(&fn_def);
+                self.module_path = saved_path;
+                self.current_source = saved_source;
+                self.current_source_name = saved_source_name;
+
+                // Never-worse guard: restore the original if the recompile failed
+                // or abandoned the function to an empty stub.
+                let now = self.functions.get(&fn_name);
+                let now_empty = now.map(|f| f.code.code.is_empty()).unwrap_or(true);
+                if compile_result.is_err() || now_empty {
+                    if let Some(prev) = prev {
+                        self.functions.insert(fn_name.clone(), prev);
+                        if !was_poly {
+                            self.polymorphic_fns.remove(&fn_name);
+                        }
+                    }
+                } else {
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
         // Rebuild UFCS index after compilation
         self.build_ufcs_index();
 
@@ -3076,6 +3203,16 @@ impl Compiler {
 
     /// Compile a module and add it to the current compilation context.
     pub fn add_module(&mut self, module: &Module, module_path: Vec<String>, source: Arc<String>, source_name: String) -> Result<(), CompileError> {
+        // Register this module's file_id so errors can be attributed to the
+        // file their span points into (see file_id_sources).
+        let module_file_id = module.items.iter().find_map(|item| match item {
+            Item::FnDef(f) => Some(f.name.span.file_id),
+            Item::TypeDef(t) => Some(t.span.file_id),
+            _ => None,
+        });
+        if let Some(fid) = module_file_id {
+            self.file_id_sources.insert(fid, (source_name.clone(), source.clone()));
+        }
         self.record_binding_sources(module, &module_path, &source, &source_name);
         // Update line_starts for this file
         self.line_starts = vec![0];
@@ -3129,6 +3266,9 @@ impl Compiler {
                     v.split('.').last()
                         .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
                         .unwrap_or(false)
+                        // Imported constants (uppercase) must survive too, so
+                        // batch inference and type_check_fn can resolve them.
+                        || self.constants.contains_key(v.as_str())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -3251,6 +3391,14 @@ impl Compiler {
         // Set module path for qualified name generation
         let old_module_path = std::mem::replace(&mut self.module_path, module_path);
 
+        // Reject invalid top-level bindings now, so a multifile project
+        // reports the real error here instead of a misleading "not defined
+        // in module" at a dependent module's use statement.
+        if let Err(e) = Self::validate_top_level_bindings(&module.items) {
+            self.module_path = old_module_path;
+            return Err(e);
+        }
+
         // Register all public function names
         for item in &module.items {
             if let Item::FnDef(fn_def) = item {
@@ -3364,6 +3512,50 @@ impl Compiler {
 
     /// Pre-register type names and visibility from a module.
     /// Called BEFORE pre_register_module_metadata so that `use module.*` statements
+    /// Retry deferred const definitions (cross-module const references whose
+    /// defining module had not been processed yet). Runs to fixpoint; each
+    /// entry is retried under its own module path and import context.
+    pub fn retry_pending_const_defs(&mut self) {
+        loop {
+            let pending = std::mem::take(&mut self.pending_const_defs);
+            if pending.is_empty() {
+                return;
+            }
+            let before = pending.len();
+            let saved_path = self.module_path.clone();
+            let saved_imports = self.imports.clone();
+            for (const_def, module_path, imports) in pending {
+                self.module_path = module_path.clone();
+                self.imports = imports.clone();
+                if self.compile_const_def(&const_def).is_err() {
+                    self.pending_const_defs.push((const_def, module_path, imports));
+                }
+            }
+            self.module_path = saved_path;
+            self.imports = saved_imports;
+            if self.pending_const_defs.len() >= before {
+                return; // no progress
+            }
+        }
+    }
+
+    /// Report the first const definition that is still unresolvable after all
+    /// modules' metadata passes. Call after the last pre_register_module_metadata.
+    pub fn resolve_pending_const_defs(&mut self) -> Result<(), CompileError> {
+        self.retry_pending_const_defs();
+        let pending = std::mem::take(&mut self.pending_const_defs);
+        if let Some((const_def, module_path, imports)) = pending.into_iter().next() {
+            self.pending_const_module = Some(module_path.join("."));
+            let saved_path = std::mem::replace(&mut self.module_path, module_path);
+            let saved_imports = std::mem::replace(&mut self.imports, imports);
+            let result = self.compile_const_def(&const_def);
+            self.module_path = saved_path;
+            self.imports = saved_imports;
+            result?;
+        }
+        Ok(())
+    }
+
     /// Pre-register top-level value bindings (e.g., `pub pi = 3.14159`) from a module
     /// so that `use module.pi` in other modules can find them regardless of compilation order.
     /// This must be called for ALL modules before any use-statement processing (Pass 1.5b).
@@ -3386,6 +3578,34 @@ impl Compiler {
             }
         }
 
+        // Also pre-register constants: `use module.{CONST}` validates existence
+        // against self.constants during metadata pre-registration, so consts must
+        // be present for ALL modules before ANY module's use statements are
+        // processed, regardless of module ordering.
+        for item in &module.items {
+            if let Item::ConstDef(const_def) = item {
+                let _ = self.compile_const_def(const_def);
+            }
+        }
+
+        // Also pre-register templates, for the same reason: `use module.{tmpl}`
+        // validates existence during metadata pre-registration, and pipelines
+        // that skip compile_module_type_defs_only (e.g. the LSP engine's
+        // load_directory) would otherwise only register a module's templates
+        // in its OWN metadata pass, which can run after the importing module's.
+        for item in &module.items {
+            if let Item::FnDef(fn_def) = item {
+                if fn_def.is_template {
+                    let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
+                    self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
+                    self.templates.insert(qualified_name, fn_def.clone());
+                }
+            }
+        }
+
         self.module_path = old_module_path;
     }
 
@@ -3394,6 +3614,44 @@ impl Compiler {
     /// `use types.*` and `type DrawCmd = Draw(Shape, Color)`, the Color type from
     /// types.nos must be visible in type_visibility before canvas.nos processes
     /// its use statement.
+    /// Pass 1.5a4: a decorated function may GENERATE additional functions
+    /// (a fn-decorator template that splices ~eval'd definitions). `use`
+    /// statements are validated in pass 1.5b against function_visibility,
+    /// so the generated names must be registered before that. Runs after
+    /// pre_register_module_bindings so templates from every module are
+    /// known. Expansion errors are deliberately ignored here; the compile
+    /// phase reports them with proper spans.
+    pub fn pre_register_decorator_generated_fns(&mut self, module: &Module, module_path: Vec<String>) {
+        let old_module_path = std::mem::replace(&mut self.module_path, module_path);
+        self.pre_register_decorator_generated_fns_in_items(&module.items);
+        self.module_path = old_module_path;
+    }
+
+    fn pre_register_decorator_generated_fns_in_items(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::FnDef(fn_def) if !fn_def.is_template && !fn_def.decorators.is_empty() => {
+                    if let Ok((_, generated)) = self.apply_decorators(fn_def) {
+                        for gen_fn in &generated {
+                            let _ = self.register_fn_def_signature(gen_fn);
+                            let qualified = self.qualify_name(&gen_fn.name.node);
+                            // Never downgrade an existing Public entry.
+                            if !matches!(self.function_visibility.get(&qualified), Some(Visibility::Public)) {
+                                self.function_visibility.insert(qualified, gen_fn.visibility);
+                            }
+                        }
+                    }
+                }
+                Item::ModuleDef(module_def) => {
+                    self.module_path.push(module_def.name.node.clone());
+                    self.pre_register_decorator_generated_fns_in_items(&module_def.items);
+                    self.module_path.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn pre_register_module_type_names(&mut self, module: &Module, module_path: Vec<String>) {
         use nostos_syntax::ast::{Item, Visibility};
 
@@ -3531,6 +3789,9 @@ impl Compiler {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
                     let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                     self.templates.insert(qualified_name, fn_def.clone());
                 }
@@ -3576,6 +3837,9 @@ impl Compiler {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
                     let qualified_name = self.qualify_name(&fn_def.name.node);
+                    let def_module = self.module_path.join(".");
+                    self.template_modules.insert(fn_def.name.node.clone(), def_module.clone());
+                    self.template_modules.insert(qualified_name.clone(), def_module);
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                     self.templates.insert(qualified_name, fn_def.clone());
                 }
@@ -3682,6 +3946,7 @@ impl Compiler {
         for item in &module.items {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
+                    self.template_modules.insert(fn_def.name.node.clone(), self.module_path.join("."));
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                 }
             }
@@ -3726,6 +3991,25 @@ impl Compiler {
             }
         }
 
+        // Compile const definitions now that this module's imports are set up:
+        // a const may reference a constant imported from another module. A
+        // const whose dependency lives in a module whose metadata pass has not
+        // run yet is deferred (with this module's import context) and retried
+        // after each later module's metadata pass; resolve_pending_const_defs
+        // reports what is still unresolvable at the end.
+        for item in &module.items {
+            if let Item::ConstDef(const_def) = item {
+                if self.compile_const_def(const_def).is_err() {
+                    self.pending_const_defs.push((
+                        const_def.clone(),
+                        self.module_path.clone(),
+                        self.imports.clone(),
+                    ));
+                }
+            }
+        }
+        self.retry_pending_const_defs();
+
         // Save per-module imports for batch inference before restoring.
         // This allows batch inference to set up correct function_aliases per module.
         if !self.module_path.is_empty() {
@@ -3737,6 +4021,9 @@ impl Compiler {
                     v.split('.').last()
                         .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
                         .unwrap_or(false)
+                        // Imported constants (uppercase) must survive too, so
+                        // batch inference and type_check_fn can resolve them.
+                        || self.constants.contains_key(v.as_str())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -3854,6 +4141,7 @@ impl Compiler {
         for item in items {
             if let Item::FnDef(fn_def) = item {
                 if fn_def.is_template {
+                    self.template_modules.insert(fn_def.name.node.clone(), self.module_path.join("."));
                     self.templates.insert(fn_def.name.node.clone(), fn_def.clone());
                 }
             }

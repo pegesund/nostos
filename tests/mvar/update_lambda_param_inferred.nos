@@ -1,0 +1,12 @@
+# expect: 7
+# The update lambda's parameter type is inferred from the mvar's
+# content type.
+
+mvar counter: Int = 0
+
+main() = {
+    counter.update(c => c + 3)
+    counter.update(c => c * 2)
+    counter.update(c => c + 1)
+    counter
+}

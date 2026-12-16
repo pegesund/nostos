@@ -508,8 +508,21 @@ impl TypeError {
             TypeError::NoSuchField { ty, field, ref resolved_type } => {
                 // Use structural Type when available for more reliable checks
                 if let Some(ref resolved) = resolved_type {
-                    // Unresolved type variables - suppress
-                    if matches!(resolved, Type::Var(_)) || resolved.has_any_type_var() {
+                    // Only a bare variable / type param can still BECOME a
+                    // field-carrying type. When the OUTER constructor is known
+                    // (List, Map, a primitive, ...), inner type vars cannot add
+                    // fields, so the error is real: getAge(xs) with xs:
+                    // List[Int] must fail at compile time even while the
+                    // element type is an open var (List[?a] has no fields
+                    // whatever ?a becomes).
+                    if matches!(resolved, Type::Var(_) | Type::TypeParam(_)) {
+                        return true;
+                    }
+                    // A Named head with open args keeps the old conservative
+                    // suppression: batch HM cross-pollination produces bogus
+                    // Named types, and the compiler-level registry check
+                    // (should_suppress_field_error) is the reliable judge.
+                    if matches!(resolved, Type::Named { .. }) && resolved.has_any_type_var() {
                         return true;
                     }
                 } else {
@@ -693,6 +706,10 @@ impl std::error::Error for TypeErrorWithSpan {}
 pub struct TypeEnv {
     /// Variable bindings: name -> (type, is_mutable)
     pub bindings: HashMap<String, (Type, bool)>,
+    /// Names in `bindings` that are NOT function-local (module-level bindings,
+    /// mvars). Pattern-variable pinning only applies to function-local
+    /// bindings, mirroring the VM's scoping.
+    pub nonlocal_bindings: std::collections::HashSet<String>,
     /// Type definitions: name -> TypeDef
     pub types: HashMap<String, TypeDef>,
     /// Type aliases: short name -> qualified name (e.g., "Option" -> "stdlib.list.Option")
@@ -718,6 +735,10 @@ pub struct TypeEnv {
     pub function_param_names: HashMap<String, Vec<String>>,
     /// Current module name
     pub current_module: Option<String>,
+    /// Compile-time constant types, keyed by QUALIFIED name (zc.LIMIT). Filled
+    /// once when the base env is built, so every inference phase can resolve
+    /// a constant regardless of which short-name bindings that phase set up.
+    pub constant_types: HashMap<String, Type>,
     /// Type variable counter for fresh variables
     pub next_var: TypeVarId,
     /// Substitution map for type inference
@@ -765,6 +786,27 @@ impl TypeEnv {
     /// Add a binding.
     pub fn bind(&mut self, name: String, ty: Type, mutable: bool) {
         self.bindings.insert(name, (ty, mutable));
+    }
+
+    /// Resolve a (possibly unqualified) name to a registered constant's type:
+    /// as written, via the current module, or via an import alias.
+    pub fn lookup_constant_type(&self, name: &str) -> Option<&Type> {
+        if let Some(ty) = self.constant_types.get(name) {
+            return Some(ty);
+        }
+        if !name.contains('.') {
+            if let Some(module) = &self.current_module {
+                if let Some(ty) = self.constant_types.get(&format!("{}.{}", module, name)) {
+                    return Some(ty);
+                }
+            }
+            if let Some(qualified) = self.function_aliases.get(name) {
+                if let Some(ty) = self.constant_types.get(qualified) {
+                    return Some(ty);
+                }
+            }
+        }
+        None
     }
 
     /// Look up a type definition.
@@ -1159,9 +1201,35 @@ impl TypeEnv {
             }
         }
 
+        // A conditional impl (Pack[T]: Area when T: Area) only applies when
+        // the concrete type args satisfy its when-bounds.
+        let impl_bounds_satisfied = |i: &TraitImpl| -> bool {
+            if i.constraints.is_empty() {
+                return true;
+            }
+            let Type::Named { name, args } = ty else { return true };
+            if args.is_empty() {
+                return true;
+            }
+            let resolved = self.resolve_type_name(name);
+            let params: &[TypeParam] = match self.types.get(&resolved).or_else(|| self.types.get(name)) {
+                Some(TypeDef::Record { params, .. }) | Some(TypeDef::Variant { params, .. }) => params,
+                _ => return true,
+            };
+            i.constraints.iter().all(|(pname, bounds)| {
+                match params.iter().position(|p| p.name.eq_ignore_ascii_case(pname)) {
+                    Some(idx) if idx < args.len() => {
+                        bounds.iter().all(|b| self.implements(&args[idx], b))
+                    }
+                    _ => true,
+                }
+            })
+        };
+
         // First check exact matches from registered implementations
         if self.impls.iter().any(|i| {
             i.trait_name == trait_name && self.types_match(&i.for_type, ty)
+                && impl_bounds_satisfied(i)
         }) {
             return true;
         }
@@ -1172,6 +1240,7 @@ impl TypeEnv {
         if self.impls.iter().any(|i| {
             self.trait_names_match(&i.trait_name, trait_name) &&
             self.types_match_flexible(&i.for_type, ty)
+                && impl_bounds_satisfied(i)
         }) {
             return true;
         }

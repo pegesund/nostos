@@ -1,0 +1,10 @@
+# expect: "-1 boom! 7"
+# catch binder sugar: `catch e { body }` and `catch _ { body }`
+# are single-arm forms of `catch { e -> body }`.
+
+main() = {
+    a = try { throw("boom") } catch _ { -1 }
+    b = try { throw("boom") } catch e { e ++ "!" }
+    c = try { 7 } catch e { -2 }
+    show(a) ++ " " ++ b ++ " " ++ show(c)
+}

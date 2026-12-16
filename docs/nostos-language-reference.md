@@ -414,9 +414,9 @@ earlyExit(x) = {
 factorial(0) = 1
 factorial(n) = n * factorial(n - 1)
 
-# List patterns
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# List patterns (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 
 # The clauses are tried in order
 ```
@@ -446,15 +446,18 @@ myMap = %{"a": 1, "b": 2}
 myMap = {"a": 1, "b": 2}  # Error!
 ```
 
-### Indexing with `[]` vs `.get()`
+### Indexing with `[]` vs `.lookup()`
 ```nostos
-# Direct indexing (may panic)
-list[0]       # First element, panics if empty
-map["key"]    # Value for key, panics if missing
+# Direct indexing
+list[0]       # First element, THROWS if out of bounds
+map["key"]    # Value for key, returns () if missing (does NOT throw)
 
 # Safe access with Option
-list.get(0)   # Some(first) or None
-map.get("key") # Some(value) or None
+list.lookup(0)    # Some(first) or None
+map.lookup("key") # Some(value) or None
+
+# Throwing access for maps
+Map.getOrThrow(map, "key")  # value, throws if missing
 ```
 
 ## Common Runtime Errors
@@ -465,7 +468,7 @@ map.get("key") # Some(value) or None
 first = list[0]
 
 # Safe alternative
-first = match list.get(0) {
+first = match list.lookup(0) {
     Some(x) -> x,
     None -> defaultValue
 }
@@ -534,7 +537,7 @@ s = "Hello, World!"
 
 # Length and access
 s.length()              # 13
-s.charAt(0)             # 'H'
+s[0]                    # 'H' (index access)
 s.substring(0, 5)       # "Hello"
 
 # Case conversion
@@ -545,8 +548,8 @@ s.toUpper()             # "HELLO, WORLD!"
 s.contains("World")     # true
 s.startsWith("Hello")   # true
 s.endsWith("!")         # true
-s.indexOf("o")          # Some(4)
-s.lastIndexOf("o")      # Some(8)
+s.indexOf("o")          # 4 (-1 if not found)
+s.lastIndexOf("o")      # 8 (-1 if not found)
 
 # Manipulation
 s.trim()                # Remove whitespace from ends
@@ -567,9 +570,14 @@ show(42)                # "42" (any value to string)
 # Concatenation
 "Hello" ++ " " ++ "World"  # "Hello World"
 
+# Interpolation: ${expr} embeds any expression (values are shown like show())
+name = "World"
+"Hello ${name}, ${1 + 1} things"   # "Hello World, 2 things"
+"literal \${not interpolated}"     # escape with \$ for a literal ${...}
+
 # Characters
-s.chars()               # List of Char
-s.bytes()               # List of Int (UTF-8 bytes)
+s.chars()                        # List of Char
+s.chars().map(c => c.toInt())    # List of Unicode code points
 ```
 
 ## List[T]
@@ -580,9 +588,10 @@ list = [1, 2, 3, 4, 5]
 # Length and access
 list.length()           # 5
 list[0]                 # 1 (panics if out of bounds)
-list.get(0)             # Some(1) or None
+list.get(0)             # 1 (throws if out of bounds)
+list.lookup(0)          # Some(1) or None
 list.first()            # Some(1) or None
-list.last()             # Some(5) or None
+list.last()             # 5 (throws if empty)
 
 # Add/remove
 list.push(6)            # [1, 2, 3, 4, 5, 6]
@@ -626,10 +635,9 @@ list.zip([10, 20, 30])  # [(1, 10), (2, 20), (3, 30)]
 
 # Check
 list.isEmpty()          # false
-list.nonEmpty()         # true
 
 # Convert
-list.toSet()            # Set with unique elements
+Set.fromList(list)      # Set with unique elements
 ```
 
 ## Map[K, V]
@@ -638,14 +646,20 @@ list.toSet()            # Set with unique elements
 map = %{"a": 1, "b": 2, "c": 3}
 
 # Access
-map["a"]                # 1 (panics if missing)
-map.get("a")            # Some(1) or None
-map.getOrElse("x", 0)   # 0 (default if missing)
+map["a"]                      # 1 (returns () if missing - does NOT throw)
+map.get("a")                  # 1 (returns () if missing; prefer lookup)
+map.lookup("a")               # Some(1) or None
+map.lookup("x").unwrapOr(0)   # 0 (default if missing)
+Map.getOrThrow(map, "a")      # 1 (throws if missing)
 
 # Modify (returns new map)
 map.insert("d", 4)      # %{"a": 1, "b": 2, "c": 3, "d": 4}
 map.remove("a")         # %{"b": 2, "c": 3}
-map.update("a", v => v + 10)  # %{"a": 11, "b": 2, "c": 3}
+# Update an existing key: lookup + insert
+match map.lookup("a") {
+    Some(v) -> map.insert("a", v + 10)
+    None -> map
+}                       # %{"a": 11, "b": 2, "c": 3}
 
 # Query
 map.contains("a")       # true
@@ -655,12 +669,13 @@ map.isEmpty()           # false
 # Iterate
 map.keys()              # ["a", "b", "c"]
 map.values()            # [1, 2, 3]
-map.entries()           # [("a", 1), ("b", 2), ("c", 3)]
+map.toList()            # [("a", 1), ("b", 2), ("c", 3)]
 
-# Transform
-map.map((k, v) => (k, v * 2))     # %{"a": 2, "b": 4, "c": 6}
-map.filter((k, v) => v > 1)       # %{"b": 2, "c": 3}
-map.mapValues(v => v * 2)         # %{"a": 2, "b": 4, "c": 6}
+# Transform: go through a list of pairs and back
+Map.fromList(map.toList().map(kv => { (k, v) = kv; (k, v * 2) }))
+                                  # %{"a": 2, "b": 4, "c": 6}
+Map.fromList(map.toList().filter(kv => { (_, v) = kv; v > 1 }))
+                                  # %{"b": 2, "c": 3}
 
 # Merge
 map.merge(%{"c": 30, "d": 4})     # %{"a": 1, "b": 2, "c": 30, "d": 4}
@@ -774,9 +789,9 @@ match result {
 2.pow(10)               # 1024
 
 # Float operations
-3.14.floor()            # 3.0
-3.14.ceil()             # 4.0
-3.14.round()            # 3.0
+3.14.floor()            # 3 (returns Int)
+3.14.ceil()             # 4 (returns Int)
+3.14.round()            # 3 (returns Int)
 3.14.abs()              # 3.14
 (-1.5).abs()            # 1.5
 4.0.sqrt()              # 2.0
@@ -787,9 +802,14 @@ match result {
 3.14.toInt()            # 3
 42.toString()           # "42"
 
-# Ranges
-(1..5)                  # [1, 2, 3, 4] (exclusive end)
-(1..=5)                 # [1, 2, 3, 4, 5] (inclusive end)
+# Ranges (bracket syntax, INCLUSIVE both ends)
+[1..5]                  # [1, 2, 3, 4, 5]
+[a..b]                  # endpoints can be expressions
+range(0, 5)             # [0, 1, 2, 3, 4] (exclusive end)
+range(0, 10, 2)         # [0, 2, 4, 6, 8] (with step)
+
+# Int is a 64-bit signed integer; arithmetic wraps on overflow.
+# Use BigInt for arbitrary precision.
 ```
 
 ## Char
@@ -803,10 +823,10 @@ c.isAlphanumeric()      # true
 c.isWhitespace()        # false
 c.isUpper()             # true
 c.isLower()             # false
-c.toLower()             # 'a'
-c.toUpper()             # 'A'
+charToLower(c)          # 'a'
+charToUpper('a')        # 'A'
 c.toInt()               # 65 (ASCII/Unicode value)
-Char.fromInt(65)        # 'A'
+65.toChar()             # 'A'
 ```
 
 ## Tuple
@@ -840,8 +860,8 @@ assert_eq(4, 2 + 2)
 
 # Type conversion
 show(anyValue)          # Convert to String
-"42".parseInt()         # String to Int
-"3.14".parseFloat()     # String to Float
+"42".parseInt()         # Some(42) — returns Option[Int]
+"3.14".parseFloat()     # Some(3.14) — returns Option[Float]
 
 # Comparison
 min(a, b)               # Smaller of two
@@ -1438,14 +1458,15 @@ if x > 0 then "positive" else "non-positive"
 # Match
 match value {
     0 -> "zero",
-    n if n > 0 -> "positive",
+    n when n > 0 -> "positive",
     _ -> "negative"
 }
 
 # Loops
-while condition { body }
-for item in list { body }
-(1..10).map(i => process(i))      # Prefer this
+while condition { body }          # `break value` exits with a value
+for i = 1 to 10 { body }          # numeric, end-exclusive (i = 1..9); no `for x in list`
+list.each(x => process(x))        # iterate a list
+[1..10].map(i => process(i))      # Prefer this (inclusive range)
 ```
 
 ## Pattern Matching
@@ -1466,12 +1487,55 @@ match opt {
     None -> default
 }
 
+# String prefix patterns: ["prefix" | rest] binds the remainder
+match s {
+    ["hello " | rest] -> rest       # "hello world" -> "world"
+    "" -> "empty"
+    _ -> "other"
+}
+
+# Map patterns: match on the presence (and pattern) of specific keys
+match m {
+    %{"k": v} -> v                  # matches any map holding key "k"
+    _ -> -1
+}
+
+# Constants in patterns: a capitalized unit pattern naming a
+# compile-time constant matches by equality, like a literal
+const LIMIT = 10
+match n {
+    LIMIT -> "limit"        # n == 10
+    _ -> "other"
+}
+
+# This also holds in function heads: a parameter written as a constant's
+# name pins that clause to the constant's value, enabling dispatch
+const ADMIN = 1
+role(ADMIN: Int) -> String = "admin"
+role(n: Int) -> String = "user ${n}"   # role(1) -> "admin", role(7) -> "user 7"
+
 # Guards
 match n {
-    x if x > 0 -> "positive",
-    x if x < 0 -> "negative",
+    x when x > 0 -> "positive",
+    x when x < 0 -> "negative",
     _ -> "zero"
 }
+
+# Variable pinning (Erlang-style): a pattern variable that names an existing
+# IMMUTABLE local is an equality test against that local, not a new binding.
+# The explicit form `^v` always pins, and reads clearer:
+v = 5
+match 10 { ^v -> "same", _ -> "different" }  # "different"
+match 10 { v -> "same", _ -> "different" }   # "different" (10 != 5)
+match (3, 3) { (x, x) -> "eq", _ -> "ne" }   # "eq": second x pins the first
+
+# A MUTABLE local is rebound by the match (the assignment persists after it):
+var m = 5
+match 10 { m -> m }   # matches, m is now 10
+
+# Because pins and guards can fail, neither counts as a catch-all:
+# a match needs an unguarded wildcard/fresh-variable arm (or full
+# constructor coverage) to be exhaustive.
 ```
 
 ## Collections
@@ -1869,16 +1933,16 @@ m.keys()                # ["a", "b", "c"]
 m.values()              # [1, 2, 3]
 
 # Get entries as list of tuples
-m.entries()             # [("a", 1), ("b", 2), ("c", 3)]
+m.toList()              # [("a", 1), ("b", 2), ("c", 3)]
 
-# Map over values
-m.mapValues(v => v * 2) # %{"a": 2, "b": 4, "c": 6}
+# Map over values (via the entry list)
+Map.fromList(m.toList().map(kv => { (k, v) = kv; (k, v * 2) }))
 
 # Filter entries
-m.filter((k, v) => v > 1)  # %{"b": 2, "c": 3}
+Map.fromList(m.toList().filter(kv => { (_, v) = kv; v > 1 }))
 
-# Fold
-m.fold(0, (acc, k, v) => acc + v)  # 6
+# Fold over values
+m.values().fold(0, (acc, v) => acc + v)  # 6
 ```
 
 ## Merging Maps
@@ -1996,29 +2060,28 @@ f32 = Float32Array.new(100)
 ## Typed Array Operations
 
 ```nostos
-arr = Float64Array.fromList([1.0, 2.0, 3.0, 4.0, 5.0])
+var arr = Float64Array.fromList([1.0, 2.0, 3.0, 4.0, 5.0])
 
 # Index access
 arr[0]                  # 1.0
 arr[2]                  # 3.0
 
-# Index assignment (returns new array in immutable mode)
-arr[0] = 10.0           # [10.0, 2.0, 3.0, 4.0, 5.0]
+# Index assignment mutates in place
+arr[0] = 10.0
+arr.get(0)              # 10.0
+
+# set returns a NEW array (the original is unchanged)
+arr2 = arr.set(1, 20.0)
+arr2.get(1)             # 20.0
+arr.get(1)              # 2.0
 
 # Length
 arr.length()            # 5
 
-# Map (returns new typed array)
-arr.map(x => x * 2)     # [2.0, 4.0, 6.0, 8.0, 10.0]
-
-# Fold/reduce
-arr.fold(0.0, (acc, x) => acc + x)  # 15.0
-
-# Sum (optimized)
-arr.sum()               # 15.0
-
-# Slice
-arr.slice(1, 4)         # [2.0, 3.0, 4.0]
+# Typed arrays expose a deliberately small, low-level API. For bulk
+# transformations, go through a list and back:
+doubled = Float64Array.fromList(arr.toList().map(x => x * 2.0))
+total = arr.toList().sum()
 ```
 
 ## Buffer Type
@@ -2026,15 +2089,15 @@ arr.slice(1, 4)         # [2.0, 3.0, 4.0]
 ```nostos
 # Growable byte buffer
 
-buf = Buffer.new()
+var buf = Buffer.new()
 buf = buf.append("Hello")
 buf = buf.append(" World")
 buf.toString()          # "Hello World"
 
 # Useful for building strings or binary data
 buildCsv(rows: List[List[String]]) -> String = {
-    buf = Buffer.new()
-    rows.forEach(row => {
+    var buf = Buffer.new()
+    rows.each(row => {
         buf = buf.append(row.join(","))
         buf = buf.append("\n")
     })
@@ -2066,21 +2129,18 @@ nested = ((1, 2), (3, 4))
 
 ```nostos
 # List to Set (removes duplicates)
-[1, 2, 2, 3, 3, 3].toSet()      # #{1, 2, 3}
+Set.fromList([1, 2, 2, 3, 3, 3])     # #{1, 2, 3}
 
 # Set to List
-#{1, 2, 3}.toList()             # [1, 2, 3]
+#{1, 2, 3}.toList()                  # [1, 2, 3]
 
 # List of pairs to Map
-[("a", 1), ("b", 2)].toMap()    # %{"a": 1, "b": 2}
+Map.fromList([("a", 1), ("b", 2)])   # %{"a": 1, "b": 2}
 
 # Map to list of pairs
-%{"a": 1, "b": 2}.entries()     # [("a", 1), ("b", 2)]
+%{"a": 1, "b": 2}.toList()           # [("a", 1), ("b", 2)]
 
-# List to typed array
-[1.0, 2.0, 3.0].toFloat64Array()
-
-# Typed array to list
+# List to typed array and back
 Float64Array.fromList([1.0, 2.0]).toList()
 ```
 
@@ -2538,9 +2598,9 @@ getValue(opt: Option[Int]) = match opt {
 
 # Match with guards
 classify(n: Int) = match n {
-    x if x < 0 -> "negative",
+    x when x < 0 -> "negative",
     0 -> "zero",
-    x if x > 100 -> "large",
+    x when x > 100 -> "large",
     _ -> "positive"
 }
 
@@ -2565,7 +2625,7 @@ type Person = { name: String, age: Int }
 
 greet(p: Person) = match p {
     { name: "Alice", age } -> "Hi Alice, you're " ++ show(age),
-    { name, age } if age < 18 -> "Hello young " ++ name,
+    { name, age } when age < 18 -> "Hello young " ++ name,
     { name, _ } -> "Hello " ++ name
 }
 ```
@@ -2626,8 +2686,8 @@ sum = [1, 2, 3].fold(0, (acc, x) => acc + x)
 range(1, 5).map(x => x * x)     # [1, 4, 9, 16]
 range(1, 10).filter(x => x % 2 == 0)  # [2, 4, 6, 8]
 
-# forEach for side effects
-[1, 2, 3].forEach(x => println(show(x)))
+# each for side effects
+[1, 2, 3].each(x => println(show(x)))
 ```
 
 ## Early Return
@@ -2718,9 +2778,9 @@ processItems(items: List[Int]) -> String = {
     while i < items.length() {
         item = items[i]
         category = match item {
-            x if x < 0 -> "negative",
+            x when x < 0 -> "negative",
             0 -> "zero",
-            x if x > 100 -> "large",
+            x when x > 100 -> "large",
             _ -> "normal"
         }
         result = result ++ category ++ " "
@@ -3597,9 +3657,9 @@ factorialTail(n) = go(n, 1)
 go(0, acc) = acc
 go(n, acc) = go(n - 1, n * acc)
 
-# Recursive list processing
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# Recursive list processing (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 ```
 
 ## Generic Functions
@@ -3931,6 +3991,8 @@ fetchAll(urls: List[String]) -> List[String] = {
 ## Graceful Shutdown
 
 ```nostos
+use stdlib.server.*
+
 mvar running: Bool = true
 
 handler(req) = match req.path {
@@ -4417,9 +4479,9 @@ words.groupBy(w => w.charAt(0))
 ## Recursive List Functions
 
 ```nostos
-# Sum
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# Sum (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 
 # Length
 len([]) = 0
@@ -4472,7 +4534,7 @@ range(0, n).fold(1, (acc, _) => acc * base)  # Power
 
 ```nostos
 # When you need side effects
-[1, 2, 3].forEach(x => println(show(x)))
+[1, 2, 3].each(x => println(show(x)))
 
 # vs map which returns values
 results = [1, 2, 3].map(x => {
@@ -4549,6 +4611,11 @@ pub type User = { name: String, email: String }
 # Public constant
 pub const MAX_USERS = 100
 
+# Constants fold at compile time and may reference earlier constants
+const BASE = 2
+const SCALED = BASE * 3 + 1          # 7
+const GREETING = "hel" ++ "lo"       # "hello"
+
 # Public trait
 pub trait Serializable
     serialize(self) -> String
@@ -4568,14 +4635,14 @@ pub cube(x: Float) = x * x * x
 
 pub circleArea(radius: Float) = PI * square(radius)
 
-# Private helper
-clamp(x, min, max) = {
-    if x < min then min
-    else if x > max then max
+# Private helper (clampTo: a bare `clamp` would shadow stdlib.list.clamp)
+clampTo(x, lo, hi) = {
+    if x < lo then lo
+    else if x > hi then hi
     else x
 }
 
-pub clampedSquare(x: Float) = square(clamp(x, 0.0, 100.0))
+pub clampedSquare(x: Float) = square(clampTo(x, 0.0, 100.0))
 ```
 
 ```nostos
@@ -5998,7 +6065,7 @@ end
 
 ```nostos
 trait Printable
-    print(self) -> String
+    describe(self) -> String  # `print` would shadow the builtin
 end
 
 trait Sortable
@@ -6024,8 +6091,8 @@ printAndCompare[T: Show + Eq](a: T, b: T) = {
     a.eq(b)
 }
 
-# Alternative syntax with when
-process(item: T) when T: Show = item.show()
+# (There is no function-level `when T: Show` clause - bounds go in the
+# brackets. `when` appears only on trait implementations, see below.)
 ```
 
 ## Generic Trait Implementations
@@ -6164,15 +6231,18 @@ end
 ## Deriving Traits
 
 ```nostos
-# Automatically derive common traits
+# Show, Eq, Ord and Hash work AUTOMATICALLY for every user type -
+# there is no `deriving (...)` clause in Nostos.
 type Point = { x: Int, y: Int }
-    deriving (Show, Eq, Hash, Copy)
+type Color = Red | Green | Blue
 
-# Now these work automatically
-p = Point(1, 2)
-p.show()            # "Point { x: 1, y: 2 }"
-p.eq(Point(1, 2))   # true
-p.hash()            # some hash value
+p = Point(x: 1, y: 2)
+p.show()                    # "Point{x: 1, y: 2}"
+p == Point(x: 1, y: 2)      # true (structural equality)
+p.hash()                    # some hash value
+Red < Blue                  # true (variant declaration order)
+[Blue, Red].sort()          # [Red, Blue]
+Set.fromList([p, p])        # one element (Hash + Eq)
 ```
 
 ---
@@ -6713,7 +6783,8 @@ addClient(ws: WebSocket) -> Int = {
 }
 
 broadcastExcept(senderId: Int, message: String) = {
-    clientMap.entries().each((id, ws) => {
+    clientMap.toList().each(kv => {
+        (id, ws) = kv
         if id != senderId then {
             try { WebSocket.send(ws, message) }
             catch _ { clientMap = clientMap.remove(id) }

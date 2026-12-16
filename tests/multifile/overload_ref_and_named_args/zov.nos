@@ -1,0 +1,3 @@
+pub greet() -> String = "hei"
+pub greet(name: String) -> String = "hei " ++ name
+pub greet(name: String, times: Int) -> String = ("hei " ++ name).repeat(times)

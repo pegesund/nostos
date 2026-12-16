@@ -1,0 +1,11 @@
+# Int arithmetic wraps at runtime; const folding must agree, so a folded
+# overflow equals the same expression computed at runtime.
+# expect: "-9223372036854775808;true"
+
+const MAXI = 9223372036854775807
+const WRAPPED = 9223372036854775807 + 1
+
+main() = {
+    runtime = MAXI + 1
+    "${WRAPPED};${WRAPPED == runtime}"
+}

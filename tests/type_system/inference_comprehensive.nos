@@ -136,9 +136,9 @@ makePair(a, b) = (a, b)
 test28() = makePair(1, "one")
 
 # 29. First of pair
-first(pair) = match pair { (a, _) -> a }
+myFirst(pair) = match pair { (a, _) -> a }
 
-test29() = first((1, 2))
+test29() = myFirst((1, 2))
 
 # 30. Generic with constraint
 maxVal[T: Ord](a: T, b: T) -> T = if a > b then a else b

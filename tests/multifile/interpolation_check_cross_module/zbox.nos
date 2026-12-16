@@ -1,0 +1,3 @@
+pub type Box[T] = Box { value: T }
+
+pub wrap[T](x: T) -> Box[T] = Box(value: x)

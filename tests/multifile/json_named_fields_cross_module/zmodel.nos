@@ -1,0 +1,2 @@
+pub type Addr = Addr { city: String, zip: Int }
+pub type Person = Person { name: String, age: Int, addr: Addr, tags: List[String] }

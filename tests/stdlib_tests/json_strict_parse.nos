@@ -1,0 +1,16 @@
+# expect: "ok;thrown;thrown;thrown;thrown;thrown;thrown;thrown"
+# jsonParse throws on malformed input, as the reference promises:
+# truncated objects/arrays, empty input, bad literals, unterminated
+# strings, trailing characters and a missing colon all throw; valid
+# JSON still parses.
+
+use stdlib.json.jsonParse
+
+check(s: String) -> String =
+    try { jsonParse(s); "ok" } catch { _ -> "thrown" }
+
+main() = {
+    inputs = ["[1, 2.5, \"x\", true, null, {\"k\": []}]",
+              "{broken", "", "[1, 2", "tru", "\"abc", "[1,2] extra", "{\"a\" 1}"]
+    inputs.map(check).join(";")
+}

@@ -1,0 +1,3 @@
+use show2.Pretty
+
+pub prettyAll[T: Pretty](xs: List[T]) -> String = xs.map(x => x.pretty()).join(", ")

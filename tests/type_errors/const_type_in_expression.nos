@@ -1,0 +1,8 @@
+# expect_error: expected `Int`, found `String`
+# A compile-time constant's value type must take part in HM inference:
+# Int * String-const is a compile error, not a runtime crash.
+const FACTOR = "hundred"
+
+calc(x: Int) -> Int = x * FACTOR
+
+main() = calc(4)

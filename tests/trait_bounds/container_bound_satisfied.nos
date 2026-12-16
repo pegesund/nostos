@@ -1,0 +1,13 @@
+# expect: "(1,2), (3,4)"
+# Trait-bounded generic over List[T] where the impl exists, with the
+# trait method called inside a lambda (dynamic dispatch path).
+
+trait Pretty pretty(self) -> String end
+
+prettyAll[T: Pretty](xs: List[T]) -> String = xs.map(x => x.pretty()).join(", ")
+
+type Pt = { x: Int, y: Int }
+
+Pt: Pretty pretty(self) = "(${self.x},${self.y})" end
+
+main() = prettyAll([Pt(1, 2), Pt(3, 4)])

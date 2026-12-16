@@ -11,7 +11,7 @@ maxOf[T: Ord](a: T, b: T) -> T = if a > b then a else b
 minOf[T: Ord](a: T, b: T) -> T = if a < b then a else b
 
 # Combined traits
-clamp[T: Num + Ord](x: T, low: T, high: T) -> T =
+myClamp[T: Num + Ord](x: T, low: T, high: T) -> T =
     if x < low then low
     else if x > high then high
     else x
@@ -35,15 +35,15 @@ main() = {
     assert_eq(3.0, maxOf(1.0, 3.0))
     assert_eq(1.0, minOf(1.0, 3.0))
 
-    # Test clamp with Int
-    assert_eq(5, clamp(3, 5, 10))   # below min
-    assert_eq(7, clamp(7, 5, 10))   # in range
-    assert_eq(10, clamp(15, 5, 10)) # above max
+    # Test myClamp with Int
+    assert_eq(5, myClamp(3, 5, 10))   # below min
+    assert_eq(7, myClamp(7, 5, 10))   # in range
+    assert_eq(10, myClamp(15, 5, 10)) # above max
 
-    # Test clamp with Float
-    assert_eq(1.0, clamp(0.5, 1.0, 10.0))
-    assert_eq(5.5, clamp(5.5, 1.0, 10.0))
-    assert_eq(10.0, clamp(15.0, 1.0, 10.0))
+    # Test myClamp with Float
+    assert_eq(1.0, myClamp(0.5, 1.0, 10.0))
+    assert_eq(5.5, myClamp(5.5, 1.0, 10.0))
+    assert_eq(10.0, myClamp(15.0, 1.0, 10.0))
 
     0
 }

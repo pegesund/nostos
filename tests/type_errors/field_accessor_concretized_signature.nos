@@ -1,0 +1,13 @@
+# expect_error: type mismatch
+# With exactly one type carrying the field, the accessor's signature
+# is concretized to (User) -> Int. Calling it with an Int must then
+# be a compile-time mismatch (the stale generic typed capture used to
+# accept anything and panic at runtime).
+
+type User = { name: String, age: Int }
+
+getAge(r) = r.age
+
+main() = {
+    getAge(42)
+}

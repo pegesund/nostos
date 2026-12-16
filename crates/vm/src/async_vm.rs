@@ -262,6 +262,15 @@ pub struct AsyncSharedState {
     /// Process abort handles: Pid -> tokio AbortHandle.
     /// Used to actually stop tasks when Process.kill is called.
     pub process_abort_handles: TokioRwLock<HashMap<Pid, tokio::task::AbortHandle>>,
+    /// Pids deliberately terminated via Process.kill. A kill first closes the
+    /// target's servers and then aborts its task; in that window a blocking
+    /// accept/receive inside the target can fail and the process would report
+    /// a spurious crash. The crash handlers treat pids in this set as silent
+    /// terminations (like Interrupted) instead. Entries are removed when the
+    /// crash handler consumes them; a kill whose abort lands first leaves its
+    /// entry behind (a few bytes per kill - pids are never reused, so a stale
+    /// entry can never silence a real crash).
+    pub killed_pids: TokioRwLock<std::collections::HashSet<Pid>>,
 
     /// Process server handles: Pid -> Vec<server_handle>.
     /// Used to close servers when a process is killed.
@@ -636,6 +645,48 @@ impl AsyncProcess {
             })
             .collect();
         matches.sort();
+        // A bare method name may be a trait-impl method, whose key is
+        // "<Type>.<Trait>.<method>/<sig>" (e.g. zbox.Rect.ztrait.Area.area/Rect):
+        // match on the ".<method>/" form, requiring the receiver's base type to
+        // appear as a segment of the key's type-and-trait path.
+        if matches.is_empty() && !func_name.contains('.') && !type_parts.is_empty() {
+            let dotted = format!(".{}/", func_name);
+            let recv_base = type_parts[0].split('[').next().unwrap_or("").trim();
+            let recv_last = recv_base.rsplit('.').next().unwrap_or(recv_base);
+            matches = funcs.keys()
+                .filter(|key| {
+                    let Some(slash) = key.find('/') else { return false };
+                    let (name_part, sig) = key.split_at(slash);
+                    if !name_part.ends_with(&dotted[..dotted.len() - 1]) {
+                        return false;
+                    }
+                    // The implementing type must occur on the path.
+                    let impl_path = &name_part[..name_part.len() - func_name.len() - 1];
+                    if !impl_path.split('.').any(|seg| {
+                        let seg_base = seg.split('[').next().unwrap_or(seg);
+                        seg_base == recv_last
+                    }) {
+                        return false;
+                    }
+                    let sig = &sig[1..];
+                    let params = if sig.is_empty() { Vec::new() } else { split_top_level(sig) };
+                    if params.len() != type_parts.len() {
+                        return false;
+                    }
+                    params.iter().zip(type_parts.iter()).all(|(param, arg)| {
+                        if *param == "_" {
+                            return true;
+                        }
+                        let param_base = param.split('[').next().unwrap_or(param).trim();
+                        let arg_base = arg.split('[').next().unwrap_or(arg).trim();
+                        param_base == arg_base
+                            || param_base.ends_with(&format!(".{}", arg_base))
+                            || arg_base.ends_with(&format!(".{}", param_base))
+                    })
+                })
+                .collect();
+            matches.sort();
+        }
         match matches.len() {
             1 => Ok(funcs[matches[0]].clone()),
             0 => Err(RuntimeError::Panic(format!("Unknown function: {}", func_name))),
@@ -1407,7 +1458,8 @@ impl AsyncProcess {
             if let Err(e) = &result {
                 let is_interrupted = matches!(e, RuntimeError::Interrupted)
                     || matches!(e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
-                if !is_interrupted && !shared_clone.interactive_mode.load(Ordering::SeqCst) {
+                let was_killed = shared_clone.killed_pids.write().await.remove(&pid);
+                if !is_interrupted && !was_killed && !shared_clone.interactive_mode.load(Ordering::SeqCst) {
                     eprintln!("[process {}] crashed: {}", pid.0, e);
                 }
             }
@@ -3310,6 +3362,10 @@ impl AsyncProcess {
                 let killed = if target_pid == self.pid {
                     false
                 } else {
+                    // Mark as deliberately killed FIRST: closing its servers below can
+                    // make a blocking accept in the target fail before the abort lands,
+                    // and that failure must not be reported as a crash.
+                    self.shared.killed_pids.write().await.insert(target_pid);
                     // First close any servers owned by this process to release ports
                     let servers = self.shared.process_servers.write().await.remove(&target_pid);
                     if let Some(server_handles) = servers {
@@ -5603,7 +5659,14 @@ impl AsyncProcess {
             // === Typed arrays ===
             MakeInt64Array(dst, size_reg) => {
                 let size = match reg!(size_reg) {
-                    GcValue::Int64(n) => n as usize,
+                    // A negative size must be a Nostos error, not a huge usize
+                    // that aborts the VM inside vec! allocation.
+                    GcValue::Int64(n) if n >= 0 => n as usize,
+                    GcValue::Int64(n) => {
+                        return Err(RuntimeError::Panic(format!(
+                            "MakeInt64Array: size must be non-negative, got {}", n
+                        )))
+                    }
                     _ => return Err(RuntimeError::Panic("MakeInt64Array: size must be Int64".into())),
                 };
                 let ptr = self.heap.alloc_int64_array(vec![0i64; size]);
@@ -5612,7 +5675,14 @@ impl AsyncProcess {
 
             MakeFloat64Array(dst, size_reg) => {
                 let size = match reg!(size_reg) {
-                    GcValue::Int64(n) => n as usize,
+                    // A negative size must be a Nostos error, not a huge usize
+                    // that aborts the VM inside vec! allocation.
+                    GcValue::Int64(n) if n >= 0 => n as usize,
+                    GcValue::Int64(n) => {
+                        return Err(RuntimeError::Panic(format!(
+                            "MakeFloat64Array: size must be non-negative, got {}", n
+                        )))
+                    }
                     _ => return Err(RuntimeError::Panic("MakeFloat64Array: size must be Int64".into())),
                 };
                 let ptr = self.heap.alloc_float64_array(vec![0.0f64; size]);
@@ -5631,6 +5701,11 @@ impl AsyncProcess {
                     continue 'instruction_loop;
                 }
                 let idx_val = match reg!(idx) {
+                    // Report the signed value: `as usize` would turn -1 into
+                    // 18446744073709551615 in the error message.
+                    GcValue::Int64(i) if i < 0 => {
+                        return Err(RuntimeError::Panic(format!("Index {} out of bounds", i)))
+                    }
                     GcValue::Int64(i) => i as usize,
                     _ => return Err(RuntimeError::Panic("Index: index must be Int64".into())),
                 };
@@ -6129,7 +6204,8 @@ impl AsyncProcess {
                         // Check both plain Interrupted and Interrupted wrapped in WithStackTrace.
                         let is_interrupted = matches!(e, RuntimeError::Interrupted)
                             || matches!(&e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
-                        if !is_interrupted {
+                        let was_killed = shared_clone.killed_pids.write().await.remove(&child_pid);
+                        if !is_interrupted && !was_killed {
                             // A crashed process must never die silently: the interrupt
                             // below is only noticed if the main process still executes
                             // instructions (a main blocked in accept/receive never sees
@@ -6247,7 +6323,8 @@ impl AsyncProcess {
                         // Don't propagate normal interrupts (Ctrl+C already handled globally).
                         let is_interrupted = matches!(e, RuntimeError::Interrupted)
                             || matches!(&e, RuntimeError::WithStackTrace { error, .. } if matches!(error.as_ref(), RuntimeError::Interrupted));
-                        if !is_interrupted {
+                        let was_killed = shared_clone.killed_pids.write().await.remove(&child_pid);
+                        if !is_interrupted && !was_killed {
                             // A linked process must never die silently (see Spawn).
                             if !shared_clone.interactive_mode.load(Ordering::SeqCst) {
                                 eprintln!("[process {}] crashed: {}", child_pid.0, e);
@@ -11405,7 +11482,10 @@ impl AsyncProcess {
                                                 let val = self.json_variant_to_string(&tuple.items[1])?;
                                                 let escaped_key = key
                                                     .replace('\\', "\\\\")
-                                                    .replace('"', "\\\"");
+                                                    .replace('"', "\\\"")
+                                                    .replace('\n', "\\n")
+                                                    .replace('\r', "\\r")
+                                                    .replace('\t', "\\t");
                                                 return Ok(format!("\"{}\":{}", escaped_key, val));
                                             }
                                         }
@@ -11977,8 +12057,8 @@ impl AsyncProcess {
         if type_name.starts_with("List[") {
             return self.json_to_primitive(&json, type_name);
         }
-        if type_name.starts_with("Option[") {
-            let inner_type = type_name[7..type_name.len()-1].to_string();
+        if let Some(inner) = Self::option_inner_type(type_name) {
+            let inner_type = inner.to_string();
             // Null Json -> None, anything else -> Some(converted)
             if let GcValue::Variant(var_ptr) = &json {
                 let ctor = {
@@ -12184,10 +12264,28 @@ impl AsyncProcess {
         self.json_to_primitive_inner(json, expected_type, true)
     }
 
+    /// If `type_name` is an Option application, return the inner type.
+    /// Field type names are module-qualified when the record type lives in
+    /// another module ("stdlib.list.Option[Int]"), so match on the final
+    /// path segment of the head, not on a literal "Option[" prefix.
+    fn option_inner_type(type_name: &str) -> Option<&str> {
+        let open = type_name.find('[')?;
+        if !type_name.ends_with(']') {
+            return None;
+        }
+        let head = &type_name[..open];
+        let base = head.rsplit('.').next().unwrap_or(head);
+        if base == "Option" {
+            Some(&type_name[open + 1..type_name.len() - 1])
+        } else {
+            None
+        }
+    }
+
     fn json_to_primitive_inner(&mut self, json: &GcValue, expected_type: &str, wrap_option: bool) -> Result<GcValue, RuntimeError> {
         // If the target type is Option[T], handle Null->None and non-Null->Some(T)
         // Only when called from Postgres typed query path (wrap_option=true)
-        if wrap_option && expected_type.starts_with("Option[") {
+        if wrap_option && Self::option_inner_type(expected_type).is_some() {
             // Already an Option value (the stdlib json path pre-converts its
             // fields): wrapping again would give Some(Some(x)) / Some(None).
             if let GcValue::Variant(var_ptr) = json {
@@ -12198,7 +12296,7 @@ impl AsyncProcess {
                     }
                 }
             }
-            let inner_type = &expected_type[7..expected_type.len()-1];
+            let inner_type = Self::option_inner_type(expected_type).unwrap();
             // Check if json is a Null variant
             let is_null = match json {
                 GcValue::Variant(var_ptr) => {
@@ -12237,7 +12335,7 @@ impl AsyncProcess {
                 if ctor == "Null" {
                     // If the expected field type is Option[T], a Null should become None
                     // (handled above, but kept for safety)
-                    if expected_type.starts_with("Option[") {
+                    if Self::option_inner_type(expected_type).is_some() {
                         let none_ptr = self.heap.alloc_variant(
                             Arc::new("Option".to_string()),
                             Arc::new("None".to_string()),
@@ -12600,7 +12698,8 @@ impl AsyncProcess {
                 }
                 None => {
                     // Check if field type is Option - if so, use None as default
-                    if field_type.starts_with("Option") {
+                    // (handles module-qualified names like "stdlib.list.Option[Int]" too)
+                    if Self::option_inner_type(field_type).is_some() {
                         is_float.push(false);
                         // Create None variant for Option type
                         let var_ptr = self.heap.alloc_variant(
@@ -12751,9 +12850,9 @@ impl AsyncProcess {
                     _ => Err(format!("expected Bool, got '{}'", value)),
                 }
             }
-            _ if type_name.starts_with("Option[") => {
+            _ if Self::option_inner_type(type_name).is_some() => {
                 // Option[T] - parse inner type and wrap in Some
-                let inner_type = &type_name[7..type_name.len()-1]; // Extract T from Option[T]
+                let inner_type = Self::option_inner_type(type_name).unwrap();
                 match self.parse_string_to_type(value, inner_type) {
                     Ok(inner_val) => {
                         let var_ptr = self.heap.alloc_variant(
@@ -12874,6 +12973,7 @@ impl AsyncVM {
             spawn_runtime_handle: Some(spawn_runtime_handle),
             process_registry: TokioRwLock::new(HashMap::new()),
             process_abort_handles: TokioRwLock::new(HashMap::new()),
+            killed_pids: TokioRwLock::new(std::collections::HashSet::new()),
             process_servers: TokioRwLock::new(HashMap::new()),
             spawned_count: AtomicU64::new(0),
             exited_count: AtomicU64::new(0),
@@ -14149,7 +14249,11 @@ impl AsyncVM {
                 };
                 match (s, sub) {
                     (Some(s), Some(sub)) => {
-                        let idx = s.find(&sub).map(|i| i as i64).unwrap_or(-1);
+                        // find() gives a BYTE offset; the string API counts
+                        // CHARS (length/substring/charAt), so convert.
+                        let idx = s.find(&sub)
+                            .map(|i| s[..i].chars().count() as i64)
+                            .unwrap_or(-1);
                         Ok(GcValue::Int64(idx))
                     },
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
@@ -14172,7 +14276,10 @@ impl AsyncVM {
                 };
                 match (s, sub) {
                     (Some(s), Some(sub)) => {
-                        let idx = s.rfind(&sub).map(|i| i as i64).unwrap_or(-1);
+                        // rfind() gives a BYTE offset; convert to a char index.
+                        let idx = s.rfind(&sub)
+                            .map(|i| s[..i].chars().count() as i64)
+                            .unwrap_or(-1);
                         Ok(GcValue::Int64(idx))
                     },
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
@@ -14224,7 +14331,9 @@ impl AsyncVM {
                     _ => return Err(RuntimeError::TypeError { expected: "String".to_string(), found: "other".to_string() })
                 };
                 let n = match &args[1] {
-                    GcValue::Int64(n) => *n as usize,
+                    // A negative count repeats zero times; `as usize` would
+                    // turn it into a huge capacity and abort the VM.
+                    GcValue::Int64(n) => (*n).max(0) as usize,
                     _ => return Err(RuntimeError::TypeError { expected: "Int".to_string(), found: "other".to_string() })
                 };
                 match s {
@@ -15792,6 +15901,7 @@ impl AsyncVM {
             func: Box::new(|args, heap| {
                 use rand::RngCore;
                 let n = match &args[0] {
+                    GcValue::Int64(n) if *n < 0 => return Err(RuntimeError::Panic(format!("Crypto.randomBytes: count must be non-negative, got {}", n))),
                     GcValue::Int64(n) => *n as usize,
                     _ => return Err(RuntimeError::TypeError { expected: "Int".to_string(), found: "other".to_string() })
                 };
@@ -16623,6 +16733,8 @@ impl AsyncVM {
             arity: 2,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {
@@ -16825,6 +16937,8 @@ impl AsyncVM {
             arity: 2,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {
@@ -16855,6 +16969,8 @@ impl AsyncVM {
             arity: 1,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {
@@ -17014,6 +17130,8 @@ impl AsyncVM {
             arity: 2,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {

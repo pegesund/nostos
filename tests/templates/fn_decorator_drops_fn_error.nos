@@ -1,0 +1,12 @@
+# expect_error: doesn't keep or redefine the decorated function
+# A fn decorator whose quote only generates OTHER functions and never
+# splices ~fn (or redefines the decorated name) is an error, not a crash.
+
+template broken(fn) = quote {
+    ~eval("pub " ++ ~fn.name ++ "_x() -> Int = 1")
+}
+
+@broken
+quad(x: Int) -> Int = x * 4
+
+main() = quad(2)

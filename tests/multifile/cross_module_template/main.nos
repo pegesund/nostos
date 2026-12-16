@@ -1,0 +1,12 @@
+# expect: 42
+# A pub template defined in another module can be imported with use
+# and applied as a decorator.
+
+use mac.logged
+
+@logged
+compute() = 41
+
+main() = {
+    compute() + 1
+}

@@ -3425,6 +3425,13 @@ fn main() -> ExitCode {
             compiler.pre_register_module_bindings(&parsed.module, parsed.module_path.clone());
         }
 
+        // Pass 1.5a4: Pre-register decorator-generated function names from ALL
+        // modules (templates are all known after Pass 1.5a3), so that use
+        // statements validated in Pass 1.5b can resolve them.
+        for parsed in &parsed_modules {
+            compiler.pre_register_decorator_generated_fns(&parsed.module, parsed.module_path.clone());
+        }
+
         // Pass 1.5a2: Compile ALL type definitions from ALL modules.
         // This must happen before Pass 1.5b so that trait impl registration can
         // determine if a type is generic (has type parameters). Without this,
@@ -3459,6 +3466,18 @@ fn main() -> ExitCode {
                 report_error(&source_error, parsed.path.to_str().unwrap_or("unknown"), &parsed.source, json_errors);
                 return ExitCode::FAILURE;
             }
+        }
+
+        // A const that referenced a module processed later has been retried;
+        // anything still pending is genuinely unresolvable - report it.
+        if let Err(e) = compiler.resolve_pending_const_defs() {
+            let source_error = e.to_source_error();
+            let culprit = compiler.pending_const_module.clone().unwrap_or_default();
+            let parsed = parsed_modules.iter()
+                .find(|p| p.module_path.join(".") == culprit)
+                .unwrap_or(&parsed_modules[0]);
+            report_error(&source_error, parsed.path.to_str().unwrap_or("unknown"), &parsed.source, json_errors);
+            return ExitCode::FAILURE;
         }
 
         // Pass 1.75: Forward declare ALL functions from ALL modules.

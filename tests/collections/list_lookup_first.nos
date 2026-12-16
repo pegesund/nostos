@@ -1,0 +1,16 @@
+# expect: "Some(1);None;Some(1);None;1"
+# Safe list access promised by the reference: lookup (mirrors
+# Map.lookup) and first, both Option-returning.
+
+main() = {
+    list = [1, 2, 3, 4, 5]
+    a = list.lookup(0)
+    b = list.lookup(9)
+    c = list.first()
+    d = [].first()
+    e = match list.lookup(0) {
+        Some(x) -> x
+        None -> -1
+    }
+    show(a) ++ ";" ++ show(b) ++ ";" ++ show(c) ++ ";" ++ show(d) ++ ";" ++ show(e)
+}

@@ -1,0 +1,2 @@
+pub const OK = 200
+pub const MISSING = 404

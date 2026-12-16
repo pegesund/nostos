@@ -1,0 +1,15 @@
+# expect: 7
+# Generic writers over var-type records keep working.
+
+var type Counter = { count: Int }
+
+bump(c, n) = {
+    c.count = c.count + n
+    c.count
+}
+
+main() = {
+    c = Counter(0)
+    bump(c, 5)
+    bump(c, 2)
+}
