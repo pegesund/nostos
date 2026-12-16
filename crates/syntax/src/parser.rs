@@ -402,13 +402,17 @@ fn parse_string_lit(s: &str) -> StringLit {
                 parts.push(StringPart::Lit(remaining[..start].to_string()));
             }
 
-            // Find matching closing brace (handling nested braces)
+            // Find matching closing brace. Byte offsets via char_indices —
+            // a char index is NOT a byte offset once the expression holds a
+            // multibyte char. Nested string literals are skipped, so a brace
+            // or quote inside "..." or '...' cannot end the interpolation,
+            // mirroring the lexer's scan.
             let expr_start = start + 2;
             let mut depth = 1;
             let mut end = expr_start;
-            let chars: Vec<char> = remaining[expr_start..].chars().collect();
+            let mut it = remaining[expr_start..].char_indices();
 
-            for (i, ch) in chars.iter().enumerate() {
+            while let Some((i, ch)) = it.next() {
                 match ch {
                     '{' => depth += 1,
                     '}' => {
@@ -416,6 +420,28 @@ fn parse_string_lit(s: &str) -> StringLit {
                         if depth == 0 {
                             end = expr_start + i;
                             break;
+                        }
+                    }
+                    '"' => {
+                        while let Some((_, c)) = it.next() {
+                            match c {
+                                '"' => break,
+                                '\\' => {
+                                    it.next();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    '\'' => {
+                        while let Some((_, c)) = it.next() {
+                            match c {
+                                '\'' => break,
+                                '\\' => {
+                                    it.next();
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     _ => {}
