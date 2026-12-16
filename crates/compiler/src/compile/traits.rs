@@ -829,6 +829,26 @@ impl Compiler {
                     nostos_types::Type::Var(trait_var_counter)
                 };
 
+                // when-clause bounds become var_bounds on the self type's
+                // arg vars, so HM emits HasTrait constraints at call sites
+                // (Pack[String].area() fails when the impl needs T: Area).
+                let mut when_var_bounds: Vec<(u32, String)> = Vec::new();
+                if !impl_def.when_clause.is_empty() {
+                    if let Some(nostos_types::Type::Named { args, .. }) = hm_param_types.first() {
+                        for (pname, bounds) in &impl_def.when_clause {
+                            if let Some(idx) = impl_type_param_names.iter()
+                                .position(|p| p.node.eq_ignore_ascii_case(&pname.node))
+                            {
+                                if let Some(nostos_types::Type::Var(id)) = args.get(idx) {
+                                    for b in bounds {
+                                        when_var_bounds.push((*id, b.node.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let fn_type = nostos_types::FunctionType {
                     required_params: {
                         if let Some(clause) = method.clauses.first() {
@@ -841,7 +861,7 @@ impl Compiler {
                     type_params: vec![],
                     params: hm_param_types,
                     ret: Box::new(hm_ret_type),
-                    var_bounds: vec![],
+                    var_bounds: when_var_bounds,
                 };
 
                 // Use unified registration to ensure all key variants are registered consistently.
@@ -1344,6 +1364,9 @@ impl Compiler {
                 type_name: qualified_type_name.clone(),
                 trait_name: trait_name.clone(),
                 method_names,
+                constraints: impl_def.when_clause.iter()
+                    .map(|(n, cs)| (n.node.clone(), cs.iter().map(|c| c.node.clone()).collect()))
+                    .collect(),
             };
             self.trait_impls.insert(key, impl_info);
         }

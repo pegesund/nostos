@@ -6757,6 +6757,21 @@ impl<'a> InferCtx<'a> {
             pending = deferred;
         } // end iteration loop
 
+        // HasTrait constraints pushed by instantiate_function during the
+        // span-present dispatch above land in self.constraints AFTER the main
+        // solve loop finished: move them to deferred_has_trait so the
+        // post-solve passes check them (a conditional impl's when-bound on a
+        // concrete arg, e.g. Pack[String].area() needing String: Area, would
+        // otherwise be dropped unchecked).
+        let remaining = std::mem::take(&mut self.constraints);
+        for constraint in remaining {
+            if let Constraint::HasTrait(ty, trait_name, span) = constraint {
+                self.deferred_has_trait.push((ty, trait_name, span));
+            } else {
+                self.constraints.push(constraint);
+            }
+        }
+
         Ok(())
     }
 

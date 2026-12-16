@@ -1690,6 +1690,8 @@ pub struct TraitImplInfo {
     pub type_name: String,
     pub trait_name: String,
     pub method_names: Vec<String>,  // Maps to qualified function names like "Point.Show.show"
+    /// when-clause bounds: type param name -> required traits
+    pub constraints: Vec<(String, Vec<String>)>,
 }
 
 /// Determine the implicit type string of a literal pattern, e.g. Pattern::Int → "Int".
@@ -27815,6 +27817,22 @@ scope_depth: self.block_depth,
             .collect()
     }
 
+    /// All trait-method UFCS signatures, for transfer into a scratch compiler.
+    pub fn get_trait_method_ufcs_signatures(&self) -> Vec<(String, nostos_types::FunctionType)> {
+        self.trait_method_ufcs_signatures.iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Register trait-method UFCS signatures copied from another compiler.
+    /// Carries the when-clause var_bounds that make conditional impls
+    /// (Pack[T]: Area when T: Area) checkable in the scratch compiler.
+    pub fn register_trait_method_ufcs_signatures(&mut self, sigs: Vec<(String, nostos_types::FunctionType)>) {
+        for (k, v) in sigs {
+            self.trait_method_ufcs_signatures.entry(k).or_insert(v);
+        }
+    }
+
     /// Register external trait implementations (for compile checking).
     pub fn register_external_trait_impls(&mut self, impls: Vec<(String, String, TraitImplInfo)>) {
         for (type_name, trait_name, info) in impls {
@@ -27833,6 +27851,7 @@ scope_depth: self.block_depth,
             type_name: type_name.to_string(),
             trait_name: trait_name.to_string(),
             method_names,
+            constraints: vec![],
         };
         self.trait_impls.insert((type_name.to_string(), trait_name.to_string()), info);
         self.type_traits

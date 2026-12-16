@@ -8429,6 +8429,11 @@ impl ReplEngine {
         // This is critical for operators on extension types (e.g., Vec + Vec)
         let trait_impls = self.compiler.get_all_trait_impls();
         check_compiler.register_external_trait_impls(trait_impls);
+        // UFCS signatures carry the when-clause bounds (var_bounds); without
+        // them a conditional impl's method checks clean on any type args.
+        check_compiler.register_trait_method_ufcs_signatures(
+            self.compiler.get_trait_method_ufcs_signatures(),
+        );
 
         // Register known modules (so Module.func calls are recognized)
         for module in self.compiler.get_known_modules() {
@@ -20781,6 +20786,43 @@ mod lsp_integration_tests {
         let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_conditional_impl_in_editor_paths() {
+        // A conditional generic impl (Pack[T]: Area when T: Area) must load,
+        // live-check and recompile cleanly in the editor paths, and a call
+        // violating the bound must produce a diagnostic at the call.
+        let dir = create_temp_dir("conditional_impl");
+        std::fs::write(
+            dir.join("zarea.nos"),
+            "pub trait Area area(self) -> Int end\n\npub type Rect = Rect { w: Int, h: Int }\npub type Pack[T] = Pack { items: List[T] }\n\nRect: Area area(self) = self.w * self.h end\nPack[T]: Area when T: Area area(self) = self.items.map(x => x.area()).sum() end\n",
+        ).unwrap();
+        let main_src = "use zarea.*\n\nmain() = Pack(items: [Rect(w: 1, h: 2), Rect(w: 2, h: 3)]).area()\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "conditional impl project must load cleanly: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "live check must be clean, got {:?}", diags);
+
+        // Violating the bound in an edit must produce a diagnostic.
+        let bad_src = "use zarea.*\n\nmain() = Pack(items: [\"a\", \"b\"]).area()\n";
+        let diags = engine.check_module_diagnostics("main", bad_src);
+        assert!(
+            !diags.is_empty(),
+            "bound violation must be diagnosed in live check"
+        );
+        let res = engine.recompile_module_with_content("main", bad_src);
+        let status = engine.get_all_compile_status();
+        let flagged = res.is_err()
+            || status.iter().any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(flagged, "bound violation must fail the edit path, got res={:?} status={:?}", res, status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

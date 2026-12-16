@@ -1201,9 +1201,35 @@ impl TypeEnv {
             }
         }
 
+        // A conditional impl (Pack[T]: Area when T: Area) only applies when
+        // the concrete type args satisfy its when-bounds.
+        let impl_bounds_satisfied = |i: &TraitImpl| -> bool {
+            if i.constraints.is_empty() {
+                return true;
+            }
+            let Type::Named { name, args } = ty else { return true };
+            if args.is_empty() {
+                return true;
+            }
+            let resolved = self.resolve_type_name(name);
+            let params: &[TypeParam] = match self.types.get(&resolved).or_else(|| self.types.get(name)) {
+                Some(TypeDef::Record { params, .. }) | Some(TypeDef::Variant { params, .. }) => params,
+                _ => return true,
+            };
+            i.constraints.iter().all(|(pname, bounds)| {
+                match params.iter().position(|p| p.name.eq_ignore_ascii_case(pname)) {
+                    Some(idx) if idx < args.len() => {
+                        bounds.iter().all(|b| self.implements(&args[idx], b))
+                    }
+                    _ => true,
+                }
+            })
+        };
+
         // First check exact matches from registered implementations
         if self.impls.iter().any(|i| {
             i.trait_name == trait_name && self.types_match(&i.for_type, ty)
+                && impl_bounds_satisfied(i)
         }) {
             return true;
         }
@@ -1214,6 +1240,7 @@ impl TypeEnv {
         if self.impls.iter().any(|i| {
             self.trait_names_match(&i.trait_name, trait_name) &&
             self.types_match_flexible(&i.for_type, ty)
+                && impl_bounds_satisfied(i)
         }) {
             return true;
         }
