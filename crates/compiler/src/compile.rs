@@ -3508,11 +3508,31 @@ impl Compiler {
                     .map(|(n, a)| (n.clone(), self.hygienize_ast(a, def_module, locals)))
                     .collect(),
             },
-            AstKind::MethodCall { receiver, method, args } => AstKind::MethodCall {
-                receiver: Box::new(self.hygienize_ast(receiver, def_module, locals)),
-                method: method.clone(),
-                args: args.iter().map(|a| self.hygienize_ast(a, def_module, locals)).collect(),
-            },
+            AstKind::MethodCall { receiver, method, args } => {
+                let receiver = self.hygienize_ast(receiver, def_module, locals);
+                let args: Vec<AstValue> = args.iter()
+                    .map(|a| self.hygienize_ast(a, def_module, locals))
+                    .collect();
+                // UFCS: x.foo(a) is foo(x, a). When the defining module
+                // declares foo, resolve the method there by rewriting to a
+                // qualified call - the method name itself cannot carry a
+                // module path.
+                if !method.contains('.') && self.template_module_defines(def_module, method) {
+                    let mut call_args: Vec<(Option<String>, AstValue)> =
+                        vec![(None, receiver)];
+                    call_args.extend(args.into_iter().map(|a| (None, a)));
+                    AstKind::Call {
+                        func: Box::new(self.qualified_name_ast(def_module, method, ast)),
+                        args: call_args,
+                    }
+                } else {
+                    AstKind::MethodCall {
+                        receiver: Box::new(receiver),
+                        method: method.clone(),
+                        args,
+                    }
+                }
+            }
             AstKind::FieldAccess { expr, field } => AstKind::FieldAccess {
                 expr: Box::new(self.hygienize_ast(expr, def_module, locals)),
                 field: field.clone(),
@@ -4327,8 +4347,15 @@ impl Compiler {
                 // First, substitute splices in the receiver
                 let subst_receiver = self.substitute_splices_in_ast(receiver, substitutions);
 
+                // Compile-time .map()/.join() apply only when the RECEIVER is
+                // spliced compile-time data (e.g. (~typeDef.fields).map(...)).
+                // A list literal written in the quote - even one whose
+                // elements contain splices, like [~fn.body] - is a runtime
+                // list and keeps runtime method-call semantics.
+                let receiver_is_spliced = matches!(&receiver.kind, AstKind::Splice(_));
+
                 // Handle compile-time .map() on lists
-                if method == "map" && args.len() == 1 {
+                if receiver_is_spliced && method == "map" && args.len() == 1 {
                     if let AstKind::List(items) = &subst_receiver.kind {
                         if let AstKind::Lambda { params, body } = &args[0].kind {
                             if params.len() == 1 {
@@ -4347,7 +4374,7 @@ impl Compiler {
                 }
 
                 // Handle compile-time .join() on lists
-                if method == "join" && args.len() == 1 {
+                if receiver_is_spliced && method == "join" && args.len() == 1 {
                     if let AstKind::List(items) = &subst_receiver.kind {
                         let separator_ast = self.substitute_splices_in_ast(&args[0], substitutions);
                         if let Some(separator) = self.compile_time_eval_to_string(&separator_ast) {
@@ -5588,8 +5615,14 @@ impl Compiler {
         use value::AstKind;
         use nostos_syntax::ast::{Ident, BinOp, UnaryOp};
 
-        // Use decorator span if we're inside a decorator expansion, otherwise use AST span
-        let span = if let Some((_, decorator_span, _)) = &self.current_decorator_context {
+        // Prefer the node's own source span (template or spliced caller code):
+        // HM inference stores types keyed by span, so giving every expanded
+        // node the decorator's span makes them all collide and corrupts
+        // type-directed dispatch. The decorator span is only a fallback for
+        // synthesized nodes that carry no span of their own.
+        let span = if ast.file_id != 0 || ast.start != 0 || ast.end != 0 {
+            Span { file_id: ast.file_id, start: ast.start, end: ast.end }
+        } else if let Some((_, decorator_span, _)) = &self.current_decorator_context {
             *decorator_span
         } else {
             Span { file_id: ast.file_id, start: ast.start, end: ast.end }

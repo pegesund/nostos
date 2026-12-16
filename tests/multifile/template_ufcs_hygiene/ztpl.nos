@@ -1,0 +1,7 @@
+pub bump(n: Int) -> Int = n + 7
+
+pub template m(fn) = quote {
+    a = (~fn.body).bump() * 2
+    b = [~fn.body].map(x => x + 1).head()
+    a + b
+}
