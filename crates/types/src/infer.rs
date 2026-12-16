@@ -2516,6 +2516,16 @@ impl<'a> InferCtx<'a> {
     /// when constraints reference unresolved type variables.
     /// The span of the most recent error during constraint solving.
     /// This is used to provide precise error locations.
+    /// The deferred trait constraints, those with a span first. When the
+    /// same type fails a trait both through a constraint with a span and one
+    /// without (e.g. from an instantiated signature), the error is then
+    /// reported where the program uses the type.
+    fn deferred_has_trait_spanned_first(&self) -> Vec<(Type, String, Option<Span>)> {
+        let mut deferred = self.deferred_has_trait.clone();
+        deferred.sort_by_key(|(_, _, span)| span.is_none());
+        deferred
+    }
+
     pub fn last_error_span(&self) -> Option<Span> {
         self.last_error_span
     }
@@ -3619,7 +3629,7 @@ impl<'a> InferCtx<'a> {
             }
         }
 
-        for (ty, trait_name, span) in &self.deferred_has_trait.clone() {
+        for (ty, trait_name, span) in &self.deferred_has_trait_spanned_first() {
             let resolved = self.env.apply_subst(ty);
             // Expand type aliases so e.g. `type Score = Int` makes Score implement Num
             let resolved = self.expand_type_alias(&resolved).unwrap_or(resolved);
@@ -3809,7 +3819,7 @@ impl<'a> InferCtx<'a> {
         // Method call resolution (above) may have resolved type variables that were
         // Vars during the first deferred_has_trait pass. For example, fold's lambda
         // params get unified with List element types during check_pending_method_calls.
-        for (ty, trait_name, span) in &self.deferred_has_trait.clone() {
+        for (ty, trait_name, span) in &self.deferred_has_trait_spanned_first() {
             let resolved = self.env.apply_subst(ty);
             // Expand type aliases
             let resolved = self.expand_type_alias(&resolved).unwrap_or(resolved);
@@ -4051,7 +4061,7 @@ impl<'a> InferCtx<'a> {
         // The signature encodes HasField(0,b) on list element type and Concat on b.
         // After deferred_has_field resolves pair.0 → Int, the Concat bound on b (now Int)
         // becomes checkable. Without this third pass, the error goes undetected.
-        for (ty, trait_name, span) in &self.deferred_has_trait.clone() {
+        for (ty, trait_name, span) in &self.deferred_has_trait_spanned_first() {
             let resolved = self.env.apply_subst(ty);
             // Expand type aliases
             let resolved = self.expand_type_alias(&resolved).unwrap_or(resolved);
