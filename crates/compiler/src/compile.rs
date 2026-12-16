@@ -27266,6 +27266,20 @@ scope_depth: self.block_depth,
         Ok(arg_reg)
     }
 
+    /// Convert a literal compile-time constant to a VM value, for use as a
+    /// pattern-match test constant. Composite initializers return None.
+    pub(crate) fn const_value_to_vm_value(value: &MvarInitValue) -> Option<Value> {
+        match value {
+            MvarInitValue::Unit => Some(Value::Unit),
+            MvarInitValue::Bool(b) => Some(Value::Bool(*b)),
+            MvarInitValue::Int(n) => Some(Value::Int64(*n)),
+            MvarInitValue::Float(f) => Some(Value::Float64(*f)),
+            MvarInitValue::String(s) => Some(Value::String(Arc::new(s.clone()))),
+            MvarInitValue::Char(c) => Some(Value::Char(*c)),
+            _ => None,
+        }
+    }
+
     /// Emit code to load a compile-time constant value.
     /// This inlines the constant at the usage site.
     fn emit_const_value(&mut self, value: &MvarInitValue, line: usize) -> Result<Reg, CompileError> {

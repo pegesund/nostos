@@ -1,0 +1,24 @@
+# expect: "limit;other;1;0;limit"
+# A capitalized unit pattern naming a compile-time constant matches by
+# equality, like a literal pattern (constructors take precedence).
+const LIMIT = 10
+const NAME = "ada"
+
+f(x: Int) -> String = match x {
+    LIMIT -> "limit"
+    _ -> "other"
+}
+
+g(s: String) -> Int = match s {
+    NAME -> 1
+    _ -> 0
+}
+
+template m(fn) = quote {
+    match ~fn.body { LIMIT -> "limit", other -> "got ${show(other)}" }
+}
+
+@m
+h(x: Int) = x + 5
+
+main() = "${f(10)};${f(3)};${g("ada")};${g("bob")};${h(5)}"

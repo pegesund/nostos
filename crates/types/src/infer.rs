@@ -10579,6 +10579,20 @@ impl<'a> InferCtx<'a> {
                         }
                     }
                     Ok(())
+                } else if matches!(fields, VariantPatternFields::Unit) {
+                    // Not a constructor: a capitalized unit pattern may name a
+                    // compile-time constant, which matches by equality like a
+                    // literal pattern. Its type is in the environment.
+                    let resolved = self.env.resolve_type_name(&name.node);
+                    if let Some((ty, _)) = self.env.lookup(&resolved)
+                        .or_else(|| self.env.lookup(&name.node))
+                    {
+                        let ty = ty.clone();
+                        self.unify(expected.clone(), ty);
+                        Ok(())
+                    } else {
+                        Err(TypeError::UnknownConstructor(name.node.clone()))
+                    }
                 } else {
                     Err(TypeError::UnknownConstructor(name.node.clone()))
                 }

@@ -948,6 +948,23 @@ impl Compiler {
             Pattern::Variant(ctor, fields, _) => {
                 // Resolve constructor name through imports (handles aliases like JInt -> stdlib.json.Integer)
                 let resolved_ctor = self.resolve_name(&ctor.node);
+                // A capitalized unit pattern that names a compile-time constant
+                // (and no constructor) matches by equality, like a literal.
+                if matches!(fields, VariantPatternFields::Unit)
+                    && !self.known_constructors.contains(&resolved_ctor)
+                    && !self.known_constructors.contains(&ctor.node)
+                {
+                    let const_info = self.constants.get(&resolved_ctor)
+                        .or_else(|| self.constants.get(&ctor.node))
+                        .cloned();
+                    if let Some(const_info) = const_info {
+                        if let Some(value) = Self::const_value_to_vm_value(&const_info.value) {
+                            let const_idx = self.chunk.add_constant(value);
+                            self.chunk.emit(Instruction::TestConst(success_reg, scrut_reg, const_idx), 0);
+                            return Ok((success_reg, bindings));
+                        }
+                    }
+                }
                 // Store constructor name in constants for exact string matching
                 // Use local constructor name (without module path) to match how variants are created
                 // Variants are created with local tags, so patterns must also use local tags

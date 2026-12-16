@@ -1500,6 +1500,14 @@ match m {
     _ -> -1
 }
 
+# Constants in patterns: a capitalized unit pattern naming a
+# compile-time constant matches by equality, like a literal
+const LIMIT = 10
+match n {
+    LIMIT -> "limit"        # n == 10
+    _ -> "other"
+}
+
 # Guards
 match n {
     x when x > 0 -> "positive",
