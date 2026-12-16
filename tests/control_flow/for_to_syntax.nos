@@ -1,0 +1,15 @@
+# expect: "42;4;60"
+# Loop reference: `while` supports `break value`; the for loop is numeric
+# `for i = start to end` with EXCLUSIVE end (there is no `for x in list` form); lists iterate
+# with .each.
+main() = {
+    r = while true { break 42 }
+    var total = 0
+    for i = 1 to 5 {
+        if i % 2 == 0 then continue
+        total = total + i
+    }
+    var sum2 = 0
+    [10, 20, 30].each(x => { sum2 = sum2 + x })
+    show(r) ++ ";" ++ show(total) ++ ";" ++ show(sum2)
+}

@@ -1,0 +1,9 @@
+# expect_error: Field 0 is not mutable
+# Tuples are immutable: positional assignment must fail at compile
+# time (used to reach the VM and panic in SetField).
+
+main() = {
+    t = (1, "a")
+    t.0 = 5
+    0
+}

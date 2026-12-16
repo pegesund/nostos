@@ -1,0 +1,10 @@
+# expect_error: expected `String`, found `Int`
+# A mismatching match arm reads against the declared return type:
+# expected = what the context demands (String), found = the arm's value (Int).
+grade(n: Int) -> String = match n {
+    1 -> "one"
+    2 -> 2
+    _ -> "other"
+}
+
+main() = println(grade(1))

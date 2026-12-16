@@ -1,0 +1,17 @@
+# A lambda created inside a receive arm that captures a mutable var must
+# share the cell with the outer scope: a later outer reassignment is
+# visible through the closure, exactly as with a match arm.
+# expect: "2;2"
+
+main() = {
+    me = self()
+    me.send(1)
+    var v = 1
+    f = receive {
+        _ -> { () => v }
+        after 1000 -> { () => -1 }
+    }
+    g = match 1 { _ -> () => v }
+    v = 2
+    "${f()};${g()}"
+}

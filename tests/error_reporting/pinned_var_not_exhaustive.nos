@@ -1,0 +1,10 @@
+# expect_error: non-exhaustive patterns
+# A pinned pattern var can FAIL to match, so it is not a catch-all: this
+# variant match does not cover Halt.
+type Sig = Go(Int) | Halt
+
+main() = {
+    halted = Halt
+    s = Go(5)
+    match s { Go(n) -> n, halted -> -1 }
+}

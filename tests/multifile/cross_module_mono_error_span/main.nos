@@ -1,0 +1,10 @@
+# A cross-module monomorphization failure must render against the file the
+# span points into (the call site here), not the callee's module source.
+# expect_error: main.nos:8
+use lib.double
+
+main() = {
+    println(show([1, 2].map(double)))
+    println(show(["a", "b"].map(double)))
+    0
+}

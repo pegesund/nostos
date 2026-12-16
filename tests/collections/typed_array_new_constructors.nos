@@ -1,0 +1,10 @@
+# expect: "2 2 2 0.0"
+# Type.new(n) constructors from the reference work for all three
+# typed arrays and zero-fill.
+
+main() = {
+    f = Float64Array.new(2)
+    i = Int64Array.new(2)
+    g = Float32Array.new(2)
+    show(f.length()) ++ " " ++ show(i.length()) ++ " " ++ show(g.length()) ++ " " ++ show(f.get(0))
+}

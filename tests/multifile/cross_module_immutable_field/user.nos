@@ -1,0 +1,3 @@
+pub type User = { name: String, age: Int }
+
+pub mkUser() -> User = User("a", 1)

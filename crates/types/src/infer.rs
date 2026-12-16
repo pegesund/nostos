@@ -309,6 +309,12 @@ pub struct InferCtx<'a> {
     erroring: bool,
     /// Current span being processed (for propagating to nested unifications)
     current_constraint_span: Option<Span>,
+    /// Span of the expression currently being inferred. Used as the fallback
+    /// span for constraints emitted during function-type instantiation (e.g.
+    /// HasTrait bounds re-emitted when a generic function is referenced at a
+    /// call site), so "Missing trait implementation" errors point at the call
+    /// instead of the top of the file.
+    instantiation_span: Option<Span>,
     /// Source text that the spans of the function being inferred point into.
     /// Used to locate a binary operator between its operands. None is fine:
     /// operator errors then cover the whole expression.
@@ -346,6 +352,10 @@ pub struct InferCtx<'a> {
     /// These are saved when the type is still unresolved (Var) so they can be
     /// re-checked after check_pending_method_calls resolves more types.
     deferred_has_field: Vec<(Type, String, Type, Option<Span>)>,
+    /// Field ASSIGNMENTS (writes): checked post-solve so writing a field of an
+    /// immutable (non-`var type`) record is a compile error even through a
+    /// generic function whose parameter got seeded/resolved to the record type.
+    field_writes: Vec<(Type, String, Option<Span>)>,
     /// Deferred length/len checks: the argument type and call span.
     /// length() only works on collections (List, String, Map, Set, arrays).
     deferred_length_checks: Vec<(Type, Span)>,
@@ -500,6 +510,15 @@ pub struct InferCtx<'a> {
     /// E.g., if both IntTree and StrTree have a `Node` constructor, and the function returns
     /// `StrTree`, prefer `StrTree.Node` over `IntTree.Node`.
     current_declared_return_type: Option<String>,
+    /// True while inferring a match/catch-arm pattern: a pattern variable that
+    /// names an existing immutable function-local is a PIN (equality test), so
+    /// its type must unify with the scrutinee instead of binding fresh.
+    in_match_pattern: bool,
+    /// Names bound by the CURRENT function clause's own inference (params,
+    /// lets, arm bindings). Pinning applies only to these: env.bindings also
+    /// holds module-level values and residue from earlier inference passes,
+    /// which are not locals at the VM level and must never pin.
+    fn_local_names: std::collections::HashSet<String>,
     /// Ambiguous bare unit constructors (several types share the name, no
     /// expected-type hint at collection time): each gets a fresh var that
     /// ordinary unification resolves (annotation, parameter, scrutinee);
@@ -536,6 +555,7 @@ impl<'a> InferCtx<'a> {
             last_error_span: None,
             erroring: false,
             current_constraint_span: None,
+            instantiation_span: None,
             source: None,
             expr_types: HashMap::new(),
             type_param_mappings: HashMap::new(),
@@ -546,6 +566,7 @@ impl<'a> InferCtx<'a> {
             solve_completed: false,
             deferred_has_trait: Vec::new(),
             deferred_has_field: Vec::new(),
+            field_writes: Vec::new(),
             deferred_length_checks: Vec::new(),
             deferred_concat_checks: Vec::new(),
             param_seeds: Vec::new(),
@@ -578,6 +599,8 @@ impl<'a> InferCtx<'a> {
             polymorphic_body_deferred_overloads: Vec::new(),
             freshened_binding_vars: Vec::new(),
             current_declared_return_type: None,
+            in_match_pattern: false,
+            fn_local_names: std::collections::HashSet::new(),
             deferred_unit_ctors: Vec::new(),
             loop_break_type_stack: Vec::new(),
             fn_return_type_stack: Vec::new(),
@@ -1442,7 +1465,7 @@ impl<'a> InferCtx<'a> {
                 self.constraints.push(Constraint::HasTrait(
                     Type::Var(*new_id),
                     bound.clone(),
-                    None,
+                    self.instantiation_span,
                 ));
             }
         }
@@ -1607,7 +1630,15 @@ impl<'a> InferCtx<'a> {
                         self.push_has_index_bound(fresh_var.clone(), inner, &param_subst, &var_subst);
                         self.add_trait_bound(*var_id, constraint.clone());
                     } else if let Some(inner) = constraint.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                        let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                        let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                             let fname = &inner[..comma_pos];
                             let result_param = inner[comma_pos + 1..].trim();
                             // Look up the result type param's fresh var.
@@ -1654,7 +1685,7 @@ impl<'a> InferCtx<'a> {
                             self.constraints.push(Constraint::HasTrait(
                                 fresh_var.clone(),
                                 constraint.clone(),
-                                None,
+                                self.instantiation_span,
                             ));
                         }
                     }
@@ -1750,7 +1781,15 @@ impl<'a> InferCtx<'a> {
                                 } else if let Some(inner) = bound.strip_prefix("HasIndex(").and_then(|s| s.strip_suffix(')')) {
                                     self.push_has_index_bound(var_subst_var.clone(), inner, &param_subst, &var_subst);
                                 } else if let Some(inner) = bound.strip_prefix("HasField(").and_then(|s| s.strip_suffix(')')) {
-                                    let (field_name, field_ty) = if let Some(comma_pos) = inner.find(',') {
+                                    let (field_name, field_ty) = if let Some(colon_pos) = inner.find(':') {
+                            // HasField(name:Type): the field's concrete type was
+                            // known when the signature was built - enforce it here.
+                            let fname = &inner[..colon_pos];
+                            let ty_str = inner[colon_pos + 1..].trim();
+                            let mut qvar_map: HashMap<u32, Type> = HashMap::new();
+                            let t = Self::parse_simple_type(ty_str, &param_subst, &var_subst, &mut self.env.next_var, &mut qvar_map);
+                            (fname.to_string(), t)
+                        } else if let Some(comma_pos) = inner.find(',') {
                                         let fname = &inner[..comma_pos];
                                         let result_param = inner[comma_pos + 1..].trim();
                                         let result_ty = param_subst.get(result_param)
@@ -1785,7 +1824,7 @@ impl<'a> InferCtx<'a> {
                                         self.constraints.push(Constraint::HasTrait(
                                             var_subst_var.clone(),
                                             bound.clone(),
-                                            None,
+                                            self.instantiation_span,
                                         ));
                                     }
                                 }
@@ -3349,7 +3388,7 @@ impl<'a> InferCtx<'a> {
                             if let Some((_, actual_ty, _)) =
                                 rec.fields.iter().find(|(n, _, _)| n == &field)
                             {
-                                self.unify_types(actual_ty, &expected_ty)?;
+                                self.unify_types(&expected_ty, actual_ty)?;
                             } else {
                                 return Err(TypeError::NoSuchField {
                                     ty: resolved.display(),
@@ -3374,7 +3413,7 @@ impl<'a> InferCtx<'a> {
                                                 .zip(args.iter().cloned())
                                                 .collect();
                                             let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                            self.unify_types(&substituted_ty, &expected_ty)?;
+                                            self.unify_types(&expected_ty, &substituted_ty)?;
                                             deferred_count = 0; // Made progress
                                         } else {
                                             return Err(TypeError::NoSuchField {
@@ -3398,7 +3437,7 @@ impl<'a> InferCtx<'a> {
                                                         .zip(args.iter().cloned())
                                                         .collect();
                                                     let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                                    self.unify_types(&substituted_ty, &expected_ty)?;
+                                                    self.unify_types(&expected_ty, &substituted_ty)?;
                                                     deferred_count = 0; // Made progress
                                                 } else {
                                                     return Err(TypeError::NoSuchField {
@@ -3417,7 +3456,7 @@ impl<'a> InferCtx<'a> {
                                                             .zip(args.iter().cloned())
                                                             .collect();
                                                         let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                                        self.unify_types(&substituted_ty, &expected_ty)?;
+                                                        self.unify_types(&expected_ty, &substituted_ty)?;
                                                         deferred_count = 0; // Made progress
                                                     } else {
                                                         return Err(TypeError::NoSuchField {
@@ -3484,7 +3523,7 @@ impl<'a> InferCtx<'a> {
                             // Handle tuple field access like .0, .1, etc.
                             if let Ok(idx) = field.parse::<usize>() {
                                 if idx < elems.len() {
-                                    self.unify_types(&elems[idx], &expected_ty)?;
+                                    self.unify_types(&expected_ty, &elems[idx])?;
                                     deferred_count = 0; // Made progress
                                 } else {
                                     return Err(TypeError::NoSuchField {
@@ -3841,7 +3880,7 @@ impl<'a> InferCtx<'a> {
             match &resolved {
                 Type::Record(rec) => {
                     if let Some((_, actual_ty, _)) = rec.fields.iter().find(|(n, _, _)| n == &field) {
-                        self.unify_types(actual_ty, &expected_ty)?;
+                        self.unify_types(&expected_ty, actual_ty)?;
                     } else {
                         return Err(TypeError::NoSuchField {
                             ty: resolved.display(),
@@ -3860,7 +3899,7 @@ impl<'a> InferCtx<'a> {
                                         .zip(args.iter().cloned())
                                         .collect();
                                     let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                    self.unify_types(&substituted_ty, &expected_ty)?;
+                                    self.unify_types(&expected_ty, &substituted_ty)?;
                                 } else {
                                     return Err(TypeError::NoSuchField {
                                         ty: resolved.display(),
@@ -3880,7 +3919,7 @@ impl<'a> InferCtx<'a> {
                                                 .zip(args.iter().cloned())
                                                 .collect();
                                             let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                            self.unify_types(&substituted_ty, &expected_ty)?;
+                                            self.unify_types(&expected_ty, &substituted_ty)?;
                                         } else {
                                             return Err(TypeError::NoSuchField {
                                                 ty: resolved.display(),
@@ -3898,7 +3937,7 @@ impl<'a> InferCtx<'a> {
                                                     .zip(args.iter().cloned())
                                                     .collect();
                                                 let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
-                                                self.unify_types(&substituted_ty, &expected_ty)?;
+                                                self.unify_types(&expected_ty, &substituted_ty)?;
                                             } else {
                                                 return Err(TypeError::NoSuchField {
                                                     ty: resolved.display(),
@@ -3949,7 +3988,7 @@ impl<'a> InferCtx<'a> {
                 Type::Tuple(elems) => {
                     if let Ok(idx) = field.parse::<usize>() {
                         if idx < elems.len() {
-                            self.unify_types(&elems[idx], &expected_ty)?;
+                            self.unify_types(&expected_ty, &elems[idx])?;
                         } else {
                             return Err(TypeError::NoSuchField {
                                 ty: resolved.display(),
@@ -4481,6 +4520,34 @@ impl<'a> InferCtx<'a> {
             self.mark_error_span(span);
             return Err(err);
         }
+
+        // Field writes into immutable records are compile errors. Checked here,
+        // after every substitution source has run, so a generic writer whose
+        // parameter was seeded to the concrete record type is caught too.
+        let writes = std::mem::take(&mut self.field_writes);
+        for (ty, field, span) in &writes {
+            let resolved = self.env.apply_subst(ty);
+            // Tuples are always immutable: t.0 = v can never compile.
+            if matches!(&resolved, Type::Tuple(_)) {
+                self.field_writes = writes.clone();
+                self.mark_error_span(*span);
+                return Err(TypeError::ImmutableField { field: field.clone() });
+            }
+            if let Type::Named { name, .. } = &resolved {
+                if let Some(crate::TypeDef::Record { is_mutable: false, fields, .. }) =
+                    self.env.lookup_type(name)
+                {
+                    // Only flag fields the record actually has: a missing field
+                    // is reported by the HasField constraint with a better message.
+                    if fields.iter().any(|(n, _, _)| n == field) {
+                        self.field_writes = writes.clone();
+                        self.mark_error_span(*span);
+                        return Err(TypeError::ImmutableField { field: field.clone() });
+                    }
+                }
+            }
+        }
+        self.field_writes = writes;
 
         Ok(())
     }
@@ -5061,6 +5128,32 @@ impl<'a> InferCtx<'a> {
                 // Try to get the type name
                 let type_name_opt = self.get_type_name(&resolved_receiver);
 
+                // mvar atomic update: counter.update(f) requires f: (T) -> T
+                // where T is the mvar's content type (the receiver's type -
+                // mvars are bound as their content type). Without this the
+                // lambda stayed unconstrained and a wrong body (c ++ "x" on
+                // an Int mvar) crashed at runtime inside the update.
+                if call.method_name == "update"
+                    && call.arg_types.len() == 2
+                    && !matches!(&resolved_receiver, Type::Var(_))
+                {
+                    // arg_types holds the receiver first, then the update fn.
+                    let expected_fn = Type::Function(FunctionType {
+                        params: vec![resolved_receiver.clone()],
+                        ret: Box::new(resolved_receiver.clone()),
+                        type_params: vec![],
+                        required_params: None,
+                        var_bounds: vec![],
+                    });
+                    if let Some(s) = call.span {
+                        self.mark_error_span(Some(s));
+                    }
+                    self.unify_types(&call.arg_types[1], &expected_fn)?;
+                    self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                    made_progress = true;
+                    continue;
+                }
+
                 // If receiver is still a type variable, defer for later iteration
                 // (but not on the final iteration - let it fall through to fallback handling).
                 // Exception: if the method is a known list method, don't defer - we can
@@ -5152,6 +5245,27 @@ impl<'a> InferCtx<'a> {
                 };
 
                 if let Some(type_name) = type_name_opt {
+                // Buffer's methods are compiled to dedicated instructions, so
+                // HM has no signature for them: without these rules
+                // buf.toString() + 1 stayed unconstrained and crashed at
+                // runtime. toString: () -> String; append returns the buffer.
+                if type_name == "Buffer" {
+                    match call.method_name.as_str() {
+                        "toString" if call.arg_types.len() == 1 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &Type::String)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        "append" if call.arg_types.len() == 2 => {
+                            if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            self.unify_types(&call.ret_ty, &resolved_receiver)?;
+                            made_progress = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 // When the call would be resolved through the UNQUALIFIED
                 // overloads and those are still ambiguous for the current
                 // argument types, defer it so other pending calls can resolve
@@ -6678,6 +6792,21 @@ impl<'a> InferCtx<'a> {
             pending = deferred;
         } // end iteration loop
 
+        // HasTrait constraints pushed by instantiate_function during the
+        // span-present dispatch above land in self.constraints AFTER the main
+        // solve loop finished: move them to deferred_has_trait so the
+        // post-solve passes check them (a conditional impl's when-bound on a
+        // concrete arg, e.g. Pack[String].area() needing String: Area, would
+        // otherwise be dropped unchecked).
+        let remaining = std::mem::take(&mut self.constraints);
+        for constraint in remaining {
+            if let Constraint::HasTrait(ty, trait_name, span) = constraint {
+                self.deferred_has_trait.push((ty, trait_name, span));
+            } else {
+                self.constraints.push(constraint);
+            }
+        }
+
         Ok(())
     }
 
@@ -7678,6 +7807,7 @@ impl<'a> InferCtx<'a> {
 
     /// Infer the type of an expression and store it for later retrieval.
     pub fn infer_expr(&mut self, expr: &Expr) -> Result<Type, TypeError> {
+        self.instantiation_span = Some(expr.span());
         let ty = match self.infer_expr_inner(expr) {
             Ok(ty) => {
                 // A successful inference means any earlier error was caught and
@@ -7726,7 +7856,19 @@ impl<'a> InferCtx<'a> {
             // Other literals
             Expr::Bool(_, _) => Ok(Type::Bool),
             Expr::Char(_, _) => Ok(Type::Char),
-            Expr::String(_, _) => Ok(Type::String),
+            // An interpolated string's segments are real expressions: infer
+            // each one (any showable type goes, so the result is unused) so
+            // bad field accesses and calls inside ${...} fail at compile time.
+            Expr::String(lit, _) => {
+                if let nostos_syntax::ast::StringLit::Interpolated(parts) = lit {
+                    for part in parts {
+                        if let nostos_syntax::ast::StringPart::Expr(e) = part {
+                            self.infer_expr(e)?;
+                        }
+                    }
+                }
+                Ok(Type::String)
+            }
             Expr::Unit(_) => Ok(Type::Unit),
 
             // Wildcard is only valid in pattern contexts, not as a standalone expression
@@ -7790,7 +7932,29 @@ impl<'a> InferCtx<'a> {
                             }).count()
                         });
 
-                    if typed_overload_count > 1 {
+                    // Collect the DISTINCT ARITIES of all overloads (typed and
+                    // wildcard alike): a bare reference like `apply1(greet, x)`
+                    // must take its arity from the calling context when the
+                    // overloads disagree, not from whichever overload happens
+                    // to sit under the bare name.
+                    let overload_arities: std::collections::HashSet<usize> = self.env.functions_by_base
+                        .get(lookup_name)
+                        .map(|keys| {
+                            keys.iter()
+                                .filter_map(|k| self.env.functions.get(k))
+                                .map(|f| f.params.len())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if overload_arities.len() > 1 {
+                        // Overloads with DIFFERENT arities: even the parameter
+                        // count must come from the context, so hand back a bare
+                        // fresh var and let unification give it its shape. The
+                        // compilation phase selects the overload from the
+                        // resolved type.
+                        Ok(self.fresh())
+                    } else if typed_overload_count > 1 {
                         // Multiple typed overloads exist - return a fresh function type
                         // so the calling context can constrain the params/return via unification.
                         // The compilation phase will then use the resolved types to select
@@ -8918,6 +9082,19 @@ impl<'a> InferCtx<'a> {
 
                         Ok(ret_ty)
                     }
+                } else if fields.is_empty() {
+                    // A bare capitalized identifier parses as a unit Record.
+                    // It may be a compile-time constant or other capitalized
+                    // binding registered in the environment.
+                    if let Some((ty, _)) = self.env.lookup(&resolved_type_name) {
+                        Ok(ty.clone())
+                    } else if let Some((ty, _)) = self.env.lookup(type_name) {
+                        Ok(ty.clone())
+                    } else if let Some(ty) = self.env.lookup_constant_type(type_name) {
+                        Ok(ty.clone())
+                    } else {
+                        Err(TypeError::UnknownType(resolved_type_name.clone()))
+                    }
                 } else {
                     Err(TypeError::UnknownType(resolved_type_name.clone()))
                 }
@@ -9204,6 +9381,7 @@ impl<'a> InferCtx<'a> {
                                 }
                                 nostos_syntax::ast::AssignTarget::Field(obj, field) => {
                                     let obj_ty = self.infer_expr(obj)?;
+                                    self.field_writes.push((obj_ty.clone(), field.node.clone(), Some(value_span)));
                                     self.require_field_at(obj_ty, &field.node, expr_ty, Some(value_span));
                                 }
                                 nostos_syntax::ast::AssignTarget::Index(obj, idx) => {
@@ -10105,6 +10283,22 @@ impl<'a> InferCtx<'a> {
             Pattern::Wildcard(_) => Ok(()),
 
             Pattern::Var(ident) => {
+                // Pattern-variable pinning (match/catch arms only): a name that
+                // is already an immutable function-local compiles to an equality
+                // test against that local, so the scrutinee's type must unify
+                // with the local's instead of a fresh binding. A mutable local
+                // is REBOUND by the match (assigned the scrutinee), which is the
+                // same unification. Module-level bindings and mvars are not
+                // locals at the VM level and never pin.
+                if self.in_match_pattern
+                    && self.fn_local_names.contains(&ident.node)
+                {
+                    if let Some((existing_ty, _mutable)) = self.env.lookup(&ident.node).cloned() {
+                        self.unify_at(expected.clone(), existing_ty, ident.span);
+                        return Ok(());
+                    }
+                }
+                self.fn_local_names.insert(ident.node.clone());
                 self.env.bind(ident.node.clone(), expected.clone(), false);
                 Ok(())
             }
@@ -10476,6 +10670,24 @@ impl<'a> InferCtx<'a> {
                         }
                     }
                     Ok(())
+                } else if matches!(fields, VariantPatternFields::Unit) {
+                    // Not a constructor: a capitalized unit pattern may name a
+                    // compile-time constant, which matches by equality like a
+                    // literal pattern. Its type is in the environment.
+                    let resolved = self.env.resolve_type_name(&name.node);
+                    if let Some((ty, _)) = self.env.lookup(&resolved)
+                        .or_else(|| self.env.lookup(&name.node))
+                    {
+                        let ty = ty.clone();
+                        self.unify(expected.clone(), ty);
+                        Ok(())
+                    } else if let Some(ty) = self.env.lookup_constant_type(&name.node) {
+                        let ty = ty.clone();
+                        self.unify(expected.clone(), ty);
+                        Ok(())
+                    } else {
+                        Err(TypeError::UnknownConstructor(name.node.clone()))
+                    }
                 } else {
                     Err(TypeError::UnknownConstructor(name.node.clone()))
                 }
@@ -10985,8 +11197,13 @@ impl<'a> InferCtx<'a> {
     ) -> Result<(), TypeError> {
         let saved_bindings = self.env.bindings.clone();
 
-        // Infer pattern against scrutinee
-        self.infer_pattern(&arm.pattern, scrutinee_ty)?;
+        // Infer pattern against scrutinee (with pinning semantics for
+        // pattern variables that name existing immutable locals).
+        let saved_in_match_pattern = self.in_match_pattern;
+        self.in_match_pattern = true;
+        let pattern_result = self.infer_pattern(&arm.pattern, scrutinee_ty);
+        self.in_match_pattern = saved_in_match_pattern;
+        pattern_result?;
 
         // After pattern inference, set current_declared_return_type so that constructor
         // expressions in the arm body can be disambiguated when multiple variant types
@@ -11037,7 +11254,10 @@ impl<'a> InferCtx<'a> {
         // Skip the unification to avoid false type mismatches with non-Unit arms.
         if !arm_has_return || body_ty != Type::Unit {
             // Point a mismatching arm at its own body, not the whole function.
-            self.unify_at(body_ty.clone(), result_ty.clone(), arm.body.span());
+            // Convention is unify(expected, found): the match's result type is
+            // what the context demands, the arm body is what was found, so a
+            // mismatching arm reads "expected <return type>, found <arm type>".
+            self.unify_at(result_ty.clone(), body_ty.clone(), arm.body.span());
         }
 
         // Restore the declared return type after body inference.
@@ -12096,6 +12316,10 @@ impl<'a> InferCtx<'a> {
     /// Infer types for a function clause.
     fn infer_clause(&mut self, clause: &FnClause) -> Result<(Vec<Type>, Type), TypeError> {
         let saved_bindings = self.env.bindings.clone();
+        // Fresh set of function-local names for this clause (pattern pinning):
+        // env.bindings may hold module-level values and residue from earlier
+        // inference, which must never pin.
+        self.fn_local_names.clear();
         let func_name = self.current_function.clone().unwrap_or_default();
 
         let mut param_types = Vec::new();

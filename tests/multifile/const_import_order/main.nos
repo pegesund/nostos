@@ -1,0 +1,7 @@
+# expect: "PI = 3.14159; area = 28.274309999999996"
+# pub consts must be importable via wildcard regardless of module compile order
+# (constants used to be registered only at full-compile time, so a module that
+# compiled before its dependency could not see the dependency's consts).
+use zmath.*
+
+main() = "PI = " ++ show(PI) ++ "; area = " ++ show(circleArea(3.0))

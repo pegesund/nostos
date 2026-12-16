@@ -1,0 +1,12 @@
+# expect_error: unknown template field `~fn.arity`
+# A template that reads a nonexistent compile-time field on its fn parameter
+# must say which field is wrong and list the real ones, not dump raw AST.
+template traced(fn) = quote {
+    msg = "n=${~fn.arity}"
+    ~fn.body
+}
+
+@traced
+f() -> Int = 1
+
+main() = f()

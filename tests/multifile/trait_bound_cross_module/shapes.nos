@@ -1,0 +1,5 @@
+pub trait Area
+    area(self) -> Float
+end
+
+pub type Circle = { r: Float }

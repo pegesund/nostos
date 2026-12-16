@@ -1,0 +1,12 @@
+# expect_error: has no field age
+# A generic field accessor called with a List must fail at compile
+# time even while the list's element type is an open var: List[?a]
+# has no fields whatever ?a becomes (was suppressed as "has type
+# vars" and crashed at runtime in GetField).
+
+getAge(r) = r.age
+
+main() = {
+    xs = [1, 2]
+    getAge(xs)
+}

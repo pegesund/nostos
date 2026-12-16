@@ -1,0 +1,16 @@
+# expect_error: type mismatch
+# Concretizing a generic writer's receiver (User) must also pin the
+# bound's result letter to the field's type: n IS Int, so passing a
+# String must fail at compile time (used to panic at runtime).
+
+var type User = { name: String, age: Int }
+
+setAge(u, n) = {
+    u.age = n
+    u
+}
+
+main() = {
+    setAge(User("a", 1), "young")
+    0
+}

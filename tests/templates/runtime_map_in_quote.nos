@@ -1,0 +1,14 @@
+# expect: "[2, 3];a-b"
+# A list LITERAL in a quote keeps runtime semantics for .map()/.join(), even
+# when its elements contain splices; only a spliced receiver
+# ((~typeDef.fields).map(...)) is compile-time iterated.
+template m(fn) = quote {
+    xs = [~fn.body, 2].map(x => x + 1)
+    j = ["a", "b"].join("-")
+    "${show(xs)};${j}"
+}
+
+@m
+f(x: Int) = x
+
+main() = f(1)

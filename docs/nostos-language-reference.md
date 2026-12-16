@@ -414,9 +414,9 @@ earlyExit(x) = {
 factorial(0) = 1
 factorial(n) = n * factorial(n - 1)
 
-# List patterns
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# List patterns (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 
 # The clauses are tried in order
 ```
@@ -446,15 +446,18 @@ myMap = %{"a": 1, "b": 2}
 myMap = {"a": 1, "b": 2}  # Error!
 ```
 
-### Indexing with `[]` vs `.get()`
+### Indexing with `[]` vs `.lookup()`
 ```nostos
-# Direct indexing (may panic)
-list[0]       # First element, panics if empty
-map["key"]    # Value for key, panics if missing
+# Direct indexing
+list[0]       # First element, THROWS if out of bounds
+map["key"]    # Value for key, returns () if missing (does NOT throw)
 
 # Safe access with Option
 list.lookup(0)    # Some(first) or None
 map.lookup("key") # Some(value) or None
+
+# Throwing access for maps
+Map.getOrThrow(map, "key")  # value, throws if missing
 ```
 
 ## Common Runtime Errors
@@ -567,6 +570,11 @@ show(42)                # "42" (any value to string)
 # Concatenation
 "Hello" ++ " " ++ "World"  # "Hello World"
 
+# Interpolation: ${expr} embeds any expression (values are shown like show())
+name = "World"
+"Hello ${name}, ${1 + 1} things"   # "Hello World, 2 things"
+"literal \${not interpolated}"     # escape with \$ for a literal ${...}
+
 # Characters
 s.chars()                        # List of Char
 s.chars().map(c => c.toInt())    # List of Unicode code points
@@ -638,14 +646,20 @@ Set.fromList(list)      # Set with unique elements
 map = %{"a": 1, "b": 2, "c": 3}
 
 # Access
-map["a"]                # 1 (panics if missing)
-map.get("a")            # Some(1) or None
-map.getOrElse("x", 0)   # 0 (default if missing)
+map["a"]                      # 1 (returns () if missing - does NOT throw)
+map.get("a")                  # 1 (returns () if missing; prefer lookup)
+map.lookup("a")               # Some(1) or None
+map.lookup("x").unwrapOr(0)   # 0 (default if missing)
+Map.getOrThrow(map, "a")      # 1 (throws if missing)
 
 # Modify (returns new map)
 map.insert("d", 4)      # %{"a": 1, "b": 2, "c": 3, "d": 4}
 map.remove("a")         # %{"b": 2, "c": 3}
-map.update("a", v => v + 10)  # %{"a": 11, "b": 2, "c": 3}
+# Update an existing key: lookup + insert
+match map.lookup("a") {
+    Some(v) -> map.insert("a", v + 10)
+    None -> map
+}                       # %{"a": 11, "b": 2, "c": 3}
 
 # Query
 map.contains("a")       # true
@@ -788,9 +802,11 @@ match result {
 3.14.toInt()            # 3
 42.toString()           # "42"
 
-# Ranges
-(1..5)                  # [1, 2, 3, 4] (exclusive end)
-(1..=5)                 # [1, 2, 3, 4, 5] (inclusive end)
+# Ranges (bracket syntax, INCLUSIVE both ends)
+[1..5]                  # [1, 2, 3, 4, 5]
+[a..b]                  # endpoints can be expressions
+range(0, 5)             # [0, 1, 2, 3, 4] (exclusive end)
+range(0, 10, 2)         # [0, 2, 4, 6, 8] (with step)
 
 # Int is a 64-bit signed integer; arithmetic wraps on overflow.
 # Use BigInt for arbitrary precision.
@@ -1442,14 +1458,15 @@ if x > 0 then "positive" else "non-positive"
 # Match
 match value {
     0 -> "zero",
-    n if n > 0 -> "positive",
+    n when n > 0 -> "positive",
     _ -> "negative"
 }
 
 # Loops
-while condition { body }
-for item in list { body }
-(1..10).map(i => process(i))      # Prefer this
+while condition { body }          # `break value` exits with a value
+for i = 1 to 10 { body }          # numeric, end-exclusive (i = 1..9); no `for x in list`
+list.each(x => process(x))        # iterate a list
+[1..10].map(i => process(i))      # Prefer this (inclusive range)
 ```
 
 ## Pattern Matching
@@ -1470,12 +1487,55 @@ match opt {
     None -> default
 }
 
+# String prefix patterns: ["prefix" | rest] binds the remainder
+match s {
+    ["hello " | rest] -> rest       # "hello world" -> "world"
+    "" -> "empty"
+    _ -> "other"
+}
+
+# Map patterns: match on the presence (and pattern) of specific keys
+match m {
+    %{"k": v} -> v                  # matches any map holding key "k"
+    _ -> -1
+}
+
+# Constants in patterns: a capitalized unit pattern naming a
+# compile-time constant matches by equality, like a literal
+const LIMIT = 10
+match n {
+    LIMIT -> "limit"        # n == 10
+    _ -> "other"
+}
+
+# This also holds in function heads: a parameter written as a constant's
+# name pins that clause to the constant's value, enabling dispatch
+const ADMIN = 1
+role(ADMIN: Int) -> String = "admin"
+role(n: Int) -> String = "user ${n}"   # role(1) -> "admin", role(7) -> "user 7"
+
 # Guards
 match n {
-    x if x > 0 -> "positive",
-    x if x < 0 -> "negative",
+    x when x > 0 -> "positive",
+    x when x < 0 -> "negative",
     _ -> "zero"
 }
+
+# Variable pinning (Erlang-style): a pattern variable that names an existing
+# IMMUTABLE local is an equality test against that local, not a new binding.
+# The explicit form `^v` always pins, and reads clearer:
+v = 5
+match 10 { ^v -> "same", _ -> "different" }  # "different"
+match 10 { v -> "same", _ -> "different" }   # "different" (10 != 5)
+match (3, 3) { (x, x) -> "eq", _ -> "ne" }   # "eq": second x pins the first
+
+# A MUTABLE local is rebound by the match (the assignment persists after it):
+var m = 5
+match 10 { m -> m }   # matches, m is now 10
+
+# Because pins and guards can fail, neither counts as a catch-all:
+# a match needs an unguarded wildcard/fresh-variable arm (or full
+# constructor coverage) to be exhaustive.
 ```
 
 ## Collections
@@ -2538,9 +2598,9 @@ getValue(opt: Option[Int]) = match opt {
 
 # Match with guards
 classify(n: Int) = match n {
-    x if x < 0 -> "negative",
+    x when x < 0 -> "negative",
     0 -> "zero",
-    x if x > 100 -> "large",
+    x when x > 100 -> "large",
     _ -> "positive"
 }
 
@@ -2565,7 +2625,7 @@ type Person = { name: String, age: Int }
 
 greet(p: Person) = match p {
     { name: "Alice", age } -> "Hi Alice, you're " ++ show(age),
-    { name, age } if age < 18 -> "Hello young " ++ name,
+    { name, age } when age < 18 -> "Hello young " ++ name,
     { name, _ } -> "Hello " ++ name
 }
 ```
@@ -2718,9 +2778,9 @@ processItems(items: List[Int]) -> String = {
     while i < items.length() {
         item = items[i]
         category = match item {
-            x if x < 0 -> "negative",
+            x when x < 0 -> "negative",
             0 -> "zero",
-            x if x > 100 -> "large",
+            x when x > 100 -> "large",
             _ -> "normal"
         }
         result = result ++ category ++ " "
@@ -3597,9 +3657,9 @@ factorialTail(n) = go(n, 1)
 go(0, acc) = acc
 go(n, acc) = go(n - 1, n * acc)
 
-# Recursive list processing
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# Recursive list processing (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 ```
 
 ## Generic Functions
@@ -3931,6 +3991,8 @@ fetchAll(urls: List[String]) -> List[String] = {
 ## Graceful Shutdown
 
 ```nostos
+use stdlib.server.*
+
 mvar running: Bool = true
 
 handler(req) = match req.path {
@@ -4417,9 +4479,9 @@ words.groupBy(w => w.charAt(0))
 ## Recursive List Functions
 
 ```nostos
-# Sum
-sum([]) = 0
-sum([h | t]) = h + sum(t)
+# Sum (sumList: a bare `sum` would shadow the builtin)
+sumList([]) = 0
+sumList([h | t]) = h + sumList(t)
 
 # Length
 len([]) = 0
@@ -4549,6 +4611,11 @@ pub type User = { name: String, email: String }
 # Public constant
 pub const MAX_USERS = 100
 
+# Constants fold at compile time and may reference earlier constants
+const BASE = 2
+const SCALED = BASE * 3 + 1          # 7
+const GREETING = "hel" ++ "lo"       # "hello"
+
 # Public trait
 pub trait Serializable
     serialize(self) -> String
@@ -4568,14 +4635,14 @@ pub cube(x: Float) = x * x * x
 
 pub circleArea(radius: Float) = PI * square(radius)
 
-# Private helper
-clamp(x, min, max) = {
-    if x < min then min
-    else if x > max then max
+# Private helper (clampTo: a bare `clamp` would shadow stdlib.list.clamp)
+clampTo(x, lo, hi) = {
+    if x < lo then lo
+    else if x > hi then hi
     else x
 }
 
-pub clampedSquare(x: Float) = square(clamp(x, 0.0, 100.0))
+pub clampedSquare(x: Float) = square(clampTo(x, 0.0, 100.0))
 ```
 
 ```nostos
@@ -5998,7 +6065,7 @@ end
 
 ```nostos
 trait Printable
-    print(self) -> String
+    describe(self) -> String  # `print` would shadow the builtin
 end
 
 trait Sortable
@@ -6024,8 +6091,8 @@ printAndCompare[T: Show + Eq](a: T, b: T) = {
     a.eq(b)
 }
 
-# Alternative syntax with when
-process(item: T) when T: Show = item.show()
+# (There is no function-level `when T: Show` clause - bounds go in the
+# brackets. `when` appears only on trait implementations, see below.)
 ```
 
 ## Generic Trait Implementations
@@ -6164,15 +6231,18 @@ end
 ## Deriving Traits
 
 ```nostos
-# Automatically derive common traits
+# Show, Eq, Ord and Hash work AUTOMATICALLY for every user type -
+# there is no `deriving (...)` clause in Nostos.
 type Point = { x: Int, y: Int }
-    deriving (Show, Eq, Hash, Copy)
+type Color = Red | Green | Blue
 
-# Now these work automatically
-p = Point(1, 2)
-p.show()            # "Point { x: 1, y: 2 }"
-p.eq(Point(1, 2))   # true
-p.hash()            # some hash value
+p = Point(x: 1, y: 2)
+p.show()                    # "Point{x: 1, y: 2}"
+p == Point(x: 1, y: 2)      # true (structural equality)
+p.hash()                    # some hash value
+Red < Blue                  # true (variant declaration order)
+[Blue, Red].sort()          # [Red, Blue]
+Set.fromList([p, p])        # one element (Hash + Eq)
 ```
 
 ---

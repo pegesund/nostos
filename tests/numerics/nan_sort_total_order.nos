@@ -1,0 +1,10 @@
+# Sorting floats containing NaN must not fail: generic comparison uses a
+# total order (NaN sorts last), while direct comparisons stay IEEE (all
+# false against NaN).
+# expect: "[-1.0, 1.0, NaN];false;false;false"
+
+main() = {
+    nan = 0.0 / 0.0
+    sorted = [nan, 1.0, -1.0].sort()
+    "${sorted};${nan < 1.0};${nan > 1.0};${nan == nan}"
+}

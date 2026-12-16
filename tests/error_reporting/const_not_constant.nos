@@ -1,0 +1,8 @@
+# A non-constant const initializer is described by kind, without an AST dump.
+# expect_error: this initializer is a function call
+
+helper() = 1
+
+const BAD = helper()
+
+main() = BAD

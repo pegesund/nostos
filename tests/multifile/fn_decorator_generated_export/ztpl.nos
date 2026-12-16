@@ -1,0 +1,4 @@
+pub template logged(fn) = quote {
+    ~fn
+    ~eval("pub " ++ ~fn.name ++ "_logged(x: Int) -> Int = { r = " ++ ~fn.name ++ "(x); r }")
+}

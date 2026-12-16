@@ -1,0 +1,3 @@
+use zbase.{BASE}
+
+pub const SCALED = BASE * 2

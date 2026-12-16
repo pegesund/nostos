@@ -1,0 +1,11 @@
+# expect: "2;1"
+# The explicit pin pattern ^v must survive the quote -> AST -> expr roundtrip.
+template m(fn) = quote {
+    v = 5
+    match ~fn.body { ^v -> 1, _ -> 2 }
+}
+
+@m
+f(x: Int) = x
+
+main() = "${f(10)};${f(5)}"

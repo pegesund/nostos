@@ -1,0 +1,16 @@
+# Imported constants pin parameters too, and a module's own constant
+# resolves in pattern position when compiled as part of a project.
+# expect: "ok;missing;code 500;local"
+
+use codes.*
+
+const LOCAL = 7
+
+describe(OK: Int) -> String = "ok"
+describe(MISSING: Int) -> String = "missing"
+describe(n: Int) -> String = "code ${n}"
+
+tag(LOCAL: Int) -> String = "local"
+tag(_: Int) -> String = "other"
+
+main() = "${describe(200)};${describe(404)};${describe(500)};${tag(7)}"
