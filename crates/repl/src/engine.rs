@@ -5245,6 +5245,12 @@ impl ReplEngine {
             }
         }
 
+        // A const that referenced a module processed later has been retried;
+        // anything still pending is genuinely unresolvable - report it.
+        if let Err(e) = self.compiler.resolve_pending_const_defs() {
+            return Err(format!("{}", e));
+        }
+
         // Pass 1.75: Forward declare ALL functions from ALL modules.
         // This creates placeholder entries in self.functions so that trait impl method
         // bodies (compiled during compile_items) can resolve imported cross-module function calls.

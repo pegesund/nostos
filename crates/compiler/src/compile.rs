@@ -1480,6 +1480,12 @@ pub struct Compiler {
     /// the module the template was defined in (hygiene), so a template can
     /// call its own module's helpers when expanded in another module.
     template_modules: HashMap<String, String>,
+    /// Const definitions whose initializers referenced constants not yet
+    /// registered (cross-module ordering); retried after later metadata passes.
+    pub(crate) pending_const_defs: Vec<(ConstDef, Vec<String>, HashMap<String, String>)>,
+    /// Module (dotted path) of the const reported by resolve_pending_const_defs,
+    /// so drivers can render the error against the right source file.
+    pub pending_const_module: Option<String>,
     /// Which functions were compiled using each compile-time-baked definition
     /// (canonical template or constant name -> qualified user function names).
     /// Lets the editor re-expand dependents when the definition changes.
@@ -1841,6 +1847,8 @@ impl Compiler {
             templates: HashMap::new(),
             template_modules: HashMap::new(),
             compile_time_users: HashMap::new(),
+            pending_const_defs: Vec::new(),
+            pending_const_module: None,
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -2603,6 +2611,8 @@ impl Compiler {
             templates: HashMap::new(),
             template_modules: HashMap::new(),
             compile_time_users: HashMap::new(),
+            pending_const_defs: Vec::new(),
+            pending_const_module: None,
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
             trait_return_type_injected: HashSet::new(),
@@ -8267,16 +8277,14 @@ impl Compiler {
         let value = self.eval_const_expr(&def.value)
             .ok_or_else(|| {
                 // Name unknown names directly instead of dumping the AST.
-                if let Expr::Record(name, fields, _) = &def.value {
-                    if fields.is_empty() {
-                        return CompileError::TypeError {
-                            message: format!(
-                                "unknown constant `{}` in const initializer",
-                                name.node
-                            ),
-                            span: def.span,
-                        };
-                    }
+                if let Some(unknown) = self.find_unknown_const_name(&def.value) {
+                    return CompileError::TypeError {
+                        message: format!(
+                            "unknown constant `{}` in const initializer",
+                            unknown
+                        ),
+                        span: def.span,
+                    };
                 }
                 CompileError::NotImplemented {
                     feature: format!("const value must be a compile-time constant expression (literals, consts, arithmetic, ++), got: {:?}", def.value),
@@ -8291,6 +8299,28 @@ impl Compiler {
         });
 
         Ok(())
+    }
+
+    /// Find the first capitalized bare name in a const initializer that does
+    /// not resolve to a constant, constructor or type - for error reporting.
+    fn find_unknown_const_name(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Record(name, fields, _) if fields.is_empty() => {
+                let resolved = self.resolve_name(&name.node);
+                let known = self.constants.contains_key(&resolved)
+                    || self.constants.contains_key(&name.node)
+                    || self.known_constructors.contains(&resolved)
+                    || self.known_constructors.contains(&name.node)
+                    || self.types.contains_key(&resolved)
+                    || self.types.contains_key(&name.node);
+                if known { None } else { Some(name.node.clone()) }
+            }
+            Expr::BinOp(l, _, r, _) => self
+                .find_unknown_const_name(l)
+                .or_else(|| self.find_unknown_const_name(r)),
+            Expr::UnaryOp(_, inner, _) => self.find_unknown_const_name(inner),
+            _ => None,
+        }
     }
 
     /// Look up a constant's literal value by (possibly unqualified) name.
@@ -30773,7 +30803,12 @@ impl Compiler {
                         });
                         let exists_as_type = self.type_visibility.contains_key(&qualified_name);
                         let exists_as_trait = self.trait_defs.contains_key(&qualified_name);
-                        let exists_as_constant = self.constants.contains_key(&qualified_name);
+                        let exists_as_constant = self.constants.contains_key(&qualified_name)
+                            // A const awaiting cross-module resolution still exists;
+                            // resolve_pending_const_defs reports it if truly broken.
+                            || self.pending_const_defs.iter().any(|(def, path, _)| {
+                                def.name.node == item.name.node && path.join(".") == module_path
+                            });
                         let exists_as_binding = self.top_level_bindings.contains_key(&qualified_name);
                         let exists_as_mvar = self.mvar_visibility.contains_key(&qualified_name);
                         if exists_as_mvar

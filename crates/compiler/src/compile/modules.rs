@@ -3477,6 +3477,50 @@ impl Compiler {
 
     /// Pre-register type names and visibility from a module.
     /// Called BEFORE pre_register_module_metadata so that `use module.*` statements
+    /// Retry deferred const definitions (cross-module const references whose
+    /// defining module had not been processed yet). Runs to fixpoint; each
+    /// entry is retried under its own module path and import context.
+    pub fn retry_pending_const_defs(&mut self) {
+        loop {
+            let pending = std::mem::take(&mut self.pending_const_defs);
+            if pending.is_empty() {
+                return;
+            }
+            let before = pending.len();
+            let saved_path = self.module_path.clone();
+            let saved_imports = self.imports.clone();
+            for (const_def, module_path, imports) in pending {
+                self.module_path = module_path.clone();
+                self.imports = imports.clone();
+                if self.compile_const_def(&const_def).is_err() {
+                    self.pending_const_defs.push((const_def, module_path, imports));
+                }
+            }
+            self.module_path = saved_path;
+            self.imports = saved_imports;
+            if self.pending_const_defs.len() >= before {
+                return; // no progress
+            }
+        }
+    }
+
+    /// Report the first const definition that is still unresolvable after all
+    /// modules' metadata passes. Call after the last pre_register_module_metadata.
+    pub fn resolve_pending_const_defs(&mut self) -> Result<(), CompileError> {
+        self.retry_pending_const_defs();
+        let pending = std::mem::take(&mut self.pending_const_defs);
+        if let Some((const_def, module_path, imports)) = pending.into_iter().next() {
+            self.pending_const_module = Some(module_path.join("."));
+            let saved_path = std::mem::replace(&mut self.module_path, module_path);
+            let saved_imports = std::mem::replace(&mut self.imports, imports);
+            let result = self.compile_const_def(&const_def);
+            self.module_path = saved_path;
+            self.imports = saved_imports;
+            result?;
+        }
+        Ok(())
+    }
+
     /// Pre-register top-level value bindings (e.g., `pub pi = 3.14159`) from a module
     /// so that `use module.pi` in other modules can find them regardless of compilation order.
     /// This must be called for ALL modules before any use-statement processing (Pass 1.5b).
@@ -3812,15 +3856,6 @@ impl Compiler {
             }
         }
 
-        // Pre-register constants so that `use module.{CONST}` and `use module.*`
-        // in other modules can resolve them regardless of module compile order.
-        // (compile_const_def is idempotent: it just inserts into self.constants.)
-        for item in &module.items {
-            if let Item::ConstDef(const_def) = item {
-                self.compile_const_def(const_def)?;
-            }
-        }
-
         // Process use statements (needed for import resolution in trait impls)
         let mut deferred_use_stmts: Vec<&nostos_syntax::ast::UseStmt> = Vec::new();
         for item in &module.items {
@@ -3882,6 +3917,25 @@ impl Compiler {
                 self.pre_register_trait_impl(trait_impl)?;
             }
         }
+
+        // Compile const definitions now that this module's imports are set up:
+        // a const may reference a constant imported from another module. A
+        // const whose dependency lives in a module whose metadata pass has not
+        // run yet is deferred (with this module's import context) and retried
+        // after each later module's metadata pass; resolve_pending_const_defs
+        // reports what is still unresolvable at the end.
+        for item in &module.items {
+            if let Item::ConstDef(const_def) = item {
+                if self.compile_const_def(const_def).is_err() {
+                    self.pending_const_defs.push((
+                        const_def.clone(),
+                        self.module_path.clone(),
+                        self.imports.clone(),
+                    ));
+                }
+            }
+        }
+        self.retry_pending_const_defs();
 
         // Save per-module imports for batch inference before restoring.
         // This allows batch inference to set up correct function_aliases per module.

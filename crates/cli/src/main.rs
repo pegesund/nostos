@@ -3461,6 +3461,18 @@ fn main() -> ExitCode {
             }
         }
 
+        // A const that referenced a module processed later has been retried;
+        // anything still pending is genuinely unresolvable - report it.
+        if let Err(e) = compiler.resolve_pending_const_defs() {
+            let source_error = e.to_source_error();
+            let culprit = compiler.pending_const_module.clone().unwrap_or_default();
+            let parsed = parsed_modules.iter()
+                .find(|p| p.module_path.join(".") == culprit)
+                .unwrap_or(&parsed_modules[0]);
+            report_error(&source_error, parsed.path.to_str().unwrap_or("unknown"), &parsed.source, json_errors);
+            return ExitCode::FAILURE;
+        }
+
         // Pass 1.75: Forward declare ALL functions from ALL modules.
         // Creates placeholder entries in self.functions so that trait impl method
         // bodies (compiled during compile_items) can resolve imported cross-module function calls.
