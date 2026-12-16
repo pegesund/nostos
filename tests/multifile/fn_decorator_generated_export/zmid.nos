@@ -1,0 +1,4 @@
+use ztpl.*
+
+@logged
+pub double(x: Int) -> Int = x * 2

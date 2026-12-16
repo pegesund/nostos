@@ -3425,6 +3425,13 @@ fn main() -> ExitCode {
             compiler.pre_register_module_bindings(&parsed.module, parsed.module_path.clone());
         }
 
+        // Pass 1.5a4: Pre-register decorator-generated function names from ALL
+        // modules (templates are all known after Pass 1.5a3), so that use
+        // statements validated in Pass 1.5b can resolve them.
+        for parsed in &parsed_modules {
+            compiler.pre_register_decorator_generated_fns(&parsed.module, parsed.module_path.clone());
+        }
+
         // Pass 1.5a2: Compile ALL type definitions from ALL modules.
         // This must happen before Pass 1.5b so that trait impl registration can
         // determine if a type is generic (has type parameters). Without this,

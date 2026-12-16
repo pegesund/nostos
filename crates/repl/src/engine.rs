@@ -5226,6 +5226,13 @@ impl ReplEngine {
             self.compiler.pre_register_module_bindings(&parsed.module, parsed.components.clone());
         }
 
+        // Pass 1.5a4: Pre-register decorator-generated function names from ALL
+        // modules (templates are all known after Pass 1.5a3), so that use
+        // statements validated in Pass 1.5b can resolve them.
+        for parsed in &parsed_modules {
+            self.compiler.pre_register_decorator_generated_fns(&parsed.module, parsed.components.clone());
+        }
+
         // Pass 1.5b: Pre-register metadata (use stmts, traits, trait impls) from ALL modules
         // before compiling any function bodies. This ensures trait methods from module A
         // are visible when compiling trait impl bodies in module B, regardless of
@@ -20786,6 +20793,35 @@ mod lsp_integration_tests {
         let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fn_decorator_generated_fn_importable() {
+        // A fn decorator that splices ~fn plus an ~eval-generated sibling
+        // function: the generated function must be importable from another
+        // module (wildcard and named) in the LSP's load_directory path.
+        let dir = create_temp_dir("fn_decorator_generated_export");
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub template logged(fn) = quote {\n    ~fn\n    ~eval(\"pub \" ++ ~fn.name ++ \"_logged(x: Int) -> Int = { r = \" ++ ~fn.name ++ \"(x); r }\")\n}\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("zmid.nos"),
+            "use ztpl.*\n\n@logged\npub double(x: Int) -> Int = x * 2\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("main.nos"),
+            "use zmid.*\nuse zmid.{double_logged}\n\nmain() = \"${double_logged(21)};${double(5)}\"\n",
+        ).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, st)| st.contains("Error")),
+            "generated fn import must compile cleanly, got {:?}",
+            status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

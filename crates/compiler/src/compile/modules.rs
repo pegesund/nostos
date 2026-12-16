@@ -3606,6 +3606,44 @@ impl Compiler {
     /// `use types.*` and `type DrawCmd = Draw(Shape, Color)`, the Color type from
     /// types.nos must be visible in type_visibility before canvas.nos processes
     /// its use statement.
+    /// Pass 1.5a4: a decorated function may GENERATE additional functions
+    /// (a fn-decorator template that splices ~eval'd definitions). `use`
+    /// statements are validated in pass 1.5b against function_visibility,
+    /// so the generated names must be registered before that. Runs after
+    /// pre_register_module_bindings so templates from every module are
+    /// known. Expansion errors are deliberately ignored here; the compile
+    /// phase reports them with proper spans.
+    pub fn pre_register_decorator_generated_fns(&mut self, module: &Module, module_path: Vec<String>) {
+        let old_module_path = std::mem::replace(&mut self.module_path, module_path);
+        self.pre_register_decorator_generated_fns_in_items(&module.items);
+        self.module_path = old_module_path;
+    }
+
+    fn pre_register_decorator_generated_fns_in_items(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::FnDef(fn_def) if !fn_def.is_template && !fn_def.decorators.is_empty() => {
+                    if let Ok((_, generated)) = self.apply_decorators(fn_def) {
+                        for gen_fn in &generated {
+                            let _ = self.register_fn_def_signature(gen_fn);
+                            let qualified = self.qualify_name(&gen_fn.name.node);
+                            // Never downgrade an existing Public entry.
+                            if !matches!(self.function_visibility.get(&qualified), Some(Visibility::Public)) {
+                                self.function_visibility.insert(qualified, gen_fn.visibility);
+                            }
+                        }
+                    }
+                }
+                Item::ModuleDef(module_def) => {
+                    self.module_path.push(module_def.name.node.clone());
+                    self.pre_register_decorator_generated_fns_in_items(&module_def.items);
+                    self.module_path.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn pre_register_module_type_names(&mut self, module: &Module, module_path: Vec<String>) {
         use nostos_syntax::ast::{Item, Visibility};
 

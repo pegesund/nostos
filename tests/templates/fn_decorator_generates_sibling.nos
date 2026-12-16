@@ -1,0 +1,22 @@
+# expect: "12;7;42"
+# A fn decorator template may splice ~fn and ~eval-generate sibling
+# functions; both orderings (~fn first and ~fn last) must work and the
+# generated function must be callable.
+
+template tagged(fn) = quote {
+    ~eval("pub " ++ ~fn.name ++ "_tag() -> Int = 7")
+    ~fn
+}
+
+template logged(fn) = quote {
+    ~fn
+    ~eval("pub " ++ ~fn.name ++ "_logged(x: Int) -> Int = { r = " ++ ~fn.name ++ "(x); r }")
+}
+
+@tagged
+triple(x: Int) -> Int = x * 3
+
+@logged
+double(x: Int) -> Int = x * 2
+
+main() = "${triple(4)};${triple_tag()};${double_logged(21)}"

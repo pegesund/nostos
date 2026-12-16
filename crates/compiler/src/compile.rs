@@ -3369,7 +3369,7 @@ impl Compiler {
         use value::AstKind;
 
         match &ast.kind {
-            AstKind::FnDef { name, params, body, return_type } => {
+            AstKind::FnDef { name, params, body, return_type, .. } => {
                 let fn_params: Vec<FnParam> = params.iter()
                     .map(|(pname, pty)| FnParam {
                         pattern: Pattern::Var(Spanned::new(pname.clone(), Span::default())),
@@ -3650,7 +3650,7 @@ impl Compiler {
                     ))
                     .collect(),
             },
-            AstKind::FnDef { name, params, body, return_type } => {
+            AstKind::FnDef { name, params, body, return_type, is_pub } => {
                 let mut scope: HashSet<String> =
                     params.iter().map(|(n, _)| n.clone()).collect();
                 scope.insert(name.clone());
@@ -3662,6 +3662,7 @@ impl Compiler {
                     params: params.clone(),
                     body,
                     return_type: return_type.clone(),
+                    is_pub: *is_pub,
                 }
             }
             AstKind::TraitImpl { trait_name, type_name, methods } => AstKind::TraitImpl {
@@ -3884,6 +3885,7 @@ impl Compiler {
                     body: Box::new(self.expr_to_ast_value(&clause.body)),
                     return_type: clause.return_type.as_ref()
                         .map(|t| self.type_expr_to_string(t)),
+                    is_pub: matches!(current_def.visibility, Visibility::Public),
                 });
                 substitutions.insert(params[0].clone(), fn_ast);
 
@@ -3903,7 +3905,7 @@ impl Compiler {
                     );
                     let expanded_ast = self.substitute_splices_in_ast(&quote_ast, &substitutions);
                     // Extract body expression and any generated functions
-                    self.extract_body_and_generated_fns(&expanded_ast, decorator)?
+                    self.extract_body_and_generated_fns(&expanded_ast, decorator, &current_def.name.node)?
                 } else {
                     // For non-quote bodies, substitute variable references
                     (self.substitute_vars_in_expr(template_body, &substitutions)?, vec![])
@@ -3944,7 +3946,7 @@ impl Compiler {
 
     /// Extract the body expression and any generated function definitions from an expanded AST.
     /// Handles AstKind::Items containing both expressions and FnDefs.
-    fn extract_body_and_generated_fns(&self, ast: &AstValue, decorator: &Decorator) -> Result<(Expr, Vec<FnDef>), CompileError> {
+    fn extract_body_and_generated_fns(&self, ast: &AstValue, decorator: &Decorator, decorated_name: &str) -> Result<(Expr, Vec<FnDef>), CompileError> {
         use value::AstKind;
 
         match &ast.kind {
@@ -3996,16 +3998,63 @@ impl Compiler {
             AstKind::Block { stmts, result } => {
                 let mut generated_fns = Vec::new();
                 let mut non_fndef_stmts = Vec::new();
+                let mut decorated_body: Option<Expr> = None;
 
-                // Separate FnDefs from other statements
+                // Separate FnDefs from other statements. A FnDef whose name is
+                // the decorated function's own (a spliced ~fn) is not a new
+                // function: its body becomes the decorated function's body.
                 for stmt in stmts {
-                    if let AstKind::FnDef { .. } = &stmt.kind {
-                        if let Some(fn_def) = self.ast_fndef_to_fndef(stmt)? {
+                    if let AstKind::FnDef { name, body, .. } = &stmt.kind {
+                        if name == decorated_name {
+                            decorated_body = Some(self.ast_value_to_expr(body)?);
+                        } else if let Some(fn_def) = self.ast_fndef_to_fndef(stmt)? {
                             generated_fns.push(fn_def);
                         }
                     } else {
                         // Keep non-FnDef statements (let bindings, etc.)
                         non_fndef_stmts.push(stmt.clone());
+                    }
+                }
+
+                // The result slot may also hold a FnDef: a quote ending in a
+                // spliced ~fn or an eval that defines a function.
+                if let AstKind::FnDef { name, body, .. } = &result.kind {
+                    if name == decorated_name {
+                        decorated_body = Some(self.ast_value_to_expr(body)?);
+                    } else if let Some(fn_def) = self.ast_fndef_to_fndef(result)? {
+                        generated_fns.push(fn_def);
+                    }
+                    let body = match decorated_body {
+                        Some(b) => {
+                            if non_fndef_stmts.is_empty() {
+                                b
+                            } else {
+                                let mut block_stmts: Vec<Stmt> = Vec::new();
+                                for st in &non_fndef_stmts {
+                                    block_stmts.push(Stmt::Expr(self.ast_value_to_expr(st)?));
+                                }
+                                block_stmts.push(Stmt::Expr(b.clone()));
+                                Expr::Block(block_stmts, Span { file_id: result.file_id, start: result.start, end: result.end })
+                            }
+                        }
+                        None => {
+                            return Err(CompileError::TypeError {
+                                message: format!(
+                                    "decorator @{} generates functions but doesn't keep or redefine the decorated function `{}`; splice ~fn (or a definition of `{}`) in the quote",
+                                    decorator.name.node, decorated_name, decorated_name
+                                ),
+                                span: decorator.span,
+                            });
+                        }
+                    };
+                    return Ok((body, generated_fns));
+                }
+
+                // A spliced ~fn among the statements with a Unit result
+                // keeps the decorated body.
+                if let Some(b) = decorated_body {
+                    if non_fndef_stmts.is_empty() && matches!(result.kind, AstKind::Unit) {
+                        return Ok((b, generated_fns));
                     }
                 }
 
@@ -4048,7 +4097,7 @@ impl Compiler {
     fn ast_fndef_to_fndef(&self, ast: &AstValue) -> Result<Option<FnDef>, CompileError> {
         use value::AstKind;
 
-        if let AstKind::FnDef { name, params, body, return_type } = &ast.kind {
+        if let AstKind::FnDef { name, params, body, return_type, is_pub } = &ast.kind {
             // Convert params
             let fn_params: Vec<FnParam> = params.iter()
                 .map(|(pname, ptype)| {
@@ -4070,7 +4119,7 @@ impl Compiler {
             let ret_type = return_type.as_ref().map(|t| self.string_to_type_expr(t));
 
             Ok(Some(FnDef {
-                visibility: Visibility::Private,
+                visibility: if *is_pub { Visibility::Public } else { Visibility::Private },
                 doc: None,
                 decorators: vec![],
                 name: Ident {
@@ -4127,7 +4176,7 @@ impl Compiler {
                     if let AstKind::Var(var_name) = &expr.kind {
                         if let Some(ast_value) = substitutions.get(var_name) {
                             // Compile-time field access on FnDef AST
-                            if let AstKind::FnDef { name, params, body, return_type } = &ast_value.kind {
+                            if let AstKind::FnDef { name, params, body, return_type, .. } = &ast_value.kind {
                                 match field.as_str() {
                                     "name" => return AstValue::new(AstKind::String(name.clone())),
                                     "params" => {
@@ -4595,7 +4644,7 @@ impl Compiler {
                             }
                         }
                     }
-                    AstKind::FnDef { name, params, body, return_type } => {
+                    AstKind::FnDef { name, params, body, return_type, .. } => {
                         // Field access on FnDef (e.g., fn.name, fn.params, fn.body, fn.returnType)
                         match field.as_str() {
                             "name" => return AstValue::new(AstKind::String(name.clone())),
@@ -4755,11 +4804,12 @@ impl Compiler {
                     AstKind::PatternRange { .. } | AstKind::PatternUnsupported(_)) => kind.clone(),
 
             // FnDef - recursively process the body
-            AstKind::FnDef { name, params, body, return_type } => AstKind::FnDef {
+            AstKind::FnDef { name, params, body, return_type, is_pub } => AstKind::FnDef {
                 name: name.clone(),
                 params: params.clone(),
                 body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
                 return_type: return_type.clone(),
+                is_pub: *is_pub,
             },
 
             // Try/catch - recursively process body, arms, and finally
@@ -5621,6 +5671,7 @@ impl Compiler {
                         params,
                         body: Box::new(body),
                         return_type,
+                        is_pub: matches!(fn_def.visibility, Visibility::Public),
                     }));
                 }
                 Item::TypeDef(type_def) => {
@@ -5659,6 +5710,7 @@ impl Compiler {
                                 params,
                                 body: Box::new(body),
                                 return_type,
+                                is_pub: false,
                             })
                         })
                         .collect();

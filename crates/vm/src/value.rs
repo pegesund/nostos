@@ -368,6 +368,9 @@ pub enum AstKind {
         params: Vec<(String, Option<String>)>, // (name, optional type)
         body: Box<AstValue>,
         return_type: Option<String>,
+        /// Whether the definition was written `pub` (kept so generated
+        /// functions keep their declared visibility).
+        is_pub: bool,
     },
 
     // === Type definition (for type decorators) ===
@@ -621,7 +624,7 @@ impl fmt::Display for AstValue {
                 Ok(())
             }
             AstKind::Throw(inner) => write!(f, "throw {}", inner),
-            AstKind::FnDef { name, params, body, return_type } => {
+            AstKind::FnDef { name, params, body, return_type, .. } => {
                 write!(f, "{}(", name)?;
                 for (i, (pname, pty)) in params.iter().enumerate() {
                     if i > 0 { write!(f, ", ")?; }
