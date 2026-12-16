@@ -3010,6 +3010,28 @@ impl Compiler {
             }
         }
 
+        // Mvars imported with `use module.{name}` / `use module.*` are read and
+        // written under their short names too; without this binding their type
+        // never reaches inference and errors like `Int + string_mvar` survive
+        // to runtime. module_imports carries the per-module aliases saved in
+        // pass 1.5b (imports themselves are restored between modules).
+        if !current_module_prefix.is_empty() {
+            let module_key = current_module_prefix.trim_end_matches('.').to_string();
+            if let Some(mod_imports) = self.module_imports.get(&module_key) {
+                for (short, qualified) in mod_imports {
+                    if let Some(mvar_info) = self.mvars.get(qualified) {
+                        if !env.bindings.contains_key(short.as_str()) {
+                            let mvar_type = self.type_name_to_type(&mvar_info.type_name);
+                            if mvar_type.is_concrete() {
+                                env.functions.remove(short.as_str());
+                                env.bind(short.clone(), mvar_type, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Infer top-level binding types and register them in the environment.
         // For annotated bindings, use the annotation directly. For unannotated bindings,
         // run HM inference on the binding expression in a separate context to determine the type

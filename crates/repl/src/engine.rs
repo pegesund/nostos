@@ -6467,6 +6467,23 @@ impl ReplEngine {
             self.compiler.remove_function(&qualified);
         }
 
+        // A changed or deleted type definition must be deregistered, or
+        // compile_type_def's idempotency skip keeps the OLD definition and
+        // dependents keep compiling against it.
+        for item in &module.items {
+            if let nostos_syntax::ast::Item::TypeDef(type_def) = item {
+                if to_add_or_update.iter().any(|n| n == &type_def.name.node) {
+                    let qualified = format!("{}{}", prefix, type_def.name.node);
+                    eprintln!("LSP: Removing old type before update: {}", qualified);
+                    self.compiler.remove_type(&qualified);
+                }
+            }
+        }
+        for fn_name in &to_delete {
+            let qualified = format!("{}{}", prefix, fn_name);
+            self.compiler.remove_type(&qualified);
+        }
+
 
         // Update hashes
         let mut new_hashes = HashMap::new();
@@ -6685,6 +6702,32 @@ impl ReplEngine {
                         );
                     }
                     self.mark_dependents_stale(&user, &format!("{} changed", qualified));
+                }
+
+                // Types and mvars have no call-graph edges and no per-use
+                // tracking: invalidate every function in modules importing
+                // this one, so their next recheck recompiles against the
+                // new definition.
+                if self.compiler.is_type_or_mvar(&qualified) {
+                    for importer in self.compiler.modules_importing(module_name) {
+                        let importer_prefix = format!("{}.", importer);
+                        let targets: Vec<String> = self.compile_status.keys()
+                            .filter(|k| k.starts_with(&importer_prefix))
+                            .cloned()
+                            .collect();
+                        for target in targets {
+                            if self.compile_status.get(&target).is_some_and(|st| st.is_ok()) {
+                                eprintln!("LSP: {} changed, marking importer fn {} stale", qualified, target);
+                                self.compile_status.insert(
+                                    target,
+                                    CompileStatus::Stale {
+                                        reason: format!("{} changed", qualified),
+                                        depends_on: vec![qualified.clone()],
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -20735,6 +20778,57 @@ mod lsp_integration_tests {
         assert!(
             status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
             "changing the binding's type must surface an error in the dependent, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mvar_type_edit_updates_dependents_in_editor() {
+        // Changing an mvar's declared type must surface in modules that read it.
+        let dir = create_temp_dir("mvar_edit_dependents");
+        std::fs::write(dir.join("zm.nos"), "pub mvar counter: Int = 0\n").unwrap();
+        let main_src = "use zm.{counter}\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(4)\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        let edited = "pub mvar counter: String = \"x\"\n";
+        let _ = engine.recompile_module_with_content("zm", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "changing the mvar's type must surface an error in the dependent, got {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_type_field_edit_updates_dependents_in_editor() {
+        // Renaming a record field in module A must surface an error in a
+        // module that constructs the record with the old field name.
+        let dir = create_temp_dir("typedef_edit_dependents");
+        std::fs::write(dir.join("zt.nos"), "pub type Point = { x: Int, y: Int }\n").unwrap();
+        let main_src = "use zt.{Point}\n\nmk() -> Point = Point(x: 1, y: 2)\n\nmain() = mk().x\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "initial project reported errors: {:?}", status
+        );
+        let edited = "pub type Point = { px: Int, py: Int }\n";
+        let _ = engine.recompile_module_with_content("zt", edited);
+        let _ = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        assert!(
+            status.iter().any(|(n, s)| n.contains("main") && (s.contains("Error") || s.contains("Stale"))),
+            "renaming the record's fields must surface an error in the dependent, got {:?}", status
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

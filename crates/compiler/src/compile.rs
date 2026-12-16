@@ -3700,6 +3700,26 @@ impl Compiler {
         self.compile_time_users.entry(canonical).or_default().insert(user_fn);
     }
 
+    /// Is this qualified name a registered type or mvar? Their uses are not
+    /// call-graph edges, so editors must invalidate importing modules broadly.
+    pub fn is_type_or_mvar(&self, qualified: &str) -> bool {
+        self.types.contains_key(qualified)
+            || self.type_visibility.contains_key(qualified)
+            || self.mvars.contains_key(qualified)
+            || self.mvar_visibility.contains_key(qualified)
+    }
+
+    /// Modules whose `use` statements import from `module` (exact prefix match).
+    pub fn modules_importing(&self, module: &str) -> Vec<String> {
+        self.module_import_prefixes
+            .iter()
+            .filter(|(_, prefixes)| prefixes.iter().any(|p| {
+                p == module || p.starts_with(&format!("{}.", module))
+            }))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Qualified names of the functions compiled using this compile-time
     /// definition (template or constant).
     pub fn get_compile_time_users(&self, name: &str) -> Vec<String> {
