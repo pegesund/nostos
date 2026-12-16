@@ -20834,6 +20834,25 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_imported_mvar_type_error_in_live_check() {
+        // The live-diagnostics path (scratch compiler) must also see imported
+        // mvar types: Int + String-mvar is a diagnostic, not a clean pass.
+        let dir = create_temp_dir("mvar_live_check");
+        std::fs::write(dir.join("zm.nos"), "pub mvar counter: String = \"x\"\n").unwrap();
+        let good_src = "use zm.{counter}\n\nmain() = counter\n";
+        std::fs::write(dir.join("main.nos"), good_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let bad_src = "use zm.{counter}\n\ncalc(x: Int) -> Int = x + counter\n\nmain() = calc(4)\n";
+        let diags = engine.check_module_diagnostics("main", bad_src);
+        assert!(
+            diags.iter().any(|d| d.message.contains("Int") || d.message.contains("String")),
+            "live check must flag Int + String-mvar, got {:?}", diags
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_ctor_ambiguity_resolved_by_imports_in_editor() {
         // Two sibling modules define a constructor named Mark; a file that
         // imports only red must get red's Mark(Int), in the editor paths too.
