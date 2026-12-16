@@ -1,0 +1,10 @@
+pub trait Pretty pretty(self, prefix: String) -> String end
+
+pub type Wrap[T] = Wrap(T)
+
+Wrap[T]: Pretty when T: Show
+    pretty(self, prefix: String = ">") -> String = {
+        Wrap(v) = self
+        prefix ++ show(v)
+    }
+end

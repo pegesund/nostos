@@ -9417,6 +9417,12 @@ impl Compiler {
                         // Polymorphic type compatible with concrete type
                         // e.g., "Map k v" compatible with "Map[String, String]"
                         score += 1;
+                    } else if Self::types_are_compatible(cand_type, arg_type) {
+                        // Mirror image: the CANDIDATE is the polymorphic side
+                        // (generic impl key "Wrap[t]" against concrete receiver
+                        // "Wrap[Int]"); without this the generic trait impl was
+                        // rejected and the call fell back to a wildcard key.
+                        score += 1;
                     } else if arg_type.contains('?') {
                         // Arg type has unresolved type variables. Judge what IS
                         // known: "Result[Int, ?31]" fits Result[...] but never
@@ -16177,9 +16183,17 @@ impl Compiler {
                                     if let Some(suffix) = k.strip_prefix(&prefix) {
                                         let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
                                         // Match either caller arity or any arity when named args
-                                        // may have skipped default params; a named arg must
-                                        // exist on the overload.
-                                        (param_count == arity || (has_named && param_count > arity))
+                                        // or DEFAULTS may have skipped params (w.pretty() on a
+                                        // 2-param impl method); a named arg must exist on the
+                                        // overload.
+                                        let fits_defaults = param_count > arity
+                                            && self.fn_asts.get(k.as_str())
+                                                .and_then(|d| d.clauses.first())
+                                                .is_some_and(|c| c.params.iter()
+                                                    .filter(|p| p.default.is_none()).count() <= arity);
+                                        (param_count == arity
+                                            || (has_named && param_count > arity)
+                                            || fits_defaults)
                                             && (named_names_method.is_empty()
                                                 || self.overload_key_fits_named_call(k, &named_names_method, arity))
                                     } else {
@@ -16210,14 +16224,22 @@ impl Compiler {
                             // overload's parameter positions, with "_" for
                             // defaulted params, so the monomorphized variant is
                             // not inferred with a named arg's type in the wrong
-                            // parameter slot.
-                            let mono_args: Vec<String> = if !named_names_method.is_empty() {
-                                let mono_key_probe = if self.fn_asts.contains_key(&qualified_method) {
-                                    qualified_method.as_str()
-                                } else {
-                                    call_name.as_str()
-                                };
-                                let pnames = self.get_param_names_for_key(mono_key_probe);
+                            // parameter slot. The SAME padding is needed when
+                            // defaults leave the call shorter than the parameter
+                            // list even with no named args (w.pretty() on a
+                            // 2-param impl method): a mono_args of the caller's
+                            // arity monomorphizes nothing and the polymorphic
+                            // stub is called at runtime (empty bytecode panic).
+                            let mono_key_probe = if self.fn_asts.contains_key(&qualified_method) {
+                                qualified_method.as_str()
+                            } else {
+                                call_name.as_str()
+                            };
+                            let pnames_for_mono = self.get_param_names_for_key(mono_key_probe);
+                            let needs_placement = !named_names_method.is_empty()
+                                || (!pnames_for_mono.is_empty() && mono_args.len() < pnames_for_mono.len());
+                            let mono_args: Vec<String> = if needs_placement {
+                                let pnames = pnames_for_mono;
                                 if pnames.is_empty() {
                                     mono_args
                                 } else {

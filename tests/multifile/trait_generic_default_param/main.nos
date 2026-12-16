@@ -1,0 +1,18 @@
+# expect: ">42;#hi;>3.5"
+# A bounded generic trait impl method with a DEFAULT parameter, called
+# with the default filled (w.pretty(), zero explicit args), used to call
+# the polymorphic stub at runtime ("failed to compile (empty bytecode)"):
+# the overload scoring rejected the generic key Wrap[t] against the
+# concrete receiver Wrap[Int] (compatibility was only checked with the
+# type variables on the ARGUMENT side), the arity fallback only accepted
+# shorter calls when NAMED args were present, and the monomorphization
+# args were not padded to the parameter count for a defaults-shortened
+# positional call.
+use ztr.*
+
+main() = {
+    r1 = Wrap(42).pretty()
+    r2 = Wrap("hi").pretty(prefix: "#")
+    r3 = Wrap(3.5).pretty()
+    "${r1};${r2};${r3}"
+}
