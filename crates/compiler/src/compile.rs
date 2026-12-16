@@ -22967,6 +22967,20 @@ impl Compiler {
                 }
             }
         }
+        // EXTERNAL functions (registered as compiled FunctionValues without an
+        // AST, as the editor's scratch compiler does for every project
+        // function outside the edited module) still carry their parameter
+        // names: without them the named-argument overload selection is blind
+        // in the live-check path.
+        for (key, func) in &self.functions {
+            if !key.contains('/')
+                || env.function_param_names_by_key.contains_key(key)
+                || func.param_names.is_empty()
+            {
+                continue;
+            }
+            env.function_param_names_by_key.insert(key.clone(), func.param_names.clone());
+        }
     }
 
     /// Parameter names of the overload stored under this EXACT key, or empty.
@@ -28392,6 +28406,23 @@ scope_depth: self.block_depth,
     pub fn register_trait_method_ufcs_signatures(&mut self, sigs: Vec<(String, nostos_types::FunctionType)>) {
         for (k, v) in sigs {
             self.trait_method_ufcs_signatures.entry(k).or_insert(v);
+        }
+    }
+
+    /// All trait definitions, for transfer into a scratch compiler.
+    pub fn get_all_trait_defs(&self) -> Vec<(String, TraitInfo)> {
+        self.trait_defs.iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Register trait definitions copied from another compiler. Method
+    /// dispatch (find_trait_method) consults trait_defs for accessibility
+    /// and method membership, so a scratch compiler without the defining
+    /// module's trait declarations cannot dispatch its methods.
+    pub fn register_external_trait_defs(&mut self, defs: Vec<(String, TraitInfo)>) {
+        for (k, v) in defs {
+            self.trait_defs.entry(k).or_insert(v);
         }
     }
 

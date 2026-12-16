@@ -12,6 +12,7 @@ impl Compiler {
     /// Excludes volatile parts: self.functions, import-based aliases, per-function registrations.
     pub(super) fn build_hm_base_env(&self) -> nostos_types::TypeEnv {
         let mut env = nostos_types::standard_env();
+        self.fill_param_names_by_key(&mut env);
 
         // Register ALL builtins from cached parsed signatures
         for &(name, _sig, ref func_type) in &self.cached_builtin_signatures {
@@ -1999,6 +2000,11 @@ impl Compiler {
     pub fn type_check_fn(&self, def: &FnDef, qualified_name: &str) -> Result<Vec<(Span, nostos_types::Type)>, CompileError> {
         // Create a fresh type environment for inference
         let mut env = nostos_types::standard_env();
+        // Per-overload parameter names: the named-argument overload selection
+        // in the solver needs these in EVERY env, including the editor's
+        // live-check path, or "b".fmt(n: 9) picks the wrong overload here
+        // while compiling fine in the batch paths.
+        self.fill_param_names_by_key(&mut env);
 
         // Register every compile-time constant by qualified name up front:
         // const reads and const patterns (pins) must resolve in EVERY

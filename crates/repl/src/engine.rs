@@ -7184,6 +7184,18 @@ impl ReplEngine {
             }
         }
 
+        // Add trait METHOD names: an instance call w.pretty() is valid for a
+        // trait method even when its impl lives in another module, where the
+        // only function key is the fully qualified impl name
+        // ("ztr.Wrap.ztr.Pretty.pretty") and no bare alias exists.
+        for trait_name in self.compiler.get_trait_names() {
+            if let Some(trait_info) = self.compiler.get_trait_info(trait_name) {
+                for m in &trait_info.methods {
+                    known_functions.insert(m.name.clone());
+                }
+            }
+        }
+
         // Add types as they can be used as constructors
         for type_name in self.compiler.get_type_names() {
             known_functions.insert(type_name.to_string());
@@ -8440,6 +8452,13 @@ impl ReplEngine {
         // them a conditional impl's method checks clean on any type args.
         check_compiler.register_trait_method_ufcs_signatures(
             self.compiler.get_trait_method_ufcs_signatures(),
+        );
+        // Trait DEFINITIONS too: find_trait_method checks trait_defs for
+        // accessibility and for whether the trait has the method, so impls
+        // alone leave methods of traits declared in other modules
+        // undispatchable in the scratch compiler.
+        check_compiler.register_external_trait_defs(
+            self.compiler.get_all_trait_defs(),
         );
 
         // Register known modules (so Module.func calls are recognized)
@@ -20793,6 +20812,44 @@ mod lsp_integration_tests {
         let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_overload_named_args_and_trait_defaults_in_editor() {
+        // This window's overload machinery through the LSP engine paths:
+        // imported overloads with defaults called with named args (UFCS,
+        // qualified, pipe), a bounded generic trait impl method with a
+        // default parameter called with the default filled, and a
+        // trait-declared default method with an override in another type.
+        let dir = create_temp_dir("overload_named_editor");
+        std::fs::write(
+            dir.join("zfmt.nos"),
+            "pub fmt(a: String, tag: String = \"X\") -> String = a ++ \"-\" ++ tag\npub fmt(a: String, tag: String = \"Y\", n: Int = 2) -> String = a ++ \"-\" ++ tag ++ \"-\" ++ show(n)\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("ztr.nos"),
+            "pub trait Pretty pretty(self, prefix: String) -> String end\n\npub type Wrap[T] = Wrap(T)\n\nWrap[T]: Pretty when T: Show\n    pretty(self, prefix: String = \">\") -> String = {\n        Wrap(v) = self\n        prefix ++ show(v)\n    }\nend\n",
+        ).unwrap();
+        let main_src = "use zfmt.*\nuse ztr.*\n\nmain() = {\n    r1 = \"b\".fmt(n: 9)\n    r2 = zfmt.fmt(\"c\", tag: \"Z\")\n    r3 = \"d\" |> zfmt.fmt(n: 1)\n    r4 = Wrap(42).pretty()\n    \"${r1};${r2};${r3};${r4}\"\n}\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "overload/named-arg project reported errors: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "named-arg overload calls must be clean in live check, got {:?}", diags);
+        // Edit path: switch which overload each call targets.
+        let edited = "use zfmt.*\nuse ztr.*\n\nmain() = {\n    r1 = \"b\".fmt(tag: \"Q\")\n    r2 = zfmt.fmt(\"c\", n: 3)\n    r3 = Wrap(\"s\").pretty(prefix: \"#\")\n    \"${r1};${r2};${r3}\"\n}\n";
+        let recompile = engine.recompile_module_with_content("main", edited);
+        assert!(recompile.is_ok(), "named-arg overloads must survive the edit path: {:?}", recompile.err());
+        // A bad named argument must be reported, not silently accepted.
+        let bad = "use zfmt.*\nuse ztr.*\n\nmain() = \"b\".fmt(bogus: 1)\n";
+        let diags_bad = engine.check_module_diagnostics("main", bad);
+        assert!(!diags_bad.is_empty(), "unknown named argument must produce a diagnostic");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
