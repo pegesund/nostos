@@ -1,0 +1,4 @@
+pub pick(xs, sep = ",") = xs.join(sep)
+pub pick(xs, sep = ";", limit = 1) = xs.take(limit).join(sep)
+pub fmt(a: String, tag: String = "X") -> String = a ++ "-" ++ tag
+pub fmt(a: String, tag: String = "Y", n: Int = 2) -> String = a ++ "-" ++ tag ++ "-" ++ show(n)

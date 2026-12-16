@@ -1,0 +1,14 @@
+# expect: "a;b;a,b;b-Y-5;a-Q+b-Q"
+# UFCS named args on overloads defined in ANOTHER module: on some inference
+# passes env.functions holds only the module-prefixed keys (zpick.pick/...)
+# with no bare-name alias, so the named-arg overload selection found no
+# candidates and fell back to arity order, putting limit's Int in sep's slot.
+use zpick.*
+
+main() = {
+    r1 = ["a", "b"].pick(limit: 2)
+    r2 = ["a", "b"].pick()
+    r3 = "b".fmt(n: 5)
+    r4 = ["a", "b"].map(x => zpick.fmt(x, tag: "Q")).join("+")
+    "${r1};${r2};${r3};${r4}"
+}

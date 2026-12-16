@@ -5445,8 +5445,15 @@ impl<'a> InferCtx<'a> {
                 let fn_type_opt = if !call.named_args.is_empty() {
                     let bases = [call.method_name.as_str(), qualified_name.as_str()];
                     let mut candidate_keys: Vec<&String> = self.env.functions.keys()
-                        .filter(|k| bases.iter().any(|b| k.strip_prefix(*b)
-                            .is_some_and(|rest| rest.starts_with('/'))))
+                        .filter(|k| {
+                            let Some((base, _)) = k.split_once('/') else { return false; };
+                            // Exact base match, or a module-qualified base whose
+                            // final component is the method name (cross-module
+                            // UFCS: env may hold only `zfmt.pick/...` keys with
+                            // no bare-name alias on some inference passes).
+                            bases.contains(&base)
+                                || base.rsplit('.').next() == Some(call.method_name.as_str())
+                        })
                         .collect();
                     candidate_keys.sort();
                     let fits = |k: &str| -> Option<usize> {
@@ -10016,6 +10023,30 @@ impl<'a> InferCtx<'a> {
                 // Create a synthetic Call expression with the piped value prepended
                 let new_call = Expr::Call(func.clone(), type_args.clone(), new_args, *call_span);
                 return self.infer_expr(&new_call);
+            }
+            // a |> mod.f(args) parses as MethodCall with the module as receiver,
+            // not as Call, so the prepend above misses it. The pipe still means
+            // mod.f(a, args...): infer the RHS standalone and `mod.f("T")` can be
+            // a COMPLETE call when defaults fill the rest, so its type is the
+            // return type and unifying it with `(left) -> r` fails. Desugar the
+            // same way, but only when the receiver is a module path that is not
+            // shadowed by a local value and `{module}.{method}` names a function.
+            if let Expr::MethodCall(receiver, method, call_args, call_span) = right {
+                if let Some(base) = Self::extract_qualified_name(receiver) {
+                    let qualified = format!("{}.{}", base, method.node);
+                    let prefix = format!("{}/", qualified);
+                    let is_module_fn = self.env.lookup(&base).is_none()
+                        && (self.env.functions.contains_key(&qualified)
+                            || self.env.functions.keys().any(|k| k.starts_with(&prefix)));
+                    if is_module_fn {
+                        let _left_ty = self.infer_expr(left)?;
+                        let mut new_args = vec![CallArg::Positional(left.clone())];
+                        new_args.extend(call_args.iter().cloned());
+                        let new_call = Expr::MethodCall(
+                            receiver.clone(), method.clone(), new_args, *call_span);
+                        return self.infer_expr(&new_call);
+                    }
+                }
             }
         }
 

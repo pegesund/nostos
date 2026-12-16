@@ -1,0 +1,14 @@
+# expect: "b!T;b-T;b-Z;b-Y-9"
+# Pipe into a module-qualified call parses as MethodCall, not Call, so the
+# HM pipe desugar missed it: the RHS was inferred standalone, defaults made
+# zfmt.fmt("T") a complete call returning String, and unifying String with
+# (String) -> a failed. The pipe must mean zfmt.fmt(piped, ...args).
+use zfmt.*
+
+main() = {
+    r1 = "b" |> zfmt.single("T")
+    r2 = "b" |> zfmt.fmt("T")
+    r3 = "b" |> zfmt.fmt(tag: "Z")
+    r4 = "b" |> zfmt.fmt(n: 9)
+    "${r1};${r2};${r3};${r4}"
+}
