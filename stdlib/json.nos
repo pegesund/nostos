@@ -445,16 +445,31 @@ pub getVariantFieldValue(fieldName, jsonValue) = match jsonValue {
     _ -> jsonValue  # Single-field variant: use value directly
 
 }
+# Like getVariantFieldValue, but with the field's position known. reflect()
+# emits multi-field constructor values as positional arrays whatever the
+# fields are called, so the position must come from the field list, not be
+# re-derived from a "_N" field name (named fields have no index in the name).
+pub getVariantFieldValueAt(fieldName, idx, jsonValue) = match jsonValue {
+    Array(items) -> listGet(items, idx)
+    Object(pairs) ->
+        if hasKey(pairs, fieldName)
+        then findField(pairs, fieldName)
+        else jsonValue
+    _ -> jsonValue  # Single-field variant: use value directly
+
+}
 # Build field map for variant constructor
-pub buildVariantFields(ctorFields, jsonValue, acc) = match ctorFields {
+pub buildVariantFields(ctorFields, jsonValue, acc) = buildVariantFieldsAt(ctorFields, 0, jsonValue, acc)
+
+pub buildVariantFieldsAt(ctorFields, idx, jsonValue, acc) = match ctorFields {
     [] -> acc
     [field | rest] -> {
         fieldName = Map.get(field, "name")
         fieldType = Map.get(field, "type")
-        value = getVariantFieldValue(fieldName, jsonValue)
+        value = getVariantFieldValueAt(fieldName, idx, jsonValue)
         convertedValue = convertPrimitive(value, fieldType)
         newAcc = Map.insert(acc, fieldName, convertedValue)
-        buildVariantFields(rest, jsonValue, newAcc)
+        buildVariantFieldsAt(rest, idx + 1, jsonValue, newAcc)
     }
 
 }
@@ -630,16 +645,18 @@ pub buildRecordFieldsWithSubs(fields, pairs, typeParamMap, acc) = match fields {
 
 }
 # Build field map for variant constructor with type param substitution
-pub buildVariantFieldsWithSubs(ctorFields, jsonValue, typeParamMap, acc) = match ctorFields {
+pub buildVariantFieldsWithSubs(ctorFields, jsonValue, typeParamMap, acc) = buildVariantFieldsWithSubsAt(ctorFields, 0, jsonValue, typeParamMap, acc)
+
+pub buildVariantFieldsWithSubsAt(ctorFields, idx, jsonValue, typeParamMap, acc) = match ctorFields {
     [] -> acc
     [field | rest] -> {
         fieldName = Map.get(field, "name")
         rawFieldType = Map.get(field, "type")
         fieldType = substituteTypeParam(rawFieldType, typeParamMap)
-        value = getVariantFieldValue(fieldName, jsonValue)
+        value = getVariantFieldValueAt(fieldName, idx, jsonValue)
         convertedValue = convertPrimitive(value, fieldType)
         newAcc = Map.insert(acc, fieldName, convertedValue)
-        buildVariantFieldsWithSubs(rest, jsonValue, typeParamMap, newAcc)
+        buildVariantFieldsWithSubsAt(rest, idx + 1, jsonValue, typeParamMap, newAcc)
     }
 
 
