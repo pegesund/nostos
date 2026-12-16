@@ -2989,6 +2989,23 @@ impl Compiler {
             Pattern::Pin(expr, _) => AstKind::PatternPin(
                 Box::new(self.expr_to_ast_value(expr))
             ),
+            Pattern::StringCons(str_pat, _) => match str_pat {
+                StringPattern::Empty => AstKind::PatternLit(
+                    Box::new(AstValue::new(AstKind::String(String::new())))
+                ),
+                StringPattern::Cons(parts, rest) => AstKind::PatternStringCons {
+                    parts: parts.clone(),
+                    rest: Box::new(self.pattern_to_ast_value(rest)),
+                },
+            },
+            Pattern::Map(entries, _) => AstKind::PatternMap {
+                entries: entries.iter()
+                    .map(|(k, v)| (self.expr_to_ast_value(k), self.pattern_to_ast_value(v)))
+                    .collect(),
+            },
+            Pattern::Set(items, _) => AstKind::PatternSet(
+                items.iter().map(|p| self.pattern_to_ast_value(p)).collect()
+            ),
             Pattern::Range(start, end, inclusive, _) => AstKind::PatternRange {
                 start: *start,
                 end: *end,
@@ -3440,6 +3457,15 @@ impl Compiler {
             }
             AstKind::PatternOr(pats) => {
                 for item in pats { Self::collect_ast_pattern_locals(item, out); }
+            }
+            AstKind::PatternStringCons { rest, .. } => {
+                Self::collect_ast_pattern_locals(rest, out);
+            }
+            AstKind::PatternMap { entries } => {
+                for (_, v) in entries { Self::collect_ast_pattern_locals(v, out); }
+            }
+            AstKind::PatternSet(items) => {
+                for item in items { Self::collect_ast_pattern_locals(item, out); }
             }
             _ => {}
         }
@@ -4615,7 +4641,8 @@ impl Compiler {
                     AstKind::PatternLit(_) | AstKind::PatternTuple(_) |
                     AstKind::PatternList { .. } | AstKind::PatternConstructor { .. } |
                     AstKind::PatternConstructorNamed { .. } | AstKind::PatternOr(_) |
-                    AstKind::PatternPin(_) |
+                    AstKind::PatternPin(_) | AstKind::PatternStringCons { .. } |
+                    AstKind::PatternMap { .. } | AstKind::PatternSet(_) |
                     AstKind::PatternRange { .. } | AstKind::PatternUnsupported(_)) => kind.clone(),
 
             // FnDef - recursively process the body
@@ -5921,6 +5948,26 @@ impl Compiler {
             AstKind::PatternPin(inner) => {
                 let expr = self.ast_value_to_expr(inner)?;
                 Ok(Pattern::Pin(Box::new(expr), span))
+            }
+            AstKind::PatternStringCons { parts, rest } => {
+                let rest_pat = self.ast_value_to_pattern(rest)?;
+                Ok(Pattern::StringCons(
+                    StringPattern::Cons(parts.clone(), Box::new(rest_pat)),
+                    span,
+                ))
+            }
+            AstKind::PatternMap { entries } => {
+                let mut converted = Vec::new();
+                for (k, v) in entries {
+                    converted.push((self.ast_value_to_expr(k)?, self.ast_value_to_pattern(v)?));
+                }
+                Ok(Pattern::Map(converted, span))
+            }
+            AstKind::PatternSet(items) => {
+                let converted: Result<Vec<_>, _> = items.iter()
+                    .map(|p| self.ast_value_to_pattern(p))
+                    .collect();
+                Ok(Pattern::Set(converted?, span))
             }
             AstKind::PatternRange { start, end, inclusive } => {
                 Ok(Pattern::Range(*start, *end, *inclusive, span))

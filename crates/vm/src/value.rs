@@ -326,6 +326,17 @@ pub enum AstKind {
     PatternOr(Vec<AstValue>),
     /// Explicit pin pattern: ^expr (equality against an existing value)
     PatternPin(Box<AstValue>),
+    /// String cons pattern: ["pre" | rest]
+    PatternStringCons {
+        parts: Vec<String>,
+        rest: Box<AstValue>,
+    },
+    /// Map pattern: %{key: pat, ...} (keys are expressions)
+    PatternMap {
+        entries: Vec<(AstValue, AstValue)>,
+    },
+    /// Set pattern: #{a, b}
+    PatternSet(Vec<AstValue>),
     /// Range pattern: 1..5 / 1..=5
     PatternRange {
         start: i64,
@@ -549,6 +560,27 @@ impl fmt::Display for AstValue {
                 write!(f, " }}")
             }
             AstKind::PatternPin(inner) => write!(f, "^{}", inner),
+            AstKind::PatternStringCons { parts, rest } => {
+                write!(f, "[")?;
+                for part in parts { write!(f, "\"{}\" | ", part)?; }
+                write!(f, "{}]", rest)
+            }
+            AstKind::PatternMap { entries } => {
+                write!(f, "%{{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                write!(f, "}}")
+            }
+            AstKind::PatternSet(items) => {
+                write!(f, "#{{")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", item)?;
+                }
+                write!(f, "}}")
+            }
             AstKind::PatternOr(pats) => {
                 for (i, pat) in pats.iter().enumerate() {
                     if i > 0 { write!(f, " | ")?; }

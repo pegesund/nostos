@@ -1487,6 +1487,19 @@ match opt {
     None -> default
 }
 
+# String prefix patterns: ["prefix" | rest] binds the remainder
+match s {
+    ["hello " | rest] -> rest       # "hello world" -> "world"
+    "" -> "empty"
+    _ -> "other"
+}
+
+# Map patterns: match on the presence (and pattern) of specific keys
+match m {
+    %{"k": v} -> v                  # matches any map holding key "k"
+    _ -> -1
+}
+
 # Guards
 match n {
     x when x > 0 -> "positive",
