@@ -15429,6 +15429,9 @@ impl Compiler {
                     // args may be less than the total parameter count. Try to find the function
                     // by base name when arity-based lookup would fail due to defaults.
                     let has_named_args_here = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
+                    let named_arg_names_here: Vec<&str> = args.iter()
+                        .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                        .collect();
 
                     // Resolve to the correct function variant using signature matching
                     let call_name = if let Some(resolved) = self.resolve_function_call(&resolved_name, &arg_types) {
@@ -15445,59 +15448,46 @@ impl Compiler {
                             wildcard_key
                         } else if let Some(keys) = self.fn_asts_by_base.get(&resolved_name) {
                             let prefix = format!("{}/", resolved_name);
-                            let found = keys.iter()
-                                .find(|k| {
-                                    if let Some(suffix) = k.strip_prefix(&prefix) {
-                                        Self::count_signature_params(suffix) == arg_types.len()
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .cloned();
-                            // When named args are present, also try finding a function whose
-                            // parameter count is >= the number of provided args (has defaults).
-                            if found.is_none() && has_named_args_here {
-                                keys.iter()
-                                    .find(|k| {
-                                        if let Some(suffix) = k.strip_prefix(&prefix) {
-                                            Self::count_signature_params(suffix) >= arg_types.len()
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .cloned()
-                                    .unwrap_or(wildcard_key)
-                            } else {
-                                found.unwrap_or(wildcard_key)
-                            }
+                            // Deterministic candidate order, and when named args
+                            // are present the overload must actually HAVE those
+                            // parameters: picking by arity alone sent
+                            // zdef.fmt("c", n: 3) to the 2-param overload and the
+                            // named argument was rejected.
+                            let mut sorted_keys: Vec<&String> = keys.iter()
+                                .filter(|k| k.starts_with(&prefix))
+                                .collect();
+                            sorted_keys.sort();
+                            let arity_of = |k: &str| k.strip_prefix(&prefix)
+                                .map(|suffix| Self::count_signature_params(suffix))
+                                .unwrap_or(0);
+                            let name_fit = |k: &str| !has_named_args_here
+                                || self.overload_key_fits_named_call(k, &named_arg_names_here, arg_types.len());
+                            sorted_keys.iter()
+                                .find(|k| arity_of(k) == arg_types.len() && name_fit(k))
+                                .or_else(|| sorted_keys.iter()
+                                    .find(|k| arity_of(k) >= arg_types.len() && name_fit(k)))
+                                .map(|k| (*k).clone())
+                                .unwrap_or(wildcard_key)
                         } else {
                             // Also check compiled functions map
                             let prefix = format!("{}/", resolved_name);
-                            let found = self.functions.keys()
-                                .find(|k| {
-                                    if let Some(suffix) = k.strip_prefix(&prefix) {
-                                        Self::count_signature_params(suffix) == arg_types.len()
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .cloned();
-                            // When named args are present, also try finding a function whose
-                            // parameter count is >= the number of provided args (has defaults).
-                            if found.is_none() && has_named_args_here {
-                                self.functions.keys()
-                                    .find(|k| {
-                                        if let Some(suffix) = k.strip_prefix(&prefix) {
-                                            Self::count_signature_params(suffix) >= arg_types.len()
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .cloned()
-                                    .unwrap_or(wildcard_key)
-                            } else {
-                                found.unwrap_or(wildcard_key)
-                            }
+                            // Same selection as above over the compiled-functions
+                            // map: deterministic order, named args must fit.
+                            let mut sorted_keys: Vec<&String> = self.functions.keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .collect();
+                            sorted_keys.sort();
+                            let arity_of = |k: &str| k.strip_prefix(&prefix)
+                                .map(|suffix| Self::count_signature_params(suffix))
+                                .unwrap_or(0);
+                            let name_fit = |k: &str| !has_named_args_here
+                                || self.overload_key_fits_named_call(k, &named_arg_names_here, arg_types.len());
+                            sorted_keys.iter()
+                                .find(|k| arity_of(k) == arg_types.len() && name_fit(k))
+                                .or_else(|| sorted_keys.iter()
+                                    .find(|k| arity_of(k) >= arg_types.len() && name_fit(k)))
+                                .map(|k| (*k).clone())
+                                .unwrap_or(wildcard_key)
                         }
                     };
 
@@ -22797,6 +22787,23 @@ impl Compiler {
     /// overloaded function fail or succeed depending on hash order. Names and
     /// defaults come from the same candidate so they can never pair up a
     /// different overload's defaults with the chosen parameter order.
+    /// Does the overload stored under `key` accept a call with these named
+    /// argument names and this many provided args? Uses the fn_asts clause's
+    /// parameter names; a key without an AST only passes when no named
+    /// argument needs checking.
+    fn overload_key_fits_named_call(&self, key: &str, named_arg_names: &[&str], total_args: usize) -> bool {
+        match self.fn_asts.get(key) {
+            Some(def) if !def.clauses.is_empty() => {
+                let params = &def.clauses[0].params;
+                params.len() >= total_args
+                    && named_arg_names.iter().all(|n| params.iter().any(|p| {
+                        self.pattern_binding_name(&p.pattern).as_deref() == Some(*n)
+                    }))
+            }
+            _ => named_arg_names.is_empty(),
+        }
+    }
+
     fn select_overload_params_for_call(
         &self,
         fn_name: &str,

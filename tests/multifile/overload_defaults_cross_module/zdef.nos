@@ -1,0 +1,3 @@
+pub fmt(a: String, tag: String = "X") -> String = a ++ "-" ++ tag
+pub fmt(a: String, tag: String = "Y", n: Int = 2) -> String = a ++ "-" ++ tag ++ "-" ++ show(n)
+pub box(w: Int, h: Int = 10, label: String = "b") -> String = label ++ ":" ++ show(w * h)
