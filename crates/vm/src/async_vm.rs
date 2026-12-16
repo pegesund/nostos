@@ -5659,7 +5659,14 @@ impl AsyncProcess {
             // === Typed arrays ===
             MakeInt64Array(dst, size_reg) => {
                 let size = match reg!(size_reg) {
-                    GcValue::Int64(n) => n as usize,
+                    // A negative size must be a Nostos error, not a huge usize
+                    // that aborts the VM inside vec! allocation.
+                    GcValue::Int64(n) if n >= 0 => n as usize,
+                    GcValue::Int64(n) => {
+                        return Err(RuntimeError::Panic(format!(
+                            "MakeInt64Array: size must be non-negative, got {}", n
+                        )))
+                    }
                     _ => return Err(RuntimeError::Panic("MakeInt64Array: size must be Int64".into())),
                 };
                 let ptr = self.heap.alloc_int64_array(vec![0i64; size]);
@@ -5668,7 +5675,14 @@ impl AsyncProcess {
 
             MakeFloat64Array(dst, size_reg) => {
                 let size = match reg!(size_reg) {
-                    GcValue::Int64(n) => n as usize,
+                    // A negative size must be a Nostos error, not a huge usize
+                    // that aborts the VM inside vec! allocation.
+                    GcValue::Int64(n) if n >= 0 => n as usize,
+                    GcValue::Int64(n) => {
+                        return Err(RuntimeError::Panic(format!(
+                            "MakeFloat64Array: size must be non-negative, got {}", n
+                        )))
+                    }
                     _ => return Err(RuntimeError::Panic("MakeFloat64Array: size must be Int64".into())),
                 };
                 let ptr = self.heap.alloc_float64_array(vec![0.0f64; size]);
@@ -14305,7 +14319,9 @@ impl AsyncVM {
                     _ => return Err(RuntimeError::TypeError { expected: "String".to_string(), found: "other".to_string() })
                 };
                 let n = match &args[1] {
-                    GcValue::Int64(n) => *n as usize,
+                    // A negative count repeats zero times; `as usize` would
+                    // turn it into a huge capacity and abort the VM.
+                    GcValue::Int64(n) => (*n).max(0) as usize,
                     _ => return Err(RuntimeError::TypeError { expected: "Int".to_string(), found: "other".to_string() })
                 };
                 match s {
@@ -15873,6 +15889,7 @@ impl AsyncVM {
             func: Box::new(|args, heap| {
                 use rand::RngCore;
                 let n = match &args[0] {
+                    GcValue::Int64(n) if *n < 0 => return Err(RuntimeError::Panic(format!("Crypto.randomBytes: count must be non-negative, got {}", n))),
                     GcValue::Int64(n) => *n as usize,
                     _ => return Err(RuntimeError::TypeError { expected: "Int".to_string(), found: "other".to_string() })
                 };
@@ -16704,6 +16721,8 @@ impl AsyncVM {
             arity: 2,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {
@@ -16906,6 +16925,8 @@ impl AsyncVM {
             arity: 2,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {
@@ -16936,6 +16957,8 @@ impl AsyncVM {
             arity: 1,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {
@@ -17095,6 +17118,8 @@ impl AsyncVM {
             arity: 2,
             func: Box::new(|args, heap| {
                 let size = match &args[0] {
+                    GcValue::Int64(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
+                    GcValue::Int32(i) if *i < 0 => return Err(RuntimeError::Panic(format!("array size must be non-negative, got {}", i))),
                     GcValue::Int64(i) => *i as usize,
                     GcValue::Int32(i) => *i as usize,
                     _ => return Err(RuntimeError::TypeError {

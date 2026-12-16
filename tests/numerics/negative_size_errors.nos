@@ -1,0 +1,11 @@
+# Negative sizes/counts for array constructors and repeat must be Nostos
+# errors (or no-ops for repeat), never huge usize casts that abort the VM.
+# expect: "err;err;err;;ok"
+
+main() = {
+    a = try { Float64Array.new(-3); "no" } catch { _ -> "err" }
+    b = try { Int64Array.new(-1); "no" } catch { _ -> "err" }
+    c = try { Float64Array.make(-5, 0.0); "no" } catch { _ -> "err" }
+    d = "abc".repeat(-1)
+    "${a};${b};${c};${d};ok"
+}
