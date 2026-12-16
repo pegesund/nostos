@@ -1,0 +1,17 @@
+# reflect() emits multi-field constructor values as positional arrays even
+# when the fields are named; fromJsonValue must map them back by position.
+# expect: "ok;9;true;true"
+
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
+
+type Shape = Circle { r: Int } | Rect { w: Int, h: Int }
+type Person = Person { name: String, age: Int }
+
+main() = {
+    s = Rect(w: 4, h: 9)
+    s2: Shape = fromJsonValue("Shape", jsonParse(toJson(s)))
+    p = Person(name: "ok", age: 7)
+    p2: Person = fromJsonValue("Person", jsonParse(toJson(p)))
+    c: Shape = fromJsonValue("Shape", jsonParse(toJson(Circle(r: 3))))
+    "${p2.name};${match s2 { Rect(w, h) -> h, _ -> -1 }};${s2 == s};${c == Circle(r: 3)}"
+}

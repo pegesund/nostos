@@ -1,0 +1,7 @@
+# expect: 100
+# Cross-module consts carry their literal type through HM.
+use zc.{WIDTH}
+
+calc(x: Int) -> Int = x * WIDTH
+
+main() = calc(4)

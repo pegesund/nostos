@@ -1,0 +1,9 @@
+# Interpolation segments are scanned by BYTE offsets and skip nested string
+# literals: a multibyte char inside a nested literal must not shift the
+# scanner, and a brace inside a nested literal must not end the segment.
+# expect: "ø;o;3;it's;BLÅ;true"
+
+main() = {
+    s = "blå"
+    "${"Ø".toLower()};${"O".toLower()};${"a}b".length()};${"it's"};${s.toUpper()};${s.contains("å")}"
+}

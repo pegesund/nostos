@@ -1,0 +1,18 @@
+# A receive arm inside a lambda that reassigns a captured `var` must write
+# through: the mutation scanner has to walk Receive arms (and Send/?),
+# or the var is captured by value and the write is lost.
+# expect: "45;10"
+
+main() = {
+    me = self()
+    range(0, 10).each(i => { me.send(i); () })
+    var total = 0
+    var count = 0
+    range(0, 10).each(_ => {
+        receive {
+            x -> { total = total + x; count = count + 1 }
+            after 5000 -> ()
+        }
+    })
+    "${total};${count}"
+}

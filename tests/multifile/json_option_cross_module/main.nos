@@ -1,0 +1,24 @@
+# expect: "5;1;x.;-1;7"
+# toJson/fromJsonValue roundtrip for a record type defined in another module:
+# field types arrive module-qualified ("stdlib.list.Option[Int]"), which must
+# still dispatch to the builtin Option/Result conversion (normalizeTypeBase),
+# and fromJsonValue must accept toJson's tagged Option encoding ({"Some": v})
+# as well as untagged null/value from external JSON.
+use zmodels.{Rec}
+use stdlib.json.{jsonParse, fromJsonValue, toJson}
+
+optShow(o: Option[Int]) -> String = match o {
+    Some(n) -> show(n)
+    None -> "-1"
+}
+
+main() = {
+    r = Rec(name: "a", score: Some(5), res: Ok(1), tags: [Some("x"), None])
+    r2: Rec = fromJsonValue("zmodels.Rec", jsonParse(toJson(r)))
+    tagged = optShow(r2.score)
+    okv = match r2.res { Ok(n) -> show(n), Err(_) -> "-1" }
+    a: Rec = fromJsonValue("zmodels.Rec", jsonParse("{\"name\":\"n\",\"score\":null,\"res\":{\"Ok\":0},\"tags\":[]}"))
+    b: Rec = fromJsonValue("zmodels.Rec", jsonParse("{\"name\":\"m\",\"score\":7,\"res\":{\"Ok\":0},\"tags\":[]}"))
+    tagStr = r2.tags.map(t => match t { Some(x) -> x, None -> "." }).join("")
+    tagged ++ ";" ++ okv ++ ";" ++ tagStr ++ ";" ++ optShow(a.score) ++ ";" ++ optShow(b.score)
+}

@@ -1,0 +1,10 @@
+# expect: 24
+# UFCS method calls in a template resolve against the template's own module
+# (x.bump() -> ztpl.bump(x)); stdlib methods the module does NOT define
+# (map/head/unwrapOr) are left as ordinary method calls.
+use ztpl.{m}
+
+@m
+f(x: Int) -> Int = x + 1
+
+main() = f(2)   # a = bump(3)*2 = 20, b = head([4]) = 4 -> 24

@@ -1,0 +1,3 @@
+use zzlate.{BASE, label}
+
+pub describe() = label(BASE)

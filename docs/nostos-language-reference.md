@@ -570,6 +570,11 @@ show(42)                # "42" (any value to string)
 # Concatenation
 "Hello" ++ " " ++ "World"  # "Hello World"
 
+# Interpolation: ${expr} embeds any expression (values are shown like show())
+name = "World"
+"Hello ${name}, ${1 + 1} things"   # "Hello World, 2 things"
+"literal \${not interpolated}"     # escape with \$ for a literal ${...}
+
 # Characters
 s.chars()                        # List of Char
 s.chars().map(c => c.toInt())    # List of Unicode code points
@@ -1458,8 +1463,9 @@ match value {
 }
 
 # Loops
-while condition { body }
-for item in list { body }
+while condition { body }          # `break value` exits with a value
+for i = 1 to 10 { body }          # numeric, end-exclusive (i = 1..9); no `for x in list`
+list.each(x => process(x))        # iterate a list
 [1..10].map(i => process(i))      # Prefer this (inclusive range)
 ```
 
@@ -1481,12 +1487,55 @@ match opt {
     None -> default
 }
 
+# String prefix patterns: ["prefix" | rest] binds the remainder
+match s {
+    ["hello " | rest] -> rest       # "hello world" -> "world"
+    "" -> "empty"
+    _ -> "other"
+}
+
+# Map patterns: match on the presence (and pattern) of specific keys
+match m {
+    %{"k": v} -> v                  # matches any map holding key "k"
+    _ -> -1
+}
+
+# Constants in patterns: a capitalized unit pattern naming a
+# compile-time constant matches by equality, like a literal
+const LIMIT = 10
+match n {
+    LIMIT -> "limit"        # n == 10
+    _ -> "other"
+}
+
+# This also holds in function heads: a parameter written as a constant's
+# name pins that clause to the constant's value, enabling dispatch
+const ADMIN = 1
+role(ADMIN: Int) -> String = "admin"
+role(n: Int) -> String = "user ${n}"   # role(1) -> "admin", role(7) -> "user 7"
+
 # Guards
 match n {
     x when x > 0 -> "positive",
     x when x < 0 -> "negative",
     _ -> "zero"
 }
+
+# Variable pinning (Erlang-style): a pattern variable that names an existing
+# IMMUTABLE local is an equality test against that local, not a new binding.
+# The explicit form `^v` always pins, and reads clearer:
+v = 5
+match 10 { ^v -> "same", _ -> "different" }  # "different"
+match 10 { v -> "same", _ -> "different" }   # "different" (10 != 5)
+match (3, 3) { (x, x) -> "eq", _ -> "ne" }   # "eq": second x pins the first
+
+# A MUTABLE local is rebound by the match (the assignment persists after it):
+var m = 5
+match 10 { m -> m }   # matches, m is now 10
+
+# Because pins and guards can fail, neither counts as a catch-all:
+# a match needs an unguarded wildcard/fresh-variable arm (or full
+# constructor coverage) to be exhaustive.
 ```
 
 ## Collections
@@ -4561,6 +4610,11 @@ pub type User = { name: String, email: String }
 
 # Public constant
 pub const MAX_USERS = 100
+
+# Constants fold at compile time and may reference earlier constants
+const BASE = 2
+const SCALED = BASE * 3 + 1          # 7
+const GREETING = "hel" ++ "lo"       # "hello"
 
 # Public trait
 pub trait Serializable

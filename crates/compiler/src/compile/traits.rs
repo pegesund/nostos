@@ -356,7 +356,35 @@ impl Compiler {
         // specify type args, so self should use "_" (wildcard) to avoid TypeArityMismatch.
         // But `Container[Int]: HasValue` specifies the type arg, so self should be
         // "Container[Int]" which has correct arity.
-        let impl_specifies_type_args = unqualified_type_name.contains('[');
+        // Type args that are VARIABLES (`Pack[T]: Area when T: Area`) do not
+        // make the impl concrete: they name the type's params, optionally
+        // binding them in the when clause. Only concrete args (Container[Int])
+        // specialize the impl.
+        let specified_args_are_vars = if let nostos_syntax::TypeExpr::Generic(_, args) = &impl_def.ty {
+            !args.is_empty() && args.iter().all(|a| {
+                if let nostos_syntax::TypeExpr::Name(id) = a {
+                    let n = &id.node;
+                    impl_def.when_clause.iter().any(|(wn, _)| wn.node == *n)
+                        || (n.len() == 1 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                        || n.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                } else {
+                    false
+                }
+            })
+        } else {
+            false
+        };
+        let impl_specifies_type_args = unqualified_type_name.contains('[') && !specified_args_are_vars;
+        // With var-only args the impl is the generic impl of the bare type:
+        // drop the "[T]" suffix everywhere, as if written `Pack: Area`.
+        let (unqualified_type_name, qualified_type_name) = if specified_args_are_vars {
+            (
+                unqualified_type_name.split('[').next().unwrap_or(&unqualified_type_name).to_string(),
+                qualified_type_name.split('[').next().unwrap_or(&qualified_type_name).to_string(),
+            )
+        } else {
+            (unqualified_type_name, qualified_type_name)
+        };
         let type_def_for_impl = self.type_defs.get(&qualified_type_name)
             .or_else(|| self.type_defs.get(&unqualified_type_name));
         // Check if type is generic: either from type_defs (user-defined) or built-in generics.
@@ -394,6 +422,16 @@ impl Compiler {
             }
         } else {
             None
+        };
+
+        // Owned copy of the impl type's param names, for stamping onto the
+        // method FnDefs below without holding a borrow of self.type_defs.
+        let impl_type_param_names: Vec<nostos_syntax::ast::Ident> = if impl_type_is_generic {
+            type_def_for_impl
+                .map(|td| td.type_params.iter().map(|p| p.name.clone()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
 
         let unqualified_trait_name = impl_def.trait_name.node.clone();
@@ -791,6 +829,26 @@ impl Compiler {
                     nostos_types::Type::Var(trait_var_counter)
                 };
 
+                // when-clause bounds become var_bounds on the self type's
+                // arg vars, so HM emits HasTrait constraints at call sites
+                // (Pack[String].area() fails when the impl needs T: Area).
+                let mut when_var_bounds: Vec<(u32, String)> = Vec::new();
+                if !impl_def.when_clause.is_empty() {
+                    if let Some(nostos_types::Type::Named { args, .. }) = hm_param_types.first() {
+                        for (pname, bounds) in &impl_def.when_clause {
+                            if let Some(idx) = impl_type_param_names.iter()
+                                .position(|p| p.node.eq_ignore_ascii_case(&pname.node))
+                            {
+                                if let Some(nostos_types::Type::Var(id)) = args.get(idx) {
+                                    for b in bounds {
+                                        when_var_bounds.push((*id, b.node.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let fn_type = nostos_types::FunctionType {
                     required_params: {
                         if let Some(clause) = method.clauses.first() {
@@ -803,7 +861,7 @@ impl Compiler {
                     type_params: vec![],
                     params: hm_param_types,
                     ret: Box::new(hm_ret_type),
-                    var_bounds: vec![],
+                    var_bounds: when_var_bounds,
                 };
 
                 // Use unified registration to ensure all key variants are registered consistently.
@@ -891,6 +949,26 @@ impl Compiler {
             let mut modified_def = method.clone();
             modified_def.name = Spanned::new(fn_def_name.clone(), method.name.span);
             modified_def.visibility = Visibility::Public; // Trait methods are always callable
+
+            // A generic impl's methods are generic functions: carry the type
+            // params (with the when-clause bounds) onto the method FnDef, so
+            // compile_fn_def defers unresolved trait methods on bound params
+            // to monomorphization instead of erroring, and HM sees the bounds.
+            if modified_def.type_params.is_empty() && !impl_type_param_names.is_empty() {
+                modified_def.type_params = impl_type_param_names.iter().map(|p| {
+                    let constraints = impl_def.when_clause.iter()
+                        .find(|(n, _)| n.node.eq_ignore_ascii_case(&p.node))
+                        .map(|(_, cs)| cs.clone())
+                        .unwrap_or_default();
+                    // The injected self annotation writes the params in
+                    // lowercase (Duo[a, b]); the type params must match it
+                    // for call-site bound checks to map args to params.
+                    nostos_syntax::ast::TypeParam {
+                        name: nostos_syntax::Spanned::new(p.node.to_lowercase(), p.span),
+                        constraints,
+                    }
+                }).collect();
+            }
 
             // Propagate return type from trait definition to implementation.
             // If the trait defines a return type (e.g., `area(self) -> Int`) but the impl
@@ -1286,6 +1364,9 @@ impl Compiler {
                 type_name: qualified_type_name.clone(),
                 trait_name: trait_name.clone(),
                 method_names,
+                constraints: impl_def.when_clause.iter()
+                    .map(|(n, cs)| (n.node.clone(), cs.iter().map(|c| c.node.clone()).collect()))
+                    .collect(),
             };
             self.trait_impls.insert(key, impl_info);
         }
