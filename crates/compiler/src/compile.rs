@@ -27655,8 +27655,74 @@ scope_depth: self.block_depth,
     }
 
     /// Remove a trait definition by name.
-    pub fn remove_trait(&mut self, name: &str) {
+    /// Whether a (possibly qualified) name is a registered trait.
+    pub fn is_trait(&self, name: &str) -> bool {
+        self.trait_defs.contains_key(name)
+            || name.rsplit('.').next().is_some_and(|b| b != name && self.trait_defs.contains_key(b))
+    }
+
+    /// Returns the base names of compiled impl methods that were removed,
+    /// so callers can mark their dependents stale.
+    pub fn remove_trait(&mut self, name: &str) -> Vec<String> {
+        let mut removed = Vec::new();
         self.trait_defs.remove(name);
+        self.trait_defs_ast.remove(name);
+        if let Some(bare) = name.rsplit('.').next() {
+            if bare != name {
+                self.trait_defs.remove(bare);
+                self.trait_defs_ast.remove(bare);
+            }
+            // Deleting a trait orphans its impls: deregister them too, or
+            // method dispatch keeps resolving against the deleted trait.
+            let bare = bare.to_string();
+            let pairs: Vec<(String, String)> = self.trait_impls.keys()
+                .filter(|(_, tr)| tr == name || tr.rsplit('.').next() == Some(bare.as_str()))
+                .cloned()
+                .collect();
+            for (ty, tr) in pairs {
+                removed.extend(self.remove_trait_impl_exact(&ty, &tr));
+            }
+        }
+        self.cached_hm_base_env = None;
+        removed
+    }
+
+    /// Remove a trait implementation given the implementing type's head
+    /// identifier and the trait name as written in source (either may be
+    /// unqualified). Deregisters dispatch info and the compiled methods.
+    pub fn remove_trait_impl(&mut self, ty_head: &str, trait_name: &str) -> Vec<String> {
+        let ty_bare = ty_head.rsplit('.').next().unwrap_or(ty_head);
+        let tr_bare = trait_name.rsplit('.').next().unwrap_or(trait_name);
+        let pairs: Vec<(String, String)> = self.trait_impls.keys()
+            .filter(|(ty, tr)| {
+                ty.rsplit('.').next() == Some(ty_bare)
+                    && tr.rsplit('.').next() == Some(tr_bare)
+            })
+            .cloned()
+            .collect();
+        let mut removed = Vec::new();
+        for (ty, tr) in pairs {
+            removed.extend(self.remove_trait_impl_exact(&ty, &tr));
+        }
+        removed
+    }
+
+    fn remove_trait_impl_exact(&mut self, ty: &str, tr: &str) -> Vec<String> {
+        self.trait_impls.remove(&(ty.to_string(), tr.to_string()));
+        if let Some(traits) = self.type_traits.get_mut(ty) {
+            traits.retain(|t| t != tr);
+        }
+        // Compiled impl methods live under keys containing "Type.Trait.".
+        let needle = format!("{}.{}.", ty, tr);
+        let bases: Vec<String> = self.functions.keys()
+            .filter(|k| k.contains(&needle))
+            .map(|k| k.split('/').next().unwrap_or(k).to_string())
+            .collect();
+        for base in &bases {
+            self.remove_function(base);
+        }
+        self.cached_hm_base_env = None;
+        bases
     }
 
     /// Convert a full function name to a display-friendly format.

@@ -6357,6 +6357,17 @@ impl ReplEngine {
                 Item::TypeDef(type_def) => (Some(type_def.name.node.clone()), type_def.span),
                 Item::MvarDef(mvar) => (Some(mvar.name.node.clone()), mvar.span),
                 Item::ConstDef(const_def) => (Some(const_def.name.node.clone()), const_def.span),
+                Item::TraitDef(trait_def) => (Some(trait_def.name.node.clone()), trait_def.span),
+                Item::TraitImpl(trait_impl) => {
+                    // Impls have no name of their own: key them by the
+                    // implementing type's head identifier plus the trait.
+                    let ty_head = match &trait_impl.ty {
+                        nostos_syntax::TypeExpr::Name(ident) => ident.node.clone(),
+                        nostos_syntax::TypeExpr::Generic(ident, _) => ident.node.clone(),
+                        other => format!("{:?}", std::mem::discriminant(other)),
+                    };
+                    (Some(format!("{}:{}", ty_head, trait_impl.trait_name.node)), trait_impl.span)
+                }
                 _ => (None, nostos_syntax::ast::Span { file_id: 0, start: 0, end: 0 }),
             };
             if let Some(name) = name {
@@ -6488,6 +6499,44 @@ impl ReplEngine {
             self.compiler.remove_constant(&qualified);
             self.compiler.remove_mvar(&qualified);
             self.compiler.remove_template(&qualified);
+            // "Type:Trait" marks a deleted trait impl (see
+            // extract_function_sources); a deleted trait drops its impls too.
+            let was_trait_item = fn_name.contains(':') || self.compiler.is_trait(&qualified);
+            let removed_methods = if let Some((ty_head, trait_name)) = fn_name.split_once(':') {
+                self.compiler.remove_trait_impl(ty_head, trait_name)
+            } else {
+                self.compiler.remove_trait(&qualified)
+            };
+            for base in removed_methods {
+                self.compile_status.remove(&base);
+                self.mark_dependents_stale(&base, &format!("{} was deleted", base));
+            }
+            // Trait method calls dispatch by method name, so the call graph
+            // has no edge to the impl: coarsely mark every function in this
+            // module and in modules importing it stale, like type edits do.
+            if was_trait_item {
+                let mut scopes: Vec<String> = self.compiler.modules_importing(module_name);
+                scopes.push(module_name.to_string());
+                for scope in scopes {
+                    let scope_prefix = format!("{}.", scope);
+                    let targets: Vec<String> = self.compile_status.keys()
+                        .filter(|k| k.starts_with(&scope_prefix))
+                        .cloned()
+                        .collect();
+                    for target in targets {
+                        if self.compile_status.get(&target).is_some_and(|st| st.is_ok()) {
+                            eprintln!("LSP: trait item {} deleted, marking {} stale", qualified, target);
+                            self.compile_status.insert(
+                                target,
+                                CompileStatus::Stale {
+                                    reason: format!("{} was deleted", qualified),
+                                    depends_on: vec![qualified.clone()],
+                                },
+                            );
+                        }
+                    }
+                }
+            }
         }
 
 
@@ -20691,6 +20740,43 @@ mod lsp_integration_tests {
         let edited = "use ztpl.{logged}\n\nbump(n: Int) -> Int = n + 999999\n\n@logged\ncalc(x: Int) -> Int = x * 20\n\nmain() = calc(4)\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "template expansion must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trait_delete_flags_users_in_editor() {
+        // Deleting a trait (and its impl) must not leave the method
+        // dispatchable: a dependent calling it must fail to recompile.
+        let dir = create_temp_dir("trait_delete");
+        std::fs::write(
+            dir.join("ztr.nos"),
+            "pub trait Triple triple(self) -> Int end\n\nInt: Triple triple(self) = self * 3 end\n\npub other() -> Int = 1\n",
+        ).unwrap();
+        let main_src = "use ztr.*\n\nmain() = 7.triple()\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "trait project must load cleanly: {:?}", status
+        );
+
+        let new_ztr = "pub other() -> Int = 1\n";
+        let _ = engine.recompile_module_with_content("ztr", new_ztr);
+
+        let main_bust = "use ztr.*\n\nmain() = 7.triple()\n# bust\n";
+        let res = engine.recompile_module_with_content("main", main_bust);
+        let status = engine.get_all_compile_status();
+        let main_err = res.is_err()
+            || status
+                .iter()
+                .any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(
+            main_err,
+            "recompiling main after ztr.Triple was deleted must error, got res={:?} status={:?}",
+            res, status
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
