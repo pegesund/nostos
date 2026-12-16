@@ -237,7 +237,7 @@ pub enum Token {
     // Requires 2+ characters to avoid conflict with Char literals
     #[regex(r"'([^'\\]|\\.){2,}'", |lex| {
         let s = lex.slice();
-        Some(parse_string_escapes_single(&s[1..s.len()-1]))
+        Some(string_token_content(&s[1..s.len()-1]))
     })]
     SingleQuoteString(String),
 
@@ -359,93 +359,123 @@ pub enum Token {
 /// Allows double-quoted strings inside `${...}` blocks, e.g.:
 ///   "x is ${if x > 3 then "big" else "small"}"
 fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String> {
-    // The opening `"` has already been consumed by the regex match.
-    // We need to scan the remainder until we find the closing `"` that ends
-    // this string, properly handling:
-    //   - escape sequences: \", \\, \n, etc.
-    //   - interpolation blocks: ${...} which may contain nested strings and braces
+    // The opening `"` has already been consumed by the regex match. Scan to
+    // the closing `"`, skipping escapes and `${...}` blocks, which may hold
+    // braces and nested strings.
     let remainder = lex.remainder();
     let mut chars = remainder.char_indices().peekable();
-    // The token value is built piecewise: literal runs get their escapes
-    // decoded here, while `${...}` segments are copied RAW. The parser's
-    // segment scanner needs the escapes intact — once `\"` has been decoded
-    // to `"`, a nested string literal's boundary is indistinguishable from
-    // its contents.
-    let mut out = String::new();
-    let mut lit_start = 0usize;
-
     loop {
         match chars.next() {
             None => return None, // unterminated string
             Some((i, '"')) => {
-                // Closing quote found
-                out.push_str(&parse_string_escapes(&remainder[lit_start..i]));
-                // Bump lexer past the content and the closing quote
+                let out = string_token_content(&remainder[..i]);
                 lex.bump(i + 1);
-                break;
+                return Some(out);
             }
             Some((_, '\\')) => {
-                // Skip the next character (escape sequence)
                 chars.next();
             }
-            Some((seg_start, '$')) => {
-                // Peek at next char: only enter interpolation mode if it's `{`
-                // Do NOT consume the peeked char here — let the outer loop handle it.
-                match chars.peek() {
-                    Some((_, '{')) => {
-                        // Consume the `{`
-                        chars.next();
-                        // Scan until matching `}`, handling nested `{` and `"..."` inside
-                        let mut depth = 1usize;
-                        loop {
-                            match chars.next() {
-                                None => return None, // unterminated interpolation
-                                Some((_, '{')) => depth += 1,
-                                Some((seg_end, '}')) => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        out.push_str(&parse_string_escapes(&remainder[lit_start..seg_start]));
-                                        out.push_str(&remainder[seg_start..=seg_end]);
-                                        lit_start = seg_end + 1;
-                                        break;
-                                    }
-                                }
-                                Some((_, '"')) => {
-                                    // Inner double-quoted string inside interpolation
-                                    loop {
-                                        match chars.next() {
-                                            None => return None,
-                                            Some((_, '"')) => break, // end of inner string
-                                            Some((_, '\\')) => { chars.next(); } // skip escape
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                Some((_, '\'')) => {
-                                    // Inner single-quoted string inside interpolation
-                                    loop {
-                                        match chars.next() {
-                                            None => return None,
-                                            Some((_, '\'')) => break,
-                                            Some((_, '\\')) => { chars.next(); }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    // `$` not followed by `{`: treat as a normal `$` character.
-                    // Do NOT consume the peeked char — the outer loop will handle it next.
-                    _ => {}
+            Some((i, '$')) if remainder[i + 1..].starts_with('{') => {
+                let end = interpolation_end(remainder, i + 2)?;
+                while chars.peek().is_some_and(|(j, _)| *j <= end) {
+                    chars.next();
                 }
             }
-            _ => {} // Normal character
+            _ => {}
         }
     }
+}
 
-    Some(out)
+/// The byte index in `s` of the `}` that closes an interpolation whose
+/// expression starts at `expr_start`, or None when it is not closed. Braces
+/// and quotes inside nested string literals do not count.
+pub fn interpolation_end(s: &str, expr_start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut it = s[expr_start..].char_indices();
+    while let Some((i, ch)) = it.next() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(expr_start + i);
+                }
+            }
+            '"' | '\'' => {
+                let quote = ch;
+                loop {
+                    match it.next() {
+                        None => return None,
+                        Some((_, c)) if c == quote => break,
+                        Some((_, '\\')) => {
+                            it.next();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The value of a string token, from the source text between its quotes.
+///
+/// A string without `${` has its escapes processed. A string with `${` is
+/// kept as it is in the source: the parser splits it into literal parts,
+/// whose escapes it processes with [`unescape_interpolated`], and `${...}`
+/// interpolations, which are parsed from the source text. So `"\\${x}"` (a
+/// backslash, then the value of x) and `"\${x}"` (the text `${x}`) stay apart.
+/// Use [`string_token_text`] for the plain text of a token.
+fn string_token_content(raw: &str) -> String {
+    if raw.contains("${") {
+        raw.to_string()
+    } else {
+        parse_string_escapes(raw)
+    }
+}
+
+/// The plain text of a string token's value, for uses that take no
+/// interpolation (see [`string_token_content`]).
+pub fn string_token_text(value: &str) -> String {
+    if value.contains("${") {
+        unescape_interpolated(value)
+    } else {
+        value.to_string()
+    }
+}
+
+/// Process the escapes in a literal part of a string with `${`: the
+/// one-character escapes, and `\$` for a `$`.
+pub fn unescape_interpolated(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(decoded) = chars.peek().and_then(|&e| if e == '$' { Some('$') } else { simple_escape(e) }) {
+                chars.next();
+                out.push(decoded);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The character a one-character escape `\e` stands for.
+fn simple_escape(e: char) -> Option<char> {
+    match e {
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '\\' => Some('\\'),
+        '\'' => Some('\''),
+        '"' => Some('"'),
+        '0' => Some('\0'),
+        _ => None,
+    }
 }
 
 /// Callback for Hash token - only match if followed by '{' (for set literals)
@@ -479,39 +509,6 @@ fn parse_char(s: &str) -> Option<char> {
 
 /// Parse string with escape sequences (for double-quoted strings).
 fn parse_string_escapes(s: &str) -> String {
-    let mut result = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                let escaped = match next {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    '\\' => '\\',
-                    '\'' => '\'',
-                    '"' => '"',
-                    '0' => '\0',
-                    _ => {
-                        result.push(c);
-                        continue;
-                    }
-                };
-                chars.next();
-                result.push(escaped);
-            } else {
-                result.push(c);
-            }
-        } else {
-            result.push(c);
-        }
-    }
-    result
-}
-
-/// Parse string with escape sequences (for single-quoted strings).
-/// Same as parse_string_escapes but uses \' to escape single quotes.
-fn parse_string_escapes_single(s: &str) -> String {
     let mut result = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
