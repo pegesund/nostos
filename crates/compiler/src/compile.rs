@@ -29394,6 +29394,15 @@ fn find_reassignments_in_expr(
                 find_reassignments_in_expr(f, mutable_vars, reassigned);
             }
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                find_reassignments_in_expr(&arm.body, mutable_vars, reassigned);
+            }
+            if let Some((timeout, body)) = after {
+                find_reassignments_in_expr(timeout, mutable_vars, reassigned);
+                find_reassignments_in_expr(body, mutable_vars, reassigned);
+            }
+        }
         // Don't recurse into lambdas - those are a different scope
         Expr::Lambda(_, _, _) => {}
         _ => {}
@@ -29503,6 +29512,23 @@ fn find_lambda_captures_in_expr(
             find_lambda_captures_in_expr(l, mutable_vars, captured);
             find_lambda_captures_in_expr(r, mutable_vars, captured);
         }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    find_lambda_captures_in_expr(guard, mutable_vars, captured);
+                }
+                find_lambda_captures_in_expr(&arm.body, mutable_vars, captured);
+            }
+            if let Some((timeout, body)) = after {
+                find_lambda_captures_in_expr(timeout, mutable_vars, captured);
+                find_lambda_captures_in_expr(body, mutable_vars, captured);
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            find_lambda_captures_in_expr(target, mutable_vars, captured);
+            find_lambda_captures_in_expr(msg, mutable_vars, captured);
+        }
+        Expr::Try_(inner, _) => find_lambda_captures_in_expr(inner, mutable_vars, captured),
         Expr::Match(scrutinee, arms, _) => {
             find_lambda_captures_in_expr(scrutinee, mutable_vars, captured);
             for arm in arms {
