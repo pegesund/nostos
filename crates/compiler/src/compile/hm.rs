@@ -430,6 +430,7 @@ impl Compiler {
             self.cached_hm_base_env = Some(base.clone());
             base
         };
+        self.fill_param_names_by_key(&mut env);
 
         // === Per-call additions (volatile, depend on current module or self.functions) ===
 
@@ -2311,6 +2312,12 @@ impl Compiler {
                 env.insert_function(fn_name.clone(), fn_type.clone());
             }
 
+            if !env.function_param_names_by_key.contains_key(fn_name.as_str()) {
+                let key_names = self.get_param_names_for_key(fn_name);
+                if !key_names.is_empty() {
+                    env.function_param_names_by_key.insert(fn_name.clone(), key_names);
+                }
+            }
             // Register param names for named argument resolution in type inference.
             // Extract the base function name (without arity suffix) for lookup.
             let base_name = if let Some(slash_pos) = fn_name.find('/') {

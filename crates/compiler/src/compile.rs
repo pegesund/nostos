@@ -9140,6 +9140,10 @@ impl Compiler {
     /// 2. Wildcard match: `name/_,_,...` (untyped parameters match any type)
     /// 3. Partial wildcard: `name/Type1,_,...` (specific types take precedence)
     fn resolve_function_call(&self, base_name: &str, arg_types: &[Option<String>]) -> Option<String> {
+        self.resolve_function_call_named(base_name, arg_types, &[])
+    }
+
+    fn resolve_function_call_named(&self, base_name: &str, arg_types: &[Option<String>], named_arg_names: &[&str]) -> Option<String> {
         let arity = arg_types.len();
         let prefix = format!("{}/", base_name);
 
@@ -9298,6 +9302,23 @@ impl Compiler {
 
         if candidates.is_empty() {
             return None;
+        }
+
+        // A named argument must exist on the chosen overload: drop candidates
+        // that do not have every named parameter, unless that would drop them
+        // all (keys without an AST cannot be checked and are then kept).
+        if !named_arg_names.is_empty() {
+            let fitting: Vec<String> = candidates.iter()
+                .filter(|k| self.fn_asts.get(k.as_str())
+                    .and_then(|def| def.clauses.first())
+                    .is_some_and(|clause| named_arg_names.iter().all(|n| {
+                        clause.params.iter().any(|p| self.pattern_binding_name(&p.pattern).as_deref() == Some(*n))
+                    })))
+                .cloned()
+                .collect();
+            if !fitting.is_empty() {
+                candidates = fitting;
+            }
         }
 
         // Sort candidates for deterministic resolution when scores are tied.
@@ -15502,6 +15523,11 @@ impl Compiler {
                         // Compile arguments, filling in defaults for missing parameters.
                         // Handle named arguments by reordering to match parameter positions.
                         let mut arg_regs = Vec::new();
+                        // The exprs actually passed, in PARAMETER order with
+                        // defaults filled in: monomorphization must see these,
+                        // not the raw call order, or a named arg's type lands
+                        // in the wrong parameter slot of the variant.
+                        let mut resolved_arg_exprs: Vec<Expr> = Vec::new();
                         let named_arg_names: Vec<&str> = args.iter()
                             .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
                             .collect();
@@ -15556,9 +15582,11 @@ impl Compiler {
 
                             for (i, opt_arg) in resolved.into_iter().enumerate() {
                                 if let Some(arg) = opt_arg {
+                                    resolved_arg_exprs.push(Self::call_arg_expr(arg).clone());
                                     let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
                                     arg_regs.push(reg);
                                 } else if let Some(Some(default_expr)) = param_defaults.get(i) {
+                                    resolved_arg_exprs.push(default_expr.clone());
                                     // Compile default in function definer's import context
                                     let resolved_qname = self.resolve_name(&qualified_name);
                                     let prefix = format!("{}/", resolved_qname);
@@ -15580,9 +15608,11 @@ impl Compiler {
                             // Positional args with defaults: fill in missing positions
                             for i in 0..num_params {
                                 if i < args.len() {
+                                    resolved_arg_exprs.push(Self::call_arg_expr(&args[i]).clone());
                                     let reg = self.compile_expr_tail(Self::call_arg_expr(&args[i]), false)?;
                                     arg_regs.push(reg);
                                 } else if let Some(Some(default_expr)) = param_defaults.get(i) {
+                                    resolved_arg_exprs.push(default_expr.clone());
                                     // Compile default in function definer's import context
                                     let resolved_qname = self.resolve_name(&qualified_name);
                                     let prefix = format!("{}/", resolved_qname);
@@ -15602,6 +15632,7 @@ impl Compiler {
                             }
                         } else {
                             for arg in args {
+                                resolved_arg_exprs.push(Self::call_arg_expr(arg).clone());
                                 let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
                                 arg_regs.push(reg);
                             }
@@ -15609,8 +15640,8 @@ impl Compiler {
 
                         // Check if this is a polymorphic function that needs monomorphization
                         let final_call_name = if self.polymorphic_fns.contains(&call_name) {
-                            let mod_arg_types: Vec<Option<String>> = args.iter()
-                                .map(|a| self.expr_type_info(Self::call_arg_expr(a)).display_name())
+                            let mod_arg_types: Vec<Option<String>> = resolved_arg_exprs.iter()
+                                .map(|a| self.expr_type_info(a).display_name())
                                 .collect();
                             let concrete_types: Vec<String> = mod_arg_types.iter()
                                 .filter_map(|t| t.clone())
@@ -16069,25 +16100,35 @@ impl Compiler {
                         // than the function declares. Try resolution with both the caller's
                         // arg count and the function's full param count.
                         let has_named = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
-                        let call_name = if let Some(resolved) = self.resolve_function_call(&qualified_method, &arg_types) {
+                        let named_names_method: Vec<&str> = args.iter()
+                            .filter_map(|a| match a { CallArg::Named(n, _) => Some(n.node.as_str()), _ => None })
+                            .collect();
+                        let call_name = if let Some(resolved) = self.resolve_function_call_named(&qualified_method, &arg_types, &named_names_method) {
                             resolved
                         } else {
                             // resolve_function_call couldn't match types exactly.
                             // Find any function with matching arity so HM inference can catch type errors.
                             let arity = arg_types.len();
                             let prefix = format!("{}/", qualified_method);
-                            let any_arity_match = self.functions.keys()
+                            let mut keys_sorted: Vec<&String> = self.functions.keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .collect();
+                            keys_sorted.sort();
+                            let any_arity_match = keys_sorted.iter()
                                 .find(|k| {
                                     if let Some(suffix) = k.strip_prefix(&prefix) {
                                         let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
                                         // Match either caller arity or any arity when named args
-                                        // may have skipped default params
-                                        param_count == arity || (has_named && param_count > arity)
+                                        // may have skipped default params; a named arg must
+                                        // exist on the overload.
+                                        (param_count == arity || (has_named && param_count > arity))
+                                            && (named_names_method.is_empty()
+                                                || self.overload_key_fits_named_call(k, &named_names_method, arity))
                                     } else {
                                         false
                                     }
                                 })
-                                .cloned();
+                                .map(|k| (*k).clone());
                             if let Some(found) = any_arity_match {
                                 found
                             } else {
@@ -16106,6 +16147,45 @@ impl Compiler {
                             let mono_args: Vec<String> = arg_types.iter()
                                 .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
                                 .collect();
+                            // Named args are positional in arg_types (receiver
+                            // first, then call order): reorder them to the
+                            // overload's parameter positions, with "_" for
+                            // defaulted params, so the monomorphized variant is
+                            // not inferred with a named arg's type in the wrong
+                            // parameter slot.
+                            let mono_args: Vec<String> = if !named_names_method.is_empty() {
+                                let mono_key_probe = if self.fn_asts.contains_key(&qualified_method) {
+                                    qualified_method.as_str()
+                                } else {
+                                    call_name.as_str()
+                                };
+                                let pnames = self.get_param_names_for_key(mono_key_probe);
+                                if pnames.is_empty() {
+                                    mono_args
+                                } else {
+                                    let mut placed: Vec<Option<String>> = vec![None; pnames.len()];
+                                    if let Some(recv) = mono_args.first() {
+                                        placed[0] = Some(recv.clone());
+                                    }
+                                    let mut pos_idx = 1usize;
+                                    for (arg, ty) in args.iter().zip(mono_args.iter().skip(1)) {
+                                        match arg {
+                                            CallArg::Named(n, _) => {
+                                                if let Some(pi) = pnames.iter().position(|p| p == &n.node) {
+                                                    if pi < placed.len() { placed[pi] = Some(ty.clone()); }
+                                                }
+                                            }
+                                            _ => {
+                                                while pos_idx < placed.len() && placed[pos_idx].is_some() { pos_idx += 1; }
+                                                if pos_idx < placed.len() { placed[pos_idx] = Some(ty.clone()); pos_idx += 1; }
+                                            }
+                                        }
+                                    }
+                                    placed.into_iter().map(|o| o.unwrap_or_else(|| "_".to_string())).collect()
+                                }
+                            } else {
+                                mono_args
+                            };
                             let poly_key = if self.fn_asts.contains_key(&qualified_method) {
                                 Some(qualified_method.clone())
                             } else if self.fn_asts.contains_key(&call_name) {
@@ -19981,8 +20061,12 @@ impl Compiler {
             // Unit at runtime.
             let final_call_name = if is_polymorphic && has_some_known && type_args.is_empty() {
                 // Build arg type list: strip unresolved inner params for monomorphization key,
-                // use "_" for truly unknown types
-                let mono_arg_types: Vec<String> = arg_types.iter()
+                // use "_" for truly unknown types. Use the RESOLVED-order types
+                // (named args reordered, defaults filled): the variant is
+                // inferred per parameter position, and raw call order put a
+                // named arg's type in the wrong slot (pick(limit: 2) inferred
+                // the 3-param overload's variant with sep=Int).
+                let mono_arg_types: Vec<String> = resolved_order_arg_types.iter()
                     .map(|t| match t {
                         Some(ty) => self.strip_unresolved_params_for_mono(ty),
                         None => "_".to_string(),
@@ -22765,6 +22849,35 @@ impl Compiler {
 
     /// Get parameter names for a function by name.
     /// Returns the name for each parameter, or None if it has no name (pattern).
+    /// Register every overload's parameter names in the env, keyed by the
+    /// full function key, so inference can pick overloads by named-argument
+    /// names. Idempotent; only reads fn_asts.
+    pub(crate) fn fill_param_names_by_key(&self, env: &mut nostos_types::TypeEnv) {
+        for (key, def) in &self.fn_asts {
+            if !key.contains('/') || env.function_param_names_by_key.contains_key(key) {
+                continue;
+            }
+            if let Some(clause) = def.clauses.first() {
+                let names: Vec<String> = clause.params.iter()
+                    .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                    .collect();
+                if !names.is_empty() {
+                    env.function_param_names_by_key.insert(key.clone(), names);
+                }
+            }
+        }
+    }
+
+    /// Parameter names of the overload stored under this EXACT key, or empty.
+    pub(crate) fn get_param_names_for_key(&self, key: &str) -> Vec<String> {
+        self.fn_asts.get(key)
+            .and_then(|def| def.clauses.first())
+            .map(|c| c.params.iter()
+                .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                .collect())
+            .unwrap_or_default()
+    }
+
     fn get_function_param_names(&self, fn_name: &str) -> Vec<Option<String>> {
         self.get_function_param_names_for_call(fn_name, &[], None)
     }
@@ -22825,12 +22938,17 @@ impl Compiler {
         total_args: Option<usize>,
         provided_arg_types: &[Option<String>],
     ) -> (Vec<Option<String>>, Vec<Option<Expr>>) {
-        let resolved = self.resolve_name(fn_name);
+        // fn_name may already carry a signature suffix ("pick/_,_") from an
+        // earlier arity-based resolution: strip it so sibling overloads are
+        // considered too, otherwise a named argument that only exists on
+        // another overload can never be mapped.
+        let base_name = fn_name.split('/').next().unwrap_or(fn_name);
+        let resolved = self.resolve_name(base_name);
         let prefix = format!("{}/", resolved);
 
         type Cand = (Vec<Option<String>>, Vec<Option<Expr>>);
         let mut candidates: Vec<(&String, Cand)> = self.fn_asts.iter()
-            .filter(|(key, def)| (key.starts_with(&prefix) || key.as_str() == fn_name)
+            .filter(|(key, def)| (key.starts_with(&prefix) || key.as_str() == fn_name || key.as_str() == base_name)
                 && !def.clauses.is_empty())
             .map(|(key, def)| {
                 let names: Vec<Option<String>> = def.clauses[0].params.iter()
@@ -30852,6 +30970,7 @@ impl Compiler {
                     // Those will be caught by the full try_hm_inference pass later.
                     if binding.ty.is_some() {
                         let mut env = nostos_types::standard_env();
+            self.fill_param_names_by_key(&mut env);
                         let mut ctx = InferCtx::new(&mut env);
                         let infer_result = ctx.infer_binding(binding);
                         let solve_result = if infer_result.is_ok() { ctx.solve() } else { Ok(()) };

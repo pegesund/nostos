@@ -5433,6 +5433,44 @@ impl<'a> InferCtx<'a> {
                     cross_found
                 };
 
+                // Named-argument-aware overload selection: the arity-based
+                // lookup above picks ONE overload and can lock onto one that
+                // does not have the named parameters of this call at all
+                // ("b".fmt(n: 9) against fmt(a, tag=..) and fmt(a, tag=.., n=..)
+                // chose the 2-param overload and failed unifying n's Int with
+                // tag's String). When the call has named args, prefer an
+                // overload that has every named parameter, scanning candidates
+                // in sorted order for determinism.
+                let mut selected_overload_key: Option<String> = None;
+                let fn_type_opt = if !call.named_args.is_empty() {
+                    let bases = [call.method_name.as_str(), qualified_name.as_str()];
+                    let mut candidate_keys: Vec<&String> = self.env.functions.keys()
+                        .filter(|k| bases.iter().any(|b| k.strip_prefix(*b)
+                            .is_some_and(|rest| rest.starts_with('/'))))
+                        .collect();
+                    candidate_keys.sort();
+                    let fits = |k: &str| -> Option<usize> {
+                        let names = self.env.function_param_names_by_key.get(k)?;
+                        let ft = self.env.functions.get(k)?;
+                        let all_named = call.named_args.iter()
+                            .all(|(n, _)| names.iter().any(|p| p == n));
+                        (all_named && ft.params.len() >= arity).then_some(ft.params.len())
+                    };
+                    let chosen = candidate_keys.iter()
+                        .find(|k| fits(k) == Some(arity))
+                        .or_else(|| candidate_keys.iter().find(|k| fits(k).is_some()))
+                        .map(|k| (*k).clone());
+                    if let Some(key) = chosen {
+                        let ft = self.env.functions.get(&key).cloned();
+                        selected_overload_key = Some(key);
+                        ft.or(fn_type_opt)
+                    } else {
+                        fn_type_opt
+                    }
+                } else {
+                    fn_type_opt
+                };
+
                 if let Some(fn_type) = fn_type_opt {
                     let func_ty = self.instantiate_function(&fn_type);
                     if let Type::Function(ft) = func_ty {
@@ -5716,7 +5754,9 @@ impl<'a> InferCtx<'a> {
                             // Try multiple key patterns: bare method name, qualified with type,
                             // and with arity suffix. Trait UFCS methods are registered under
                             // "{Type}.{method}" keys, so we must also try the qualified name.
-                            let param_names_opt = self.env.function_param_names.get(&call.method_name)
+                            let param_names_opt = selected_overload_key.as_ref()
+                                .and_then(|k| self.env.function_param_names_by_key.get(k))
+                                .or_else(|| self.env.function_param_names.get(&call.method_name))
                                 .or_else(|| {
                                     // Try with qualified name: "{TypeName}.{method}"
                                     self.env.function_param_names.get(&qualified_name)

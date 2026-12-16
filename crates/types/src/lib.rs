@@ -733,6 +733,12 @@ pub struct TypeEnv {
     /// Function parameter names: function name -> list of param names.
     /// Used for matching named arguments in UFCS method calls.
     pub function_param_names: HashMap<String, Vec<String>>,
+    /// Function parameter names PER OVERLOAD, keyed by the full function key
+    /// including its signature suffix (e.g. "fmt/String,String,Int").
+    /// function_param_names holds one arbitrary overload's names per base
+    /// name, which is not enough to pick the right overload for a call with
+    /// named arguments.
+    pub function_param_names_by_key: HashMap<String, Vec<String>>,
     /// Current module name
     pub current_module: Option<String>,
     /// Compile-time constant types, keyed by QUALIFIED name (zc.LIMIT). Filled

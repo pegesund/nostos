@@ -1,0 +1,13 @@
+# expect: "a,b;a;b"
+# UNANNOTATED (generic) overloads with defaults and a named-arg call:
+# monomorphization used to see the raw call order and infer the variant
+# with the named argument's type in the wrong parameter slot.
+
+pick(xs, sep = ",") = xs.join(sep)
+pick(xs, sep = ";", limit = 1) = xs.take(limit).join(sep)
+
+main() = {
+    r1 = ["a","b"].pick()
+    r2 = ["a","b"].pick(limit: 2)
+    "${r1};${r2}"
+}

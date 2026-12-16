@@ -1,0 +1,15 @@
+# expect: "a-X;b-Y-9;c-Z"
+# UFCS calls with named args on overloads with different defaults: HM
+# inference used to pick the overload by arity alone and unify the named
+# argument's type with the wrong parameter ("b".fmt(n: 9) failed with
+# expected String, found Int).
+
+fmt(a: String, tag: String = "X") -> String = a ++ "-" ++ tag
+fmt(a: String, tag: String = "Y", n: Int = 2) -> String = a ++ "-" ++ tag ++ "-" ++ show(n)
+
+main() = {
+    r1 = "a".fmt()
+    r2 = "b".fmt(n: 9)
+    r3 = "c".fmt(tag: "Z")
+    "${r1};${r2};${r3}"
+}

@@ -404,6 +404,7 @@ impl Compiler {
         // PHASE 1: Infer stdlib functions (without user types)
         {
             let mut env = nostos_types::standard_env();
+            self.fill_param_names_by_key(&mut env);
 
             // Register only stdlib types
             for (name, type_info) in &self.types {
@@ -603,6 +604,7 @@ impl Compiler {
         // PHASE 2: Infer user functions (with all types, including resolved stdlib)
         {
             let mut env = nostos_types::standard_env();
+            self.fill_param_names_by_key(&mut env);
 
             // Register ALL types (stdlib already resolved, user types now included)
             for (name, type_info) in &self.types {
@@ -860,6 +862,12 @@ impl Compiler {
             for (fn_name, fn_type) in &self.trait_method_ufcs_signatures {
                 if !env.functions.contains_key(fn_name) {
                     env.insert_function(fn_name.clone(), fn_type.clone());
+                }
+                if !env.function_param_names_by_key.contains_key(fn_name.as_str()) {
+                    let key_names = self.get_param_names_for_key(fn_name);
+                    if !key_names.is_empty() {
+                        env.function_param_names_by_key.insert(fn_name.clone(), key_names);
+                    }
                 }
                 // Register param names for named argument resolution in type inference.
                 // UFCS keys are like "Server.setup/_, _" - extract base "Server.setup".
