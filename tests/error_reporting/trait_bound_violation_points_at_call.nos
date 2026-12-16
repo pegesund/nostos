@@ -1,0 +1,16 @@
+# A user-trait bound violation must point at the offending call site,
+# not at the top of the file.
+# expect_error: trait_bound_violation_points_at_call.nos:16:34
+trait Area2
+    area2(self) -> Float
+end
+
+type Circle2 = { r: Float }
+
+Circle2: Area2
+    area2(self) = 3.14 * self.r * self.r
+end
+
+total2[T: Area2](xs: List[T]) -> Float = xs.fold(0.0, (acc, x) => acc + x.area2())
+
+main() = println(show(total2([1, 2])))

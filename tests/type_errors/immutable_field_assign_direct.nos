@@ -1,0 +1,11 @@
+# expect_error: Field age is not mutable
+# Assigning a field of a plain (non-var) record type is a compile
+# error, not a runtime panic.
+
+type User = { name: String, age: Int }
+
+main() = {
+    u = User("a", 1)
+    u.age = 2
+    0
+}

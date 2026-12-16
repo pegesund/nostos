@@ -1,0 +1,14 @@
+# expect: "a-X;b-Y-2;c-Y-9"
+# Overloads with DIFFERENT defaults: the defaults applied to a call must
+# come from the SAME overload that supplied the parameter order, chosen
+# by call shape, not from whichever overload a HashMap yields first.
+
+fmt(a: String, tag: String = "X") -> String = a ++ "-" ++ tag
+fmt(a: String, tag: String = "Y", n: Int = 2) -> String = a ++ "-" ++ tag ++ "-" ++ show(n)
+
+main() = {
+    r1 = fmt("a")
+    r2 = fmt("b", n: 2)
+    r3 = fmt("c", n: 9)
+    "${r1};${r2};${r3}"
+}

@@ -1,0 +1,16 @@
+# expect: "Red;true;true;[Red, Green, Blue];Point{x: 1, y: 2};true;1"
+# Show/Eq/Ord/Hash are automatic for user types; there is no deriving clause.
+type Color = Red | Green | Blue
+type Point = { x: Int, y: Int }
+
+main() = {
+    p = Point(x: 1, y: 2)
+    parts = [show(Red),
+             show(Red == Red),
+             show(Red < Blue),
+             show([Blue, Red, Green].sort()),
+             p.show(),
+             show(p.hash() == Point(x: 1, y: 2).hash()),
+             show(Set.size(Set.insert(Set.fromList([p]), p)))]
+    parts.join(";")
+}

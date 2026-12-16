@@ -1,0 +1,14 @@
+# expect: "calling greet -> String;v40"
+# ${...} interpolation inside a quote block must keep its structure: splices
+# like ${~fn.name} expand at template expansion instead of leaking a
+# Debug-printed AST into the string.
+template traced(fn) = quote {
+    msg = "calling ${~fn.name} -> ${~fn.returnType}"
+    r = ~fn.body
+    msg ++ ";" ++ r
+}
+
+@traced
+greet(x: Int) -> String = "v" ++ show(x)
+
+main() = greet(40)

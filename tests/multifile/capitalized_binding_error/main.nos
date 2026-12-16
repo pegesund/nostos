@@ -1,0 +1,4 @@
+# expect_error: must start with a lowercase letter
+use aaearly.*
+
+main() = describe()

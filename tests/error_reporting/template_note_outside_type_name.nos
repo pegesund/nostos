@@ -1,0 +1,13 @@
+# A decorated function's template-expansion note must be a separate note,
+# not text embedded inside the reported type name. Before the fix this
+# printed "found `String\n  Note: ...`" with the note inside the backticks.
+# expect_error: found `String`
+template logged(fn) = quote {
+    println(">>> " ++ ~fn.name)
+    ~fn.body
+}
+
+@logged
+compute() -> Int = "not an int"
+
+main() = compute()

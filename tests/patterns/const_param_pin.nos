@@ -1,0 +1,12 @@
+# Constants pin function parameters by equality, like literal patterns,
+# enabling multi-clause dispatch on named constants.
+# expect: "admin;guest;user 7"
+
+const ADMIN = 1
+const GUEST = 0
+
+role(ADMIN: Int) -> String = "admin"
+role(GUEST: Int) -> String = "guest"
+role(n: Int) -> String = "user ${n}"
+
+main() = "${role(1)};${role(0)};${role(7)}"

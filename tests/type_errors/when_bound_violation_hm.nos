@@ -1,0 +1,13 @@
+# A when-bound violation is a TYPE error caught by inference, not a
+# runtime failure: Pack[String].area() requires String: Area.
+# expect_error: String does not implement Area
+
+trait Area area(self) -> Int end
+
+type Rect = Rect { w: Int, h: Int }
+type Pack[T] = Pack { items: List[T] }
+
+Rect: Area area(self) = self.w * self.h end
+Pack[T]: Area when T: Area area(self) = self.items.map(x => x.area()).sum() end
+
+main() = Pack(items: ["a", "b"]).area()

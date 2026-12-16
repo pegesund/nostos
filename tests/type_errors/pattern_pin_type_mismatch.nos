@@ -1,0 +1,7 @@
+# expect_error: expected `Int`, found `String`
+# A pinned pattern var is an equality test against the existing local, so the
+# scrutinee type must unify with the local's type.
+main() = {
+    v = "hello"
+    match 10 { v -> 1, _ -> -1 }
+}

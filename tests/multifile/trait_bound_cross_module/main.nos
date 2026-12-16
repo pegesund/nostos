@@ -1,0 +1,7 @@
+# expect: 13.0
+use shapes.{Area, Circle}
+use impls.Sq
+
+total[T: Area](xs: List[T]) -> Float = xs.fold(0.0, (acc, x) => acc + x.area())
+
+main() = total([Circle(r: 2.0)]) + total([Sq(s: 3.0)])

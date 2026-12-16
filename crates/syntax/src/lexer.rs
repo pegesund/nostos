@@ -366,15 +366,20 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
     //   - interpolation blocks: ${...} which may contain nested strings and braces
     let remainder = lex.remainder();
     let mut chars = remainder.char_indices().peekable();
-    // raw_content: the bytes between the opening `"` and the closing `"`
-    let content_end;
+    // The token value is built piecewise: literal runs get their escapes
+    // decoded here, while `${...}` segments are copied RAW. The parser's
+    // segment scanner needs the escapes intact — once `\"` has been decoded
+    // to `"`, a nested string literal's boundary is indistinguishable from
+    // its contents.
+    let mut out = String::new();
+    let mut lit_start = 0usize;
 
     loop {
         match chars.next() {
             None => return None, // unterminated string
             Some((i, '"')) => {
                 // Closing quote found
-                content_end = i;
+                out.push_str(&parse_string_escapes(&remainder[lit_start..i]));
                 // Bump lexer past the content and the closing quote
                 lex.bump(i + 1);
                 break;
@@ -383,7 +388,7 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
                 // Skip the next character (escape sequence)
                 chars.next();
             }
-            Some((_, '$')) => {
+            Some((seg_start, '$')) => {
                 // Peek at next char: only enter interpolation mode if it's `{`
                 // Do NOT consume the peeked char here — let the outer loop handle it.
                 match chars.peek() {
@@ -396,9 +401,12 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
                             match chars.next() {
                                 None => return None, // unterminated interpolation
                                 Some((_, '{')) => depth += 1,
-                                Some((_, '}')) => {
+                                Some((seg_end, '}')) => {
                                     depth -= 1;
                                     if depth == 0 {
+                                        out.push_str(&parse_string_escapes(&remainder[lit_start..seg_start]));
+                                        out.push_str(&remainder[seg_start..=seg_end]);
+                                        lit_start = seg_end + 1;
                                         break;
                                     }
                                 }
@@ -437,8 +445,7 @@ fn lex_string_with_interpolation(lex: &mut logos::Lexer<Token>) -> Option<String
         }
     }
 
-    let raw = &remainder[..content_end];
-    Some(parse_string_escapes(raw))
+    Some(out)
 }
 
 /// Callback for Hash token - only match if followed by '{' (for set literals)

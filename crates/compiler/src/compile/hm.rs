@@ -201,10 +201,14 @@ impl Compiler {
                 };
                 for trait_name in traits {
                     if !builtin_traits.contains(&trait_name.as_str()) {
+                        let constraints = self.trait_impls
+                            .get(&(type_name.clone(), trait_name.clone()))
+                            .map(|i| i.constraints.clone())
+                            .unwrap_or_default();
                         env.impls.push(nostos_types::TraitImpl {
                             trait_name: trait_name.clone(),
                             for_type: for_type.clone(),
-                            constraints: vec![],
+                            constraints,
                         });
                     }
                 }
@@ -218,6 +222,17 @@ impl Compiler {
         for (mvar_name, mvar_info) in &self.mvars {
             let mvar_type = self.type_name_to_type(&mvar_info.type_name);
             env.bindings.insert(mvar_name.clone(), (mvar_type.clone(), true));
+            env.nonlocal_bindings.insert(mvar_name.clone());
+        }
+
+        // Register compile-time constants under their qualified names, typed
+        // by their literal value. Without this, HM has no type for a const
+        // read and errors like `Int * STRING_CONST` surface only at runtime.
+        for (const_name, const_info) in &self.constants {
+            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            env.constant_types.insert(const_name.clone(), const_type.clone());
+            env.bindings.insert(const_name.clone(), (const_type, false));
+            env.nonlocal_bindings.insert(const_name.clone());
         }
 
         // Register top-level bindings (expensive: involves InferCtx)
@@ -232,8 +247,10 @@ impl Compiler {
                         let type_str = self.type_expr_to_string(ty_expr);
                         let binding_type = self.type_name_to_type(&type_str);
                         env.bind(bind_name.to_string(), binding_type.clone(), false);
+                        env.nonlocal_bindings.insert(bind_name.to_string());
                         if binding_name.as_str() != bind_name {
                             env.bind(binding_name.clone(), binding_type, false);
+                            env.nonlocal_bindings.insert(binding_name.clone());
                         }
                     } else if !matches!(&binding.value, nostos_syntax::Expr::Lambda(_, _, _)) {
                         // Skip lambda bindings - registered via ctx.infer_binding() later
@@ -254,8 +271,10 @@ impl Compiler {
                 for (name, qualified, ty) in inferred {
                     let resolved = tmp_ctx.apply_full_subst(&ty);
                     env.bind(name.clone(), resolved.clone(), false);
+                    env.nonlocal_bindings.insert(name.clone());
                     if qualified != name {
-                        env.bind(qualified, resolved, false);
+                        env.bind(qualified.clone(), resolved.clone(), false);
+                        env.nonlocal_bindings.insert(qualified);
                     }
                 }
                 // Advance the main env's var counter past all vars used in tmp_env
@@ -414,6 +433,17 @@ impl Compiler {
 
         // === Per-call additions (volatile, depend on current module or self.functions) ===
 
+        // Register constants that were added AFTER the cache was built (user
+        // module consts land in pass 1.5b, often later than the stdlib cache).
+        for (const_name, const_info) in &self.constants {
+            if !env.constant_types.contains_key(const_name) {
+                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                env.constant_types.insert(const_name.clone(), const_type.clone());
+                env.bind(const_name.clone(), const_type, false);
+                env.nonlocal_bindings.insert(const_name.clone());
+            }
+        }
+
         // Register any type alias definitions that were added AFTER the cache was built.
         // This handles the case where stdlib is compiled first (building the cache), then
         // user type aliases are registered (e.g., `type Env = Map[String, Int]` in mymod),
@@ -454,6 +484,7 @@ impl Compiler {
                         if !env.bindings.contains_key(local_name) {
                             let mvar_type = self.type_name_to_type(&mvar_info.type_name);
                             env.bindings.insert(local_name.to_string(), (mvar_type, true));
+                            env.nonlocal_bindings.insert(local_name.to_string());
                         }
                     } else {
                         // mvar with no dots - it's a top-level mvar, already registered with full name
@@ -470,6 +501,44 @@ impl Compiler {
                 if !env.bindings.contains_key(local_name) {
                     let mvar_type = self.type_name_to_type(&mvar_info.type_name);
                     env.bindings.insert(local_name.clone(), (mvar_type, true));
+                    env.nonlocal_bindings.insert(local_name.clone());
+                }
+            }
+        }
+
+        // Constants: short names for the current module's own consts, and for
+        // consts imported with `use module.{NAME}` / `use module.*`, mirroring
+        // the mvar handling above.
+        {
+            let current_prefix = if self.module_path.is_empty() {
+                String::new()
+            } else {
+                format!("{}.", self.module_path.join("."))
+            };
+            for (const_name, const_info) in &self.constants {
+                let is_current_module = if current_prefix.is_empty() {
+                    !const_name.contains('.')
+                } else {
+                    const_name.starts_with(&current_prefix)
+                };
+                if is_current_module {
+                    if let Some(dot_pos) = const_name.rfind('.') {
+                        let local_name = &const_name[dot_pos + 1..];
+                        if !env.bindings.contains_key(local_name) {
+                            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                            env.bindings.insert(local_name.to_string(), (const_type, false));
+                            env.nonlocal_bindings.insert(local_name.to_string());
+                        }
+                    }
+                }
+            }
+            for (local_name, qualified) in &self.imports {
+                if let Some(const_info) = self.constants.get(qualified) {
+                    if !env.bindings.contains_key(local_name) {
+                        let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                        env.bindings.insert(local_name.clone(), (const_type, false));
+                        env.nonlocal_bindings.insert(local_name.clone());
+                    }
                 }
             }
         }
@@ -907,8 +976,10 @@ impl Compiler {
                 for (name, qualified, ty) in inferred {
                     let resolved = tmp_ctx.apply_full_subst(&ty);
                     env.bind(name.clone(), resolved.clone(), false);
+                    env.nonlocal_bindings.insert(name.clone());
                     if qualified != name {
-                        env.bind(qualified, resolved, false);
+                        env.bind(qualified.clone(), resolved.clone(), false);
+                        env.nonlocal_bindings.insert(qualified);
                     }
                 }
                 if tmp_env.next_var > env.next_var {
@@ -1586,8 +1657,22 @@ impl Compiler {
                     };
                     bounds.push(format!("HasField({},{}) {}", field_name, field_letter, var_letter));
                 } else {
-                    // Field type is concrete - no need for result param
-                    bounds.push(format!("HasField({}) {}", field_name, var_letter));
+                    // Field type is concrete. For primitives, encode it in the
+                    // bound as HasField(name:Type) so instantiation constrains
+                    // the field at every call site: sumAges over List[Prod]
+                    // must fail when Prod.age is String and the fold adds Int.
+                    // Dropping the type (plain HasField(name)) let such calls
+                    // compile and crash at runtime.
+                    let concrete = match &resolved_field {
+                        nostos_types::Type::Int | nostos_types::Type::Float
+                        | nostos_types::Type::String | nostos_types::Type::Bool
+                        | nostos_types::Type::Char => Some(resolved_field.display()),
+                        _ => None,
+                    };
+                    match concrete {
+                        Some(t) => bounds.push(format!("HasField({}:{}) {}", field_name, t, var_letter)),
+                        None => bounds.push(format!("HasField({}) {}", field_name, var_letter)),
+                    }
                 }
             }
         }
@@ -1651,7 +1736,8 @@ impl Compiler {
                 if bound.starts_with("HasField(") {
                     if let Some(paren_end) = bound.find(')') {
                         let inner = &bound[9..paren_end]; // field name (and optional result param)
-                        let field_name = inner.split(',').next().unwrap_or(inner).trim();
+                        let field_name = inner.split(',').next().unwrap_or(inner)
+                            .split(':').next().unwrap_or(inner).trim();
                         let after_paren = bound[paren_end + 1..].trim();
                         // The variable letter is the last token
                         if let Some(var_letter) = after_paren.split_whitespace().last() {
@@ -1667,6 +1753,41 @@ impl Compiler {
             for (var_letter, required_fields) in &var_fields {
                 if let Some(concrete) = self.find_type_with_fields(required_fields) {
                     resolved_vars.insert(var_letter.clone(), concrete);
+                }
+            }
+
+            // Resolving `a` to a concrete type also pins each bound's RESULT
+            // letter to that type's field type: in "HasField(age,b) a" with a
+            // resolved to User, b IS User.age's type (Int). Without this, the
+            // bound is dropped below and b stays a free parameter, so
+            // setAge(u, n) = { u.age = n; u } accepts a String n and panics
+            // at runtime.
+            {
+                let mut extra: Vec<(String, String)> = Vec::new();
+                for bound in &bounds {
+                    if !bound.starts_with("HasField(") { continue; }
+                    let Some(paren_end) = bound.find(')') else { continue };
+                    let inner = &bound[9..paren_end];
+                    let Some((field_name, result_letter)) = inner.split_once(',') else { continue };
+                    let result_letter = result_letter.trim();
+                    let after_paren = bound[paren_end + 1..].trim();
+                    let Some(var_letter) = after_paren.split_whitespace().last() else { continue };
+                    let Some(concrete) = resolved_vars.get(var_letter) else { continue };
+                    if resolved_vars.contains_key(result_letter) { continue; }
+                    let td = self.type_defs.get(concrete).or_else(|| {
+                        let suffix = format!(".{}", concrete);
+                        self.type_defs.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v)
+                    });
+                    if let Some(td) = td {
+                        if let TypeBody::Record(fields) = &td.body {
+                            if let Some(f) = fields.iter().find(|f| f.name.node == field_name) {
+                                extra.push((result_letter.to_string(), self.type_expr_to_string(&f.ty)));
+                            }
+                        }
+                    }
+                }
+                for (letter, ty) in extra {
+                    resolved_vars.entry(letter).or_insert(ty);
                 }
             }
 
@@ -1695,6 +1816,15 @@ impl Compiler {
                     }
                     true
                 });
+                // The string signature was just concretized (e.g. (a) -> b
+                // with HasField(age) a became (User) -> Int), but the typed
+                // capture still holds the pre-resolution generic vars. Serving
+                // that stale capture lets a caller unify the parameter with
+                // anything — getAge(42) then compiles and panics at runtime
+                // on GetField. Clear it so the string path serves this
+                // function (the documented fallback when the capture cannot
+                // express the signature).
+                self.last_inferred_fn_type = None;
             }
         }
 
@@ -1869,6 +1999,16 @@ impl Compiler {
         // Create a fresh type environment for inference
         let mut env = nostos_types::standard_env();
 
+        // Register every compile-time constant by qualified name up front:
+        // const reads and const patterns (pins) must resolve in EVERY
+        // inference this function runs, including ones that happen before the
+        // short-name binding blocks further down. lookup_constant_type
+        // resolves short names through env.current_module and aliases.
+        for (const_name, const_info) in &self.constants {
+            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            env.constant_types.insert(const_name.clone(), const_type);
+        }
+
         // Register ALL builtins from cached parsed signatures
         // Don't override functions that are already in standard_env (like println, print, show)
         // because those have manually crafted type params
@@ -2040,10 +2180,14 @@ impl Compiler {
             };
             for trait_name in traits {
                 if !builtin_traits.contains(&trait_name.as_str()) {
+                    let constraints = self.trait_impls
+                        .get(&(type_name.clone(), trait_name.clone()))
+                        .map(|i| i.constraints.clone())
+                        .unwrap_or_default();
                     env.impls.push(nostos_types::TraitImpl {
                         trait_name: trait_name.clone(),
                         for_type: for_type.clone(),
-                        constraints: vec![],
+                        constraints,
                     });
                 }
             }
@@ -2892,6 +3036,44 @@ impl Compiler {
                 };
                 if is_current_module && !env.bindings.contains_key(local_name) {
                     env.bind(local_name.to_string(), mvar_type, true);
+                }
+            }
+        }
+
+        // Mvars imported with `use module.{name}` / `use module.*` are read and
+        // written under their short names too; without this binding their type
+        // never reaches inference and errors like `Int + string_mvar` survive
+        // to runtime. module_imports carries the per-module aliases saved in
+        // pass 1.5b (imports themselves are restored between modules).
+        if !current_module_prefix.is_empty() {
+            let module_key = current_module_prefix.trim_end_matches('.').to_string();
+            if let Some(mod_imports) = self.module_imports.get(&module_key) {
+                for (short, qualified) in mod_imports {
+                    if let Some(mvar_info) = self.mvars.get(qualified) {
+                        if !env.bindings.contains_key(short.as_str()) {
+                            let mvar_type = self.type_name_to_type(&mvar_info.type_name);
+                            if mvar_type.is_concrete() {
+                                env.functions.remove(short.as_str());
+                                env.bind(short.clone(), mvar_type, true);
+                            }
+                        }
+                    }
+                    // Imported constants, under their short names.
+                    if let Some(const_info) = self.constants.get(qualified) {
+                        if !env.bindings.contains_key(short.as_str()) {
+                            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                            env.bind(short.clone(), const_type, false);
+                        }
+                    }
+                }
+            }
+            // The module's own constants, under their short names.
+            for (const_name, const_info) in &self.constants {
+                if let Some(rest) = const_name.strip_prefix(&current_module_prefix) {
+                    if !rest.contains('.') && !env.bindings.contains_key(rest) {
+                        let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                        env.bind(rest.to_string(), const_type, false);
+                    }
                 }
             }
         }

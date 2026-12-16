@@ -1,0 +1,4 @@
+# expect_error: `SECRET` is private in module `zsec`
+use zsec.{SECRET}
+
+main() = println(show(SECRET))

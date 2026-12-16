@@ -1,0 +1,15 @@
+# Trait, type, concrete impl and conditional generic impl in four separate
+# modules: the when-bound method must resolve in the impl body and the
+# generic impl's method must monomorphize at the call site.
+# expect: "12;8"
+
+use ztrait.*
+use ztype.*
+use zimpl.*
+use zbox.*
+
+main() = {
+    r = Rect(w: 3, h: 4)
+    p = Pack(items: [Rect(w: 1, h: 2), Rect(w: 2, h: 3)])
+    "${r.area()};${p.area()}"
+}

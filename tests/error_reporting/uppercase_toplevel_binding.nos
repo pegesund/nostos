@@ -1,0 +1,7 @@
+# expect_error: top-level binding `PI2` must start with a lowercase letter
+# A capitalized identifier is a type/constructor in expression position, so a
+# capitalized plain binding could never be referenced; the definition must be
+# rejected with a pointer to `const`.
+PI2 = 100
+
+main() = PI2
