@@ -8460,6 +8460,12 @@ impl ReplEngine {
         check_compiler.register_external_trait_defs(
             self.compiler.get_all_trait_defs(),
         );
+        // Function ASTs too: named-argument validation and default filling
+        // read fn_asts, and with only compiled FunctionValues the scratch
+        // compiler silently accepts unknown argument names.
+        check_compiler.register_external_fn_asts(
+            self.compiler.get_all_fn_asts(),
+        );
 
         // Register known modules (so Module.func calls are recognized)
         for module in self.compiler.get_known_modules() {
@@ -20850,6 +20856,67 @@ mod lsp_integration_tests {
         let bad = "use zfmt.*\nuse ztr.*\n\nmain() = \"b\".fmt(bogus: 1)\n";
         let diags_bad = engine.check_module_diagnostics("main", bad);
         assert!(!diags_bad.is_empty(), "unknown named argument must produce a diagnostic");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_defaults_with_const_and_decorated_overload_in_editor() {
+        // Default-value expressions that reference module constants or call
+        // functions, and a decorator-generated same-name overload, through
+        // the editor paths (load, live check, recompile).
+        let dir = create_temp_dir("defaults_const_editor");
+        std::fs::write(
+            dir.join("zc.nos"),
+            "pub const LIMIT = 10\n\npub scale(n: Int, factor: Int = LIMIT * 2) -> Int = n * factor\npub greet(name: String, bang: String = \"!\".repeat(2)) -> String = name ++ bang\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("ztpl.nos"),
+            "pub template withTagged(fn) = quote {\n    ~fn\n    ~eval(\"pub \" ++ ~fn.name ++ \"(a: String, tag: String = \\\"T\\\") -> String = a ++ \\\"=\\\" ++ tag\")\n}\n",
+        ).unwrap();
+        let main_src = "use zc.*\nuse ztpl.{withTagged}\n\n@withTagged\nlabel(a: String) -> String = a ++ \"-plain\"\n\nmain() = {\n    a = scale(3)\n    b = scale(3, factor: 5)\n    c = greet(\"hei\")\n    d = label(\"x\")\n    e = label(\"y\", tag: \"U\")\n    \"${show(a)};${show(b)};${c};${d};${e}\"\n}\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "defaults/decorator project reported errors: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "const defaults and decorated overloads must be clean in live check, got {:?}", diags);
+        let edited = "use zc.*\nuse ztpl.{withTagged}\n\n@withTagged\nlabel(a: String) -> String = a ++ \"-PLAIN\"\n\nmain() = {\n    a = scale(4)\n    e = label(\"y\", tag: \"V\")\n    \"${show(a)};${e}\"\n}\n";
+        let recompile = engine.recompile_module_with_content("main", edited);
+        assert!(recompile.is_ok(), "const defaults must survive the edit path: {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_renamed_default_param_flags_dependent_module() {
+        // Editing the DEFINING module: renaming an overload's named parameter
+        // must make the dependent module's named-arg call an error, and
+        // renaming it back must clear it.
+        let dir = create_temp_dir("rename_default_param");
+        std::fs::write(
+            dir.join("zfmt.nos"),
+            "pub fmt(a: String, tag: String = \"X\") -> String = a ++ \"-\" ++ tag\n",
+        ).unwrap();
+        let main_src = "use zfmt.*\n\nmain() = \"b\".fmt(tag: \"Q\")\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "named-arg call must be clean initially, got {:?}", diags);
+        // Rename the parameter in the defining module.
+        let edited_def = "pub fmt(a: String, label: String = \"X\") -> String = a ++ \"-\" ++ label\n";
+        let _ = engine.recompile_module_with_content("zfmt", edited_def);
+        let diags_bad = engine.check_module_diagnostics("main", main_src);
+        assert!(!diags_bad.is_empty(),
+            "named-arg call with a renamed parameter must be flagged in the dependent module");
+        // Rename it back; the dependent module must be clean again.
+        let restored = "pub fmt(a: String, tag: String = \"X\") -> String = a ++ \"-\" ++ tag\n";
+        let _ = engine.recompile_module_with_content("zfmt", restored);
+        let diags_ok = engine.check_module_diagnostics("main", main_src);
+        assert!(diags_ok.is_empty(), "restored parameter name must clear the diagnostic, got {:?}", diags_ok);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

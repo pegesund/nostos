@@ -28409,6 +28409,24 @@ scope_depth: self.block_depth,
         }
     }
 
+    /// All function ASTs, for transfer into a scratch compiler.
+    pub fn get_all_fn_asts(&self) -> Vec<(String, FnDef)> {
+        self.fn_asts.iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Register function ASTs copied from another compiler. Overload
+    /// selection, named-argument validation and default filling all read
+    /// fn_asts; a scratch compiler holding only compiled FunctionValues
+    /// skips named-argument validation entirely (empty param_names) and
+    /// cannot fill defaults.
+    pub fn register_external_fn_asts(&mut self, asts: Vec<(String, FnDef)>) {
+        for (k, v) in asts {
+            self.fn_asts.entry(k).or_insert(v);
+        }
+    }
+
     /// All trait definitions, for transfer into a scratch compiler.
     pub fn get_all_trait_defs(&self) -> Vec<(String, TraitInfo)> {
         self.trait_defs.iter()
