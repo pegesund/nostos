@@ -9006,6 +9006,8 @@ impl<'a> InferCtx<'a> {
                         Ok(ty.clone())
                     } else if let Some((ty, _)) = self.env.lookup(type_name) {
                         Ok(ty.clone())
+                    } else if let Some(ty) = self.env.lookup_constant_type(type_name) {
+                        Ok(ty.clone())
                     } else {
                         Err(TypeError::UnknownType(resolved_type_name.clone()))
                     }
@@ -10587,6 +10589,10 @@ impl<'a> InferCtx<'a> {
                     if let Some((ty, _)) = self.env.lookup(&resolved)
                         .or_else(|| self.env.lookup(&name.node))
                     {
+                        let ty = ty.clone();
+                        self.unify(expected.clone(), ty);
+                        Ok(())
+                    } else if let Some(ty) = self.env.lookup_constant_type(&name.node) {
                         let ty = ty.clone();
                         self.unify(expected.clone(), ty);
                         Ok(())

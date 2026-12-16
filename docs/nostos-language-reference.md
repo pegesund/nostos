@@ -1508,6 +1508,12 @@ match n {
     _ -> "other"
 }
 
+# This also holds in function heads: a parameter written as a constant's
+# name pins that clause to the constant's value, enabling dispatch
+const ADMIN = 1
+role(ADMIN: Int) -> String = "admin"
+role(n: Int) -> String = "user ${n}"   # role(1) -> "admin", role(7) -> "user 7"
+
 # Guards
 match n {
     x when x > 0 -> "positive",

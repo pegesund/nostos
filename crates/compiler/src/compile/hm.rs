@@ -226,6 +226,7 @@ impl Compiler {
         // read and errors like `Int * STRING_CONST` surface only at runtime.
         for (const_name, const_info) in &self.constants {
             let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            env.constant_types.insert(const_name.clone(), const_type.clone());
             env.bindings.insert(const_name.clone(), (const_type, false));
             env.nonlocal_bindings.insert(const_name.clone());
         }
@@ -427,6 +428,17 @@ impl Compiler {
         };
 
         // === Per-call additions (volatile, depend on current module or self.functions) ===
+
+        // Register constants that were added AFTER the cache was built (user
+        // module consts land in pass 1.5b, often later than the stdlib cache).
+        for (const_name, const_info) in &self.constants {
+            if !env.constant_types.contains_key(const_name) {
+                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                env.constant_types.insert(const_name.clone(), const_type.clone());
+                env.bind(const_name.clone(), const_type, false);
+                env.nonlocal_bindings.insert(const_name.clone());
+            }
+        }
 
         // Register any type alias definitions that were added AFTER the cache was built.
         // This handles the case where stdlib is compiled first (building the cache), then
@@ -1983,6 +1995,16 @@ impl Compiler {
         // Create a fresh type environment for inference
         let mut env = nostos_types::standard_env();
 
+        // Register every compile-time constant by qualified name up front:
+        // const reads and const patterns (pins) must resolve in EVERY
+        // inference this function runs, including ones that happen before the
+        // short-name binding blocks further down. lookup_constant_type
+        // resolves short names through env.current_module and aliases.
+        for (const_name, const_info) in &self.constants {
+            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            env.constant_types.insert(const_name.clone(), const_type);
+        }
+
         // Register ALL builtins from cached parsed signatures
         // Don't override functions that are already in standard_env (like println, print, show)
         // because those have manually crafted type params
@@ -3027,6 +3049,22 @@ impl Compiler {
                                 env.bind(short.clone(), mvar_type, true);
                             }
                         }
+                    }
+                    // Imported constants, under their short names.
+                    if let Some(const_info) = self.constants.get(qualified) {
+                        if !env.bindings.contains_key(short.as_str()) {
+                            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                            env.bind(short.clone(), const_type, false);
+                        }
+                    }
+                }
+            }
+            // The module's own constants, under their short names.
+            for (const_name, const_info) in &self.constants {
+                if let Some(rest) = const_name.strip_prefix(&current_module_prefix) {
+                    if !rest.contains('.') && !env.bindings.contains_key(rest) {
+                        let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                        env.bind(rest.to_string(), const_type, false);
                     }
                 }
             }

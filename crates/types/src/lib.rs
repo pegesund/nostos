@@ -735,6 +735,10 @@ pub struct TypeEnv {
     pub function_param_names: HashMap<String, Vec<String>>,
     /// Current module name
     pub current_module: Option<String>,
+    /// Compile-time constant types, keyed by QUALIFIED name (zc.LIMIT). Filled
+    /// once when the base env is built, so every inference phase can resolve
+    /// a constant regardless of which short-name bindings that phase set up.
+    pub constant_types: HashMap<String, Type>,
     /// Type variable counter for fresh variables
     pub next_var: TypeVarId,
     /// Substitution map for type inference
@@ -782,6 +786,27 @@ impl TypeEnv {
     /// Add a binding.
     pub fn bind(&mut self, name: String, ty: Type, mutable: bool) {
         self.bindings.insert(name, (ty, mutable));
+    }
+
+    /// Resolve a (possibly unqualified) name to a registered constant's type:
+    /// as written, via the current module, or via an import alias.
+    pub fn lookup_constant_type(&self, name: &str) -> Option<&Type> {
+        if let Some(ty) = self.constant_types.get(name) {
+            return Some(ty);
+        }
+        if !name.contains('.') {
+            if let Some(module) = &self.current_module {
+                if let Some(ty) = self.constant_types.get(&format!("{}.{}", module, name)) {
+                    return Some(ty);
+                }
+            }
+            if let Some(qualified) = self.function_aliases.get(name) {
+                if let Some(ty) = self.constant_types.get(qualified) {
+                    return Some(ty);
+                }
+            }
+        }
+        None
     }
 
     /// Look up a type definition.

@@ -774,6 +774,14 @@ impl Compiler {
                 env.bind(mvar_name.clone(), mvar_type, true);
             }
 
+            // Register compile-time constants (qualified) so const reads and
+            // const patterns resolve in this phase too.
+            for (const_name, const_info) in &self.constants {
+                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                env.constant_types.insert(const_name.clone(), const_type.clone());
+                env.bind(const_name.clone(), const_type, false);
+            }
+
             // Module prefixes this module's `use` statements brought into scope,
             // for import-aware constructor resolution.
             {
@@ -1104,6 +1112,22 @@ impl Compiler {
                                 && !short_mvars.iter().any(|(s, _)| s == short)
                             {
                                 short_mvars.push((short.clone(), qualified.clone()));
+                            }
+                            // Imported constants, under their short names.
+                            if let Some(const_info) = self.constants.get(qualified) {
+                                if !ctx.env.bindings.contains_key(short.as_str()) {
+                                    let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                    ctx.env.bind(short.clone(), const_type, false);
+                                }
+                            }
+                        }
+                    }
+                    // The module's own constants, under their short names.
+                    for (const_name, const_info) in &self.constants {
+                        if let Some(rest) = const_name.strip_prefix(&mvar_prefix) {
+                            if !rest.contains('.') && !ctx.env.bindings.contains_key(rest) {
+                                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                ctx.env.bind(rest.to_string(), const_type, false);
                             }
                         }
                     }
@@ -3242,6 +3266,9 @@ impl Compiler {
                     v.split('.').last()
                         .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
                         .unwrap_or(false)
+                        // Imported constants (uppercase) must survive too, so
+                        // batch inference and type_check_fn can resolve them.
+                        || self.constants.contains_key(v.as_str())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -3948,6 +3975,9 @@ impl Compiler {
                     v.split('.').last()
                         .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
                         .unwrap_or(false)
+                        // Imported constants (uppercase) must survive too, so
+                        // batch inference and type_check_fn can resolve them.
+                        || self.constants.contains_key(v.as_str())
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
