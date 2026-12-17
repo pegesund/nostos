@@ -197,6 +197,9 @@ pub struct AsyncSharedState {
     /// Populated when function_list is set (set_function_list).
     /// Used for dynamic show dispatch when the type is unknown at compile time.
     pub show_impls: RwLock<HashMap<String, u32>>,
+    /// Type names with a user Eq impl, plus the dynamic eq walker indices
+    /// ("__dynEqList", "__dynEqMap"). Mirrors show_impls.
+    pub eq_impls: RwLock<HashMap<String, u32>>,
     /// Index of the native "show" function in natives_vec.
     /// Used in the execute loop to detect when show needs dynamic dispatch.
     pub show_native_idx: std::sync::atomic::AtomicU16,
@@ -631,6 +634,75 @@ impl AsyncProcess {
                 .unwrap_or(false),
             _ => false,
         }
+    }
+
+    /// Route == through the stdlib dynamic eq walkers when the operands are
+    /// containers (or impl-less records/variants) holding a value whose type
+    /// has a user Eq impl. The walker's own element comparisons are Eq
+    /// instructions, so dispatch recurses to any depth. Returns None when the
+    /// native structural comparison is already correct.
+    fn try_dynamic_eq(&mut self, dst: crate::value::Reg, va: &GcValue, vb: &GcValue) -> Option<StepResult> {
+        {
+            let impls = self.shared.eq_impls.read().unwrap();
+            if impls.is_empty()
+                || (!self.value_contains_user_show(va, &impls, 0)
+                    && !self.value_contains_user_show(vb, &impls, 0))
+            {
+                return None;
+            }
+        }
+        let list_of = |items: Vec<GcValue>| GcValue::List(crate::gc::GcList::from_vec(items));
+        let (key, a, b): (&str, GcValue, GcValue) = match (va, vb) {
+            (GcValue::List(_), GcValue::List(_)) => ("__dynEqList", va.clone(), vb.clone()),
+            (GcValue::Map(_), GcValue::Map(_)) => ("__dynEqMap", va.clone(), vb.clone()),
+            (GcValue::Tuple(pa), GcValue::Tuple(pb)) => {
+                let a = self.heap.get_tuple(*pa)?.items.clone();
+                let b = self.heap.get_tuple(*pb)?.items.clone();
+                if a.len() != b.len() {
+                    return None;
+                }
+                ("__dynEqList", list_of(a), list_of(b))
+            }
+            (GcValue::Record(pa), GcValue::Record(pb)) => {
+                // A direct impl was already dispatched by the caller; here the
+                // type itself has no impl, but a field's type does.
+                let ra = self.heap.get_record(*pa)?;
+                let rb = self.heap.get_record(*pb)?;
+                if ra.type_name != rb.type_name {
+                    return None;
+                }
+                let (fa, fb) = (ra.fields.clone(), rb.fields.clone());
+                ("__dynEqList", list_of(fa), list_of(fb))
+            }
+            (GcValue::Variant(pa), GcValue::Variant(pb)) => {
+                let x = self.heap.get_variant(*pa)?;
+                let y = self.heap.get_variant(*pb)?;
+                if x.type_name != y.type_name || x.constructor != y.constructor {
+                    return None;
+                }
+                let (fa, fb) = (x.fields.clone(), y.fields.clone());
+                ("__dynEqList", list_of(fa), list_of(fb))
+            }
+            _ => return None,
+        };
+        let idx = *self.shared.eq_impls.read().unwrap().get(key)?;
+        let f = self.shared.function_list.read().unwrap().get(idx as usize)?.clone();
+        let mut registers = self.alloc_registers(f.code.register_count);
+        if !registers.is_empty() {
+            registers[0] = a;
+        }
+        if registers.len() > 1 {
+            registers[1] = b;
+        }
+        self.profile_enter(&f.name);
+        self.frames.push(CallFrame {
+            function: f,
+            ip: 0,
+            registers,
+            captures: Arc::from([] as [GcValue; 0]),
+            return_reg: Some(dst),
+        });
+        Some(StepResult::Continue)
     }
 
     fn mapkey_contains_user_show(k: &crate::gc::GcMapKey, impls: &HashMap<String, u32>, depth: usize) -> bool {
@@ -4008,6 +4080,12 @@ impl AsyncProcess {
                 if let (GcValue::Record(_) | GcValue::Variant(_), GcValue::Record(_) | GcValue::Variant(_)) = (reg_ref!(a), reg_ref!(b)) {
                     let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
                     if let Some(step) = self.try_binop_trait_dispatch("Eq", "eq", *dst, ca, cb) {
+                        return Ok(step);
+                    }
+                }
+                {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(step) = self.try_dynamic_eq(*dst, &ca, &cb) {
                         return Ok(step);
                     }
                 }
@@ -13158,6 +13236,7 @@ impl AsyncVM {
             functions: RwLock::new(HashMap::new()),
             function_list: RwLock::new(Vec::new()),
             show_impls: RwLock::new(HashMap::new()),
+            eq_impls: RwLock::new(HashMap::new()),
             show_native_idx: std::sync::atomic::AtomicU16::new(u16::MAX),
             natives: HashMap::new(),
             natives_vec: Vec::new(),
@@ -13278,6 +13357,36 @@ impl AsyncVM {
             }
         }
         *self.shared.show_impls.write().unwrap() = show_map;
+        let mut eq_map = HashMap::new();
+        for (idx, func) in functions.iter().enumerate() {
+            let name = &func.name;
+            if let Some(rest) = name.strip_prefix("stdlib.traits.eqDyn") {
+                let key = match rest.split('/').next().unwrap_or(rest) {
+                    "List" => Some("__dynEqList"),
+                    "Map" => Some("__dynEqMap"),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    eq_map.insert(key.to_string(), idx as u32);
+                }
+            }
+            if name.contains(".Eq.eq") {
+                let base = if let Some(slash_pos) = name.rfind('/') {
+                    &name[..slash_pos]
+                } else {
+                    name.as_str()
+                };
+                if let Some(type_end) = base.rfind(".Eq.eq") {
+                    let type_name = &base[..type_end];
+                    let short_name = type_name.rsplit('.').next().unwrap_or(type_name);
+                    eq_map.insert(type_name.to_string(), idx as u32);
+                    if short_name != type_name {
+                        eq_map.insert(short_name.to_string(), idx as u32);
+                    }
+                }
+            }
+        }
+        *self.shared.eq_impls.write().unwrap() = eq_map;
         *self.shared.function_list.write().unwrap() = functions;
     }
 

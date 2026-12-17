@@ -116,6 +116,27 @@ showDynFieldStrs(fs) -> List[String] = match fs {
 pub showDynRecordParts(name: String, fields) -> String =
     name ++ "{" ++ showDynFieldStrs(fields).join(", ") ++ "}"
 
+# Dynamic equality walkers. The VM's Eq instruction delegates a container
+# comparison here when either side holds a value whose type has a user Eq
+# impl: each element comparison below is itself an Eq instruction, so
+# nesting recurses and direct impls dispatch at every depth.
+# Like the showDyn walkers these compile dynamically (never monomorphized),
+# so they use pattern recursion and qualified natives only - no method calls
+# on dynamic receivers.
+pub eqDynList(a, b) -> Bool = match (a, b) {
+    ([], []) -> true
+    ([x | xs], [y | ys]) -> x == y && eqDynList(xs, ys)
+    _ -> false
+}
+
+eqDynMapEntries(entries, b) -> Bool = match entries {
+    [] -> true
+    [(k, v) | rest] -> Map.contains(b, k) && Map.get(b, k) == v && eqDynMapEntries(rest, b)
+}
+
+pub eqDynMap(a, b) -> Bool =
+    Map.size(a) == Map.size(b) && eqDynMapEntries(Map.toList(a), b)
+
 pub showDynMap(m) -> String = "%{" ++ showDynPairStrs(Map.toList(m)).join(", ") ++ "}"
 
 pub showDynSet(s) -> String = "#{" ++ showDynStrs(Set.toList(s)).sort().join(", ") ++ "}"

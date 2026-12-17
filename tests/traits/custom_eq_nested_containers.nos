@@ -1,0 +1,28 @@
+# expect: "true;true;true;true;true;false;true"
+# == must route through a user Eq impl at ANY nesting depth, including
+# shapes the static path cannot type (receive bindings, variant-wrapped
+# containers): the VM delegates to the dynamic eq walkers.
+type Temp = { deg: Int }
+type Box[T] = Empty | Full(T)
+
+Temp: Eq
+    eq(self, other) = self.deg % 100 == other.deg % 100
+end
+
+main() = {
+    v1 = Full(%{1: Temp(5)}) == Full(%{1: Temp(105)})
+    v2 = Some([Temp(5)]) == Some([Temp(105)])
+    v3 = Some(%{1: Temp(5)}) == Some(%{1: Temp(105)})
+    v4 = Full([(Temp(1), "a")]) == Full([(Temp(101), "a")])
+    # received message: element types only known at runtime
+    parent = self()
+    spawn(() => parent.send([Temp(7), Temp(8)]))
+    v5 = receive {
+        msg -> msg == [Temp(107), Temp(208)]
+    }
+    v6 = Full([Temp(1)]) == Full([Temp(2)])
+    v7 = Full([Temp(1)]) != Full([Temp(2)])
+    out = show(v1) ++ ";" ++ show(v2) ++ ";" ++ show(v3) ++ ";" ++ show(v4) ++ ";" ++ show(v5) ++ ";" ++ show(v6) ++ ";" ++ show(v7)
+    println(out)
+    out
+}
