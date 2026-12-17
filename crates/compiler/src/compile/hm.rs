@@ -4296,6 +4296,9 @@ impl Compiler {
                     nostos_types::Type::List(Box::new(nostos_types::Type::Var(0)))
                 }
             }
+            MvarInitValue::Variant { type_name, .. } => {
+                nostos_types::Type::Named { name: type_name.clone(), args: vec![] }
+            }
             MvarInitValue::Record(type_name, _) => {
                 // A variant constructor's value has the PARENT type
                 // (`const level = Info` is a Level, not an "Info"), and a

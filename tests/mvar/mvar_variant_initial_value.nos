@@ -1,0 +1,26 @@
+# expect: "inf;true;true;[Debug, Info, Warn];dbg"
+# An mvar whose initial value is a variant constructor must hold a real
+# variant (show/match/==/Ord), not a record shaped like the constructor.
+
+type Level = Debug | Info | Warn
+
+mvar current: Level = Info
+mvar levels: List[Level] = [Warn, Debug, Info]
+
+describe() = match current {
+    Debug -> "dbg"
+    Info -> "inf"
+    Warn -> "wrn"
+}
+
+main() = {
+    a = describe()
+    b = show(current == Info)
+    c = show(current < Warn)
+    d = show(levels.sort())
+    current = Debug
+    e = describe()
+    out = a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e
+    println(out)
+    out
+}

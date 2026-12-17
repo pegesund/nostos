@@ -219,6 +219,13 @@ pub enum CachedMvarValue {
     Tuple(Vec<CachedMvarValue>),
     List(Vec<CachedMvarValue>),
     Record(String, Vec<(String, CachedMvarValue)>),
+    Variant {
+        type_name: String,
+        constructor: String,
+        fields: Vec<(String, CachedMvarValue)>,
+        #[serde(default)]
+        tag_index: u16,
+    },
     EmptyMap,
     Map(Vec<(CachedMvarValue, CachedMvarValue)>),
 }

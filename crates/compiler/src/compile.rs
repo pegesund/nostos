@@ -1576,6 +1576,14 @@ pub enum MvarInitValue {
     List(Vec<MvarInitValue>),
     /// Record/struct constructor: (type_name, fields as (name, value) pairs)
     Record(String, Vec<(String, MvarInitValue)>),
+    /// Variant constructor value: parent type, constructor, fields,
+    /// declaration-order tag index (for Ord across process boundaries).
+    Variant {
+        type_name: String,
+        constructor: String,
+        fields: Vec<(String, MvarInitValue)>,
+        tag_index: u16,
+    },
     /// Empty map: %{}
     EmptyMap,
     /// Map with entries: %{ key => value, ... }
@@ -8766,7 +8774,32 @@ impl Compiler {
                         }
                     }
                 }
-                Some(MvarInitValue::Record(type_name.node.clone(), field_values))
+                // A constructor of a variant type is a Variant value, not a
+                // record: resolve the parent type here, where the type table
+                // is known, so every consumer (codegen, HM, mvar init, cache)
+                // sees the correct shape.
+                let local_ctor = type_name.node.rsplit('.').next().unwrap_or(&type_name.node).to_string();
+                let mut ty_names: Vec<_> = self.types.keys().collect();
+                ty_names.sort();
+                let variant_parent = ty_names.iter().find_map(|ty| {
+                    let info = self.types.get(*ty)?;
+                    let ctors = match &info.kind {
+                        TypeInfoKind::Variant { constructors } => constructors,
+                        _ => return None,
+                    };
+                    let idx = ctors.iter().position(|(c, _)| c == &type_name.node || c == &local_ctor)?;
+                    Some(((*ty).clone(), idx as u16))
+                });
+                if let Some((parent, tag_index)) = variant_parent {
+                    Some(MvarInitValue::Variant {
+                        type_name: parent,
+                        constructor: local_ctor,
+                        fields: field_values,
+                        tag_index,
+                    })
+                } else {
+                    Some(MvarInitValue::Record(type_name.node.clone(), field_values))
+                }
             }
             // Constant folding: arithmetic, comparison and concatenation of
             // compile-time constants are themselves compile-time constants.
@@ -29383,6 +29416,17 @@ scope_depth: self.block_depth,
                     map.insert(key, self.const_init_to_value(v)?);
                 }
                 Value::Map(Arc::new(map))
+            }
+            MvarInitValue::Variant { type_name, constructor, fields, .. } => {
+                let field_values: Vec<Value> = fields.iter()
+                    .map(|(_, v)| self.const_init_to_value(v))
+                    .collect::<Option<Vec<_>>>()?;
+                Value::Variant(Arc::new(VariantValue {
+                    type_name: Arc::new(type_name.clone()),
+                    constructor: Arc::new(constructor.clone()),
+                    fields: field_values,
+                    named_fields: None,
+                }))
             }
             MvarInitValue::Record(name, fields) => {
                 let local = name.rsplit('.').next().unwrap_or(name);

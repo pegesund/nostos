@@ -53,6 +53,12 @@ fn mvar_init_to_thread_safe(init: &MvarInitValue) -> ThreadSafeValue {
         MvarInitValue::List(items) => ThreadSafeValue::List(
             items.iter().map(mvar_init_to_thread_safe).collect()
         ),
+            MvarInitValue::Variant { type_name, constructor, fields, tag_index } => ThreadSafeValue::Variant {
+                type_name: std::sync::Arc::new(type_name.clone()),
+                constructor: std::sync::Arc::new(constructor.clone()),
+                fields: fields.iter().map(|(_, v)| mvar_init_to_thread_safe(v)).collect(),
+                tag_index: *tag_index,
+            },
         MvarInitValue::Record(type_name, fields) => {
             let field_names: Vec<String> = fields.iter().map(|(name, _)| name.clone()).collect();
             let values: Vec<ThreadSafeValue> = fields.iter()
@@ -90,6 +96,11 @@ fn mvar_init_to_shared_key(init: &MvarInitValue) -> Option<nostos_vm::SharedMapK
         MvarInitValue::Int(n) => Some(SharedMapKey::Int64(*n)),
         MvarInitValue::String(s) => Some(SharedMapKey::String(s.clone())),
         MvarInitValue::Char(c) => Some(SharedMapKey::Char(*c)),
+            MvarInitValue::Variant { type_name, constructor, fields, .. } => Some(SharedMapKey::Variant {
+                type_name: type_name.clone(),
+                constructor: constructor.clone(),
+                fields: fields.iter().map(|(_, v)| mvar_init_to_shared_key(v)).collect::<Option<Vec<_>>>()?,
+            }),
         _ => None,
     }
 }
@@ -114,6 +125,11 @@ fn mvar_init_to_shared_value(init: &MvarInitValue) -> nostos_vm::SharedMapValue 
         MvarInitValue::Tuple(items) => SharedMapValue::Tuple(
             items.iter().map(mvar_init_to_shared_value).collect()
         ),
+            MvarInitValue::Variant { type_name, constructor, fields, .. } => SharedMapValue::Variant {
+                type_name: type_name.clone(),
+                constructor: constructor.clone(),
+                fields: fields.iter().map(|(_, v)| mvar_init_to_shared_value(v)).collect(),
+            },
         MvarInitValue::Record(type_name, fields) => {
             let field_names: Vec<String> = fields.iter().map(|(name, _)| name.clone()).collect();
             let values: Vec<SharedMapValue> = fields.iter()

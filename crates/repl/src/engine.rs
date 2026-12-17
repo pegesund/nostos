@@ -2798,6 +2798,12 @@ impl ReplEngine {
             MvarInitValue::List(items) => ThreadSafeValue::List(
                 items.iter().map(|item| Self::mvar_init_to_thread_safe(item)).collect()
             ),
+            MvarInitValue::Variant { type_name, constructor, fields, tag_index } => ThreadSafeValue::Variant {
+                type_name: std::sync::Arc::new(type_name.clone()),
+                constructor: std::sync::Arc::new(constructor.clone()),
+                fields: fields.iter().map(|(_, v)| Self::mvar_init_to_thread_safe(v)).collect(),
+                tag_index: *tag_index,
+            },
             MvarInitValue::Record(type_name, fields) => {
                 let field_names: Vec<String> = fields.iter()
                     .enumerate()
@@ -2839,6 +2845,11 @@ impl ReplEngine {
             MvarInitValue::Int(n) => Some(SharedMapKey::Int64(*n)),
             MvarInitValue::String(s) => Some(SharedMapKey::String(s.clone())),
             MvarInitValue::Char(c) => Some(SharedMapKey::Char(*c)),
+            MvarInitValue::Variant { type_name, constructor, fields, .. } => Some(SharedMapKey::Variant {
+                type_name: type_name.clone(),
+                constructor: constructor.clone(),
+                fields: fields.iter().map(|(_, v)| Self::mvar_init_to_shared_key(v)).collect::<Option<Vec<_>>>()?,
+            }),
             _ => None,
         }
     }
@@ -2871,6 +2882,11 @@ impl ReplEngine {
             MvarInitValue::Tuple(items) => SharedMapValue::Tuple(
                 items.iter().map(|item| Self::mvar_init_to_shared_value(item)).collect()
             ),
+            MvarInitValue::Variant { type_name, constructor, fields, .. } => SharedMapValue::Variant {
+                type_name: type_name.clone(),
+                constructor: constructor.clone(),
+                fields: fields.iter().map(|(_, v)| Self::mvar_init_to_shared_value(v)).collect(),
+            },
             MvarInitValue::Record(type_name, fields) => {
                 let field_names: Vec<String> = fields.iter()
                     .enumerate()
@@ -10747,6 +10763,12 @@ Keyboard shortcuts (TUI):
             MvarInitValue::List(items) => CachedMvarValue::List(
                 items.iter().map(Self::mvar_init_to_cached).collect()
             ),
+            MvarInitValue::Variant { type_name, constructor, fields, tag_index } => CachedMvarValue::Variant {
+                type_name: type_name.clone(),
+                constructor: constructor.clone(),
+                fields: fields.iter().map(|(name, val)| (name.clone(), Self::mvar_init_to_cached(val))).collect(),
+                tag_index: *tag_index,
+            },
             MvarInitValue::Record(type_name, fields) => CachedMvarValue::Record(
                 type_name.clone(),
                 fields.iter().map(|(name, val)| (name.clone(), Self::mvar_init_to_cached(val))).collect()

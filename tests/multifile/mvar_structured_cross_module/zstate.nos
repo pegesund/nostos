@@ -1,0 +1,11 @@
+pub type Level = Debug | Info | Warn
+pub type Cfg = Cfg { retries: Int, tag: String }
+
+pub mvar current: Level = Info
+pub mvar cfg: Cfg = Cfg(retries: 3, tag: "boot")
+pub mvar history: List[Level] = [Debug, Info]
+
+pub bump() = {
+    current = Warn
+    cfg = Cfg(retries: cfg.retries + 1, tag: "bumped")
+}

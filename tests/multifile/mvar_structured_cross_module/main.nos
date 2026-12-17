@@ -1,0 +1,11 @@
+# expect: "Info;3;boot;[Debug, Info] | Warn;4;bumped"
+use zstate.*
+
+main() = {
+    a = show(current) ++ ";" ++ show(cfg.retries) ++ ";" ++ cfg.tag ++ ";" ++ show(history)
+    bump()
+    b = show(current) ++ ";" ++ show(cfg.retries) ++ ";" ++ cfg.tag
+    out = a ++ " | " ++ b
+    println(out)
+    out
+}
