@@ -734,15 +734,24 @@ fn save_project_to_cache(
                 func_name.starts_with(&module_prefix) || func.module.as_deref() == Some(module_name.as_str())
             };
             let is_uncached_monomorph = func_name.contains('$') && !cached_monomorph_names.contains(func_name.as_str());
+            // Module-less synthesized helpers (structural show/eq/ord for
+            // tuples: "__showStruct_...", "__eqStruct_...", "__ltStruct_...")
+            // belong to no module and would otherwise be orphaned by the
+            // cache while their call sites survive; cache them once, like
+            // monomorphized variants.
+            let helper_base = func_name.split('/').next().unwrap_or(func_name);
+            let is_uncached_helper = helper_base.starts_with("__")
+                && !helper_base.contains('.')
+                && !cached_monomorph_names.contains(func_name.as_str());
 
-            if belongs_to_module || is_uncached_monomorph {
+            if belongs_to_module || is_uncached_monomorph || is_uncached_helper {
                 if let Some(mut cached) = function_to_cached_with_fn_list(func, function_list) {
                     // Strip __stale__ prefix from cached name (monomorphized variants may
                     // be marked stale during multi-module compilation but are still valid)
                     if cached.name.starts_with("__stale__") {
                         cached.name = cached.name.strip_prefix("__stale__").unwrap().to_string();
                     }
-                    if func_name.contains('$') {
+                    if func_name.contains('$') || (helper_base.starts_with("__") && !helper_base.contains('.')) {
                         cached_monomorph_names.insert(func_name.clone());
                     }
                     cached_functions.push(cached);
