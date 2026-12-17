@@ -1,0 +1,9 @@
+# expect: 9
+# A LOCAL function parameter with both a type annotation and a default
+# (`b: Int = 2`) parses and compiles; it used to fail with "unexpected `=`"
+# (only top-level functions accepted the combined form).
+
+main() = {
+    helper(a: Int, b: Int = 2) = a + b
+    println(show(helper(1) + helper(1, 5)))
+}

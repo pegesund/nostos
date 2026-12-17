@@ -1,0 +1,6 @@
+pub fmt(items) = {
+    render(x, pad: String = " ") = pad ++ show(x) ++ pad
+    items.map(i => render(i)).join("|")
+}
+
+pub greet(name) = "hei ${name.trim()}!"

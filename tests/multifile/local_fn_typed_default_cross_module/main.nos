@@ -1,0 +1,8 @@
+# expect: " 1 | 2 ;hei Petter!"
+use zutil.*
+
+main() = {
+    a = fmt([1, 2])
+    b = greet("  Petter  ")
+    println(a ++ ";" ++ b)
+}

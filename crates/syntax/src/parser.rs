@@ -1283,6 +1283,11 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
                                                                 expr_to_pattern(expr).map(|pat| FnParam { pattern: pat, ty: None, default: None })
                                                             }
                                                             CallArg::Named(param_name, value_expr) => {
+                                                                // Typed with default: `f(b: Int = 2)` was parsed as the
+                                                                // default wrapped in a type ascription.
+                                                                if let Expr::TypeAscription(default, ty, _) = value_expr {
+                                                                    return Some(FnParam { pattern: Pattern::Var(param_name), ty: Some(ty), default: Some(*default) });
+                                                                }
                                                                 // Check if this looks like a type annotation
                                                                 let is_type_annotation = expr_looks_like_type(&value_expr);
                                                                 if is_type_annotation {
@@ -1697,6 +1702,25 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
         // Call argument: either `name: expr` (named), `name = expr` (default param syntax), or just `expr` (positional)
         // Note: `name = expr` is used in local function definitions with defaults: add(a, b = 5) = body
         let call_arg = call_nl.clone().ignore_then(choice((
+            // `name: Type = default` - a typed parameter with a default in a
+            // local function definition (`helper(a: Int, b: Int = 2) = ...`).
+            // Encoded as the default wrapped in a type ascription; the local
+            // function desugaring unpacks it. In a real call the form is
+            // an ascribed named argument, which evaluates to the value.
+            ident()
+                .then_ignore(just(Token::Colon))
+                .then(call_nl.clone().ignore_then(expr.clone()))
+                .then_ignore(just(Token::Eq))
+                .then(call_nl.clone().ignore_then(expr.clone()))
+                .try_map(|((name, ty_expr), default), span| {
+                    match expr_to_type_expr(&ty_expr) {
+                        Some(ty) => {
+                            let sp = to_span(span);
+                            Ok(CallArg::Named(name, Expr::TypeAscription(Box::new(default), ty, sp)))
+                        }
+                        None => Err(Simple::custom(span, "expected a type before `=`")),
+                    }
+                }),
             ident()
                 .then_ignore(just(Token::Colon))
                 .then(call_nl.clone().ignore_then(expr.clone()))
