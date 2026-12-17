@@ -1,0 +1,26 @@
+# expect: >42;>hi;#3.5
+# A bounded generic impl whose method calls ANOTHER bounded impl's method on
+# self (self.render() inside pretty): neither the direct call, the call
+# through a generic function, nor a named-arg override may reach the
+# polymorphic stub (empty bytecode); each must monomorphize per receiver.
+trait Show2 render(self) -> String end
+trait Pretty
+    pretty(self, prefix: String = ">") -> String
+end
+
+type Wrap[T] = Wrap(T)
+
+Wrap[T]: Show2 when T: Show
+    render(self) -> String = {
+        Wrap(v) = self
+        show(v)
+    }
+end
+
+Wrap[T]: Pretty when T: Show
+    pretty(self, prefix: String = ">") -> String = prefix ++ self.render()
+end
+
+decorate(x) = x.pretty()
+
+main() = println(decorate(Wrap(42)) ++ ";" ++ decorate(Wrap("hi")) ++ ";" ++ Wrap(3.5).pretty(prefix: "#"))

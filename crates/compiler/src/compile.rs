@@ -16321,7 +16321,20 @@ impl Compiler {
                                         }
                                     }
                                 }
-                                _ => call_name,
+                                _ => {
+                                    // No concrete type args: a CallDirect to the
+                                    // polymorphic stub would panic with empty
+                                    // bytecode at runtime (a bounded generic
+                                    // impl calling another bounded impl's
+                                    // method on self). Defer, so the ENCLOSING
+                                    // function becomes polymorphic and this
+                                    // call is re-dispatched with concrete types
+                                    // at its monomorphization.
+                                    return Err(CompileError::UnresolvedTraitMethod {
+                                        method: method.node.clone(),
+                                        span: method.span,
+                                    });
+                                }
                             }
                         } else {
                             call_name
@@ -16520,6 +16533,17 @@ impl Compiler {
                                         .cloned()
                                 };
                                 if let Some(call_name) = call_name {
+                                    if self.polymorphic_fns.contains(&call_name) {
+                                        // The unique impl is a polymorphic stub
+                                        // (bounded generic impl): calling it
+                                        // directly panics with empty bytecode.
+                                        // Defer so the enclosing function is
+                                        // monomorphized with concrete types.
+                                        return Err(CompileError::UnresolvedTraitMethod {
+                                            method: method.node.clone(),
+                                            span: method.span,
+                                        });
+                                    }
                                     let obj_reg = self.compile_expr_tail(obj, false)?;
                                     let mut arg_regs = vec![obj_reg];
                                     for arg in args {
@@ -16743,6 +16767,17 @@ impl Compiler {
                                     .cloned()
                             };
                             if let Some(call_name) = call_name_opt {
+                                if self.polymorphic_fns.contains(&call_name) {
+                                    // The unique impl is a polymorphic stub
+                                    // (bounded generic impl): a CallDirect to it
+                                    // panics with empty bytecode. Defer so the
+                                    // enclosing function is monomorphized with
+                                    // concrete types and re-dispatches.
+                                    return Err(CompileError::UnresolvedTraitMethod {
+                                        method: method.node.clone(),
+                                        span: method.span,
+                                    });
+                                }
                                 let obj_reg = self.compile_expr_tail(obj, false)?;
                                 let mut arg_regs = vec![obj_reg];
                                 for arg in args {
