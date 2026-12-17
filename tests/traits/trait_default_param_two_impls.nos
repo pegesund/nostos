@@ -1,0 +1,27 @@
+# expect: tag:t;num=7;num~9
+# Two impls with DIFFERENT defaults for the same trait method, called through
+# a generic function: inference must accept the shorter call (the trait's
+# required_params follows the impls' defaults), and each monomorphized call
+# must fill its own impl's default.
+trait Label label(self, sep: String) -> String end
+
+type Tag = Tag(String)
+type Num = Num(Int)
+
+Tag: Label
+    label(self, sep: String = ":") -> String = {
+        Tag(s) = self
+        "tag" ++ sep ++ s
+    }
+end
+
+Num: Label
+    label(self, sep: String = "=") -> String = {
+        Num(n) = self
+        "num" ++ sep ++ show(n)
+    }
+end
+
+describe(x) = x.label()
+
+main() = println(describe(Tag("t")) ++ ";" ++ describe(Num(7)) ++ ";" ++ Num(9).label(sep: "~"))

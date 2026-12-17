@@ -16526,6 +16526,19 @@ impl Compiler {
                                         let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
                                         arg_regs.push(reg);
                                     }
+                                    // The impl's trailing defaults: without them a
+                                    // CallDirect to a (self, sep = ":") method with
+                                    // just the receiver reads unit for sep.
+                                    let (pnames, pdefaults) = self.select_overload_params_for_call(
+                                        &call_name, &[], Some(arg_regs.len()));
+                                    if arg_regs.len() < pnames.len() {
+                                        for i in arg_regs.len()..pnames.len() {
+                                            if let Some(Some(default_expr)) = pdefaults.get(i) {
+                                                let reg = self.compile_expr_tail(default_expr, false)?;
+                                                arg_regs.push(reg);
+                                            }
+                                        }
+                                    }
                                     let dst = self.alloc_reg();
                                     if let Some(&func_idx) = self.function_indices.get(&call_name) {
                                         self.current_fn_calls.insert(call_name.clone());
@@ -16735,6 +16748,19 @@ impl Compiler {
                                 for arg in args {
                                     let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
                                     arg_regs.push(reg);
+                                }
+                                // Fill the impl's trailing defaults: a CallDirect
+                                // to (self, sep = ":") with just the receiver
+                                // reads unit for sep.
+                                let (pnames, pdefaults) = self.select_overload_params_for_call(
+                                    &call_name, &[], Some(arg_regs.len()));
+                                if arg_regs.len() < pnames.len() {
+                                    for i in arg_regs.len()..pnames.len() {
+                                        if let Some(Some(default_expr)) = pdefaults.get(i) {
+                                            let reg = self.compile_expr_tail(default_expr, false)?;
+                                            arg_regs.push(reg);
+                                        }
+                                    }
                                 }
                                 let dst = self.alloc_reg();
                                 if let Some(&func_idx) = self.function_indices.get(&call_name) {

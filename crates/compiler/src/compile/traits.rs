@@ -872,6 +872,25 @@ impl Compiler {
                     fn_type,
                     Some(method),
                 );
+
+                // A trait method's effective calling convention includes the
+                // IMPL's parameter defaults: relax the trait declaration's
+                // required_params to the smallest requirement any impl
+                // provides, so inference accepts x.label() on a still-unknown
+                // receiver when the impls default the trailing parameters.
+                if let Some(clause) = method.clauses.first() {
+                    let req = clause.params.iter().filter(|p| p.default.is_none()).count();
+                    if req < arity {
+                        if let Some(trait_info) = self.trait_defs.get_mut(&trait_name) {
+                            if let Some(tm) = trait_info.methods.iter_mut().find(|m| m.name == method_name) {
+                                let cur = tm.required_params.unwrap_or(tm.param_count);
+                                if req < cur {
+                                    tm.required_params = Some(req);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

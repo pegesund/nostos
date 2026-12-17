@@ -1,0 +1,18 @@
+# expect: tag:t
+# A trait method with a defaulted parameter called WITHOUT it inside a
+# generic function (receiver type unknown at the call site): the single-impl
+# direct dispatch must fill the impl's default, not read unit for sep.
+trait Label label(self, sep: String) -> String end
+
+type Tag = Tag(String)
+
+Tag: Label
+    label(self, sep: String = ":") -> String = {
+        Tag(s) = self
+        "tag" ++ sep ++ s
+    }
+end
+
+describe(x) = x.label()
+
+main() = println(describe(Tag("t")))

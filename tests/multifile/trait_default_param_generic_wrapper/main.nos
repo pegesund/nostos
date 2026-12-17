@@ -1,0 +1,9 @@
+# expect: "<tag:t>;num=7;num~9"
+use zshow.*
+
+main() = {
+    a = describe(Tag("t"))
+    b = describe(Num(7), wrap: false)
+    c = Num(9).label(sep: "~")
+    println(a ++ ";" ++ b ++ ";" ++ c)
+}

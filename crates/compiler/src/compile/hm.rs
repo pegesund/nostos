@@ -746,8 +746,16 @@ impl Compiler {
                 // check_pending_method_calls uses get_type_name() which returns short names
                 // for Named types (e.g., "Num" not "M.Num"). Register under both forms.
                 if let Some(alias) = self.trait_method_type_aliases.get(base_name) {
-                    if let Some(sig) = self.functions.get(fn_name).and_then(|fv| fv.signature.clone()) {
-                        if let Some(ft) = self.parse_signature_string(&sig) {
+                    if let Some(fv) = self.functions.get(fn_name).cloned() {
+                        if let Some(ft) = fv.signature.as_deref().and_then(|sig| self.parse_signature_string(sig)) {
+                            // The signature string does not encode parameter
+                            // defaults: carry required_params from the compiled
+                            // impl, or a defaulted trailing param makes every
+                            // shorter call an arity error in inference.
+                            let ft = nostos_types::FunctionType {
+                                required_params: fv.required_params,
+                                ..ft
+                            };
                             // Register full alias: "M.Num.inc"
                             env.insert_function(alias.clone(), ft.clone());
                             // Also register short alias: "Num.inc" (what get_type_name returns)

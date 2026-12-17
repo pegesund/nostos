@@ -1,0 +1,23 @@
+pub trait Label label(self, sep: String) -> String end
+
+pub type Tag = Tag(String)
+pub type Num = Num(Int)
+
+Tag: Label
+    label(self, sep: String = ":") -> String = {
+        Tag(s) = self
+        "tag" ++ sep ++ s
+    }
+end
+
+Num: Label
+    label(self, sep: String = "=") -> String = {
+        Num(n) = self
+        "num" ++ sep ++ show(n)
+    }
+end
+
+pub describe(x, wrap: Bool = true) = {
+    base = x.label()
+    if wrap then "<" ++ base ++ ">" else base
+}
