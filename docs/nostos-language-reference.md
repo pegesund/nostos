@@ -2377,22 +2377,17 @@ main() = {
 ## Parallel Map
 
 ```nostos
-# Parallel map over a list
-parallelMap(items: List[T], f: T -> R) -> List[R] = {
+# stdlib: order-preserving parallel map
+squares = parMap([1, 2, 3, 4, 5], x => x * x)
+
+# Hand-rolled equivalent: tag each result with its index, then restore
+# order (messages arrive in completion order, not list order).
+parallelMap(items, f) = {
     me = self()
-
-    # Spawn a process for each item
-    pids = items.map(item => spawn(() => {
-        result = f(item)
-        send(me, result)
-    }))
-
-    # Collect results (in order)
-    items.map(_ => receive())
+    items.enumerate().each(((i, item)) => spawn(() => me <- (i, f(item))))
+    gathered = items.map(_ => receive { pair -> pair })
+    sortBy(gathered, ((ia, _), (ib, _)) => if ia < ib then -1 else 1).map(((_, r)) => r)
 }
-
-# Usage
-squares = parallelMap([1, 2, 3, 4, 5], x => x * x)
 ```
 
 ## Process Linking
@@ -3510,23 +3505,23 @@ watchFile("config.json", newContent => {
 ## Parallel File Processing
 
 ```nostos
-# Process multiple files in parallel
-processFiles(paths: List[String]) -> List[Result] = {
+# Process multiple files in parallel: tag results with their index and
+# restore list order (messages arrive in completion order).
+processFiles(paths) = {
     me = self()
-
-    paths.each((path, i) => spawn(() => {
-        result = try {
-            content = File.readAll(path)
-            Ok(processContent(content))
-        } catch e {
-            Err(e)
-        }
-        send(me, (i, result))
-    }))
-
-    # Collect in order
-    results = paths.map(_ => receive())
-    results.sortBy(r => r.0).map(r => r.1)
+    paths.enumerate().each(((i, path)) => {
+        spawn(() => {
+            result = try {
+                Ok(processContent(File.readAll(path)))
+            } catch {
+                e -> Err(show(e))
+            }
+            me <- (i, result)
+        })
+        ()
+    })
+    gathered = paths.map(_ => receive { pair -> pair })
+    sortBy(gathered, ((ia, _), (ib, _)) => if ia < ib then -1 else 1).map(((_, r)) => r)
 }
 ```
 
@@ -3967,20 +3962,9 @@ handler(req) = {
 ## Concurrent Requests
 
 ```nostos
-# Fetch multiple URLs in parallel
-fetchAll(urls: List[String]) -> List[String] = {
-    me = self()
-
-    # Spawn request for each URL
-    urls.each((url, i) => spawn(() => {
-        response = Http.get(url)
-        send(me, (i, response.body))
-    }))
-
-    # Collect results in order
-    results = urls.map(_ => receive())
-    results.sortBy(r => r.0).map(r => r.1)
-}
+# Fetch multiple URLs in parallel; parMap keeps list order.
+fetchAll(urls: List[String]) -> List[String] =
+    parMap(urls, url => Http.get(url).body)
 ```
 
 ## Graceful Shutdown
@@ -5820,11 +5804,11 @@ testWithTimeout(name: String, timeoutMs: Int, test: () -> T) = {
 testMessagePassing() = {
     parent = self()
     child = spawn(() => {
-        msg = receive()
-        send(parent, msg * 2)
+        msg = receive { m -> m }
+        parent <- msg * 2
     })
-    send(child, 21)
-    result = receive()
+    child <- 21
+    result = receive { r -> r }
     assert_eq(result, 42)
 }
 ```
