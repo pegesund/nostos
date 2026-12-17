@@ -19342,24 +19342,36 @@ impl Compiler {
                         return Ok(dst);
                     }
                     "println" if arg_regs.len() == 1 => {
-                        self.chunk.emit(Instruction::Println(arg_regs[0]), line);
+                        let arg_span = Self::call_arg_expr(&args[0]).span();
+                        let out_reg = self.try_emit_user_show(arg_span, arg_regs[0], line)
+                            .unwrap_or(arg_regs[0]);
+                        self.chunk.emit(Instruction::Println(out_reg), line);
                         let dst = self.alloc_reg();
                         self.chunk.emit(Instruction::LoadUnit(dst), line);
                         return Ok(dst);
                     }
                     "print" if arg_regs.len() == 1 => {
+                        let arg_span = Self::call_arg_expr(&args[0]).span();
+                        let out_reg = self.try_emit_user_show(arg_span, arg_regs[0], line)
+                            .unwrap_or(arg_regs[0]);
                         let dst = self.alloc_reg();
-                        self.chunk.emit(Instruction::Print(dst, arg_regs[0]), line);
+                        self.chunk.emit(Instruction::Print(dst, out_reg), line);
                         return Ok(dst);
                     }
                     "eprintln" if arg_regs.len() == 1 => {
+                        let arg_span = Self::call_arg_expr(&args[0]).span();
+                        let out_reg = self.try_emit_user_show(arg_span, arg_regs[0], line)
+                            .unwrap_or(arg_regs[0]);
                         let dst = self.alloc_reg();
-                        self.emit_call_native(dst, "eprintln", arg_regs.into(), line);
+                        self.emit_call_native(dst, "eprintln", vec![out_reg].into(), line);
                         return Ok(dst);
                     }
                     "eprint" if arg_regs.len() == 1 => {
+                        let arg_span = Self::call_arg_expr(&args[0]).span();
+                        let out_reg = self.try_emit_user_show(arg_span, arg_regs[0], line)
+                            .unwrap_or(arg_regs[0]);
                         let dst = self.alloc_reg();
-                        self.emit_call_native(dst, "eprint", arg_regs.into(), line);
+                        self.emit_call_native(dst, "eprint", vec![out_reg].into(), line);
                         return Ok(dst);
                     }
                     "flushStdout" if arg_regs.is_empty() => {
@@ -19958,6 +19970,36 @@ impl Compiler {
                                     method: qualified_name.clone(),
                                     span: func.span(),
                                 });
+                            }
+                        }
+
+                        // Containers of a type with a user Show impl: the
+                        // native structural walker cannot call user bytecode,
+                        // so route to the stdlib helpers, whose per-element
+                        // show() re-dispatches through the impl.
+                        if matches!(builtin, "show" | "toString") {
+                            let arg_span = Self::call_arg_expr(&args[0]).span();
+                            if let Some(ty) = self.inferred_expr_types.get(&arg_span).cloned() {
+                                if let Some(helper) = self.container_show_helper(&ty) {
+                                    if let Some(keys) = self.fn_asts_by_base.get(helper) {
+                                        let key_opt = if keys.len() == 1 { keys.iter().next().cloned() } else { None };
+                                        if let Some(key) = key_opt {
+                                            let param_names: Vec<String> = self.fn_asts.get(&key)
+                                                .map(|fd| fd.clauses[0].params.iter()
+                                                    .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                                                    .collect())
+                                                .unwrap_or_default();
+                                            if let Ok(mangled) = self.compile_monomorphized_variant(&key, &[ty.display()], &param_names) {
+                                                if let Some(&func_idx) = self.function_indices.get(&mangled) {
+                                                    let dst = self.alloc_reg();
+                                                    self.current_fn_calls.insert(mangled.clone());
+                                                    self.chunk.emit(Instruction::CallDirect(dst, func_idx, arg_regs.into()), line);
+                                                    return Ok(dst);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -23643,6 +23685,80 @@ impl Compiler {
     /// Compile an argument expression with knowledge of the expected parameter type.
     /// This handles the case where a polymorphic function is passed as an argument
     /// and needs to be monomorphized based on the expected function type.
+    /// Whether a type (or one nested inside a container) has a user-defined
+    /// Show impl, so the native structural show would print it wrongly.
+    fn type_has_user_show(&self, ty: &nostos_types::Type) -> bool {
+        use nostos_types::Type;
+        match ty {
+            Type::Named { name, args } => {
+                self.find_trait_method(name, "show").is_some()
+                    || args.iter().any(|a| self.type_has_user_show(a))
+            }
+            Type::List(inner) | Type::Set(inner) | Type::Array(inner) => self.type_has_user_show(inner),
+            Type::Map(k, v) => self.type_has_user_show(k) || self.type_has_user_show(v),
+            Type::Tuple(elems) => elems.iter().any(|e| self.type_has_user_show(e)),
+            _ => false,
+        }
+    }
+
+    /// The stdlib helper to route show(container) through when an element type
+    /// has a user Show impl. None when the native walker is fine.
+    fn container_show_helper(&self, ty: &nostos_types::Type) -> Option<&'static str> {
+        use nostos_types::Type;
+        match ty {
+            Type::List(inner) if self.type_has_user_show(inner) => Some("stdlib.traits.showListImpl"),
+            Type::Set(inner) if self.type_has_user_show(inner) => Some("stdlib.traits.showSetImpl"),
+            Type::Map(k, v) if self.type_has_user_show(k) || self.type_has_user_show(v) => Some("stdlib.traits.showMapImpl"),
+            _ => None,
+        }
+    }
+
+    /// When the value in `arg_reg` has a user-defined Show impl (directly or
+    /// inside a container), emit the call that produces its show string and
+    /// return the result register. The print family uses this so println(m)
+    /// matches println(show(m)); the native display walker cannot call user
+    /// bytecode. Returns None when native display is already right.
+    fn try_emit_user_show(&mut self, arg_span: Span, arg_reg: Reg, line: usize) -> Option<Reg> {
+        let ty = self.inferred_expr_types.get(&arg_span)?.clone();
+        // Direct impl on a named type.
+        if let nostos_types::Type::Named { name, .. } = &ty {
+            let qm = self.find_trait_method(name, "show")?;
+            let resolved = self.resolve_function_call(&qm, &[Some(name.clone())])
+                .or_else(|| {
+                    let pref = format!("{}/", qm);
+                    let mut it = self.functions.keys().filter(|k| k.starts_with(&pref));
+                    match (it.next(), it.next()) {
+                        (Some(only), None) => Some(only.clone()),
+                        _ => None,
+                    }
+                })?;
+            let non_stub = self.functions.get(&resolved).is_some_and(|f| !f.code.code.is_empty());
+            let func_idx = *self.function_indices.get(&resolved)?;
+            if !non_stub {
+                return None;
+            }
+            let dst = self.alloc_reg();
+            self.current_fn_calls.insert(resolved);
+            self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![arg_reg].into()), line);
+            return Some(dst);
+        }
+        // Container of a type with a user impl: stdlib helper.
+        let helper = self.container_show_helper(&ty)?;
+        let keys = self.fn_asts_by_base.get(helper)?;
+        let key = if keys.len() == 1 { keys.iter().next().cloned()? } else { return None };
+        let param_names: Vec<String> = self.fn_asts.get(&key)
+            .map(|fd| fd.clauses[0].params.iter()
+                .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                .collect())
+            .unwrap_or_default();
+        let mangled = self.compile_monomorphized_variant(&key, &[ty.display()], &param_names).ok()?;
+        let func_idx = *self.function_indices.get(&mangled)?;
+        let dst = self.alloc_reg();
+        self.current_fn_calls.insert(mangled);
+        self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![arg_reg].into()), line);
+        Some(dst)
+    }
+
     /// A function with defaulted parameters used as a first-class VALUE in a
     /// context that supplies fewer arguments than its arity (xs.map(scale)
     /// where scale(x, by = 10)): loading the full-arity function directly

@@ -1,0 +1,22 @@
+# expect: "12.05;[0.05, 2.50];#{3.00};%{1.00: 1};[[5.50]]"
+# show() of containers whose element type has a user Show impl must print
+# elements through that impl (routed via stdlib showListImpl/showSetImpl/
+# showMapImpl), matching direct show() of an element.
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = {
+        d = self.cents / 100
+        c = self.cents % 100
+        show(d) ++ "." ++ (if c < 10 then "0" else "") ++ show(c)
+    }
+end
+
+main() = {
+    xs = [Money(cents: 5), Money(cents: 250)]
+    s = Set.fromList([Money(cents: 300)])
+    m = %{Money(cents: 100): 1}
+    nested = [[Money(cents: 550)]]
+    println(show(Money(cents: 1205)) ++ ";" ++ show(xs) ++ ";" ++ show(s) ++ ";" ++ show(m) ++ ";" ++ show(nested))
+}

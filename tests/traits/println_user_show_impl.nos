@@ -1,0 +1,16 @@
+# expect: "1.50"
+# println(m) must print through a user Show impl like println(show(m)).
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = {
+        d = self.cents / 100
+        c = self.cents % 100
+        show(d) ++ "." ++ (if c < 10 then "0" else "") ++ show(c)
+    }
+end
+
+main() = {
+    println(Money(cents: 150))
+}

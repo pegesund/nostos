@@ -38,3 +38,19 @@ end
 # Copyable values (can be duplicated)
 trait Copy
 end
+
+# Container show helpers.
+#
+# The compiler routes show(xs) here when the container's element type has a
+# user-defined Show impl, so elements print through that impl instead of the
+# native structural walker (which cannot call user bytecode). The punctuation
+# mirrors the native formats exactly.
+
+pub showListImpl[T: Show](xs: List[T]) -> String =
+    "[" ++ xs.map(x => show(x)).join(", ") ++ "]"
+
+pub showSetImpl[T: Show](s: Set[T]) -> String =
+    "#{" ++ s.toList().map(x => show(x)).sort().join(", ") ++ "}"
+
+pub showMapImpl[K: Show, V: Show](m: Map[K, V]) -> String =
+    "%{" ++ m.toList().map(e => show(e.0) ++ ": " ++ show(e.1)).join(", ") ++ "}"
