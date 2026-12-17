@@ -3419,6 +3419,11 @@ impl<'a> InferCtx<'a> {
                             deferred_count = 0; // Made progress (recorded the bound)
                         }
                         _ => {
+                            if let Some(err) = self.key_user_impl_error(&resolved, &trait_name) {
+                                trait_impl_errors.push((err, span.or(self.current_constraint_span), Self::var_id(&ty)));
+                                deferred_count = 0;
+                                continue;
+                            }
                             // Check if type implements the trait
                             if self.env.implements(&resolved, &trait_name) {
                                 deferred_count = 0; // Made progress
@@ -3723,6 +3728,10 @@ impl<'a> InferCtx<'a> {
             // when None: inheriting the span of an unrelated earlier constraint
             // sent errors to arbitrary lines (issue #47).
             self.mark_error_span(*span);
+            if let Some(err) = self.key_user_impl_error(&resolved, trait_name) {
+                deferred_trait_errors.push((err, *span, raw_var));
+                continue;
+            }
             match &resolved {
                 Type::Var(_) | Type::TypeParam(_) => {} // Still unresolved or polymorphic, skip
                 // Named types with single lowercase letter and no args are type params
@@ -3918,6 +3927,9 @@ impl<'a> InferCtx<'a> {
             // when None: inheriting the span of an unrelated earlier constraint
             // sent errors to arbitrary lines (issue #47).
             self.mark_error_span(*span);
+            if let Some(err) = self.key_user_impl_error(&resolved, trait_name) {
+                return Err(err);
+            }
             match &resolved {
                 Type::Var(_) | Type::TypeParam(_) => {} // Still unresolved or polymorphic, skip
                 // Named type params leaked through apply_subst — skip
@@ -4124,6 +4136,9 @@ impl<'a> InferCtx<'a> {
             // when None: inheriting the span of an unrelated earlier constraint
             // sent errors to arbitrary lines (issue #47).
             self.mark_error_span(*span);
+            if let Some(err) = self.key_user_impl_error(&resolved, trait_name) {
+                return Err(err);
+            }
             match &resolved {
                 Type::Var(_) | Type::TypeParam(_) => {} // Still unresolved or polymorphic, skip
                 // Named type params leaked through apply_subst — skip
@@ -5161,6 +5176,28 @@ impl<'a> InferCtx<'a> {
 
     /// Whether the unqualified overloads of `name` cannot be told apart for
     /// these argument types yet (issue #69, bug 5b).
+    /// Hash constraints arise only from Map-key / Set-element contexts. The
+    /// VM compares and hashes keys STRUCTURALLY, so a key type with a
+    /// hand-written Eq or Hash impl would silently disagree with `==` there:
+    /// such a type is rejected as a key.
+    fn key_user_impl_error(&self, resolved: &Type, trait_name: &str) -> Option<TypeError> {
+        if trait_name != "Hash" {
+            return None;
+        }
+        if let Type::Named { name, .. } = resolved {
+            let short = name.rsplit('.').next().unwrap_or(name);
+            if let Some(user_trait) = self.env.user_eq_or_hash_impls.get(name)
+                .or_else(|| self.env.user_eq_or_hash_impls.get(short))
+            {
+                return Some(TypeError::KeyHasUserImpl {
+                    ty: resolved.display(),
+                    trait_name: user_trait.clone(),
+                });
+            }
+        }
+        None
+    }
+
     fn unqualified_overloads_ambiguous(&self, name: &str, arg_types: &[Type]) -> bool {
         let overloads = self.env.lookup_all_functions_with_arity(name, arg_types.len());
         if overloads.len() < 2 {

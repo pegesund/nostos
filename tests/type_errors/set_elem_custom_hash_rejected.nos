@@ -1,0 +1,13 @@
+# expect_error: user-defined `Hash` impl
+# Set elements are hashed structurally by the VM; a hand-written Hash impl
+# would be silently ignored, so the element type is rejected.
+type K = { a: Int, b: Int }
+
+K: Hash
+    hash(self) = self.a
+end
+
+main() = {
+    s = #{K(1, 1), K(1, 2)}
+    show(s.size())
+}

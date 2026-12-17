@@ -236,16 +236,23 @@ trait Default
 end
 ```
 
-## Deriving Traits
+## Structural Trait Behavior (automatic)
+
+There is no `deriving (...)` clause. Every record and variant type gets
+structural Show, Eq, Ord and hashing automatically:
 
 ```nostos
-# Automatically derive common traits
 type Point = { x: Int, y: Int }
-    deriving (Show, Eq, Hash, Copy)
 
-# Now these work automatically
 p = Point(1, 2)
-p.show()            # "Point { x: 1, y: 2 }"
-p.eq(Point(1, 2))   # true
-p.hash()            # some hash value
+show(p)             # "Point{x: 1, y: 2}"
+p == Point(1, 2)    # true (field-wise)
+Point(1, 1) < Point(1, 2)   # true (field-wise, declaration order)
+m = %{p: "origin"}  # records work as Map keys (structural hashing)
 ```
+
+Custom impls override the structural behavior for show/==/ordering via
+`Type: Trait ... end` blocks (see above). One restriction: a type with a
+hand-written Eq or Hash impl cannot be used as a Map key or Set element -
+keys are compared and hashed structurally by the VM, so the impl would be
+silently ignored there, and the compiler rejects it instead.

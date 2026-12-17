@@ -311,6 +311,9 @@ pub enum TypeError {
     #[error("Missing trait method: {method} not implemented for {ty}")]
     MissingTraitMethod { ty: String, method: String },
 
+    #[error("type `{ty}` has a user-defined `{trait_name}` impl, but Map/Set keys are compared and hashed structurally, so the impl would be ignored for key lookups. Use a key type without a custom {trait_name} impl")]
+    KeyHasUserImpl { ty: String, trait_name: String },
+
     #[error("Non-exhaustive patterns: {missing:?} not covered")]
     NonExhaustive { missing: Vec<String> },
 
@@ -804,6 +807,11 @@ pub struct TypeEnv {
     pub traits: HashMap<String, TraitDef>,
     /// Trait implementations
     pub impls: Vec<TraitImpl>,
+    /// Type names (qualified and short) with a HAND-WRITTEN Eq or Hash impl:
+    /// such a type must not be a Map key or Set element, because keys are
+    /// compared and hashed structurally and the impl would be silently
+    /// ignored there. Value: the impl's trait name, for the error message.
+    pub user_eq_or_hash_impls: HashMap<String, String>,
     /// Function signatures: name -> FunctionType
     pub functions: HashMap<String, FunctionType>,
     /// Index: base function name -> all function keys with that base (for O(1) lookups)

@@ -1,0 +1,14 @@
+# expect_error: user-defined `Eq` impl
+# Map keys are compared and hashed structurally by the VM. A key type with a
+# hand-written Eq impl would make m.get(k) silently disagree with k == k2,
+# so it is rejected at compile time.
+type Key = { a: Int, b: Int }
+
+Key: Eq
+    eq(self, other) = self.a == other.a
+end
+
+main() = {
+    m = %{Key(1, 10): "one"}
+    show(m.get(Key(1, 99)))
+}

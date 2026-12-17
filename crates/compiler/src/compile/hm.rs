@@ -189,6 +189,20 @@ impl Compiler {
             }
         }
 
+        // Mark types with a hand-written Eq or Hash impl: Map/Set keys are
+        // compared and hashed structurally by the VM, so such a type must be
+        // rejected as a key instead of silently ignoring the impl there.
+        for (type_name, trait_name) in self.trait_impls.keys() {
+            let short_trait = trait_name.rsplit('.').next().unwrap_or(trait_name);
+            if matches!(short_trait, "Eq" | "Hash") {
+                env.user_eq_or_hash_impls.insert(type_name.clone(), short_trait.to_string());
+                let short_ty = type_name.rsplit('.').next().unwrap_or(type_name);
+                if short_ty != type_name {
+                    env.user_eq_or_hash_impls.insert(short_ty.to_string(), short_trait.to_string());
+                }
+            }
+        }
+
         // Register trait implementations for custom types
         {
             // Hash is NOT blanket-registered: whether a type can be a map key
@@ -2284,6 +2298,18 @@ impl Compiler {
                         for_type: for_type.clone(),
                         constraints,
                     });
+                }
+            }
+        }
+
+        // Mark types with a hand-written Eq or Hash impl (see build_hm_base_env).
+        for (type_name, trait_name) in self.trait_impls.keys() {
+            let short_trait = trait_name.rsplit('.').next().unwrap_or(trait_name);
+            if matches!(short_trait, "Eq" | "Hash") {
+                env.user_eq_or_hash_impls.insert(type_name.clone(), short_trait.to_string());
+                let short_ty = type_name.rsplit('.').next().unwrap_or(type_name);
+                if short_ty != type_name {
+                    env.user_eq_or_hash_impls.insert(short_ty.to_string(), short_trait.to_string());
                 }
             }
         }
