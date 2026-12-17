@@ -87,6 +87,22 @@ increment() = {
 }
 ```
 
+### Atomicity
+
+Only two forms are atomic under concurrency:
+
+- **Self-updating assignment**: `counter = counter + 1`, or for records
+  `c = Counter(n: c.n + 1)` - the right-hand side references the mvar
+  itself, so the compiler wraps the read-compute-write in a write lock.
+- **`mvar.update(fn)`**: `c.update(cur => Counter(n: cur.n + 1))` -
+  atomic read-modify-write with the lock held around `fn`.
+
+A sequential read-then-write (`cur = c` followed by `c = ...cur...`)
+compiles and is fine single-threaded, but it is NOT atomic: concurrent
+writers can interleave between the read and the write and updates are
+lost. Use one of the atomic forms for shared counters/accumulators.
+```
+
 ### The Safe Pattern
 
 Nostos enforces a **safe pattern** at compile time to prevent deadlocks:

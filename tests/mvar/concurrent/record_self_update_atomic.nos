@@ -1,0 +1,20 @@
+# expect: 50
+# Self-updating assignment must be atomic for RECORD mvars too:
+# `c = Counter(n: c.n + 1)` reads c inside a record-construction field,
+# which collect_mvar_refs missed (Expr::Record had no arm), so the write
+# lock was silently skipped and concurrent bumps lost updates.
+
+type Counter = Counter { n: Int }
+
+mvar c: Counter = Counter(n: 0)
+
+bump() = {
+    c = Counter(n: c.n + 1)
+}
+
+main() = {
+    me = self()
+    range(0, 50).each(i => { spawn(() => { bump(); me <- 1 }); () })
+    range(0, 50).each(i => receive { _ -> () })
+    println(show(c.n))
+}

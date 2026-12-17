@@ -459,6 +459,60 @@ impl Compiler {
                     self.collect_mvar_refs_inner(&arm.body, refs);
                 }
             }
+            // Record construction/update: `c = Counter(n: c.n + 1)` must see
+            // the read of c inside the field expressions, or the atomic
+            // read-modify-write lock is silently skipped (lost updates).
+            Expr::Record(_, fields, _) => {
+                for field in fields {
+                    match field {
+                        RecordField::Positional(e) | RecordField::Named(_, e) => {
+                            self.collect_mvar_refs_inner(e, refs);
+                        }
+                    }
+                }
+            }
+            Expr::RecordUpdate(_, base, fields, _) => {
+                self.collect_mvar_refs_inner(base, refs);
+                for field in fields {
+                    match field {
+                        RecordField::Positional(e) | RecordField::Named(_, e) => {
+                            self.collect_mvar_refs_inner(e, refs);
+                        }
+                    }
+                }
+            }
+            Expr::Map(pairs, _) => {
+                for (k, v) in pairs {
+                    self.collect_mvar_refs_inner(k, refs);
+                    self.collect_mvar_refs_inner(v, refs);
+                }
+            }
+            Expr::Set(items, _) => {
+                for e in items {
+                    self.collect_mvar_refs_inner(e, refs);
+                }
+            }
+            Expr::String(lit, _) => {
+                if let nostos_syntax::ast::StringLit::Interpolated(parts) = lit {
+                    for part in parts {
+                        if let nostos_syntax::ast::StringPart::Expr(e) = part {
+                            self.collect_mvar_refs_inner(e, refs);
+                        }
+                    }
+                }
+            }
+            Expr::Try(try_expr, catch_arms, finally_expr, _) => {
+                self.collect_mvar_refs_inner(try_expr, refs);
+                for arm in catch_arms {
+                    self.collect_mvar_refs_inner(&arm.body, refs);
+                }
+                if let Some(f) = finally_expr {
+                    self.collect_mvar_refs_inner(f, refs);
+                }
+            }
+            Expr::TypeAscription(e, _, _) => {
+                self.collect_mvar_refs_inner(e, refs);
+            }
             _ => {}
         }
     }
