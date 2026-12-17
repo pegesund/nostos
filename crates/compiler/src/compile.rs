@@ -27513,10 +27513,17 @@ scope_depth: self.block_depth,
                 StringPart::Expr(e) => {
                     // Compile the expression
                     let expr_reg = self.compile_expr_tail(e, false)?;
-                    // Call `show` to convert to string
-                    let dst = self.alloc_reg();
-                    self.emit_call_native(dst, "show", vec![expr_reg].into(), 0);
-                    dst
+                    // User Show impls (direct, or in container elements and
+                    // fields) must render through the impl; the native show
+                    // walker is structural.
+                    if let Some(r) = self.try_emit_user_show(e.span(), expr_reg, 0) {
+                        r
+                    } else {
+                        // Call `show` to convert to string
+                        let dst = self.alloc_reg();
+                        self.emit_call_native(dst, "show", vec![expr_reg].into(), 0);
+                        dst
+                    }
                 }
             };
             part_regs.push(reg);

@@ -1,0 +1,22 @@
+# expect: "[1.50];Node(2.50, Some(Node(1.1, None)));Some(Some(5.5));hi"
+# String interpolation must render through user Show impls for containers,
+# fields and nested structures (the native walker is structural); plain
+# strings stay raw.
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents / 100) ++ "." ++ show(self.cents % 100)
+end
+
+type Node = Node { val: Money, next: Option[Node] }
+
+main() = {
+    xs = [Money(cents: 150)]
+    s1 = "${xs}"
+    n = Node(val: Money(cents: 250), next: Some(Node(val: Money(cents: 101), next: None)))
+    s2 = "${n}"
+    s3 = "${Some(Some(Money(cents: 505)))}"
+    w = "hi"
+    println(s1 ++ ";" ++ s2 ++ ";" ++ s3 ++ ";" ++ "${w}")
+}
