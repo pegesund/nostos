@@ -1,0 +1,25 @@
+# expect: "Invoice(3, [Line("a", [5c, 7c])]);%{"m": Ok(9c)}"
+# Deeply nested runtime-typed values: a record two levels above the
+# impl-bearing field (Invoice -> List[Line] -> List[Money]) and a Map value
+# holding a variant wrapping an impl type must all render through the impl.
+
+use stdlib.json.*
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents) ++ "c"
+end
+
+type Line = Line { label: String, amounts: List[Money] }
+type Invoice = Invoice { no: Int, lines: List[Line] }
+
+main() = {
+    inv = Invoice(no: 3, lines: [Line(label: "a", amounts: [Money(cents: 5), Money(cents: 7)])])
+    back = fromJsonValue("Invoice", jsonParse(toJson(inv)))
+    parent = self()
+    pid = spawn(() => receive { v -> parent <- show(v) })
+    pid <- %{"m": Ok(Money(cents: 9))}
+    r = receive { x -> x }
+    println(show(back) ++ ";" ++ r)
+}

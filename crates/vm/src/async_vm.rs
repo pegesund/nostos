@@ -608,8 +608,14 @@ impl AsyncProcess {
         }
         let has = |t: &str| impls.contains_key(t) || impls.contains_key(t.rsplit('.').next().unwrap_or(t));
         match v {
-            GcValue::Variant(p) => self.heap.get_variant(*p).map(|x| has(&x.type_name)).unwrap_or(false),
-            GcValue::Record(p) => self.heap.get_record(*p).map(|x| has(&x.type_name)).unwrap_or(false),
+            GcValue::Variant(p) => self.heap.get_variant(*p).map(|x| {
+                has(&x.type_name)
+                    || x.fields.iter().any(|f| self.value_contains_user_show(f, impls, depth + 1))
+            }).unwrap_or(false),
+            GcValue::Record(p) => self.heap.get_record(*p).map(|x| {
+                has(&x.type_name)
+                    || x.fields.iter().any(|f| self.value_contains_user_show(f, impls, depth + 1))
+            }).unwrap_or(false),
             GcValue::List(l) => l.iter().any(|e| self.value_contains_user_show(e, impls, depth + 1)),
             GcValue::Tuple(p) => self.heap.get_tuple(*p)
                 .map(|t| t.items.iter().any(|e| self.value_contains_user_show(e, impls, depth + 1)))
