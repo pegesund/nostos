@@ -12526,6 +12526,9 @@ impl Compiler {
                     let func = self.functions.get(name)
                         .expect("function must exist after contains_key check")
                         .clone();
+                    if let Some(res) = self.try_compile_default_adapter(ident, func.arity, func.required_params, None) {
+                        return res;
+                    }
                     let dst = self.alloc_reg();
                     let idx = self.chunk.add_constant(Value::Function(func));
                     self.chunk.emit(Instruction::LoadConst(dst, idx), line);
@@ -12580,6 +12583,9 @@ impl Compiler {
                         let func = self.functions.get(&key)
                             .expect("function key was just found in functions map")
                             .clone();
+                        if let Some(res) = self.try_compile_default_adapter(ident, func.arity, func.required_params, None) {
+                            return res;
+                        }
                         // Check if this is a placeholder (empty code) - can't use it directly
                         if func.code.code.is_empty() {
                             // This might be a polymorphic function stub. Try to monomorphize
@@ -12931,7 +12937,10 @@ impl Compiler {
                                             let required = required.unwrap_or(impl_arity);
                                             if impl_arity > supplied && supplied >= required {
                                                 use nostos_syntax::ast::{CallArg, Pattern};
-                                                let mk_ident = |s: String| nostos_syntax::Spanned::new(s, ident.span);
+                                                // Synthesized nodes must not reuse
+                                                // the identifier's span (node types
+                                                // are keyed by span).
+                                                let mk_ident = |s: String| nostos_syntax::Spanned::new(s, Span::default());
                                                 let params: Vec<Pattern> = (0..supplied)
                                                     .map(|i| Pattern::Var(mk_ident(format!("__tmv{}", i))))
                                                     .collect();
@@ -12939,7 +12948,7 @@ impl Compiler {
                                                 let args: Vec<CallArg> = (1..supplied)
                                                     .map(|i| CallArg::Positional(Expr::Var(mk_ident(format!("__tmv{}", i)))))
                                                     .collect();
-                                                let body = Expr::MethodCall(Box::new(recv), mk_ident(name.clone()), args, ident.span);
+                                                let body = Expr::MethodCall(Box::new(recv), mk_ident(name.clone()), args, Span::default());
                                                 let typed_params: Vec<(String, String)> = ft.params.iter().take(supplied).enumerate()
                                                     .map(|(i, t)| (format!("__tmv{}", i), t.display()))
                                                     .collect();
@@ -23628,11 +23637,102 @@ impl Compiler {
     /// Compile an argument expression with knowledge of the expected parameter type.
     /// This handles the case where a polymorphic function is passed as an argument
     /// and needs to be monomorphized based on the expected function type.
+    /// A function with defaulted parameters used as a first-class VALUE in a
+    /// context that supplies fewer arguments than its arity (xs.map(scale)
+    /// where scale(x, by = 10)): loading the full-arity function directly
+    /// calls it with too few registers, because defaults are filled by
+    /// call-site compilation and do not exist inside a FunctionValue.
+    /// Synthesize (p0, ..) => name(p0, ..) over the supplied parameter prefix
+    /// (the leading concrete params of the HM-inferred type; a dropped
+    /// defaulted param stays an unbound var) so the normal call compilation
+    /// fills the defaults. Returns None when no adaptation is needed.
+    fn try_compile_default_adapter(
+        &mut self,
+        ident: &nostos_syntax::Spanned<String>,
+        arity: usize,
+        required: Option<usize>,
+        expected_params: Option<usize>,
+    ) -> Option<Result<Reg, CompileError>> {
+        let required = required?;
+        if required >= arity {
+            return None;
+        }
+        let ft = match self.inferred_expr_types.get(&ident.span) {
+            Some(nostos_types::Type::Function(ft)) => ft.clone(),
+            _ => return None,
+        };
+        // How many params the use-site supplies: the context's expected
+        // function arity when known, otherwise the leading concrete params of
+        // the inferred type (a dropped defaulted param with no annotation
+        // stays an unbound var there).
+        let supplied = expected_params
+            .unwrap_or_else(|| ft.params.iter().take_while(|t| t.is_concrete()).count());
+        if supplied == 0 || supplied < required || supplied >= arity {
+            return None;
+        }
+        use nostos_syntax::ast::{CallArg, Pattern};
+        // Synthesized nodes must NOT reuse the identifier's span: node types
+        // are keyed by span, so a reused span makes the synthetic parameter
+        // look like the function type itself.
+        let mk_ident = |s: String| nostos_syntax::Spanned::new(s, Span::default());
+        let params: Vec<Pattern> = (0..supplied)
+            .map(|i| Pattern::Var(mk_ident(format!("__dfv{}", i))))
+            .collect();
+        let args: Vec<CallArg> = (0..supplied)
+            .map(|i| CallArg::Positional(Expr::Var(mk_ident(format!("__dfv{}", i)))))
+            .collect();
+        let body = Expr::Call(
+            Box::new(Expr::Var(mk_ident(ident.node.clone()))),
+            vec![],
+            args,
+            Span::default(),
+        );
+        let typed_params: Vec<(String, String)> = ft.params.iter().take(supplied).enumerate()
+            .map(|(i, t)| (format!("__dfv{}", i), t.display()))
+            .collect();
+        if typed_params.len() < supplied {
+            return None;
+        }
+        Some(self.compile_lambda_with_types(&params, &body, &typed_params))
+    }
+
     fn compile_arg_with_expected_type(
         &mut self,
         arg: &Expr,
         expected_type: Option<&TypeExpr>,
     ) -> Result<Reg, CompileError> {
+        // A defaulted function used as a value where the context expects a
+        // smaller arity: adapt via a synthesized lambda (see
+        // try_compile_default_adapter).
+        if let (Expr::Var(ident), Some(TypeExpr::Function(exp_params, _))) = (arg, expected_type) {
+            let resolved = self.resolve_name(&ident.node);
+            let prefix = format!("{}/", resolved);
+            let found = self.functions.get(&resolved)
+                .map(|f| (f.arity, f.required_params))
+                .or_else(|| {
+                    let mut it = self.functions.iter()
+                        .filter(|(k, _)| k.starts_with(&prefix))
+                        .map(|(_, f)| (f.arity, f.required_params));
+                    let first = it.next();
+                    if it.next().is_none() { first } else { None }
+                });
+            if let Some((arity, required)) = found {
+                // Account for the parser packing (A, B) -> C into one tuple param.
+                let exp_n = if exp_params.len() == 1 && arity > 1 {
+                    if let TypeExpr::Tuple(elems) = &exp_params[0] {
+                        elems.len()
+                    } else {
+                        exp_params.len()
+                    }
+                } else {
+                    exp_params.len()
+                };
+                if let Some(res) = self.try_compile_default_adapter(ident, arity, required, Some(exp_n)) {
+                    return res;
+                }
+            }
+        }
+
         // Check if this argument is a variable that refers to a polymorphic function
         if let Expr::Var(ident) = arg {
             let name = &ident.node;

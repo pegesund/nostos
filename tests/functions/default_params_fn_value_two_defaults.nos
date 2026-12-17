@@ -1,0 +1,10 @@
+# expect: "<a>,<b>;<x>"
+# Two defaulted params; also via a plain binding (f = wrap) called with one arg.
+
+wrap(s: String, pre: String = "<", post: String = ">") -> String = pre ++ s ++ post
+
+main() = {
+    f = wrap
+    a = ["a", "b"].map(wrap).join(",")
+    println(a ++ ";" ++ f("x"))
+}

@@ -1,0 +1,13 @@
+# expect: "10,20,30;50;10"
+# A plain function with a defaulted parameter used as a first-class value:
+# the compiler synthesizes an adapter over the context's expected arity so
+# call-site default filling still happens.
+
+scale(x: Int, by: Int = 10) -> Int = x * by
+
+main() = {
+    a = [1, 2, 3].map(scale).map(show).join(",")
+    b = scale(5)
+    c = scale(5, by: 2)
+    println(a ++ ";" ++ show(b) ++ ";" ++ show(c))
+}
