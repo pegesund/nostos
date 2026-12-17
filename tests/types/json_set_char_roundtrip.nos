@@ -1,0 +1,19 @@
+# expect: "true;true;true"
+# fromJson must rebuild Set[T] from the array toJson emits (VM and stdlib
+# paths) and convert one-char json strings back to Char fields.
+use stdlib.json.{jsonParse, toJson}
+
+type Mixed = { c: Char, tags: Set[String] }
+
+main() = {
+    s = #{1, 2, 3}
+    s2: Set[Int] = fromJson(jsonParse(toJson(s)))
+    v1 = show(s2 == s)
+    m = Mixed('å', #{"a", "b"})
+    m2: Mixed = fromJson(jsonParse(toJson(m)))
+    v2 = show(m2 == m)
+    v3 = show(m2.c == 'å')
+    out = v1 ++ ";" ++ v2 ++ ";" ++ v3
+    println(out)
+    out
+}

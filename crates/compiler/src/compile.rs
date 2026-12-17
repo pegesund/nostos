@@ -11438,6 +11438,17 @@ impl Compiler {
 
     /// Compile a function definition.
     fn compile_fn_def(&mut self, def: &FnDef) -> Result<(), CompileError> {
+        if std::env::var("NOSTOS_FNDBG").is_ok() {
+            let r = self.compile_fn_def_dbg_inner(def);
+            if let Err(ref e) = r {
+                eprintln!("FNDBG error in {}: {:?}", def.name.node, e);
+            }
+            return r;
+        }
+        self.compile_fn_def_dbg_inner(def)
+    }
+
+    fn compile_fn_def_dbg_inner(&mut self, def: &FnDef) -> Result<(), CompileError> {
         // Templates are compile-time functions - don't compile them to bytecode
         // They will be expanded during compilation when called
         if def.is_template {
@@ -31407,6 +31418,9 @@ scope_depth: self.block_depth,
         // trait bounds were lost and couldn't propagate through generic wrapper functions.
         let (hm_result, hm_err) = self.try_hm_inference(def);
         if let Some(err) = hm_err {
+            if std::env::var("NOSTOS_FNDBG").is_ok() {
+                eprintln!("FNDBG infer_signature err in {}: {:?}", def.name.node, err.1);
+            }
             self.hm_inference_errors.push(err);
         }
         if let Some((sig, expr_types)) = hm_result {

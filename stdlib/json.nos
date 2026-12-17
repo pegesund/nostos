@@ -315,31 +315,45 @@ pub convertPrimitive(json, typeName) = {
     convertPrimitiveNorm(json, rebuildTypeName(normalizeTypeBase(jsonTypeBase), jsonTypeArgs))
 }
 
+# Leaf helpers for the scalar branches of convertPrimitiveNorm: that function
+# sat at the compiler's per-function register limit, where adding one more
+# branch made it fail to compile (empty bytecode) with the error swallowed
+# during the stdlib cache build. Moving the match bodies out frees registers
+# without introducing a recursion cycle between split halves (a cycle makes
+# batch inference tie the branch types together and report false mismatches).
+jsonNumValue(json, typeName) = match json {
+    Number(n) -> convertNumber(n, typeName)
+    Integer(n) -> convertNumber(n.toFloat(), typeName)
+    _ -> throw("Expected Number for " ++ typeName ++ ", got " ++ show(json))
+}
+
+jsonStrValue(json) = match json {
+    String(s) -> s
+    _ -> throw("Expected String, got " ++ show(json))
+}
+
+jsonBoolValue(json) = match json {
+    Bool(b) -> b
+    _ -> throw("Expected Bool, got " ++ show(json))
+}
+
+jsonCharValue(json) = match json {
+    String(s) -> match String.chars(s) {
+        [c | _] -> c
+        [] -> throw("Expected non-empty string for Char")
+    }
+    _ -> throw("Expected String for Char, got " ++ show(json))
+}
+
 convertPrimitiveNorm(json, typeName) =
     if isNumericType(typeName) then
-        match json {
-            Number(n) -> convertNumber(n, typeName)
-            Integer(n) -> convertNumber(n.toFloat(), typeName)
-            _ -> throw("Expected Number for " ++ typeName ++ ", got " ++ show(json))
-        }
+        jsonNumValue(json, typeName)
     else if typeName == "String" then
-        match json {
-            String(s) -> s
-            _ -> throw("Expected String, got " ++ show(json))
-        }
+        jsonStrValue(json)
     else if typeName == "Bool" then
-        match json {
-            Bool(b) -> b
-            _ -> throw("Expected Bool, got " ++ show(json))
-        }
+        jsonBoolValue(json)
     else if typeName == "Char" then
-        match json {
-            String(s) -> match String.chars(s) {
-                [c | _] -> c
-                [] -> throw("Expected non-empty string for Char")
-            }
-            _ -> throw("Expected String for Char, got " ++ show(json))
-        }
+        jsonCharValue(json)
     else if String.startsWith(typeName, "List[") then {
         (_, typeArgs) = parseTypeName(typeName)
         elementType = match typeArgs {
@@ -375,6 +389,17 @@ convertPrimitiveNorm(json, typeName) =
         match json {
             Object(pairs) -> convertMapPairs(pairs, keyType, valType, %{})
             _ -> throw("Expected Object for " ++ typeName ++ ", got " ++ show(json))
+        }
+    }
+    else if String.startsWith(typeName, "Set[") then {
+        (_, typeArgs) = parseTypeName(typeName)
+        elemType = match typeArgs {
+            [t] -> t
+            _ -> throw("Set expects exactly one type argument in " ++ typeName)
+        }
+        match json {
+            Array(items) -> Set.fromList(convertList(items, elemType))
+            _ -> throw("Expected Array for " ++ typeName ++ ", got " ++ show(json))
         }
     }
     else if String.startsWith(typeName, "Result[") then
@@ -580,7 +605,7 @@ pub fromJsonValue(typeName, json) = {
     baseType = normalizeTypeBase(rawBaseType)
 
     # Handle builtin types (primitives and generics) that don't have typeInfo
-    if baseType == "List" || baseType == "Option" || baseType == "Map" || baseType == "Result" ||
+    if baseType == "List" || baseType == "Option" || baseType == "Map" || baseType == "Result" || baseType == "Set" ||
        baseType == "Bool" || baseType == "String" || baseType == "Char" ||
        baseType == "Int" || baseType == "Int8" || baseType == "Int16" || baseType == "Int32" || baseType == "Int64" ||
        baseType == "UInt8" || baseType == "UInt16" || baseType == "UInt32" || baseType == "UInt64" ||

@@ -12374,6 +12374,22 @@ impl AsyncProcess {
             );
             return Ok(GcValue::Variant(some_ptr));
         }
+        if let Some(open) = type_name.find('[') {
+            let head = &type_name[..open];
+            if head.rsplit('.').next().unwrap_or(head) == "Set" && type_name.ends_with(']') {
+                let elem_ty = type_name[open + 1..type_name.len() - 1].to_string();
+                let items = self.extract_json_array(&json)?;
+                let mut set = imbl::HashSet::new();
+                for item in items {
+                    let v = self.json_to_primitive(&item, &elem_ty)?;
+                    let key = v.to_gc_map_key(&self.heap).ok_or_else(|| {
+                        RuntimeError::Panic(format!("Type {} cannot be a Set element from json", elem_ty))
+                    })?;
+                    set.insert(key);
+                }
+                return Ok(GcValue::Set(self.heap.alloc_set(set)));
+            }
+        }
         if let Some((ok_ty, err_ty)) = Self::generic_two_args(type_name, "Result") {
             let pairs = self.extract_json_object_pairs(&json)?;
             if pairs.len() != 1 {
@@ -12851,11 +12867,22 @@ impl AsyncProcess {
         // Nested Result[T, E] / Map[K, V] targets: delegate raw json objects
         // to construct_from_json so record fields and container elements of
         // these types convert too. Already-converted values fall through.
+        let is_set_target = expected_type.find('[').map(|open| {
+            let head = &expected_type[..open];
+            head.rsplit('.').next().unwrap_or(head) == "Set" && expected_type.ends_with(']')
+        }).unwrap_or(false);
         if Self::generic_two_args(expected_type, "Result").is_some()
             || Self::generic_two_args(expected_type, "Map").is_some()
         {
             if let GcValue::Variant(p) = json {
                 if self.heap.get_variant(*p).map(|v| v.constructor.as_ref() == "Object").unwrap_or(false) {
+                    return self.construct_from_json(expected_type, json.clone());
+                }
+            }
+        }
+        if is_set_target {
+            if let GcValue::Variant(p) = json {
+                if self.heap.get_variant(*p).map(|v| v.constructor.as_ref() == "Array").unwrap_or(false) {
                     return self.construct_from_json(expected_type, json.clone());
                 }
             }
@@ -12940,7 +12967,23 @@ impl AsyncProcess {
                         Ok(GcValue::String(self.heap.alloc_string(String::new())))
                     } else {
                         match &variant.fields[0] {
-                            GcValue::String(s) => Ok(GcValue::String(*s)),
+                            GcValue::String(s) => {
+                                // A Char field is encoded as a one-char json
+                                // string; convert it back like the stdlib does.
+                                if expected_type.rsplit('.').next().unwrap_or(expected_type) == "Char" {
+                                    let text = self.heap.get_string(*s)
+                                        .map(|g| g.data.clone())
+                                        .unwrap_or_default();
+                                    match text.chars().next() {
+                                        Some(c) => Ok(GcValue::Char(c)),
+                                        None => Err(RuntimeError::Panic(
+                                            "Expected non-empty string for Char".to_string(),
+                                        )),
+                                    }
+                                } else {
+                                    Ok(GcValue::String(*s))
+                                }
+                            }
                             _ => Ok(GcValue::String(self.heap.alloc_string(String::new()))),
                         }
                     }
