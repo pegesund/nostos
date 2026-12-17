@@ -1,0 +1,20 @@
+# expect: "[-1.0, 1.0, NaN];true;false;false"
+# Issue #76: on x86-64, 0.0 / 0.0 is the default NaN WITH the sign bit
+# set, and total_cmp sorted it before -inf. Generic float comparison now
+# sorts EVERY NaN last regardless of sign bit, and does not distinguish
+# -0.0 from 0.0. (-n forces the sign bit on any platform.)
+
+mkNegNan() -> Float = {
+    n = 0.0 / 0.0
+    -n
+}
+
+lt2[T](a: T, b: T) -> Bool = a < b
+ge2[T](a: T, b: T) -> Bool = a >= b
+
+main() = {
+    negnan = mkNegNan()
+    sorted = [negnan, 1.0, -1.0].sort()
+    z = lt2(-0.0, 0.0) || lt2(0.0, -0.0)
+    println("${sorted};${lt2(1.0, negnan)};${ge2(1.0, negnan)};${z}")
+}

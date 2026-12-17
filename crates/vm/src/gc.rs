@@ -2339,11 +2339,25 @@ impl Heap {
             (GcValue::UInt16(a), GcValue::UInt16(b)) => Some(a.cmp(b)),
             (GcValue::UInt32(a), GcValue::UInt32(b)) => Some(a.cmp(b)),
             (GcValue::UInt64(a), GcValue::UInt64(b)) => Some(a.cmp(b)),
-            // Floats: total order so NaN is sortable (it sorts after +inf)
-            // instead of making generic comparison fail. Direct <(/>) on
-            // floats keeps IEEE semantics via the typed comparison path.
-            (GcValue::Float32(a), GcValue::Float32(b)) => Some(a.total_cmp(b)),
-            (GcValue::Float64(a), GcValue::Float64(b)) => Some(a.total_cmp(b)),
+            // Floats: total order so NaN is sortable instead of making
+            // generic comparison fail. NOT total_cmp: that consults the NaN
+            // sign bit, and on x86-64 the default NaN (0.0 / 0.0) has it set
+            // and would sort before -inf (and -0.0 < 0.0 would make generic
+            // comparison distinguish the two zeros). EVERY NaN sorts last,
+            // whatever its sign bit. Direct <(/>) on floats keeps IEEE
+            // semantics via the typed comparison path.
+            (GcValue::Float32(a), GcValue::Float32(b)) => Some(match (a.is_nan(), b.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+            }),
+            (GcValue::Float64(a), GcValue::Float64(b)) => Some(match (a.is_nan(), b.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+            }),
             // Decimal
             (GcValue::Decimal(a), GcValue::Decimal(b)) => a.partial_cmp(b),
             // Char
