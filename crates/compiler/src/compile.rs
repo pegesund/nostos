@@ -18732,20 +18732,46 @@ impl Compiler {
             // The HM-inferred type is authoritative: any non-scalar shape
             // (Option[Int], records, tuples, lists) must use the generic
             // comparison instructions, never LtInt - the display-name check
-            // above misses generic builtins like Option[Int].
+            // above misses generic builtins like Option[Int]. In a
+            // monomorphized copy the inferred map has no entry for the
+            // rewritten spans, so fall back to the typed param/local tables
+            // with the instantiation's type-param bindings applied.
             let hm_non_scalar = |expr: &Expr| {
                 use nostos_types::Type;
-                self.inferred_expr_types.get(&expr.span()).is_some_and(|ty| matches!(
-                    ty,
-                    Type::Named { .. }
-                        | Type::Record(_)
-                        | Type::Variant(_)
-                        | Type::Tuple(_)
-                        | Type::List(_)
-                        | Type::Array(_)
-                        | Type::Map(..)
-                        | Type::Set(_)
-                ))
+                let non_scalar = |ty: &Type| {
+                    let ty = if let Type::TypeParam(name) = ty {
+                        match self.current_type_bindings.get(name) {
+                            Some(bound) => bound,
+                            None => return false,
+                        }
+                    } else {
+                        ty
+                    };
+                    matches!(
+                        ty,
+                        Type::Named { .. }
+                            | Type::Record(_)
+                            | Type::Variant(_)
+                            | Type::Tuple(_)
+                            | Type::List(_)
+                            | Type::Array(_)
+                            | Type::Map(..)
+                            | Type::Set(_)
+                    )
+                };
+                if self.inferred_expr_types.get(&expr.span()).is_some_and(non_scalar) {
+                    return true;
+                }
+                if let Expr::Var(ident) = expr {
+                    if let Some(ty) = self
+                        .local_types
+                        .get(&ident.node)
+                        .or_else(|| self.param_types.get(&ident.node))
+                    {
+                        return non_scalar(ty);
+                    }
+                }
+                false
             };
             lt.as_ref().map_or(false, |t| is_custom(t))
                 || rt.as_ref().map_or(false, |t| is_custom(t))
@@ -26079,7 +26105,12 @@ impl Compiler {
         match type_expr {
             TypeExpr::Name(ident) => {
                 if let Some(concrete) = map.get(&ident.node) {
-                    TypeExpr::Name(Spanned::new(concrete.clone(), ident.span))
+                    // The concrete type is a display STRING and may be a
+                    // structured type like "(Int, Int)" or "List[Int]":
+                    // parse it into a real TypeExpr instead of smuggling the
+                    // whole string through as a Name, which downstream turns
+                    // into a bogus Named type that unifies with nothing.
+                    Self::parse_type_string_to_type_expr(concrete)
                 } else {
                     type_expr.clone()
                 }

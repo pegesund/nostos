@@ -3452,10 +3452,17 @@ impl<'a> InferCtx<'a> {
                                 // For traits like Eq/Show that depend on element types, defer.
                                 // But for traits like Num that container types NEVER implement
                                 // regardless of element types, report immediately.
-                                let outer_is_container = matches!(&resolved,
-                                    Type::List(_) | Type::Map(_, _) | Type::Set(_) |
-                                    Type::Array(_) | Type::Tuple(_));
-                                if outer_is_container && matches!(trait_name.as_str(), "Num" | "Ord") {
+                                // Tuples DO implement Ord (element-wise), so an Ord
+                                // constraint on a tuple with unresolved element types
+                                // must be deferred, not rejected: (Int, a) may resolve
+                                // to (Int, Option[Int]) which is orderable.
+                                let never_implements = match &resolved {
+                                    Type::List(_) | Type::Map(_, _) | Type::Set(_) | Type::Array(_) =>
+                                        matches!(trait_name.as_str(), "Num" | "Ord"),
+                                    Type::Tuple(_) => trait_name == "Num",
+                                    _ => false,
+                                };
+                                if never_implements {
                                     trait_impl_errors.push((TypeError::MissingTraitImpl {
                                         ty: resolved.display(),
                                         trait_name,

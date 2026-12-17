@@ -1,0 +1,20 @@
+# expect: "2;b;Some(2);Some(1);(1, 3);true"
+# A generic [T: Ord] function must work for every orderable instantiation:
+# scalars, generic builtin variants (Option), and tuples. Each of these had
+# its own hole: Option picked Int-specialized compare instructions in the
+# monomorphized copy, and tuple instantiations died on a return-type
+# annotation smuggled through as the string "(Int, Int)".
+
+maxOf[T: Ord](a: T, b: T) -> T = if a > b then a else b
+
+main() = {
+    v1 = maxOf(2, 1)
+    v2 = maxOf("a", "b")
+    v3 = maxOf(Some(1), Some(2))
+    v4 = maxOf(None, Some(1))
+    v5 = maxOf((1, 2), (1, 3))
+    v6 = (1, Some(2)) < (1, Some(3))
+    out = show(v1) ++ ";" ++ show(v2) ++ ";" ++ show(v3) ++ ";" ++ show(v4) ++ ";" ++ show(v5) ++ ";" ++ show(v6)
+    println(out)
+    out
+}
