@@ -6954,9 +6954,23 @@ impl<'a> InferCtx<'a> {
                     // of `String.toFloat` doesn't mean the receiver must be String.
                     if !multiple && candidate_type.is_some() {
                         if let Some(generic_fn) = self.env.functions.get(&call.method_name) {
-                            if generic_fn.params.first().is_some_and(|p| matches!(p, Type::Var(_) | Type::TypeParam(_))) {
-                                // Generic version exists — don't infer receiver type
-                                candidate_type = None;
+                            match generic_fn.params.first() {
+                                Some(Type::Var(_) | Type::TypeParam(_)) => {
+                                    // Generic version exists — don't infer receiver type
+                                    candidate_type = None;
+                                }
+                                Some(p) => {
+                                    // A CONCRETE unqualified function is callable
+                                    // method-style too (UFCS): when its receiver type
+                                    // differs from the candidate it is a rival, and
+                                    // the call stays deferred (pid.send vs
+                                    // WebSocket.send must resolve per call site).
+                                    let p_name = self.get_type_name(p);
+                                    if p_name.as_deref() != candidate_type.as_deref() {
+                                        candidate_type = None;
+                                    }
+                                }
+                                None => {}
                             }
                         }
                     }

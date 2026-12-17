@@ -1,0 +1,15 @@
+# expect: "ok"
+# A method-style send on an unannotated parameter must stay deferred:
+# the builtin send(Pid, a) and WebSocket.send are rival UFCS receivers,
+# so the receiver type is decided per call site, not committed to
+# WebSocket during inference of notify's own body.
+notify(target) = target.send(42)
+
+main() = {
+    w = spawn(() => {
+        receive { x -> () }
+    })
+    notify(w)
+    println("ok")
+    "ok"
+}
