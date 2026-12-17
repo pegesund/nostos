@@ -8041,6 +8041,8 @@ impl<'a> InferCtx<'a> {
                         }
                     }
                 } else {
+                    // Report at the name itself, not at an enclosing expression.
+                    self.mark_error_span(ident.span);
                     Err(TypeError::UnknownIdent(name.clone()))
                 }
                 } // close outer else block (resolved name lookup)
@@ -8279,6 +8281,7 @@ impl<'a> InferCtx<'a> {
                                     found: args.len(),
                                 });
                             }
+                            self.mark_error_span(ident.span);
                             return Err(TypeError::UnknownIdent(name.clone()));
                         }
                     }
@@ -9460,6 +9463,7 @@ impl<'a> InferCtx<'a> {
                                         }
                                         self.unify_at(var_ty.clone(), expr_ty, value_span);
                                     } else {
+                                        self.mark_error_span(ident.span);
                                         return Err(TypeError::UnknownIdent(ident.node.clone()));
                                     }
                                 }

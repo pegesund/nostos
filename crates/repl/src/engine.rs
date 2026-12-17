@@ -16326,6 +16326,19 @@ mod check_module_tests {
     use super::*;
 
     #[test]
+    fn test_unknown_name_in_deferred_generic_body_is_marked_at_the_name() {
+        // Issue #69, bug 2: `x.isSome()` defers the generic body. The editor
+        // marks the unknown name, not the whole definition.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "f(x) = {\n    y = x.isSome()\n    nonexistent()\n}\n\nmain() = 0\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let start = code.find("nonexistent").unwrap();
+        assert!(diags.iter().any(|d| d.message.contains("nonexistent")
+                && d.range == Some((start, start + "nonexistent".len()))),
+            "diagnostics: {:?}", diags);
+    }
+
+    #[test]
     fn test_method_on_int_variable() {
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "main() = { me = 42; me.xxx() }";

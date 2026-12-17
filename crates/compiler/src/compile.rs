@@ -1289,7 +1289,7 @@ pub struct Compiler {
     /// abandoned until monomorphization, code generation never sees it, so
     /// these must be verified then (issue #69, bug 2). RefCell: type_check_fn
     /// takes &self.
-    last_unknown_retry_names: std::cell::RefCell<Vec<String>>,
+    last_unknown_retry_names: std::cell::RefCell<Vec<(String, Span)>>,
     /// Current function name being compiled (for self-recursion optimization)
     current_function_name: Option<String>,
     /// When true, compile_fn_def skips qualify_name on the function name.
@@ -11686,8 +11686,8 @@ impl Compiler {
                     Err(CompileError::UnresolvedTraitMethod { method, span }) => {
                         if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
                             let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
-                            for unknown in retry_unknowns {
-                                if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                            for (unknown, unknown_span) in retry_unknowns {
+                                if let Some(err) = self.really_unknown_name(&unknown, unknown_span) {
                                     return Err(err);
                                 }
                             }
@@ -11731,8 +11731,8 @@ impl Compiler {
                     Err(CompileError::UnresolvedTraitMethod { method, span }) => {
                         if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
                             let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
-                            for unknown in retry_unknowns {
-                                if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                            for (unknown, unknown_span) in retry_unknowns {
+                                if let Some(err) = self.really_unknown_name(&unknown, unknown_span) {
                                     return Err(err);
                                 }
                             }
@@ -11887,8 +11887,8 @@ impl Compiler {
                         // or has a generic HM signature with unresolved type vars)
                         if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
                             let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
-                            for unknown in retry_unknowns {
-                                if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                            for (unknown, unknown_span) in retry_unknowns {
+                                if let Some(err) = self.really_unknown_name(&unknown, unknown_span) {
                                     return Err(err);
                                 }
                             }
@@ -12015,8 +12015,8 @@ impl Compiler {
                     // runtime crash ("instruction pointer out of bounds") instead of a compile error.
                     if !self.current_fn_type_params.is_empty() || has_generic_hm_signature {
                         let retry_unknowns = std::mem::take(&mut *self.last_unknown_retry_names.borrow_mut());
-                        for unknown in retry_unknowns {
-                            if let Some(err) = self.really_unknown_name(&unknown, def.name.span) {
+                        for (unknown, unknown_span) in retry_unknowns {
+                            if let Some(err) = self.really_unknown_name(&unknown, unknown_span) {
                                 return Err(err);
                             }
                         }

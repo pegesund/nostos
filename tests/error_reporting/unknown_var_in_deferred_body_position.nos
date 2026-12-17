@@ -1,0 +1,11 @@
+# expect_error: unknown_var_in_deferred_body_position.nos:7:17
+# An unknown variable (not a call) inside an expression in a deferred
+# generic body is reported at the name (issue #69, bug 2).
+f(x) = {
+    y = x.isSome()
+    z = 2
+    total = z + missingValue
+    total
+}
+
+main() = 0
