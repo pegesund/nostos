@@ -12121,6 +12121,14 @@ impl AsyncProcess {
     }
 
     /// Look up a type by name, trying exact match first, then suffix match for unqualified names
+    /// The canonical registered name of a type, for allocating values that
+    /// must compare equal to directly constructed ones.
+    fn canonical_type_name(&self, type_name: &str) -> String {
+        self.lookup_type_info(type_name)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| type_name.to_string())
+    }
+
     fn lookup_type_info(&self, type_name: &str) -> Option<Arc<TypeValue>> {
         let suffix = format!(".{}", type_name);
         self.shared.types.read().unwrap().get(type_name).cloned()
@@ -12242,19 +12250,21 @@ impl AsyncProcess {
                     variant.constructor.clone()
                 };
                 if ctor.as_ref() == "Null" {
-                    let none_ptr = self.heap.alloc_variant(
-                        Arc::new("Option".to_string()),
+                    let none_ptr = self.heap.alloc_variant_with_tag(
+                        Arc::new(self.canonical_type_name("Option")),
                         Arc::new("None".to_string()),
                         vec![],
+                        0,
                     );
                     return Ok(GcValue::Variant(none_ptr));
                 }
             }
             let converted = self.json_to_primitive(&json, &inner_type)?;
-            let some_ptr = self.heap.alloc_variant(
-                Arc::new("Option".to_string()),
+            let some_ptr = self.heap.alloc_variant_with_tag(
+                Arc::new(self.canonical_type_name("Option")),
                 Arc::new("Some".to_string()),
                 vec![converted],
+                1,
             );
             return Ok(GcValue::Variant(some_ptr));
         }
@@ -12303,27 +12313,32 @@ impl AsyncProcess {
 
             let (ctor_name, fields_json) = &pairs[0];
 
-            // Find the constructor
-            let ctor = type_val.constructors.iter()
-                .find(|c| &c.name == ctor_name)
+            // Find the constructor and its declaration-order tag (used by Ord)
+            let ctor_pos = type_val.constructors.iter()
+                .position(|c| &c.name == ctor_name)
                 .ok_or_else(|| RuntimeError::Panic(format!("Unknown constructor: {}", ctor_name)))?;
+            let tag_index = ctor_pos as u16;
+            let ctor = &type_val.constructors[ctor_pos];
+            let canonical_name = Arc::new(type_val.name.clone());
 
             if ctor.fields.is_empty() {
                 // Unit variant
-                let var_ptr = self.heap.alloc_variant(
-                    Arc::new(type_name.to_string()),
+                let var_ptr = self.heap.alloc_variant_with_tag(
+                    canonical_name,
                     Arc::new(ctor_name.clone()),
                     vec![],
+                    tag_index,
                 );
                 Ok(GcValue::Variant(var_ptr))
             } else if ctor.fields.len() == 1 {
                 // Single-field variant: value is directly the field value (no _0 wrapper)
                 let field = &ctor.fields[0];
                 let field_value = self.json_to_primitive_with_option(fields_json, &field.type_name)?;
-                let var_ptr = self.heap.alloc_variant(
-                    Arc::new(type_name.to_string()),
+                let var_ptr = self.heap.alloc_variant_with_tag(
+                    canonical_name,
                     Arc::new(ctor_name.clone()),
                     vec![field_value],
+                    tag_index,
                 );
                 Ok(GcValue::Variant(var_ptr))
             } else {
@@ -12343,10 +12358,11 @@ impl AsyncProcess {
                     field_values.push(field_value);
                 }
 
-                let var_ptr = self.heap.alloc_variant(
-                    Arc::new(type_name.to_string()),
+                let var_ptr = self.heap.alloc_variant_with_tag(
+                    canonical_name,
                     Arc::new(ctor_name.clone()),
                     field_values,
+                    tag_index,
                 );
                 Ok(GcValue::Variant(var_ptr))
             }
@@ -12773,18 +12789,25 @@ impl AsyncProcess {
             None => return Err(RuntimeError::Panic(format!("Unknown type: {}", type_name))),
         };
 
-        // Find the constructor
-        let ctor = type_val.constructors.iter()
-            .find(|c| c.name == ctor_name)
-            .ok_or_else(|| RuntimeError::Panic(format!("Unknown constructor '{}' for type '{}'", ctor_name, type_name)))?
-            .clone();
+        // Find the constructor and its declaration-order position (the
+        // tag index that Ord comparisons use).
+        let ctor_pos = type_val.constructors.iter()
+            .position(|c| c.name == ctor_name)
+            .ok_or_else(|| RuntimeError::Panic(format!("Unknown constructor '{}' for type '{}'", ctor_name, type_name)))?;
+        let tag_index = ctor_pos as u16;
+        let ctor = type_val.constructors[ctor_pos].clone();
+        // Allocate under the type's canonical (qualified) name: comparing a
+        // value built from an unqualified name ("Option") with a directly
+        // constructed one ("stdlib.list.Option") must not fail.
+        let canonical_name = Arc::new(type_val.name.clone());
 
         if ctor.fields.is_empty() {
             // Unit variant - no fields needed
-            let var_ptr = self.heap.alloc_variant(
-                Arc::new(type_name.to_string()),
+            let var_ptr = self.heap.alloc_variant_with_tag(
+                canonical_name,
                 Arc::new(ctor_name.to_string()),
                 vec![],
+                tag_index,
             );
             return Ok(GcValue::Variant(var_ptr));
         }
@@ -12820,10 +12843,11 @@ impl AsyncProcess {
             field_values.push(field_value);
         }
 
-        let var_ptr = self.heap.alloc_variant(
-            Arc::new(type_name.to_string()),
+        let var_ptr = self.heap.alloc_variant_with_tag(
+            canonical_name,
             Arc::new(ctor_name.to_string()),
             field_values,
+            tag_index,
         );
         Ok(GcValue::Variant(var_ptr))
     }

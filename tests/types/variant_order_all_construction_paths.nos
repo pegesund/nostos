@@ -1,0 +1,38 @@
+# expect: "ok"
+# Variant Ord uses declaration order consistently across every construction
+# path: direct constructors, const-folded values, makeVariantByName, and
+# values mixing those paths. Option/Result order: None < Some, Err < Ok.
+
+type Mode = Off | Mixed(Int) | Full
+
+const CS = Some(5)
+const CN = None
+
+main() = {
+    r1 = [Full, Mixed(3), Off].sort()
+    a = makeVariantByName("Mode", "Full", %{})
+    b = makeVariantByName("Mode", "Mixed", %{"_0": 3})
+    r2 = [a, Off, b].sort()
+    assert(show(r1) == show(r2), "direct vs reflected Mode order")
+    assert(show(r1) == "[Off, Mixed(3), Full]", "Mode declaration order")
+
+    o1 = [Some(2), None, Some(1)].sort()
+    assert(show(o1) == "[None, Some(1), Some(2)]", "Option order")
+    o2 = [CS, CN].sort()
+    assert(show(o2) == "[None, Some(5)]", "const Option order")
+    rn = makeVariantByName("Option", "None", %{})
+    rs = makeVariantByName("Option", "Some", %{"_0": 1})
+    assert(rn == None, "reflected None equals direct")
+    assert(rs == Some(1), "reflected Some equals direct")
+    o3 = [rs, None, rn, Some(2)].sort()
+    assert(show(o3) == "[None, None, Some(1), Some(2)]", "mixed Option order")
+
+    e1 = [Ok(1), Err("x")].sort()
+    assert(show(e1) == "[Err(\"x\"), Ok(1)]", "Result order")
+
+    lt = None < Some(0)
+    assert(lt, "None < Some")
+
+    println("ok")
+    "ok"
+}

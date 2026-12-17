@@ -2082,8 +2082,8 @@ pub fn standard_env() -> TypeEnv {
                 },
             ],
             constructors: vec![
-                Constructor::Positional("Ok".to_string(), vec![Type::TypeParam("T".to_string())]),
                 Constructor::Positional("Err".to_string(), vec![Type::TypeParam("E".to_string())]),
+                Constructor::Positional("Ok".to_string(), vec![Type::TypeParam("T".to_string())]),
             ],
             is_reactive: false,
         },

@@ -5,10 +5,10 @@
 #   [1, 2, 3].map(x => x * 2).filter(x => x > 2)
 
 # Option type for functions that may not return a value
-pub type Option[T] = Some(T) | None
+pub type Option[T] = None | Some(T)
 
 # Result type for operations that can fail
-pub type Result[T, E] = Ok(T) | Err(E)
+pub type Result[T, E] = Err(E) | Ok(T)
 
 # Result helpers - prefixed with 'res' to avoid conflicts with other methods
 

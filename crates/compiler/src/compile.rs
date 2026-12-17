@@ -18729,8 +18729,28 @@ impl Compiler {
             let rt = self.expr_type_info(right).display_name();
             let is_custom = |t: &str| !Self::is_primitive_type(t) && (self.types.contains_key(t)
                 || t.starts_with("(") /* tuple */);
+            // The HM-inferred type is authoritative: any non-scalar shape
+            // (Option[Int], records, tuples, lists) must use the generic
+            // comparison instructions, never LtInt - the display-name check
+            // above misses generic builtins like Option[Int].
+            let hm_non_scalar = |expr: &Expr| {
+                use nostos_types::Type;
+                self.inferred_expr_types.get(&expr.span()).is_some_and(|ty| matches!(
+                    ty,
+                    Type::Named { .. }
+                        | Type::Record(_)
+                        | Type::Variant(_)
+                        | Type::Tuple(_)
+                        | Type::List(_)
+                        | Type::Array(_)
+                        | Type::Map(..)
+                        | Type::Set(_)
+                ))
+            };
             lt.as_ref().map_or(false, |t| is_custom(t))
                 || rt.as_ref().map_or(false, |t| is_custom(t))
+                || hm_non_scalar(left)
+                || hm_non_scalar(right)
         } else {
             false
         };

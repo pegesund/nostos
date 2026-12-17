@@ -1,0 +1,14 @@
+# expect: "[Off, Mixed(7), Full]"
+# Variants built by fromJson sort in declaration order, same as direct ones.
+use stdlib.json.jsonParse
+
+type Mode = Off | Mixed(Int) | Full
+
+main() = {
+    m: Mode = fromJson(jsonParse("{\"Mixed\":7}"))
+    f: Mode = fromJson(jsonParse("{\"Full\":[]}"))
+    srt = [f, Off, m].sort()
+    out = show(srt)
+    println(out)
+    out
+}
