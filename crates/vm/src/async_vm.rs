@@ -12350,7 +12350,22 @@ impl AsyncProcess {
                     return Ok(GcValue::Variant(none_ptr));
                 }
             }
-            let converted = self.json_to_primitive(&json, &inner_type)?;
+            let payload = match self.json_tagged_option_pair(&json) {
+                Some((key, v)) => {
+                    if key == "None" {
+                        let none_ptr = self.heap.alloc_variant_with_tag(
+                            Arc::new(self.canonical_type_name("Option")),
+                            Arc::new("None".to_string()),
+                            vec![],
+                            0,
+                        );
+                        return Ok(GcValue::Variant(none_ptr));
+                    }
+                    v
+                }
+                None => json,
+            };
+            let converted = self.json_to_primitive(&payload, &inner_type)?;
             let some_ptr = self.heap.alloc_variant_with_tag(
                 Arc::new(self.canonical_type_name("Option")),
                 Arc::new("Some".to_string()),
@@ -12539,11 +12554,41 @@ impl AsyncProcess {
     /// wrap_option: if true, handle Option[T] wrapping (used by Postgres typed queries)
     /// If false, Option handling is left to the caller (used by fromJsonValue in stdlib)
     fn json_to_primitive(&mut self, json: &GcValue, expected_type: &str) -> Result<GcValue, RuntimeError> {
-        self.json_to_primitive_inner(json, expected_type, false)
+        self.json_to_primitive_inner(json, expected_type)
     }
 
     fn json_to_primitive_with_option(&mut self, json: &GcValue, expected_type: &str) -> Result<GcValue, RuntimeError> {
-        self.json_to_primitive_inner(json, expected_type, true)
+        self.json_to_primitive_inner(json, expected_type)
+    }
+
+    /// If `json` is the tagged Option encoding toJson emits - an Object with
+    /// exactly one pair keyed "Some" or "None" - return that pair. The stdlib
+    /// fromJsonValue accepts this encoding alongside the untagged null/value
+    /// form, and the compiled Construct path must agree with it.
+    fn json_tagged_option_pair(&self, json: &GcValue) -> Option<(String, GcValue)> {
+        let GcValue::Variant(var_ptr) = json else { return None };
+        let variant = self.heap.get_variant(*var_ptr)?;
+        if variant.constructor.as_ref() != "Object" || variant.fields.len() != 1 {
+            return None;
+        }
+        let GcValue::List(pairs) = &variant.fields[0] else { return None };
+        let mut it = pairs.iter();
+        let (first, rest) = (it.next()?, it.next());
+        if rest.is_some() {
+            return None;
+        }
+        let GcValue::Tuple(tp) = first else { return None };
+        let tup = self.heap.get_tuple(*tp)?;
+        if tup.items.len() != 2 {
+            return None;
+        }
+        let GcValue::String(key_ptr) = &tup.items[0] else { return None };
+        let key = self.heap.get_string(*key_ptr)?.data.clone();
+        if key == "Some" || key == "None" {
+            Some((key, tup.items[1].clone()))
+        } else {
+            None
+        }
     }
 
     /// If `type_name` is an Option application, return the inner type.
@@ -12564,10 +12609,13 @@ impl AsyncProcess {
         }
     }
 
-    fn json_to_primitive_inner(&mut self, json: &GcValue, expected_type: &str, wrap_option: bool) -> Result<GcValue, RuntimeError> {
-        // If the target type is Option[T], handle Null->None and non-Null->Some(T)
-        // Only when called from Postgres typed query path (wrap_option=true)
-        if wrap_option && Self::option_inner_type(expected_type).is_some() {
+    fn json_to_primitive_inner(&mut self, json: &GcValue, expected_type: &str) -> Result<GcValue, RuntimeError> {
+        // If the target type is Option[T], handle Null->None and non-Null->
+        // Some(T) at EVERY level, so nested Options and Option elements of
+        // lists, tuples and maps convert too. Values that are already
+        // converted Options are returned as-is below, so this cannot
+        // double-wrap.
+        if Self::option_inner_type(expected_type).is_some() {
             // Already an Option value (the stdlib json path pre-converts its
             // fields): wrapping again would give Some(Some(x)) / Some(None).
             if let GcValue::Variant(var_ptr) = json {
@@ -12590,19 +12638,38 @@ impl AsyncProcess {
                 _ => false,
             };
             if is_null {
-                let none_ptr = self.heap.alloc_variant(
-                    Arc::new("Option".to_string()),
+                let none_ptr = self.heap.alloc_variant_with_tag(
+                    Arc::new(self.canonical_type_name("Option")),
                     Arc::new("None".to_string()),
                     vec![],
+                    0,
                 );
                 return Ok(GcValue::Variant(none_ptr));
             } else {
+                // Tagged encoding ({"Some": v} / {"None": null}), which is
+                // what toJson emits; otherwise the value itself is the payload.
+                let payload = match self.json_tagged_option_pair(json) {
+                    Some((key, v)) => {
+                        if key == "None" {
+                            let none_ptr = self.heap.alloc_variant_with_tag(
+                                Arc::new(self.canonical_type_name("Option")),
+                                Arc::new("None".to_string()),
+                                vec![],
+                                0,
+                            );
+                            return Ok(GcValue::Variant(none_ptr));
+                        }
+                        v
+                    }
+                    None => json.clone(),
+                };
                 // Recursively convert inner value and wrap in Some
-                let converted = self.json_to_primitive_inner(json, inner_type, false)?;
-                let some_ptr = self.heap.alloc_variant(
-                    Arc::new("Option".to_string()),
+                let converted = self.json_to_primitive_inner(&payload, inner_type)?;
+                let some_ptr = self.heap.alloc_variant_with_tag(
+                    Arc::new(self.canonical_type_name("Option")),
                     Arc::new("Some".to_string()),
                     vec![converted],
+                    1,
                 );
                 return Ok(GcValue::Variant(some_ptr));
             }
@@ -12618,10 +12685,11 @@ impl AsyncProcess {
                     // If the expected field type is Option[T], a Null should become None
                     // (handled above, but kept for safety)
                     if Self::option_inner_type(expected_type).is_some() {
-                        let none_ptr = self.heap.alloc_variant(
-                            Arc::new("Option".to_string()),
+                        let none_ptr = self.heap.alloc_variant_with_tag(
+                            Arc::new(self.canonical_type_name("Option")),
                             Arc::new("None".to_string()),
                             vec![],
+                            0,
                         );
                         return Ok(GcValue::Variant(none_ptr));
                     }

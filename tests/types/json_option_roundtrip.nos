@@ -1,0 +1,27 @@
+# expect: "true;None;Some(44);true;true;[Some(1), None];Some(None)"
+# fromJson must accept the tagged Option encoding toJson emits
+# ({"Some": v} / {"None": null}) besides the untagged null/value form, and
+# the Options it builds must compare equal to language-built ones
+# (canonical type name + tag).
+use stdlib.json.{jsonParse, toJson}
+
+type Status = Active | Paused(Int)
+type User = { name: String, age: Option[Int], status: Status }
+type Holder = { xs: List[Option[Int]], o: Option[Option[Int]] }
+
+main() = {
+    u = User("bo", Some(44), Paused(3))
+    u2: User = fromJson(jsonParse(toJson(u)))
+    v1 = show(u2 == u)
+    u3: User = fromJson(jsonParse("{\"name\":\"x\",\"age\":null,\"status\":\"Active\"}"))
+    v2 = show(u3.age)
+    u4: User = fromJson(jsonParse("{\"name\":\"x\",\"age\":44,\"status\":\"Active\"}"))
+    v3 = show(u4.age)
+    v4 = show(u3.age == None)
+    h = Holder([Some(1), None], Some(None))
+    h2: Holder = fromJson(jsonParse(toJson(h)))
+    v5 = show(h2 == h)
+    out = v1 ++ ";" ++ v2 ++ ";" ++ v3 ++ ";" ++ v4 ++ ";" ++ v5 ++ ";" ++ show(h2.xs) ++ ";" ++ show(h2.o)
+    println(out)
+    out
+}
