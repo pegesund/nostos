@@ -9357,7 +9357,9 @@ impl<'a> InferCtx<'a> {
                                     let substituted_fty = Self::substitute_type_params(fty, &substitution);
                                     // unify(expected, actual) so error says "expected field_type, found arg_type"
                                     self.unify_at(substituted_fty, ty, expr.span());
-                                    provided.insert(fname.node.clone(), ());
+                                    if provided.insert(fname.node.clone(), ()).is_some() {
+                                        return Err(TypeError::DuplicateField(fname.node.clone()));
+                                    }
                                 } else {
                                     return Err(TypeError::NoSuchField {
                                         ty: resolved_type_name.clone(),
@@ -9416,7 +9418,9 @@ impl<'a> InferCtx<'a> {
                                             let ty = ty_result?;
                                             if let Some((_, expected_field_ty)) = ctor_fields.iter().find(|(n, _)| n == &fname.node) {
                                                 self.unify_at(expected_field_ty.clone(), ty, expr.span());
-                                                provided.insert(fname.node.clone(), ());
+                                                if provided.insert(fname.node.clone(), ()).is_some() {
+                                                    return Err(TypeError::DuplicateField(fname.node.clone()));
+                                                }
                                             } else {
                                                 return Err(TypeError::NoSuchField {
                                                     ty: resolved_type_name.clone(),

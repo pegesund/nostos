@@ -1,0 +1,5 @@
+# expect_error: Duplicate field: a
+# Same rule for named-field variant constructors.
+type Ev = Mk { a: Int, b: String } | Zero
+
+main() = show(Mk(a: 1, b: "x", a: 2))

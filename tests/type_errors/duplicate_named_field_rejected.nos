@@ -1,0 +1,6 @@
+# expect_error: Duplicate field: name
+# Supplying the same named field twice in a construction must be a compile
+# error, not silently last-wins.
+type P = { name: String, age: Int }
+
+main() = show(P(name: "a", age: 5, name: "b"))
