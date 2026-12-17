@@ -222,6 +222,14 @@ impl Compiler {
         Self::is_numeric_type(type_name) || matches!(type_name, "Char" | "String")
     }
 
+    /// Check if a type implements Concat (`++`): strings, lists and arrays.
+    pub(super) fn is_concatable_type(type_name: &str) -> bool {
+        type_name == "String"
+            || type_name.starts_with("List[")
+            || type_name.starts_with("Array[")
+            || (type_name.starts_with('[') && type_name.ends_with(']'))
+    }
+
     /// Parse a simple type string back to TypeExpr.
     /// Used to inject return type annotations from trait definitions into implementations.
     pub(super) fn parse_return_type_expr(&self, ty_str: &str) -> Option<TypeExpr> {

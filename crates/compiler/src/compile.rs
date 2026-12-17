@@ -10833,6 +10833,11 @@ impl Compiler {
             return Some("Ord".to_string());
         }
 
+        // Concat (`++`) is built-in for strings, lists and arrays
+        if trait_name == "Concat" && Self::is_concatable_type(type_name) {
+            return Some("Concat".to_string());
+        }
+
         // HasMethod(methodName|...) is a structural constraint from HM type inference.
         // Check if the concrete type has a method with the given name via any trait impl
         // or directly registered function. This handles cross-module dispatch where a

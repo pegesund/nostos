@@ -1,0 +1,14 @@
+# expect: "xy;[1, 2];abc"
+# An explicit [T: Concat] bound must accept String and List arguments:
+# the compiler's own bound check (not just HM) must know the builtin
+# Concat implementations.
+
+combine[T: Concat](a: T, b: T) -> T = a ++ b
+
+tripled[T: Concat](x: T) -> T = x ++ x ++ x
+
+main() = {
+    out = combine("x", "y") ++ ";" ++ show(combine([1], [2])) ++ ";" ++ tripled("abc").take(3)
+    println(out)
+    out
+}
