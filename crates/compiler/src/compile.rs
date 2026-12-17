@@ -19999,6 +19999,16 @@ impl Compiler {
                                             }
                                         }
                                     }
+                                } else if let Some(key) = self.ensure_struct_show_fn(&ty) {
+                                    // Record/variant/tuple with user-Show
+                                    // fields but no direct impl: synthesized
+                                    // structural show.
+                                    if let Some(&func_idx) = self.function_indices.get(&key) {
+                                        let dst = self.alloc_reg();
+                                        self.current_fn_calls.insert(key.clone());
+                                        self.chunk.emit(Instruction::CallDirect(dst, func_idx, arg_regs.into()), line);
+                                        return Ok(dst);
+                                    }
                                 }
                             }
                         }
@@ -23688,17 +23698,207 @@ impl Compiler {
     /// Whether a type (or one nested inside a container) has a user-defined
     /// Show impl, so the native structural show would print it wrongly.
     fn type_has_user_show(&self, ty: &nostos_types::Type) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        self.type_has_user_show_inner(ty, &mut visited)
+    }
+
+    fn type_has_user_show_inner(&self, ty: &nostos_types::Type, visited: &mut std::collections::HashSet<String>) -> bool {
         use nostos_types::Type;
         match ty {
             Type::Named { name, args } => {
-                self.find_trait_method(name, "show").is_some()
-                    || args.iter().any(|a| self.type_has_user_show(a))
+                if self.find_trait_method(name, "show").is_some()
+                    || args.iter().any(|a| self.type_has_user_show_inner(a, visited))
+                {
+                    return true;
+                }
+                // Look through the type's own fields/constructors (a record
+                // holding a user-Show type must also route through the
+                // synthesized structural show).
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                let info_opt = self.types.get(name).or_else(|| {
+                    if name.contains('.') { return None; }
+                    let suffix = format!(".{}", name);
+                    let mut it = self.types.iter().filter(|(k, _)| k.ends_with(&suffix));
+                    match (it.next(), it.next()) {
+                        (Some((_, i)), None) => Some(i),
+                        _ => None,
+                    }
+                });
+                let Some(info) = info_opt else { return false };
+                let field_tys: Vec<String> = match &info.kind {
+                    TypeInfoKind::Record { fields, .. } => fields.iter().map(|(_, t)| t.clone()).collect(),
+                    TypeInfoKind::Variant { constructors } => constructors.iter().flat_map(|(_, vf)| match vf {
+                        VariantFieldsInfo::Unit => vec![],
+                        VariantFieldsInfo::Positional(tys) => tys.clone(),
+                        VariantFieldsInfo::Named(fs) => fs.iter().map(|(_, t)| t.clone()).collect(),
+                    }).collect(),
+                    _ => vec![],
+                };
+                field_tys.iter().any(|ts| {
+                    let ft = self.type_name_to_type(ts);
+                    self.type_has_user_show_inner(&ft, visited)
+                })
             }
-            Type::List(inner) | Type::Set(inner) | Type::Array(inner) => self.type_has_user_show(inner),
-            Type::Map(k, v) => self.type_has_user_show(k) || self.type_has_user_show(v),
-            Type::Tuple(elems) => elems.iter().any(|e| self.type_has_user_show(e)),
+            Type::List(inner) | Type::Set(inner) | Type::Array(inner) => self.type_has_user_show_inner(inner, visited),
+            Type::Map(k, v) => self.type_has_user_show_inner(k, visited) || self.type_has_user_show_inner(v, visited),
+            Type::Tuple(elems) => elems.iter().any(|e| self.type_has_user_show_inner(e, visited)),
             _ => false,
         }
+    }
+
+    /// Which stdlib element-show function a generated structural show should
+    /// call for a field of the given type (strings/chars get quoting).
+    fn struct_show_elem_fn(type_str: &str) -> &'static str {
+        match type_str.trim() {
+            "String" => "stdlib.traits.showElemStr",
+            "Char" => "stdlib.traits.showElemChar",
+            _ => "stdlib.traits.showElemAny",
+        }
+    }
+
+    /// Synthesize (once) and compile a structural show function for a record,
+    /// variant or tuple type that has NO direct user Show impl but contains a
+    /// type that does, so fields print through their impls while keeping the
+    /// native constructor-style rendering. Returns the compiled function's key.
+    fn ensure_struct_show_fn(&mut self, ty: &nostos_types::Type) -> Option<String> {
+        use nostos_types::Type;
+        let ty_display = ty.display();
+        if !self.type_has_user_show(ty) {
+            return None;
+        }
+        let (type_module, body_src_parts): (String, String) = match ty {
+            Type::Named { name, .. } => {
+                if self.find_trait_method(&ty_display, "show").is_some()
+                    || self.find_trait_method(name, "show").is_some()
+                {
+                    return None;
+                }
+                let resolved_name: String = if self.types.contains_key(name) {
+                    name.clone()
+                } else if !name.contains('.') {
+                    // Unqualified type from another module (e.g. Option ->
+                    // stdlib.list.Option): unique suffix match.
+                    let suffix = format!(".{}", name);
+                    let matches: Vec<&String> = self.types.keys().filter(|k| k.ends_with(&suffix)).collect();
+                    match matches.as_slice() {
+                        [k] => (*k).clone(),
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                let info = self.types.get(&resolved_name)?.clone();
+                let type_module = match resolved_name.rfind('.') {
+                    Some(p) => resolved_name[..p].to_string(),
+                    None => String::new(),
+                };
+                let short = resolved_name.rsplit('.').next().unwrap_or(&resolved_name);
+                let body = match &info.kind {
+                    TypeInfoKind::Record { fields, .. } => {
+                        if fields.is_empty() {
+                            return None;
+                        }
+                        let parts: Vec<String> = fields.iter()
+                            .map(|(fname, fty)| format!("{}(v.{})", Self::struct_show_elem_fn(fty), fname))
+                            .collect();
+                        format!("\"{}(\" ++ {} ++ \")\"", short, parts.join(" ++ \", \" ++ "))
+                    }
+                    TypeInfoKind::Variant { constructors } => {
+                        let mut arms: Vec<String> = Vec::new();
+                        for (c, vf) in constructors {
+                            match vf {
+                                VariantFieldsInfo::Unit => {
+                                    arms.push(format!("    {} -> \"{}\"", c, c));
+                                }
+                                VariantFieldsInfo::Positional(tys) => {
+                                    let n = tys.len();
+                                    let pats: Vec<String> = (0..n).map(|i| format!("a{}", i)).collect();
+                                    let parts: Vec<String> = tys.iter().enumerate()
+                                        .map(|(i, t)| format!("{}(a{})", Self::struct_show_elem_fn(t), i))
+                                        .collect();
+                                    arms.push(format!(
+                                        "    {}({}) -> \"{}(\" ++ {} ++ \")\"",
+                                        c, pats.join(", "), c, parts.join(" ++ \", \" ++ ")
+                                    ));
+                                }
+                                VariantFieldsInfo::Named(fields) => {
+                                    let pats: Vec<String> = fields.iter().enumerate()
+                                        .map(|(i, (fname, _))| format!("{}: a{}", fname, i))
+                                        .collect();
+                                    let parts: Vec<String> = fields.iter().enumerate()
+                                        .map(|(i, (_, fty))| format!("{}(a{})", Self::struct_show_elem_fn(fty), i))
+                                        .collect();
+                                    arms.push(format!(
+                                        "    {}({}) -> \"{}(\" ++ {} ++ \")\"",
+                                        c, pats.join(", "), c, parts.join(" ++ \", \" ++ ")
+                                    ));
+                                }
+                            }
+                        }
+                        format!("match v {{\n{}\n}}", arms.join("\n"))
+                    }
+                    _ => return None,
+                };
+                (type_module, body)
+            }
+            Type::Tuple(elems) => {
+                if elems.is_empty() {
+                    return None;
+                }
+                let parts: Vec<String> = elems.iter().enumerate()
+                    .map(|(i, e)| {
+                        let f = match e {
+                            Type::String => "stdlib.traits.showElemStr",
+                            Type::Char => "stdlib.traits.showElemChar",
+                            _ => "stdlib.traits.showElemAny",
+                        };
+                        format!("{}(v.{})", f, i)
+                    })
+                    .collect();
+                (String::new(), format!("\"(\" ++ {} ++ \")\"", parts.join(" ++ \", \" ++ ")))
+            }
+            _ => return None,
+        };
+        let sanitized: String = ty_display.chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
+        let fn_short = format!("__showStruct_{}", sanitized);
+        let full_base = if type_module.is_empty() {
+            fn_short.clone()
+        } else {
+            format!("{}.{}", type_module, fn_short)
+        };
+        let pref = format!("{}/", full_base);
+        if let Some((k, f)) = self.functions.iter().find(|(k, _)| k.starts_with(&pref)) {
+            if !f.code.code.is_empty() {
+                return Some(k.clone());
+            }
+        }
+        let src = format!("pub {}(v: {}) -> String = {}", fn_short, ty_display, body_src_parts);
+        let (module, errors) = nostos_syntax::parse(&src);
+        if !errors.is_empty() {
+            return None;
+        }
+        let module = module?;
+        let fn_def = module.items.iter().find_map(|i| {
+            if let nostos_syntax::ast::Item::FnDef(fd) = i { Some(fd.clone()) } else { None }
+        })?;
+        let module_vec: Vec<String> = if type_module.is_empty() {
+            vec![]
+        } else {
+            type_module.split('.').map(|s| s.to_string()).collect()
+        };
+        let saved_mp = std::mem::replace(&mut self.module_path, module_vec);
+        let saved_imports = std::mem::take(&mut self.imports);
+        let res = self.compile_fn_def(&fn_def);
+        self.module_path = saved_mp;
+        self.imports = saved_imports;
+        res.ok()?;
+        self.functions.iter()
+            .find(|(k, f)| k.starts_with(&pref) && !f.code.code.is_empty())
+            .map(|(k, _)| k.clone())
     }
 
     /// The stdlib helper to route show(container) through when an element type
@@ -23722,6 +23922,16 @@ impl Compiler {
         let ty = self.inferred_expr_types.get(&arg_span)?.clone();
         // Direct impl on a named type.
         if let nostos_types::Type::Named { name, .. } = &ty {
+            if self.find_trait_method(name, "show").is_none() {
+                // No direct impl: a record/variant whose FIELDS have impls
+                // still needs the synthesized structural show.
+                let key = self.ensure_struct_show_fn(&ty)?;
+                let func_idx = *self.function_indices.get(&key)?;
+                let dst = self.alloc_reg();
+                self.current_fn_calls.insert(key);
+                self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![arg_reg].into()), line);
+                return Some(dst);
+            }
             let qm = self.find_trait_method(name, "show")?;
             let resolved = self.resolve_function_call(&qm, &[Some(name.clone())])
                 .or_else(|| {
@@ -23739,6 +23949,15 @@ impl Compiler {
             }
             let dst = self.alloc_reg();
             self.current_fn_calls.insert(resolved);
+            self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![arg_reg].into()), line);
+            return Some(dst);
+        }
+        // Tuple with user-Show elements: synthesized structural show.
+        if matches!(ty, nostos_types::Type::Tuple(_)) {
+            let key = self.ensure_struct_show_fn(&ty)?;
+            let func_idx = *self.function_indices.get(&key)?;
+            let dst = self.alloc_reg();
+            self.current_fn_calls.insert(key);
             self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![arg_reg].into()), line);
             return Some(dst);
         }

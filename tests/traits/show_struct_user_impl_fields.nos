@@ -1,0 +1,26 @@
+# expect: "Order(1, 2.50);Some(1.01);(5.05, "x");%{"k": 1.00};[Order(2, 3.00)]"
+# Records, variants and tuples WITHOUT their own Show impl but whose fields
+# have one must print the fields through the impl: the compiler synthesizes a
+# structural show function (constructor-style rendering, quoted nested
+# strings) instead of the native walker.
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = {
+        d = self.cents / 100
+        c = self.cents % 100
+        show(d) ++ "." ++ (if c < 10 then "0" else "") ++ show(c)
+    }
+end
+
+type Order = Order { id: Int, total: Money }
+
+main() = {
+    a = show(Order(id: 1, total: Money(cents: 250)))
+    b = show(Some(Money(cents: 101)))
+    c = show((Money(cents: 505), "x"))
+    d = show(%{"k": Money(cents: 100)})
+    e = show([Order(id: 2, total: Money(cents: 300))])
+    println(a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e)
+}

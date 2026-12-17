@@ -46,11 +46,29 @@ end
 # native structural walker (which cannot call user bytecode). The punctuation
 # mirrors the native formats exactly.
 
+# A nested element inside a container or structure: strings and chars are
+# quoted and escaped exactly like the native walker does; everything else
+# goes through show (dispatching user impls).
+# Explicit aliases used by compiler-generated structural show functions,
+# where overload resolution over an unannotated access can mispick.
+pub showElemStr(s: String) -> String = showElem(s)
+
+pub showElemChar(c: Char) -> String = showElem(c)
+
+pub showElemAny[T: Show](x: T) -> String = show(x)
+
+pub showElem(s: String) -> String =
+    "\"" ++ s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r") ++ "\""
+
+pub showElem(c: Char) -> String = "'" ++ show(c) ++ "'"
+
+pub showElem[T: Show](x: T) -> String = show(x)
+
 pub showListImpl[T: Show](xs: List[T]) -> String =
-    "[" ++ xs.map(x => show(x)).join(", ") ++ "]"
+    "[" ++ xs.map(x => showElem(x)).join(", ") ++ "]"
 
 pub showSetImpl[T: Show](s: Set[T]) -> String =
-    "#{" ++ s.toList().map(x => show(x)).sort().join(", ") ++ "}"
+    "#{" ++ s.toList().map(x => showElem(x)).sort().join(", ") ++ "}"
 
 pub showMapImpl[K: Show, V: Show](m: Map[K, V]) -> String =
-    "%{" ++ m.toList().map(e => show(e.0) ++ ": " ++ show(e.1)).join(", ") ++ "}"
+    "%{" ++ m.toList().map(e => showElem(e.0) ++ ": " ++ showElem(e.1)).join(", ") ++ "}"
