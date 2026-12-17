@@ -1,0 +1,15 @@
+# expect: "[5, 10];Mixed(7);(5, "b", [5]);ten;7"
+use zbase.*
+use zderived.*
+
+main() = {
+    a = show(scaled) ++ ";" ++ show(blend)
+    b = show(combo) ++ ";" ++ lut[10]
+    c = match blend {
+        Mixed(n) -> show(n)
+        _ -> "?"
+    }
+    out = a ++ ";" ++ b ++ ";" ++ c
+    println(out)
+    out
+}

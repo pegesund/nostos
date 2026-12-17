@@ -1,0 +1,6 @@
+use zbase.*
+
+pub const scaled = [base, base * 2]
+pub const blend = Mixed(base + 2)
+pub const combo = (base, "b", [base])
+pub const lut = %{base: "five", base * 2: "ten"}

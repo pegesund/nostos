@@ -1,0 +1,19 @@
+# expect: "mid;zero;20;true;42"
+# Constant maps with float keys (normalized -0.0), variant keys, tuple
+# keys and nested map values.
+
+type Lv = A | B
+
+const lut = %{1.5: "mid", 0.0: "zero"}
+const byLv = %{A: 10, B: 20}
+const byPair = %{(1, "x"): true}
+const nested = %{"outer": %{"inner": 42}}
+
+main() = {
+    a = lut[1.5] ++ ";" ++ lut[-0.0]
+    b = show(byLv[B]) ++ ";" ++ show(byPair[(1, "x")])
+    c = show(nested["outer"]["inner"])
+    out = a ++ ";" ++ b ++ ";" ++ c
+    println(out)
+    out
+}

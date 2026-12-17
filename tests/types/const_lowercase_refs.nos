@@ -1,0 +1,17 @@
+# expect: "10;[5, 10];Mixed(7);five"
+# Lowercase constant references inside constant initializers: scalars,
+# lists, variant payloads and map keys.
+
+type Mode = Off | Mixed(Int) | Full
+
+const base = 5
+const doubled = base * 2
+const scaled = [base, base * 2]
+const blend = Mixed(base + 2)
+const lut = %{base: "five", doubled: "ten"}
+
+main() = {
+    out = show(doubled) ++ ";" ++ show(scaled) ++ ";" ++ show(blend) ++ ";" ++ lut[5]
+    println(out)
+    out
+}

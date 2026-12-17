@@ -8725,6 +8725,9 @@ impl Compiler {
                 }
                 Some(MvarInitValue::Tuple(values))
             }
+            // A lowercase name may reference an earlier constant:
+            // const base = 2; const scaled = base * 3
+            Expr::Var(name) => self.lookup_const_value(&name.node),
             // A bare capitalized name may reference an earlier constant:
             // const BASE = 2; const SCALED = BASE * 3
             Expr::Record(type_name, fields, _) if fields.is_empty()
@@ -29380,6 +29383,10 @@ scope_depth: self.block_depth,
                 Value::UInt32(i) => MapKey::UInt32(*i),
                 Value::UInt64(i) => MapKey::UInt64(*i),
                 Value::String(s) => MapKey::String(s.clone()),
+                Value::Float32(f) => MapKey::Float32(nostos_vm::value::f32_key_bits(*f)),
+                Value::Float64(f) => MapKey::Float64(nostos_vm::value::f64_key_bits(*f)),
+                Value::BigInt(b) => MapKey::BigInt(b.to_string()),
+                Value::Decimal(d) => MapKey::Decimal(*d),
                 Value::Tuple(items) => MapKey::Tuple(items.iter().map(to_map_key).collect::<Option<Vec<_>>>()?),
                 Value::Variant(var) => MapKey::Variant {
                     type_name: (*var.type_name).clone(),

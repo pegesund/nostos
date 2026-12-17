@@ -1,0 +1,6 @@
+pub type Lv = A | B
+
+pub const lut = %{1.5: "mid", 0.0: "zero"}
+pub const byLv = %{A: 10, B: 20}
+pub const byPair = %{(1, "x"): true}
+pub const nested = %{"outer": %{"inner": 42}}

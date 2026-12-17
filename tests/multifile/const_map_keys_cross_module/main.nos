@@ -1,0 +1,11 @@
+# expect: "mid;zero;20;true;42"
+use zconst.*
+
+main() = {
+    a = lut[1.5] ++ ";" ++ lut[-0.0]
+    b = show(byLv[B]) ++ ";" ++ show(byPair[(1, "x")])
+    c = show(nested["outer"]["inner"])
+    out = a ++ ";" ++ b ++ ";" ++ c
+    println(out)
+    out
+}

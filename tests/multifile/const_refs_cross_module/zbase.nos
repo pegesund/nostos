@@ -1,0 +1,2 @@
+pub const base = 5
+pub type Mode = Off | Mixed(Int) | Full
