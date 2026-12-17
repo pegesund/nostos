@@ -380,6 +380,12 @@ pub struct InferCtx<'a> {
     /// Int-returning builtin (e.g. round), and mixed Int/Float arithmetic is
     /// legal via coercion with a Float result.
     method_ret_vars: HashSet<u32>,
+    /// Spans of method calls whose method name was a local name in scope
+    /// (a parameter, a let binding, a local function, a pattern binding)
+    /// when the call was inferred. `receiver.f()` may then call that local,
+    /// whatever the global functions named `f` take. Scopes are gone by the
+    /// time pending calls are checked, so it is recorded here.
+    method_calls_with_local_name: HashSet<Span>,
     /// Deferred Set/Map return type checks: function call return types that may
     /// resolve to Set[X] or Map[K, V], requiring Hash+Eq on element/key type.
     deferred_collection_ret_checks: Vec<(Type, Span)>,
@@ -567,6 +573,7 @@ impl<'a> InferCtx<'a> {
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
+            method_calls_with_local_name: HashSet::new(),
             deferred_collection_ret_checks: Vec::new(),
             deferred_fn_call_checks: Vec::new(),
             deferred_generic_trait_checks: Vec::new(),
@@ -5083,6 +5090,95 @@ impl<'a> InferCtx<'a> {
         ambiguous
     }
 
+    /// Whether `Type.method` (a function under the type-like prefix
+    /// `prefix`) is a method on values of that type, so that a method call
+    /// can reach it. It is when its first parameter is that type or generic.
+    /// Otherwise it is a module function (`Path.split` takes a String,
+    /// `Exec.run` a String), which a method call never reaches.
+    fn is_method_of_type_prefix(prefix: &str, ft: &FunctionType) -> bool {
+        ft.params.first().is_some_and(|first| match first {
+            Type::Named { name, .. } => name.rsplit('.').next() == Some(prefix),
+            Type::Var(_) | Type::TypeParam(_) => true,
+            Type::List(_) => prefix == "List",
+            Type::Map(_, _) => prefix == "Map",
+            Type::Set(_) => prefix == "Set",
+            Type::String => prefix == "String",
+            _ => false,
+        })
+    }
+
+    /// Whether some record or variant constructor has a field named `name`
+    /// that holds a function, or may hold one (a type parameter). Then
+    /// `value.name(..)` can be a call of that field rather than of a
+    /// function named `name`.
+    fn has_function_field_named(&self, name: &str) -> bool {
+        let may_hold_function = |ty: &Type| matches!(ty, Type::Function(_) | Type::TypeParam(_) | Type::Var(_));
+        self.env.types.values().any(|td| match td {
+            TypeDef::Record { fields, .. } => fields
+                .iter()
+                .any(|(fname, fty, _)| fname == name && may_hold_function(fty)),
+            TypeDef::Variant { constructors, .. } => constructors.iter().any(|ctor| match ctor {
+                Constructor::Named(_, fields) => fields
+                    .iter()
+                    .any(|(fname, fty)| fname == name && may_hold_function(fty)),
+                _ => false,
+            }),
+            TypeDef::Alias { .. } => false,
+        })
+    }
+
+    /// For a method call `receiver.method(..)` with `provided` arguments
+    /// (receiver included) whose receiver type is unknown: if every function
+    /// the call could dispatch to takes a different number of arguments,
+    /// returns the closest arity those functions take. Returns `None` when
+    /// some candidate accepts `provided`, when there are no candidates at all
+    /// (the method may come from somewhere inference does not see), when the
+    /// method name was a local name in scope at the call (`call_span` in
+    /// `method_calls_with_local_name`) or is a global binding, and when it
+    /// can be a field that holds a function.
+    fn method_arity_impossible(&self, method: &str, provided: usize, call_span: Span) -> Option<usize> {
+        if self.method_calls_with_local_name.contains(&call_span) || self.env.lookup(method).is_some() {
+            return None;
+        }
+        if self.has_function_field_named(method) {
+            return None;
+        }
+        let aliases: Vec<&str> = [resolve_option_method_alias(method), resolve_result_method_alias(method)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut arities: Vec<(usize, usize)> = Vec::new();
+        for (base, keys) in &self.env.functions_by_base {
+            let (prefix, local) = match base.rsplit_once('.') {
+                Some((prefix, local)) => (prefix, local),
+                None => ("", base.as_str()),
+            };
+            if local != method && !aliases.contains(&local) {
+                continue;
+            }
+            let type_prefix = !prefix.is_empty()
+                && !prefix.contains('.')
+                && prefix.chars().next().is_some_and(|c| c.is_uppercase());
+            for key in keys {
+                if let Some(ft) = self.env.functions.get(key) {
+                    if type_prefix && !Self::is_method_of_type_prefix(prefix, ft) {
+                        continue;
+                    }
+                    let max = ft.params.len();
+                    let min = ft.required_params.unwrap_or(max);
+                    if provided >= min && provided <= max {
+                        return None;
+                    }
+                    arities.push((min, max));
+                }
+            }
+        }
+        arities
+            .into_iter()
+            .map(|(min, max)| if provided < min { min } else { max })
+            .min_by_key(|arity| arity.abs_diff(provided))
+    }
+
     fn check_pending_method_calls(&mut self) -> Result<(), TypeError> {
         // Take ownership of pending calls to avoid borrow issues
         let pending = std::mem::take(&mut self.pending_method_calls);
@@ -6564,6 +6660,21 @@ impl<'a> InferCtx<'a> {
                     });
                 }
 
+                // A call on a receiver whose type is still unknown can only
+                // work if some function it could dispatch to takes this many
+                // arguments. When none does, the call is wrong for every
+                // receiver, and it is reported now instead of when (or if)
+                // a call site gives the receiver a type (issue #69, bug 9).
+                if let (Type::Var(_), Some(call_span)) = (&resolved, call.span) {
+                    if let Some(expected) = self.method_arity_impossible(&call.method_name, call.arg_types.len(), call_span) {
+                        self.mark_error_span(call.span);
+                        return Err(TypeError::ArityMismatch {
+                            expected,
+                            found: call.arg_types.len(),
+                        });
+                    }
+                }
+
                 // Record method calls on still-unresolved Vars for signature propagation.
                 // These will be encoded as HasMethod(name) in the function signature so that
                 // call sites can validate the method when the type becomes concrete.
@@ -6677,21 +6788,7 @@ impl<'a> InferCtx<'a> {
                                 // Exec.run has String as first param, not Exec). Module functions
                                 // should NOT be used to infer receiver types since they're not
                                 // methods on values of that type.
-                                let is_ufcs_method = fn_type.params.first().is_some_and(|first_param| {
-                                    match first_param {
-                                        Type::Named { name, .. } => {
-                                            let base_name = name.split('.').last().unwrap_or(name);
-                                            base_name == prefix
-                                        }
-                                        Type::Var(_) | Type::TypeParam(_) => true, // Generic first param is OK
-                                        Type::List(_) => prefix == "List",
-                                        Type::Map(_, _) => prefix == "Map",
-                                        Type::Set(_) => prefix == "Set",
-                                        Type::String => prefix == "String",
-                                        _ => false,
-                                    }
-                                });
-                                if !is_ufcs_method {
+                                if !Self::is_method_of_type_prefix(prefix, fn_type) {
                                     continue; // Skip module functions
                                 }
                                 if candidate_type.as_ref() != Some(&prefix.to_string()) {
@@ -6731,15 +6828,7 @@ impl<'a> InferCtx<'a> {
                     // function-typed field), and we should NOT infer the receiver
                     // type from the UFCS candidate.
                     if !multiple && candidate_type.is_some() {
-                        let has_fn_field = self.env.types.values().any(|td| {
-                            if let TypeDef::Record { fields, .. } = td {
-                                fields.iter().any(|(fname, ftype, _)| {
-                                    fname == &call.method_name && matches!(ftype, Type::Function(_))
-                                })
-                            } else {
-                                false
-                            }
-                        });
+                        let has_fn_field = self.has_function_field_named(&call.method_name);
                         if has_fn_field {
                             // Ambiguous: could be UFCS method OR function-typed field
                             candidate_type = None;
@@ -6799,6 +6888,22 @@ impl<'a> InferCtx<'a> {
                             }
                         }
                     }
+                }
+
+                // A still-deferred call on an unknown receiver that no candidate
+                // function can take is wrong for every receiver (issue #69, bug 9).
+                let impossible = still_deferred.iter().find_map(|call| {
+                    let resolved = self.env.apply_subst(&call.receiver_ty);
+                    let call_span = call.span?;
+                    if !matches!(&resolved, Type::Var(_)) {
+                        return None;
+                    }
+                    self.method_arity_impossible(&call.method_name, call.arg_types.len(), call_span)
+                        .map(|expected| (call.span, expected, call.arg_types.len()))
+                });
+                if let Some((span, expected, found)) = impossible {
+                    self.mark_error_span(span);
+                    return Err(TypeError::ArityMismatch { expected, found });
                 }
 
                 // Before breaking, record any still-deferred method calls on unresolved
@@ -9816,6 +9921,9 @@ impl<'a> InferCtx<'a> {
                 // This handles cases where receiver type is not yet resolved
                 if let Type::Var(id) = &ret_ty {
                     self.method_ret_vars.insert(*id);
+                }
+                if self.env.lookup(&method.node).is_some() {
+                    self.method_calls_with_local_name.insert(*call_span);
                 }
                 self.pending_method_calls.push(PendingMethodCall {
                     receiver_ty: receiver_ty.clone(),

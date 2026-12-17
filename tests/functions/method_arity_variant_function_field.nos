@@ -1,0 +1,9 @@
+# expect: 0
+# A variant constructor has a field `unwrapOr` that holds a function, so
+# `b.unwrapOr()` can call that field. The global `unwrapOr`, which takes two
+# arguments, does not make the call an arity error (issue #69, bug 9).
+type V = A { unwrapOr: () -> Int } | B
+
+f(b) = b.unwrapOr()
+
+main() = 0

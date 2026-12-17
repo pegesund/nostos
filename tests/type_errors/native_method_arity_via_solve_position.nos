@@ -1,0 +1,10 @@
+# expect_error: native_method_arity_via_solve_position.nos:8:5
+# The type of `y` comes from another function, so the wrong argument count
+# of `y.split()` is found while solving, not while inferring. It is still
+# reported at the call (issue #69, bug 9).
+firstLine(xs) = xs.head()
+f(lines) = {
+    y = firstLine(lines)
+    y.split()
+}
+main() = f(["a b"])

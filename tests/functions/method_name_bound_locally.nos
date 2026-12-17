@@ -1,0 +1,22 @@
+# expect: 11
+# When the method name is a local name in scope (a parameter, a local
+# lambda, a local function, a pattern binding), `o.unwrapOr()` calls that
+# local. The global `unwrapOr`, which takes two arguments, does not make the
+# call an arity error (issue #69, bug 9).
+viaParam(o, unwrapOr) = o.unwrapOr()
+
+viaLambda(o) = {
+    unwrapOr = (x) => 2
+    o.unwrapOr()
+}
+
+viaLocalFn(o) = {
+    unwrapOr(a) = a + 1
+    o.unwrapOr()
+}
+
+viaPattern(o, p) = match p {
+    (unwrapOr, _) -> o.unwrapOr()
+}
+
+main() = viaParam(3, (x) => 1) + viaLambda(3) + viaLocalFn(3) + viaPattern(3, ((x) => 4, 0))
