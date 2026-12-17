@@ -1,0 +1,16 @@
+# expect: "25"
+# Glob-importing two modules that export the same function signature is
+# legal as long as every reference is module-qualified; the conflict
+# only exists when the bare name is used.
+use za.*
+use zb.*
+
+apply(f: Int -> Int, n: Int) -> Int = f(n)
+
+main() = {
+    a = za.helper(5) + zb.helper(5)
+    b = apply(za.helper, 1) + apply(zb.helper, 1)
+    out = show(a)
+    println(out)
+    if b == 5 then out else "hof-broke"
+}

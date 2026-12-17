@@ -245,6 +245,193 @@ impl Compiler {
         errors
     }
 
+
+    /// Flatten a chain of Var/FieldAccess into a dotted module path, if the
+    /// expression is shaped like one (`za`, `a.b`). Anything else is a value.
+    fn receiver_module_path(expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Var(id) => Some(id.node.clone()),
+            Expr::FieldAccess(inner, id, _) => {
+                Self::receiver_module_path(inner).map(|p| format!("{}.{}", p, id.node))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an expression references `bare` unqualified: as a variable, a
+    /// call, or a UFCS method. A module-qualified reference (`za.helper(x)`,
+    /// `za.helper` as a value) does not count when `is_module_fn` recognizes
+    /// the dotted path as a known function. Over-reporting is safe (the old
+    /// behavior reported always); under-reporting is not, so every expression
+    /// position is walked and pattern Map keys / pin patterns are included.
+    fn expr_uses_bare_name(
+        expr: &Expr,
+        bare: &str,
+        is_module_fn: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let walk = |e: &Expr| Self::expr_uses_bare_name(e, bare, is_module_fn);
+        let walk_args = |args: &[CallArg]| {
+            args.iter().any(|a| match a {
+                CallArg::Positional(e) => walk(e),
+                CallArg::Named(_, e) => walk(e),
+            })
+        };
+        let walk_pattern = |p: &Pattern| Self::pattern_uses_bare_name(p, bare, is_module_fn);
+        let walk_arms = |arms: &[MatchArm]| {
+            arms.iter().any(|a| {
+                walk_pattern(&a.pattern)
+                    || a.guard.as_ref().is_some_and(|g| walk(g))
+                    || walk(&a.body)
+            })
+        };
+        let walk_stmts = |stmts: &[Stmt]| {
+            stmts.iter().any(|s| match s {
+                Stmt::Expr(e) => walk(e),
+                Stmt::Let(b) => walk_pattern(&b.pattern) || walk(&b.value),
+                Stmt::Assign(target, value, _) => {
+                    let t = match target {
+                        AssignTarget::Var(id) => id.node == bare,
+                        AssignTarget::Field(e, _) => walk(e),
+                        AssignTarget::Index(e, i) => walk(e) || walk(i),
+                    };
+                    t || walk(value)
+                }
+                Stmt::LocalFnDef(def) => def.clauses.iter().any(|c| {
+                    c.params.iter().any(|prm| {
+                        walk_pattern(&prm.pattern)
+                            || prm.default.as_ref().is_some_and(|d| walk(d))
+                    }) || c.guard.as_ref().is_some_and(|g| walk(g))
+                        || walk(&c.body)
+                }),
+            })
+        };
+        match expr {
+            Expr::Int(..) | Expr::Int8(..) | Expr::Int16(..) | Expr::Int32(..)
+            | Expr::UInt8(..) | Expr::UInt16(..) | Expr::UInt32(..) | Expr::UInt64(..)
+            | Expr::BigInt(..) | Expr::Float(..) | Expr::Float32(..) | Expr::Decimal(..)
+            | Expr::Char(..) | Expr::Bool(..) | Expr::Unit(..) | Expr::Wildcard(..)
+            | Expr::Continue(..) => false,
+            Expr::String(lit, _) => match lit {
+                StringLit::Plain(_) => false,
+                StringLit::Interpolated(parts) => parts.iter().any(|p| match p {
+                    StringPart::Lit(_) => false,
+                    StringPart::Expr(e) => walk(e),
+                }),
+            },
+            Expr::Var(id) => id.node == bare,
+            Expr::BinOp(l, _, r, _) => walk(l) || walk(r),
+            Expr::UnaryOp(_, e, _) => walk(e),
+            Expr::Call(callee, _, args, _) => walk(callee) || walk_args(args),
+            Expr::MethodCall(recv, m, args, _) => {
+                if m.node == bare {
+                    match Self::receiver_module_path(recv) {
+                        Some(path) if is_module_fn(&format!("{}.{}", path, bare)) => {
+                            walk_args(args)
+                        }
+                        _ => true,
+                    }
+                } else {
+                    walk(recv) || walk_args(args)
+                }
+            }
+            Expr::FieldAccess(inner, field, _) => {
+                if field.node == bare {
+                    match Self::receiver_module_path(inner) {
+                        Some(path) if is_module_fn(&format!("{}.{}", path, bare)) => false,
+                        _ => walk(inner),
+                    }
+                } else {
+                    walk(inner)
+                }
+            }
+            Expr::Index(e, i, _) => walk(e) || walk(i),
+            Expr::Lambda(params, body, _) => {
+                params.iter().any(|p| walk_pattern(p)) || walk(body)
+            }
+            Expr::If(c, t, e, _) => walk(c) || walk(t) || walk(e),
+            Expr::Match(scrut, arms, _) => walk(scrut) || walk_arms(arms),
+            Expr::Tuple(items, _) | Expr::Set(items, _) => items.iter().any(walk),
+            Expr::List(items, tail, _) => {
+                items.iter().any(&walk) || tail.as_deref().is_some_and(walk)
+            }
+            Expr::Map(pairs, _) => pairs.iter().any(|(k, v)| walk(k) || walk(v)),
+            Expr::Record(name, fields, _) => {
+                name.node == bare
+                    || fields.iter().any(|f| match f {
+                        RecordField::Positional(e) => walk(e),
+                        RecordField::Named(_, e) => walk(e),
+                    })
+            }
+            Expr::RecordUpdate(name, base, fields, _) => {
+                name.node == bare
+                    || walk(base)
+                    || fields.iter().any(|f| match f {
+                        RecordField::Positional(e) => walk(e),
+                        RecordField::Named(_, e) => walk(e),
+                    })
+            }
+            Expr::Block(stmts, _) => walk_stmts(stmts),
+            Expr::Try(body, arms, finally, _) => {
+                walk(body) || walk_arms(arms) || finally.as_deref().is_some_and(walk)
+            }
+            Expr::Do(stmts, _) => stmts.iter().any(|s| match s {
+                DoStmt::Bind(p, e) => walk_pattern(p) || walk(e),
+                DoStmt::Expr(e) => walk(e),
+            }),
+            Expr::While(c, b, _) => walk(c) || walk(b),
+            Expr::For(_, from, to, body, _) => walk(from) || walk(to) || walk(body),
+            Expr::Break(e, _) | Expr::Return(e, _) => e.as_deref().is_some_and(walk),
+            Expr::Receive(arms, after, _) => {
+                walk_arms(arms)
+                    || after
+                        .as_ref()
+                        .is_some_and(|(t, b)| walk(t) || walk(b))
+            }
+            Expr::Spawn(_, f, args, _) => walk(f) || args.iter().any(&walk),
+            Expr::Send(a, b, _) => walk(a) || walk(b),
+            Expr::Try_(e, _) | Expr::Quote(e, _) | Expr::Splice(e, _)
+            | Expr::TypeAscription(e, _, _) => walk(e),
+        }
+    }
+
+    /// Patterns reference expressions in map keys and pin patterns.
+    fn pattern_uses_bare_name(
+        pat: &Pattern,
+        bare: &str,
+        is_module_fn: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let walk_pat = |p: &Pattern| Self::pattern_uses_bare_name(p, bare, is_module_fn);
+        match pat {
+            Pattern::Map(pairs, _) => pairs
+                .iter()
+                .any(|(k, p)| Self::expr_uses_bare_name(k, bare, is_module_fn) || walk_pat(p)),
+            Pattern::Pin(e, _) => Self::expr_uses_bare_name(e, bare, is_module_fn),
+            Pattern::Tuple(pats, _) | Pattern::Set(pats, _) | Pattern::Or(pats, _) => {
+                pats.iter().any(walk_pat)
+            }
+            Pattern::List(lp, _) => match lp {
+                ListPattern::Empty => false,
+                ListPattern::Cons(pats, rest) => {
+                    pats.iter().any(&walk_pat) || rest.as_deref().is_some_and(walk_pat)
+                }
+            },
+            Pattern::Record(fields, _) => fields.iter().any(|f| match f {
+                RecordPatternField::Named(_, p) => walk_pat(p),
+                RecordPatternField::Punned(_) | RecordPatternField::Rest(_) => false,
+            }),
+            Pattern::Variant(_, fields, _) => match fields {
+                VariantPatternFields::Unit => false,
+                VariantPatternFields::Positional(pats) => pats.iter().any(walk_pat),
+                VariantPatternFields::Named(fields) => fields.iter().any(|f| match f {
+                    RecordPatternField::Named(_, p) => walk_pat(p),
+                    RecordPatternField::Punned(_) | RecordPatternField::Rest(_) => false,
+                }),
+            },
+            Pattern::TypeAnnotated(p, _, _) => walk_pat(p),
+            _ => false,
+        }
+    }
+
     fn compile_all_collecting_errors_inner(&mut self) -> Vec<(String, CompileError, String, Arc<String>)> {
         let pending = std::mem::take(&mut self.pending_functions);
         let mut errors: Vec<(String, CompileError, String, Arc<String>)> = Vec::new();
@@ -297,6 +484,30 @@ impl Compiler {
                             }
                             let b = suffixes(bases[j]);
                             if a.intersection(&b).next().is_some() {
+                                // Only a conflict if this function actually
+                                // references the bare name unqualified; a
+                                // fully qualified reference (za.helper(x))
+                                // is unambiguous and must stay legal.
+                                let is_module_fn = |q: &str| {
+                                    self.fn_asts.contains_key(q)
+                                        || {
+                                            let qp = format!("{}/", q);
+                                            self.fn_asts.keys().any(|k| k.starts_with(&qp))
+                                        }
+                                };
+                                let uses_bare = fn_def.clauses.iter().any(|c| {
+                                    c.params.iter().any(|prm| {
+                                        Self::pattern_uses_bare_name(&prm.pattern, bare, &is_module_fn)
+                                            || prm.default.as_ref().is_some_and(|d| {
+                                                Self::expr_uses_bare_name(d, bare, &is_module_fn)
+                                            })
+                                    }) || c.guard.as_ref().is_some_and(|g| {
+                                        Self::expr_uses_bare_name(g, bare, &is_module_fn)
+                                    }) || Self::expr_uses_bare_name(&c.body, bare, &is_module_fn)
+                                });
+                                if !uses_bare {
+                                    continue;
+                                }
                                 let report_key = format!(
                                     "{}|{}|{}|{}",
                                     module_path.join("."), bare, bases[i], bases[j]

@@ -1,0 +1,5 @@
+# expect_error: import conflict
+use za.*
+use zb.*
+
+main() = println(show(helper(5)))
