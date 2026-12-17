@@ -6723,6 +6723,21 @@ impl Compiler {
         if registered_any { Some(base) } else { None }
     }
 
+    /// Whether the function being compiled can itself be deferred to
+    /// monomorphization (it is generic), so an unresolved trait-method call
+    /// inside it may propagate as UnresolvedTraitMethod instead of emitting a
+    /// direct call. A concrete caller (like main) cannot defer: there the
+    /// direct call stands and the runtime recompile-on-use machinery resolves
+    /// it.
+    fn enclosing_can_defer_trait_method(&self) -> bool {
+        if self.current_fn_generic_hm || !self.current_fn_type_params.is_empty() {
+            return true;
+        }
+        self.current_function_name.as_ref()
+            .and_then(|n| self.fn_asts.get(n))
+            .is_some_and(|fd| !fd.type_params.is_empty())
+    }
+
     /// THE whitelist for errors that may abort a monomorphization attempt and
     /// be propagated (or deferred) instead of falling back to the empty
     /// polymorphic stub, which would crash at runtime with "Instruction
@@ -16234,8 +16249,15 @@ impl Compiler {
                         // A generic impl's method is a polymorphic stub: calling
                         // it directly would hit empty bytecode. With a concrete
                         // receiver, compile the monomorphized variant instead.
+                        // polymorphic_fns is populated lazily when the stub's own
+                        // compile fails, so a FORWARD reference (fb calling fc
+                        // before fc compiled) must also look at the target's AST:
+                        // a bounded generic impl method (type params) is a stub
+                        // in its generic form regardless of compile order.
                         let call_name = if self.polymorphic_fns.contains(&qualified_method)
                             || self.polymorphic_fns.contains(&call_name)
+                            || self.fn_asts.get(&call_name)
+                                .is_some_and(|fd| !fd.type_params.is_empty())
                         {
                             let mono_args: Vec<String> = arg_types.iter()
                                 .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
@@ -16314,7 +16336,17 @@ impl Compiler {
                                     match self.compile_monomorphized_variant(&key, &mono_args, &param_names_mono) {
                                         Ok(mangled) => mangled,
                                         Err(e) => {
-                                            if Self::is_mono_deferrable_error(&e) {
+                                            // Propagate (defer) only when the
+                                            // ENCLOSING function can itself be
+                                            // monomorphized later; a concrete
+                                            // caller (main) keeps the direct
+                                            // call and the runtime
+                                            // recompile-on-use machinery
+                                            // resolves it (the editor engine
+                                            // compiles without stdlib fn
+                                            // bodies, so its monos can fail
+                                            // here spuriously).
+                                            if Self::is_mono_deferrable_error(&e) && self.enclosing_can_defer_trait_method() {
                                                 return Err(e);
                                             }
                                             call_name
@@ -16326,14 +16358,17 @@ impl Compiler {
                                     // polymorphic stub would panic with empty
                                     // bytecode at runtime (a bounded generic
                                     // impl calling another bounded impl's
-                                    // method on self). Defer, so the ENCLOSING
-                                    // function becomes polymorphic and this
-                                    // call is re-dispatched with concrete types
-                                    // at its monomorphization.
-                                    return Err(CompileError::UnresolvedTraitMethod {
-                                        method: method.node.clone(),
-                                        span: method.span,
-                                    });
+                                    // method on self). Defer when the enclosing
+                                    // function can be monomorphized later, so
+                                    // this call is re-dispatched with concrete
+                                    // types at that point.
+                                    if self.enclosing_can_defer_trait_method() {
+                                        return Err(CompileError::UnresolvedTraitMethod {
+                                            method: method.node.clone(),
+                                            span: method.span,
+                                        });
+                                    }
+                                    call_name
                                 }
                             }
                         } else {
@@ -16533,7 +16568,9 @@ impl Compiler {
                                         .cloned()
                                 };
                                 if let Some(call_name) = call_name {
-                                    if self.polymorphic_fns.contains(&call_name) {
+                                    if self.polymorphic_fns.contains(&call_name)
+                                        && self.enclosing_can_defer_trait_method()
+                                    {
                                         // The unique impl is a polymorphic stub
                                         // (bounded generic impl): calling it
                                         // directly panics with empty bytecode.
@@ -16767,7 +16804,9 @@ impl Compiler {
                                     .cloned()
                             };
                             if let Some(call_name) = call_name_opt {
-                                if self.polymorphic_fns.contains(&call_name) {
+                                if self.polymorphic_fns.contains(&call_name)
+                                    && self.enclosing_can_defer_trait_method()
+                                {
                                     // The unique impl is a polymorphic stub
                                     // (bounded generic impl): a CallDirect to it
                                     // panics with empty bytecode. Defer so the

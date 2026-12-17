@@ -741,6 +741,52 @@ impl Compiler {
                 }
             }
 
+            // Forward-declare the method's AST under the impl key: dispatch
+            // decisions (is the target a bounded generic stub? what are its
+            // defaults?) read fn_asts, and without this a FORWARD reference
+            // (fb's body calling fc before fc compiled) sees nothing and
+            // emits a direct call to the empty placeholder.
+            if !self.fn_asts.contains_key(&full_name) {
+                let mut fwd_def = method.clone();
+                if fwd_def.type_params.is_empty() && !impl_type_param_names.is_empty() {
+                    fwd_def.type_params = impl_type_param_names.iter().map(|p| {
+                        let constraints = impl_def.when_clause.iter()
+                            .find(|(n, _)| n.node.eq_ignore_ascii_case(&p.node))
+                            .map(|(_, cs)| cs.clone())
+                            .unwrap_or_default();
+                        nostos_syntax::ast::TypeParam {
+                            name: nostos_syntax::Spanned::new(p.node.to_lowercase(), p.span),
+                            constraints,
+                        }
+                    }).collect();
+                }
+                // Carry the same parameter annotations the compile phase
+                // injects (self as the implementing type, trait-declared
+                // param types): a monomorphization from this forward AST
+                // must infer the body with self's fields and methods known,
+                // whatever order the modules compile in.
+                for clause in &mut fwd_def.clauses {
+                    for (i, param) in clause.params.iter_mut().enumerate() {
+                        if param.ty.is_none() {
+                            if let Some(ts) = param_types.get(i) {
+                                if ts != "_" && !ts.contains("->") {
+                                    if let Some(type_expr) = self.parse_return_type_expr(ts) {
+                                        param.ty = Some(type_expr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.fn_asts.insert(full_name.clone(), fwd_def);
+                self.fn_ast_imports.insert(full_name.clone(), self.imports.clone());
+                let fn_base_ast = full_name.split('/').next().unwrap_or(&full_name);
+                self.fn_asts_by_base
+                    .entry(fn_base_ast.to_string())
+                    .or_insert_with(HashSet::new)
+                    .insert(full_name.clone());
+            }
+
             // Add to function_indices if not already there
             if !self.function_indices.contains_key(&full_name) {
                 let idx = self.function_list.len() as u16;

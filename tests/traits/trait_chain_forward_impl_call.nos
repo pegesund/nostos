@@ -1,0 +1,30 @@
+# expect: a(b(1));a(b(s))
+# A chain of bounded generic impls where each method calls the NEXT trait's
+# method on self, in source order fa -> fb -> fc: fb's body references fc
+# BEFORE fc has compiled, so dispatch must see the forward-declared impl AST
+# (a bounded generic stub) and defer to monomorphization, never call the
+# empty placeholder.
+trait A fa(self) -> String end
+trait B fb(self) -> String end
+trait C fc(self) -> String end
+
+type W[T] = W(T)
+
+W[T]: A when T: Show
+    fa(self) -> String = "a(" ++ self.fb() ++ ")"
+end
+
+W[T]: B when T: Show
+    fb(self) -> String = "b(" ++ self.fc() ++ ")"
+end
+
+W[T]: C when T: Show
+    fc(self) -> String = {
+        W(v) = self
+        show(v)
+    }
+end
+
+go(x) = x.fa()
+
+main() = println(go(W(1)) ++ ";" ++ go(W("s")))
