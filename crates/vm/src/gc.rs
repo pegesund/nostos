@@ -500,6 +500,12 @@ pub enum GcMapKey {
     UInt64(u64),
     // String - stored inline for proper equality/hashing
     String(String),
+    // Floats as keys: normalized bit patterns (-0.0 folded to 0.0, every
+    // NaN to one canonical NaN) so key equality matches value equality.
+    Float32(u32),
+    Float64(u64),
+    BigInt(String),
+    Decimal(rust_decimal::Decimal),
     // Record as key - fields must all be hashable
     Record {
         type_name: String,
@@ -532,6 +538,10 @@ impl PartialEq for GcMapKey {
             (GcMapKey::UInt32(a), GcMapKey::UInt32(b)) => a == b,
             (GcMapKey::UInt64(a), GcMapKey::UInt64(b)) => a == b,
             (GcMapKey::String(a), GcMapKey::String(b)) => a == b,
+            (GcMapKey::Float32(a), GcMapKey::Float32(b)) => a == b,
+            (GcMapKey::Float64(a), GcMapKey::Float64(b)) => a == b,
+            (GcMapKey::BigInt(a), GcMapKey::BigInt(b)) => a == b,
+            (GcMapKey::Decimal(a), GcMapKey::Decimal(b)) => a == b,
             (
                 GcMapKey::Record { type_name: tn1, field_names: fn1, fields: f1 },
                 GcMapKey::Record { type_name: tn2, field_names: fn2, fields: f2 },
@@ -565,6 +575,10 @@ impl std::hash::Hash for GcMapKey {
             GcMapKey::UInt32(n) => n.hash(state),
             GcMapKey::UInt64(n) => n.hash(state),
             GcMapKey::String(s) => s.hash(state),
+            GcMapKey::Float32(b) => b.hash(state),
+            GcMapKey::Float64(b) => b.hash(state),
+            GcMapKey::BigInt(s) => s.hash(state),
+            GcMapKey::Decimal(d) => d.hash(state),
             GcMapKey::Record { type_name, field_names, fields } => {
                 type_name.hash(state);
                 for name in field_names {
@@ -607,6 +621,13 @@ impl GcMapKey {
             GcMapKey::UInt32(n) => GcValue::UInt32(*n),
             GcMapKey::UInt64(n) => GcValue::UInt64(*n),
             GcMapKey::String(s) => GcValue::String(heap.alloc_string(s.clone())),
+            GcMapKey::Float32(b) => GcValue::Float32(f32::from_bits(*b)),
+            GcMapKey::Float64(b) => GcValue::Float64(f64::from_bits(*b)),
+            GcMapKey::BigInt(s) => {
+                let v = s.parse::<num_bigint::BigInt>().unwrap_or_default();
+                GcValue::BigInt(heap.alloc_bigint(v))
+            }
+            GcMapKey::Decimal(d) => GcValue::Decimal(*d),
             GcMapKey::Record { type_name, field_names, fields } => {
                 let gc_fields: Vec<GcValue> = fields.iter()
                     .map(|f| f.to_gc_value(heap))
@@ -645,6 +666,10 @@ impl GcMapKey {
             GcMapKey::Bool(b) => b.to_string(),
             GcMapKey::Char(c) => format!("'{}'", c),
             GcMapKey::Int8(i) => i.to_string(),
+            GcMapKey::Float32(b) => format!("{:?}", f32::from_bits(*b)),
+            GcMapKey::Float64(b) => format!("{:?}", f64::from_bits(*b)),
+            GcMapKey::BigInt(s) => s.clone(),
+            GcMapKey::Decimal(d) => d.to_string(),
             GcMapKey::Int16(i) => i.to_string(),
             GcMapKey::Int32(i) => i.to_string(),
             GcMapKey::Int64(i) => i.to_string(),
@@ -681,6 +706,10 @@ impl GcMapKey {
             GcMapKey::Bool(b) => SharedMapKey::Bool(*b),
             GcMapKey::Char(c) => SharedMapKey::Char(*c),
             GcMapKey::Int8(n) => SharedMapKey::Int8(*n),
+            GcMapKey::Float32(b) => SharedMapKey::Float32(*b),
+            GcMapKey::Float64(b) => SharedMapKey::Float64(*b),
+            GcMapKey::BigInt(s) => SharedMapKey::BigInt(s.clone()),
+            GcMapKey::Decimal(d) => SharedMapKey::Decimal(*d),
             GcMapKey::Int16(n) => SharedMapKey::Int16(*n),
             GcMapKey::Int32(n) => SharedMapKey::Int32(*n),
             GcMapKey::Int64(n) => SharedMapKey::Int64(*n),
@@ -716,6 +745,10 @@ impl GcMapKey {
             SharedMapKey::Bool(b) => GcMapKey::Bool(*b),
             SharedMapKey::Char(c) => GcMapKey::Char(*c),
             SharedMapKey::Int8(n) => GcMapKey::Int8(*n),
+            SharedMapKey::Float32(b) => GcMapKey::Float32(*b),
+            SharedMapKey::Float64(b) => GcMapKey::Float64(*b),
+            SharedMapKey::BigInt(s) => GcMapKey::BigInt(s.clone()),
+            SharedMapKey::Decimal(d) => GcMapKey::Decimal(*d),
             SharedMapKey::Int16(n) => GcMapKey::Int16(*n),
             SharedMapKey::Int32(n) => GcMapKey::Int32(*n),
             SharedMapKey::Int64(n) => GcMapKey::Int64(*n),
@@ -1236,6 +1269,10 @@ impl GcValue {
             GcValue::UInt16(n) => Some(GcMapKey::UInt16(*n)),
             GcValue::UInt32(n) => Some(GcMapKey::UInt32(*n)),
             GcValue::UInt64(n) => Some(GcMapKey::UInt64(*n)),
+            GcValue::Float32(f) => Some(GcMapKey::Float32(crate::value::f32_key_bits(*f))),
+            GcValue::Float64(f) => Some(GcMapKey::Float64(crate::value::f64_key_bits(*f))),
+            GcValue::BigInt(ptr) => heap.get_bigint(*ptr).map(|b| GcMapKey::BigInt(b.value.to_string())),
+            GcValue::Decimal(d) => Some(GcMapKey::Decimal(*d)),
             GcValue::String(ptr) => {
                 heap.get_string(*ptr)
                     .map(|s| GcMapKey::String(s.data.clone()))
@@ -3347,6 +3384,10 @@ impl Heap {
             GcMapKey::Unit => GcMapKey::Unit,
             GcMapKey::Bool(b) => GcMapKey::Bool(*b),
             GcMapKey::Char(c) => GcMapKey::Char(*c),
+            GcMapKey::Float32(b) => GcMapKey::Float32(*b),
+            GcMapKey::Float64(b) => GcMapKey::Float64(*b),
+            GcMapKey::BigInt(s) => GcMapKey::BigInt(s.clone()),
+            GcMapKey::Decimal(d) => GcMapKey::Decimal(*d),
             // Signed integers
             GcMapKey::Int8(i) => GcMapKey::Int8(*i),
             GcMapKey::Int16(i) => GcMapKey::Int16(*i),
@@ -3603,6 +3644,10 @@ impl Heap {
             GcMapKey::Unit => GcMapKey::Unit,
             GcMapKey::Bool(b) => GcMapKey::Bool(*b),
             GcMapKey::Char(c) => GcMapKey::Char(*c),
+            GcMapKey::Float32(b) => GcMapKey::Float32(*b),
+            GcMapKey::Float64(b) => GcMapKey::Float64(*b),
+            GcMapKey::BigInt(s) => GcMapKey::BigInt(s.clone()),
+            GcMapKey::Decimal(d) => GcMapKey::Decimal(*d),
             // Signed integers
             GcMapKey::Int8(i) => GcMapKey::Int8(*i),
             GcMapKey::Int16(i) => GcMapKey::Int16(*i),
@@ -3821,6 +3866,10 @@ impl Heap {
             MapKey::Unit => GcMapKey::Unit,
             MapKey::Bool(b) => GcMapKey::Bool(*b),
             MapKey::Char(c) => GcMapKey::Char(*c),
+            MapKey::Float32(b) => GcMapKey::Float32(*b),
+            MapKey::Float64(b) => GcMapKey::Float64(*b),
+            MapKey::BigInt(s) => GcMapKey::BigInt(s.clone()),
+            MapKey::Decimal(d) => GcMapKey::Decimal(*d),
             // Signed integers
             MapKey::Int8(i) => GcMapKey::Int8(*i),
             MapKey::Int16(i) => GcMapKey::Int16(*i),
@@ -4046,6 +4095,10 @@ impl Heap {
             GcMapKey::Unit => MapKey::Unit,
             GcMapKey::Bool(b) => MapKey::Bool(*b),
             GcMapKey::Char(c) => MapKey::Char(*c),
+            GcMapKey::Float32(b) => MapKey::Float32(*b),
+            GcMapKey::Float64(b) => MapKey::Float64(*b),
+            GcMapKey::BigInt(s) => MapKey::BigInt(s.clone()),
+            GcMapKey::Decimal(d) => MapKey::Decimal(*d),
             // Signed integers
             GcMapKey::Int8(i) => MapKey::Int8(*i),
             GcMapKey::Int16(i) => MapKey::Int16(*i),
@@ -4090,6 +4143,10 @@ fn shared_key_to_map_key(key: &SharedMapKey) -> MapKey {
         SharedMapKey::Unit => MapKey::Unit,
         SharedMapKey::Bool(b) => MapKey::Bool(*b),
         SharedMapKey::Char(c) => MapKey::Char(*c),
+        SharedMapKey::Float32(b) => MapKey::Float32(*b),
+        SharedMapKey::Float64(b) => MapKey::Float64(*b),
+        SharedMapKey::BigInt(s) => MapKey::BigInt(s.clone()),
+        SharedMapKey::Decimal(d) => MapKey::Decimal(*d),
         SharedMapKey::Int8(n) => MapKey::Int8(*n),
         SharedMapKey::Int16(n) => MapKey::Int16(*n),
         SharedMapKey::Int32(n) => MapKey::Int32(*n),

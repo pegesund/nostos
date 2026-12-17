@@ -1,0 +1,8 @@
+pub type Blob = Blob { name: String, f: Int -> Int }
+
+Blob: Ord
+    lt(self, other: Blob) = self.name < other.name
+    lte(self, other: Blob) = self.name <= other.name
+    gt(self, other: Blob) = self.name > other.name
+    gte(self, other: Blob) = self.name >= other.name
+end

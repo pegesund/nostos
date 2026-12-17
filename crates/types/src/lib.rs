@@ -1334,14 +1334,15 @@ impl TypeEnv {
         }
     }
 
-    /// Ord check that threads a visiting set through named types so a
-    /// recursive type is not refuted by its own cycle.
-    fn ord_with_visiting(&self, ty: &Type, visiting: &mut Vec<String>) -> bool {
+    /// Structural trait check (Ord or Hash) that threads a visiting set
+    /// through named types so a recursive type is not refuted by its own
+    /// cycle.
+    fn structural_with_visiting(&self, ty: &Type, trait_name: &str, visiting: &mut Vec<String>) -> bool {
         match ty {
             Type::Named { name, args } => {
-                // An explicit user impl satisfies Ord regardless of shape.
+                // An explicit user impl satisfies the trait regardless of shape.
                 if self.impls.iter().any(|i| {
-                    (i.trait_name == "Ord" || self.trait_names_match(&i.trait_name, "Ord"))
+                    (i.trait_name == trait_name || self.trait_names_match(&i.trait_name, trait_name))
                         && (self.types_match(&i.for_type, ty) || self.types_match_flexible(&i.for_type, ty))
                 }) {
                     return true;
@@ -1349,22 +1350,46 @@ impl TypeEnv {
                 // Aliases resolve to their target.
                 let resolved_name = self.resolve_type_name(name);
                 if let Some(TypeDef::Alias { target, .. }) = self.types.get(&resolved_name) {
-                    return self.ord_with_visiting(target, visiting);
+                    return self.structural_with_visiting(target, trait_name, visiting);
                 }
-                args.iter().all(|a| self.ord_with_visiting(a, visiting))
-                    && self.named_fields_implement_ord(name, args, visiting)
+                args.iter().all(|a| self.structural_with_visiting(a, trait_name, visiting))
+                    && self.named_fields_implement(name, args, trait_name, visiting)
             }
             // Unresolved: do not refute.
             Type::Var(_) | Type::TypeParam(_) => true,
-            _ => self.implements(ty, "Ord"),
+            Type::Record(rt) => {
+                if let Some(name) = &rt.name {
+                    if self.types.contains_key(name)
+                        || self.types.contains_key(&self.resolve_type_name(name)) {
+                        return self.named_fields_implement(name, &[], trait_name, visiting);
+                    }
+                }
+                rt.fields.iter().all(|(_, fty, _)| self.structural_with_visiting(fty, trait_name, visiting))
+            }
+            Type::Variant(vt) => {
+                if self.types.contains_key(&vt.name)
+                    || self.types.contains_key(&self.resolve_type_name(&vt.name)) {
+                    return self.named_fields_implement(&vt.name, &[], trait_name, visiting);
+                }
+                vt.constructors.iter().all(|c| {
+                    let tys: Vec<&Type> = match c {
+                        Constructor::Unit(_) => vec![],
+                        Constructor::Positional(_, ts) => ts.iter().collect(),
+                        Constructor::Named(_, fs) => fs.iter().map(|(_, t)| t).collect(),
+                    };
+                    tys.into_iter().all(|t| self.structural_with_visiting(t, trait_name, visiting))
+                })
+            }
+            _ => self.implements(ty, trait_name),
         }
     }
 
-    /// Structural Ord for a named type's definition: every record field and
-    /// every variant constructor payload must itself be orderable, because
-    /// that is exactly what runtime comparison does. Reactive records are a
-    /// distinct runtime shape with no comparison at all.
-    fn named_fields_implement_ord(&self, name: &str, args: &[Type], visiting: &mut Vec<String>) -> bool {
+    /// Structural Ord/Hash for a named type's definition: every record field
+    /// and every variant constructor payload must itself satisfy the trait,
+    /// because that is exactly what the runtime does (field-wise comparison;
+    /// map keys built from every field). Reactive records and variants are a
+    /// distinct runtime shape that supports neither.
+    fn named_fields_implement(&self, name: &str, args: &[Type], trait_name: &str, visiting: &mut Vec<String>) -> bool {
         let resolved = self.resolve_type_name(name);
         if visiting.iter().any(|v| *v == resolved) {
             return true;
@@ -1378,7 +1403,7 @@ impl TypeEnv {
             TypeDef::Record { is_reactive: true, .. } => false,
             TypeDef::Record { params, fields, .. } => fields.iter().all(|(_, fty, _)| {
                 let t = Self::subst_type_params(fty, params, args);
-                self.ord_with_visiting(&t, visiting)
+                self.structural_with_visiting(&t, trait_name, visiting)
             }),
             TypeDef::Variant { is_reactive: true, .. } => false,
             TypeDef::Variant { params, constructors, .. } => constructors.iter().all(|c| {
@@ -1389,7 +1414,7 @@ impl TypeEnv {
                 };
                 field_types.into_iter().all(|fty| {
                     let t = Self::subst_type_params(fty, params, args);
-                    self.ord_with_visiting(&t, visiting)
+                    self.structural_with_visiting(&t, trait_name, visiting)
                 })
             }),
             TypeDef::Alias { .. } => true,
@@ -1463,19 +1488,14 @@ impl TypeEnv {
                         // Check if all type arguments implement the trait
                         args.is_empty() || args.iter().all(|arg| self.implements(arg, trait_name))
                     }
-                    "Ord" => {
-                        // Runtime comparison recurses into record fields and
-                        // variant payloads, so the static answer must too: a
-                        // function-typed field, a reactive type or any other
-                        // unorderable field refutes Ord for the whole type.
+                    "Ord" | "Hash" => {
+                        // Runtime comparison and map-key construction recurse
+                        // into record fields and variant payloads, so the
+                        // static answer must too: a function-typed field, a
+                        // reactive type or any other unsupported field refutes
+                        // the trait for the whole type.
                         args.iter().all(|arg| self.implements(arg, trait_name))
-                            && self.named_fields_implement_ord(name, args, &mut Vec::new())
-                    }
-                    "Hash" => {
-                        // Hash is auto-derived for container types if their element types implement it
-                        let container_types = ["Option", "Result", "Json"];
-                        container_types.contains(&name.as_str()) &&
-                            (args.is_empty() || args.iter().all(|arg| self.implements(arg, trait_name)))
+                            && self.named_fields_implement(name, args, trait_name, &mut Vec::new())
                     }
                     _ => {
                         // Other traits (Num, etc.) are NOT auto-derived for container types
@@ -1507,11 +1527,49 @@ impl TypeEnv {
                     _ => false,
                 }
             }
-            // Variant and Record types auto-derive Eq, Show, Hash, and Ord
-            Type::Variant(_) | Type::Record(_) => {
-                matches!(trait_name, "Eq" | "Show" | "Hash" | "Ord")
+            // Structural variant and record types auto-derive Eq and Show;
+            // Ord and Hash hold only when every field does (runtime
+            // comparison and map-key construction recurse into fields).
+            Type::Record(rt) => {
+                match trait_name {
+                    "Eq" | "Show" => true,
+                    "Ord" | "Hash" => {
+                        // A named structural record defers to its registered
+                        // definition when there is one (cycle-safe); otherwise
+                        // check the inline fields.
+                        if let Some(name) = &rt.name {
+                            if self.types.contains_key(name)
+                                || self.types.contains_key(&self.resolve_type_name(name)) {
+                                return self.named_fields_implement(name, &[], trait_name, &mut Vec::new());
+                            }
+                        }
+                        rt.fields.iter().all(|(_, fty, _)| self.structural_with_visiting(fty, trait_name, &mut Vec::new()))
+                    }
+                    _ => false,
+                }
+            }
+            Type::Variant(vt) => {
+                match trait_name {
+                    "Eq" | "Show" => true,
+                    "Ord" | "Hash" => {
+                        if self.types.contains_key(&vt.name)
+                            || self.types.contains_key(&self.resolve_type_name(&vt.name)) {
+                            return self.named_fields_implement(&vt.name, &[], trait_name, &mut Vec::new());
+                        }
+                        vt.constructors.iter().all(|c| {
+                            let tys: Vec<&Type> = match c {
+                                Constructor::Unit(_) => vec![],
+                                Constructor::Positional(_, ts) => ts.iter().collect(),
+                                Constructor::Named(_, fs) => fs.iter().map(|(_, t)| t).collect(),
+                            };
+                            tys.into_iter().all(|t| self.structural_with_visiting(t, trait_name, &mut Vec::new()))
+                        })
+                    }
+                    _ => false,
+                }
             }
             // Numeric types implement Eq, Show, Num, Ord, and Hash
+            // (floats hash and key by normalized bit pattern).
             Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 |
             Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 |
             Type::Float | Type::Float32 | Type::Float64 |
@@ -1587,9 +1645,17 @@ impl TypeEnv {
             }
             Type::Named { args, .. } => {
                 match trait_name {
-                    "Eq" | "Show" | "Ord" => {
-                        // Named types auto-derive Eq/Show/Ord. Fails if any arg definitely fails.
+                    "Eq" | "Show" => {
+                        // Named types auto-derive Eq/Show. Fails if any arg definitely fails.
                         args.iter().any(|arg| self.definitely_not_implements(arg, trait_name))
+                    }
+                    "Ord" | "Hash" => {
+                        // Structural: a field no ordering/hashing can reach
+                        // refutes the trait. Unresolved vars inside stay
+                        // conservative (structural_with_visiting treats them
+                        // as satisfying).
+                        args.iter().any(|arg| self.definitely_not_implements(arg, trait_name))
+                            || !self.structural_with_visiting(ty, trait_name, &mut Vec::new())
                     }
                     "Num" => {
                         // Check if there's an explicit implementation

@@ -1,0 +1,13 @@
+# expect: "a;2;zero;3"
+# Floats implement Hash (the hash() builtin accepts them, and [T: Hash]
+# bounds admit them), so they are valid map keys and set elements. Keys
+# are normalized bit patterns: -0.0 and 0.0 are the same key.
+
+main() = {
+    m = %{1.5: "a", 2.5: "b", 0.0: "zero"}
+    s = Set.fromList([1.5, 2.5, 1.5])
+    neg = m[-0.0]
+    out = m[1.5] ++ ";" ++ show(s.size()) ++ ";" ++ neg ++ ";" ++ show(m.size())
+    println(out)
+    out
+}

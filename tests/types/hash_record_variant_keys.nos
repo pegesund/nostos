@@ -1,0 +1,15 @@
+# expect: "origin;2"
+# Records and variants whose fields are hashable work as map keys and set
+# elements, statically and at runtime.
+
+type Pt = Pt { x: Int, y: Int }
+type Lv = A | B
+
+main() = {
+    m = %{Pt(x: 1, y: 2): "origin-ish", Pt(x: 0, y: 0): "origin"}
+    a = m[Pt(x: 0, y: 0)]
+    s = Set.fromList([A, B, A])
+    out = a ++ ";" ++ show(s.size())
+    println(out)
+    out
+}

@@ -1,0 +1,20 @@
+# expect: "a;true"
+# A user Ord impl must satisfy the structural Ord check even when the
+# type's fields (a function) would refuse the auto-derived ordering.
+
+type Blob = Blob { name: String, f: Int -> Int }
+
+Blob: Ord
+    lt(self, other: Blob) = self.name < other.name
+    lte(self, other: Blob) = self.name <= other.name
+    gt(self, other: Blob) = self.name > other.name
+    gte(self, other: Blob) = self.name >= other.name
+end
+
+main() = {
+    a = Blob(name: "b", f: x => x)
+    b = Blob(name: "a", f: x => x + 1)
+    out = [a, b].sort().head().name ++ ";" ++ show(b < a)
+    println(out)
+    out
+}

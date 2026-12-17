@@ -693,6 +693,17 @@ impl fmt::Display for AstValue {
     }
 }
 
+/// Normalized key bits for a float64: -0.0 folds to 0.0 and every NaN to
+/// one canonical NaN, so map-key equality matches value equality.
+pub fn f64_key_bits(f: f64) -> u64 {
+    if f == 0.0 { 0f64.to_bits() } else if f.is_nan() { f64::NAN.to_bits() } else { f.to_bits() }
+}
+
+/// Normalized key bits for a float32 (see f64_key_bits).
+pub fn f32_key_bits(f: f32) -> u32 {
+    if f == 0.0 { 0f32.to_bits() } else if f.is_nan() { f32::NAN.to_bits() } else { f.to_bits() }
+}
+
 /// Key type for maps and sets (must be hashable).
 #[derive(Debug, Clone)]
 pub enum MapKey {
@@ -711,6 +722,12 @@ pub enum MapKey {
     UInt64(u64),
     // String
     String(Arc<String>),
+    // Floats as keys: normalized bit patterns (-0.0 folded to 0.0, every
+    // NaN to one canonical NaN) so key equality matches value equality.
+    Float32(u32),
+    Float64(u64),
+    BigInt(String),
+    Decimal(rust_decimal::Decimal),
     // Record as key - fields must all be hashable
     Record {
         type_name: String,
@@ -743,6 +760,10 @@ impl PartialEq for MapKey {
             (MapKey::UInt32(a), MapKey::UInt32(b)) => a == b,
             (MapKey::UInt64(a), MapKey::UInt64(b)) => a == b,
             (MapKey::String(a), MapKey::String(b)) => a == b,
+            (MapKey::Float32(a), MapKey::Float32(b)) => a == b,
+            (MapKey::Float64(a), MapKey::Float64(b)) => a == b,
+            (MapKey::BigInt(a), MapKey::BigInt(b)) => a == b,
+            (MapKey::Decimal(a), MapKey::Decimal(b)) => a == b,
             (
                 MapKey::Record { type_name: tn1, field_names: fn1, fields: f1 },
                 MapKey::Record { type_name: tn2, field_names: fn2, fields: f2 },
@@ -776,6 +797,10 @@ impl std::hash::Hash for MapKey {
             MapKey::UInt32(n) => n.hash(state),
             MapKey::UInt64(n) => n.hash(state),
             MapKey::String(s) => s.hash(state),
+            MapKey::Float32(b) => b.hash(state),
+            MapKey::Float64(b) => b.hash(state),
+            MapKey::BigInt(s) => s.hash(state),
+            MapKey::Decimal(d) => d.hash(state),
             MapKey::Record { type_name, field_names, fields } => {
                 type_name.hash(state);
                 for name in field_names {

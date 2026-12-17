@@ -304,6 +304,12 @@ pub enum SendableMapKey {
     Char(char),
     Int64(i64),
     String(String),
+    // Floats as keys: normalized bit patterns (-0.0 folded to 0.0, every
+    // NaN to one canonical NaN) so key equality matches value equality.
+    Float32(u32),
+    Float64(u64),
+    BigInt(String),
+    Decimal(rust_decimal::Decimal),
     Record {
         type_name: String,
         field_names: Vec<String>,
@@ -323,6 +329,10 @@ impl SendableMapKey {
             SendableMapKey::Unit => "()".to_string(),
             SendableMapKey::Bool(b) => b.to_string(),
             SendableMapKey::Char(c) => format!("'{}'", c),
+            SendableMapKey::Float32(b) => format!("{:?}", f32::from_bits(*b)),
+            SendableMapKey::Float64(b) => format!("{:?}", f64::from_bits(*b)),
+            SendableMapKey::BigInt(s) => s.clone(),
+            SendableMapKey::Decimal(d) => d.to_string(),
             SendableMapKey::Int64(i) => i.to_string(),
             SendableMapKey::String(s) => format!("\"{}\"", escape_shown_string(s)),
             SendableMapKey::Record { type_name, field_names, fields } => {
@@ -356,6 +366,10 @@ impl PartialEq for SendableMapKey {
             (SendableMapKey::Char(a), SendableMapKey::Char(b)) => a == b,
             (SendableMapKey::Int64(a), SendableMapKey::Int64(b)) => a == b,
             (SendableMapKey::String(a), SendableMapKey::String(b)) => a == b,
+            (SendableMapKey::Float32(a), SendableMapKey::Float32(b)) => a == b,
+            (SendableMapKey::Float64(a), SendableMapKey::Float64(b)) => a == b,
+            (SendableMapKey::BigInt(a), SendableMapKey::BigInt(b)) => a == b,
+            (SendableMapKey::Decimal(a), SendableMapKey::Decimal(b)) => a == b,
             (
                 SendableMapKey::Record { type_name: tn1, field_names: fn1, fields: f1 },
                 SendableMapKey::Record { type_name: tn2, field_names: fn2, fields: f2 },
@@ -381,6 +395,10 @@ impl Hash for SendableMapKey {
             SendableMapKey::Char(c) => c.hash(state),
             SendableMapKey::Int64(n) => n.hash(state),
             SendableMapKey::String(s) => s.hash(state),
+            SendableMapKey::Float32(b) => b.hash(state),
+            SendableMapKey::Float64(b) => b.hash(state),
+            SendableMapKey::BigInt(s) => s.hash(state),
+            SendableMapKey::Decimal(d) => d.hash(state),
             SendableMapKey::Record { type_name, field_names, fields } => {
                 type_name.hash(state);
                 for name in field_names {
@@ -582,6 +600,10 @@ impl SendableValue {
             GcMapKey::Unit => Some(SendableMapKey::Unit),
             GcMapKey::Bool(b) => Some(SendableMapKey::Bool(*b)),
             GcMapKey::Char(c) => Some(SendableMapKey::Char(*c)),
+            GcMapKey::Float32(b) => Some(SendableMapKey::Float32(*b)),
+            GcMapKey::Float64(b) => Some(SendableMapKey::Float64(*b)),
+            GcMapKey::BigInt(s) => Some(SendableMapKey::BigInt(s.clone())),
+            GcMapKey::Decimal(d) => Some(SendableMapKey::Decimal(*d)),
             GcMapKey::Int64(i) => Some(SendableMapKey::Int64(*i)),
             GcMapKey::Int8(i) => Some(SendableMapKey::Int64(*i as i64)),
             GcMapKey::Int16(i) => Some(SendableMapKey::Int64(*i as i64)),
@@ -625,6 +647,10 @@ impl SendableValue {
             SharedMapKey::Unit => Some(SendableMapKey::Unit),
             SharedMapKey::Bool(b) => Some(SendableMapKey::Bool(*b)),
             SharedMapKey::Char(c) => Some(SendableMapKey::Char(*c)),
+            SharedMapKey::Float32(b) => Some(SendableMapKey::Float32(*b)),
+            SharedMapKey::Float64(b) => Some(SendableMapKey::Float64(*b)),
+            SharedMapKey::BigInt(s) => Some(SendableMapKey::BigInt(s.clone())),
+            SharedMapKey::Decimal(d) => Some(SendableMapKey::Decimal(*d)),
             SharedMapKey::Int64(i) => Some(SendableMapKey::Int64(*i)),
             SharedMapKey::Int8(i) => Some(SendableMapKey::Int64(*i as i64)),
             SharedMapKey::Int16(i) => Some(SendableMapKey::Int64(*i as i64)),
@@ -806,6 +832,10 @@ impl SendableValue {
                 SendableMapKey::Unit => MapKey::Unit,
                 SendableMapKey::Bool(b) => MapKey::Bool(*b),
                 SendableMapKey::Char(c) => MapKey::Char(*c),
+                SendableMapKey::Float32(b) => MapKey::Float32(*b),
+                SendableMapKey::Float64(b) => MapKey::Float64(*b),
+                SendableMapKey::BigInt(s) => MapKey::BigInt(s.clone()),
+                SendableMapKey::Decimal(d) => MapKey::Decimal(*d),
                 SendableMapKey::Int64(i) => MapKey::Int64(*i),
                 SendableMapKey::String(s) => MapKey::String(Arc::new(s.clone())),
                 SendableMapKey::Record { type_name, field_names, fields } => {
@@ -988,6 +1018,12 @@ pub enum SharedMapKey {
     UInt32(u32),
     UInt64(u64),
     String(String),
+    // Floats as keys: normalized bit patterns (-0.0 folded to 0.0, every
+    // NaN to one canonical NaN) so key equality matches value equality.
+    Float32(u32),
+    Float64(u64),
+    BigInt(String),
+    Decimal(rust_decimal::Decimal),
     /// Record as key - fields must all be hashable
     Record {
         type_name: String,
@@ -1045,6 +1081,10 @@ impl Hash for SharedMapKey {
             SharedMapKey::Unit => {}
             SharedMapKey::Bool(b) => b.hash(state),
             SharedMapKey::Char(c) => c.hash(state),
+            SharedMapKey::Float32(b) => b.hash(state),
+            SharedMapKey::Float64(b) => b.hash(state),
+            SharedMapKey::BigInt(s) => s.hash(state),
+            SharedMapKey::Decimal(d) => d.hash(state),
             SharedMapKey::Int8(n) => n.hash(state),
             SharedMapKey::Int16(n) => n.hash(state),
             SharedMapKey::Int32(n) => n.hash(state),
@@ -1155,6 +1195,10 @@ impl SharedMapKey {
             SharedMapKey::Unit => "()".to_string(),
             SharedMapKey::Bool(b) => b.to_string(),
             SharedMapKey::Char(c) => format!("'{}'", c),
+            SharedMapKey::Float32(b) => format!("{:?}", f32::from_bits(*b)),
+            SharedMapKey::Float64(b) => format!("{:?}", f64::from_bits(*b)),
+            SharedMapKey::BigInt(s) => s.clone(),
+            SharedMapKey::Decimal(d) => d.to_string(),
             SharedMapKey::Int8(i) => i.to_string(),
             SharedMapKey::Int16(i) => i.to_string(),
             SharedMapKey::Int32(i) => i.to_string(),

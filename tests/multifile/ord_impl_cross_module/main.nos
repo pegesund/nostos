@@ -1,0 +1,10 @@
+# expect: "a;true"
+use zblob.*
+
+main() = {
+    a = Blob(name: "b", f: x => x)
+    b = Blob(name: "a", f: x => x + 1)
+    out = [a, b].sort().head().name ++ ";" ++ show(b < a)
+    println(out)
+    out
+}

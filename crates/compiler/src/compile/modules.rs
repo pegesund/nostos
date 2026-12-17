@@ -1147,7 +1147,10 @@ impl Compiler {
 
             // Register trait implementations so definitely_not_implements() is accurate
             {
-                let builtin_traits = ["Hash", "Show", "Eq", "Copy"];
+                // Hash is NOT blanket-registered: whether a type can be a map key
+            // or set element is decided structurally by the type env
+            // (a function-typed or reactive field refutes it).
+            let builtin_traits = ["Show", "Eq", "Copy"];
                 for (type_name, _) in &self.types {
                     let for_type = nostos_types::Type::Named {
                         name: type_name.clone(),

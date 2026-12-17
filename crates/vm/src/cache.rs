@@ -24,6 +24,10 @@ fn map_key_to_value(k: &crate::value::MapKey) -> Value {
         MapKey::UInt32(i) => Value::UInt32(*i),
         MapKey::UInt64(i) => Value::UInt64(*i),
         MapKey::String(s) => Value::String(s.clone()),
+        MapKey::Float32(b) => Value::Float32(f32::from_bits(*b)),
+        MapKey::Float64(b) => Value::Float64(f64::from_bits(*b)),
+        MapKey::BigInt(s) => Value::BigInt(std::sync::Arc::new(s.parse().unwrap_or_default())),
+        MapKey::Decimal(d) => Value::Decimal(*d),
         MapKey::Tuple(items) => Value::Tuple(std::sync::Arc::new(items.iter().map(map_key_to_value).collect())),
         MapKey::Record { type_name, field_names, fields } => Value::Record(std::sync::Arc::new(crate::value::RecordValue {
             type_name: type_name.clone(),
@@ -57,6 +61,10 @@ fn value_to_map_key(v: &Value) -> Option<crate::value::MapKey> {
         Value::UInt32(i) => MapKey::UInt32(*i),
         Value::UInt64(i) => MapKey::UInt64(*i),
         Value::String(s) => MapKey::String(s.clone()),
+        Value::Float32(f) => MapKey::Float32(crate::value::f32_key_bits(*f)),
+        Value::Float64(f) => MapKey::Float64(crate::value::f64_key_bits(*f)),
+        Value::BigInt(b) => MapKey::BigInt(b.to_string()),
+        Value::Decimal(d) => MapKey::Decimal(*d),
         Value::Tuple(items) => MapKey::Tuple(items.iter().map(value_to_map_key).collect::<Option<Vec<_>>>()?),
         Value::Record(r) => MapKey::Record {
             type_name: r.type_name.clone(),

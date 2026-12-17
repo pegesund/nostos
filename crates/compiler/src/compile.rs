@@ -5610,6 +5610,10 @@ impl Compiler {
             SendableMapKey::Bool(b) => AstKind::Bool(*b),
             SendableMapKey::Char(c) => AstKind::Char(*c),
             SendableMapKey::Unit => AstKind::Unit,
+            SendableMapKey::Float64(b) => AstKind::Float(f64::from_bits(*b)),
+            SendableMapKey::Float32(b) => AstKind::Float(f32::from_bits(*b) as f64),
+            SendableMapKey::BigInt(_) => return None, // BigInt keys not supported in AST
+            SendableMapKey::Decimal(_) => return None, // Decimal keys not supported in AST
             SendableMapKey::Record { .. } => return None, // Complex keys not supported
             SendableMapKey::Variant { .. } => return None, // Variant keys not supported
             SendableMapKey::Tuple(_) => return None, // Tuple keys not supported

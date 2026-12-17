@@ -1,0 +1,11 @@
+# expect_error: Blob does not implement Hash
+# A record with a function-typed field cannot be a map key: the runtime
+# refuses it ("expected hashable type"), so inference must refuse Hash.
+
+type Blob = Blob { f: Int -> Int }
+
+main() = {
+    b = Blob(f: x => x)
+    m = %{b: "a"}
+    m.size()
+}
