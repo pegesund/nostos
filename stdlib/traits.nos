@@ -97,6 +97,14 @@ pub showDynTuple(t) -> String = {
     "(" ++ range(0, n).map(i => showElemDyn(t[i])).join(", ") ++ ")"
 }
 
+# Record/variant without a direct Show impl but with impl-bearing fields,
+# typed only at runtime: the VM passes the constructor name and the field
+# values as a list.
+pub showDynStructParts(ctor: String, parts) -> String = match parts {
+    [] -> ctor
+    _ -> ctor ++ "(" ++ showDynStrs(parts).join(", ") ++ ")"
+}
+
 pub showDynMap(m) -> String = "%{" ++ showDynPairStrs(Map.toList(m)).join(", ") ++ "}"
 
 pub showDynSet(s) -> String = "#{" ++ showDynStrs(Set.toList(s)).sort().join(", ") ++ "}"

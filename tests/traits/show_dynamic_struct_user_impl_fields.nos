@@ -1,0 +1,26 @@
+# expect: "Order(7, 150c);Some(5c);{"Order":[7,{"Money":150}]}"
+# A runtime-typed record/variant WITHOUT its own Show impl but with
+# impl-bearing fields (json roundtrips, receive bindings) must render fields
+# through the impl: the VM passes constructor name + field values to the
+# dynamic struct walker.
+
+use stdlib.json.*
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents) ++ "c"
+end
+
+type Order = Order { id: Int, total: Money }
+
+main() = {
+    o = Order(id: 7, total: Money(cents: 150))
+    j = toJson(o)
+    back = fromJsonValue("Order", jsonParse(j))
+    parent = self()
+    pid = spawn(() => receive { v -> parent <- show(v) })
+    pid <- Some(Money(cents: 5))
+    r = receive { x -> x }
+    println(show(back) ++ ";" ++ r ++ ";" ++ j)
+}

@@ -642,6 +642,33 @@ impl AsyncProcess {
         }
     }
 
+    /// For a record/variant WITHOUT a direct Show impl whose fields hold
+    /// impl-bearing values, return the __dynStructParts walker index plus the
+    /// constructor name and field values to pass it.
+    fn dynamic_struct_show_parts(&mut self, arg_val: &GcValue) -> Option<(u32, GcValue, GcValue)> {
+        let (ctor, fields): (String, Vec<GcValue>) = match arg_val {
+            GcValue::Record(p) => {
+                let r = self.heap.get_record(*p)?;
+                let short = r.type_name.rsplit('.').next().unwrap_or(&r.type_name).to_string();
+                (short, r.fields.clone())
+            }
+            GcValue::Variant(p) => {
+                let v = self.heap.get_variant(*p)?;
+                (v.constructor.to_string(), v.fields.clone())
+            }
+            _ => return None,
+        };
+        let impls = self.shared.show_impls.read().unwrap();
+        if !fields.iter().any(|f| self.value_contains_user_show(f, &impls, 0)) {
+            return None;
+        }
+        let idx = impls.get("__dynStructParts").copied()?;
+        drop(impls);
+        let ctor_val = GcValue::String(self.heap.alloc_string(ctor));
+        let fields_val = GcValue::List(crate::gc::GcList::from_vec(fields));
+        Some((idx, ctor_val, fields_val))
+    }
+
     /// If `arg_val` is a container holding user-Show records/variants, return
     /// the function index of the stdlib dynamic walker that shows it.
     fn dynamic_container_show_fn(&self, arg_val: &GcValue) -> Option<u32> {
@@ -4226,6 +4253,26 @@ impl AsyncProcess {
                                 });
                                 return Ok(StepResult::Continue);
                             }
+                        } else if let Some((func_idx, ctor_val, fields_val)) = self.dynamic_struct_show_parts(&arg_val) {
+                            // No direct impl, but impl-bearing fields: route
+                            // to the dynamic struct walker.
+                            let func = self.shared.function_list.read().unwrap()
+                                .get(func_idx as usize).cloned();
+                            if let Some(func) = func {
+                                let mut registers = self.alloc_registers(func.code.register_count);
+                                registers[0] = ctor_val;
+                                if registers.len() > 1 {
+                                    registers[1] = fields_val;
+                                }
+                                self.frames.push(crate::process::CallFrame {
+                                    function: func,
+                                    ip: 0,
+                                    registers,
+                                    captures: Arc::from([] as [GcValue; 0]),
+                                    return_reg: Some(*dst),
+                                });
+                                return Ok(StepResult::Continue);
+                            }
                         }
                     } else if let Some(func_idx) = self.dynamic_container_show_fn(&arg_val) {
                         // Container with user-Show elements: route to the
@@ -4311,6 +4358,26 @@ impl AsyncProcess {
                                     return_reg: Some(*dst),
                                 });
                                 // Don't fall through - we're calling the user function
+                                return Ok(StepResult::Continue);
+                            }
+                        } else if let Some((func_idx, ctor_val, fields_val)) = self.dynamic_struct_show_parts(&arg_val) {
+                            // No direct impl, but impl-bearing fields: route
+                            // to the dynamic struct walker.
+                            let func = self.shared.function_list.read().unwrap()
+                                .get(func_idx as usize).cloned();
+                            if let Some(func) = func {
+                                let mut registers = self.alloc_registers(func.code.register_count);
+                                registers[0] = ctor_val;
+                                if registers.len() > 1 {
+                                    registers[1] = fields_val;
+                                }
+                                self.frames.push(crate::process::CallFrame {
+                                    function: func,
+                                    ip: 0,
+                                    registers,
+                                    captures: Arc::from([] as [GcValue; 0]),
+                                    return_reg: Some(*dst),
+                                });
                                 return Ok(StepResult::Continue);
                             }
                         }
@@ -13135,6 +13202,7 @@ impl AsyncVM {
                     "Tuple" => Some("__dynTuple"),
                     "Map" => Some("__dynMap"),
                     "Set" => Some("__dynSet"),
+                    "StructParts" => Some("__dynStructParts"),
                     _ => None,
                 };
                 if let Some(key) = key {
