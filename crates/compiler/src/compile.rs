@@ -19192,7 +19192,7 @@ impl Compiler {
                             let is_numeric_const = if !is_numeric && !is_type_variable {
                                 self.constants.get(&arg_type)
                                     .map(|ci| {
-                                        let ct = Self::mvar_init_value_to_type(&ci.value);
+                                        let ct = self.mvar_init_value_to_type(&ci.value);
                                         matches!(ct,
                                             nostos_types::Type::Int | nostos_types::Type::Float
                                             | nostos_types::Type::Char
@@ -21359,7 +21359,7 @@ impl Compiler {
             if let Some(const_info) = self.constants.get(&resolved_name)
                 .or_else(|| self.constants.get(&ident.node))
             {
-                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                let const_type = self.mvar_init_value_to_type(&const_info.value);
                 return Some(const_type.display());
             }
         }
@@ -29322,6 +29322,121 @@ scope_depth: self.block_depth,
         }
     }
 
+    /// Convert a compile-time constant into a constant-pool Value,
+    /// recursively. A name that is a variant constructor becomes a Variant
+    /// of its parent type; other names become Records in definition field
+    /// order. None for shapes that cannot be a constant (an unhashable map
+    /// key, an unknown type).
+    fn const_init_to_value(&self, value: &MvarInitValue) -> Option<Value> {
+        use nostos_vm::value::{MapKey, RecordValue, VariantValue};
+        fn to_map_key(v: &Value) -> Option<MapKey> {
+            Some(match v {
+                Value::Unit => MapKey::Unit,
+                Value::Bool(b) => MapKey::Bool(*b),
+                Value::Char(c) => MapKey::Char(*c),
+                Value::Int8(i) => MapKey::Int8(*i),
+                Value::Int16(i) => MapKey::Int16(*i),
+                Value::Int32(i) => MapKey::Int32(*i),
+                Value::Int64(i) => MapKey::Int64(*i),
+                Value::UInt8(i) => MapKey::UInt8(*i),
+                Value::UInt16(i) => MapKey::UInt16(*i),
+                Value::UInt32(i) => MapKey::UInt32(*i),
+                Value::UInt64(i) => MapKey::UInt64(*i),
+                Value::String(s) => MapKey::String(s.clone()),
+                Value::Tuple(items) => MapKey::Tuple(items.iter().map(to_map_key).collect::<Option<Vec<_>>>()?),
+                Value::Variant(var) => MapKey::Variant {
+                    type_name: (*var.type_name).clone(),
+                    constructor: (*var.constructor).clone(),
+                    fields: var.fields.iter().map(to_map_key).collect::<Option<Vec<_>>>()?,
+                },
+                Value::Record(rec) => MapKey::Record {
+                    type_name: rec.type_name.clone(),
+                    field_names: rec.field_names.clone(),
+                    fields: rec.fields.iter().map(to_map_key).collect::<Option<Vec<_>>>()?,
+                },
+                _ => return None,
+            })
+        }
+        Some(match value {
+            MvarInitValue::Unit => Value::Unit,
+            MvarInitValue::Bool(b) => Value::Bool(*b),
+            MvarInitValue::Int(n) => Value::Int64(*n),
+            MvarInitValue::Float(f) => Value::Float64(*f),
+            MvarInitValue::String(s) => Value::String(Arc::new(s.clone())),
+            MvarInitValue::Char(c) => Value::Char(*c),
+            MvarInitValue::EmptyList => Value::List(Arc::new(Vec::new())),
+            MvarInitValue::IntList(ints) => Value::List(Arc::new(ints.iter().map(|n| Value::Int64(*n)).collect())),
+            MvarInitValue::FloatList(fs) => Value::List(Arc::new(fs.iter().map(|f| Value::Float64(*f)).collect())),
+            MvarInitValue::StringList(ss) => Value::List(Arc::new(ss.iter().map(|s| Value::String(Arc::new(s.clone()))).collect())),
+            MvarInitValue::BoolList(bs) => Value::List(Arc::new(bs.iter().map(|b| Value::Bool(*b)).collect())),
+            MvarInitValue::Tuple(items) => Value::Tuple(Arc::new(
+                items.iter().map(|i| self.const_init_to_value(i)).collect::<Option<Vec<_>>>()?,
+            )),
+            MvarInitValue::List(items) => Value::List(Arc::new(
+                items.iter().map(|i| self.const_init_to_value(i)).collect::<Option<Vec<_>>>()?,
+            )),
+            MvarInitValue::EmptyMap => Value::Map(Arc::new(std::collections::HashMap::new())),
+            MvarInitValue::Map(pairs) => {
+                let mut map = std::collections::HashMap::new();
+                for (k, v) in pairs {
+                    let key = to_map_key(&self.const_init_to_value(k)?)?;
+                    map.insert(key, self.const_init_to_value(v)?);
+                }
+                Value::Map(Arc::new(map))
+            }
+            MvarInitValue::Record(name, fields) => {
+                let local = name.rsplit('.').next().unwrap_or(name);
+                // A variant constructor? Same deterministic lookup as
+                // compile_record: alphabetical over type names.
+                let mut type_names: Vec<_> = self.types.keys().collect();
+                type_names.sort();
+                let parent = type_names.iter().find_map(|ty_name| {
+                    let info = self.types.get(*ty_name)?;
+                    let ctors = match &info.kind {
+                        TypeInfoKind::Variant { constructors } => constructors,
+                        _ => return None,
+                    };
+                    if ctors.iter().any(|(c, _)| c == name || c == local) {
+                        Some((*ty_name).clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(parent_type) = parent {
+                    let field_values: Vec<Value> = fields.iter()
+                        .map(|(_, v)| self.const_init_to_value(v))
+                        .collect::<Option<Vec<_>>>()?;
+                    Value::Variant(Arc::new(VariantValue {
+                        type_name: Arc::new(parent_type),
+                        constructor: Arc::new(local.to_string()),
+                        fields: field_values,
+                        named_fields: None,
+                    }))
+                } else {
+                    let resolved = self.resolve_name(name);
+                    let (type_key, info) = self.types.get_key_value(&resolved)
+                        .or_else(|| self.types.get_key_value(name))?;
+                    let TypeInfoKind::Record { fields: def_fields, mutable } = &info.kind else { return None };
+                    // Definition field order.
+                    let mut field_names = Vec::new();
+                    let mut field_values = Vec::new();
+                    for (def_name, _) in def_fields {
+                        let (_, v) = fields.iter().find(|(n, _)| n == def_name)?;
+                        field_names.push(def_name.clone());
+                        field_values.push(self.const_init_to_value(v)?);
+                    }
+                    if field_values.len() != fields.len() { return None; }
+                    Value::Record(Arc::new(RecordValue {
+                        type_name: type_key.clone(),
+                        field_names,
+                        fields: field_values,
+                        mutable_fields: vec![*mutable; def_fields.len()],
+                    }))
+                }
+            }
+        })
+    }
+
     /// Emit code to load a compile-time constant value.
     /// This inlines the constant at the usage site.
     fn emit_const_value(&mut self, value: &MvarInitValue, line: usize) -> Result<Reg, CompileError> {
@@ -29401,12 +29516,23 @@ scope_depth: self.block_depth,
                 self.chunk.emit(Instruction::MakeList(dst, regs.into()), line);
             }
             _ => {
-                // For complex types (Tuple, List, Record), fall back to returning an error
-                // These could be supported but would require more complex code generation
-                return Err(CompileError::NotImplemented {
-                    feature: format!("constant value type: {:?}", value),
-                    span: Span::default(),
-                });
+                // Structured constants (tuples, nested lists, maps, records
+                // and variant values such as `const level = Info`): built
+                // once as a constant-pool Value, loaded with LoadConst, and
+                // converted to a GC value at load (value_to_gc covers every
+                // structured shape).
+                match self.const_init_to_value(value) {
+                    Some(v) => {
+                        let idx = self.chunk.add_constant(v);
+                        self.chunk.emit(Instruction::LoadConst(dst, idx), line);
+                    }
+                    None => {
+                        return Err(CompileError::NotImplemented {
+                            feature: format!("constant value type: {:?}", value),
+                            span: Span::default(),
+                        });
+                    }
+                }
             }
         }
         Ok(dst)

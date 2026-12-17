@@ -1,0 +1,8 @@
+# expect: "Info;true;(0, 0);10"
+use zconf.*
+
+main() = {
+    out = show(defaultLevel) ++ ";" ++ show(defaultLevel == Info) ++ ";" ++ show(origin) ++ ";" ++ show(maxRetries * 2)
+    println(out)
+    out
+}

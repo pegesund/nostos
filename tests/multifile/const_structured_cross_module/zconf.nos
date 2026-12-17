@@ -1,0 +1,5 @@
+pub type Level = Debug | Info | Warn
+
+pub const defaultLevel = Info
+pub const origin = (0, 0)
+pub const maxRetries = 5

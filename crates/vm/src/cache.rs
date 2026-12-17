@@ -8,6 +8,69 @@ use std::collections::{HashMap, HashSet};
 
 use crate::value::Instruction;
 
+/// A map key as a plain Value, for serializing map constants.
+fn map_key_to_value(k: &crate::value::MapKey) -> Value {
+    use crate::value::MapKey;
+    match k {
+        MapKey::Unit => Value::Unit,
+        MapKey::Bool(b) => Value::Bool(*b),
+        MapKey::Char(c) => Value::Char(*c),
+        MapKey::Int8(i) => Value::Int8(*i),
+        MapKey::Int16(i) => Value::Int16(*i),
+        MapKey::Int32(i) => Value::Int32(*i),
+        MapKey::Int64(i) => Value::Int64(*i),
+        MapKey::UInt8(i) => Value::UInt8(*i),
+        MapKey::UInt16(i) => Value::UInt16(*i),
+        MapKey::UInt32(i) => Value::UInt32(*i),
+        MapKey::UInt64(i) => Value::UInt64(*i),
+        MapKey::String(s) => Value::String(s.clone()),
+        MapKey::Tuple(items) => Value::Tuple(std::sync::Arc::new(items.iter().map(map_key_to_value).collect())),
+        MapKey::Record { type_name, field_names, fields } => Value::Record(std::sync::Arc::new(crate::value::RecordValue {
+            type_name: type_name.clone(),
+            field_names: field_names.clone(),
+            fields: fields.iter().map(map_key_to_value).collect(),
+            mutable_fields: vec![false; field_names.len()],
+        })),
+        MapKey::Variant { type_name, constructor, fields } => Value::Variant(std::sync::Arc::new(crate::value::VariantValue {
+            type_name: std::sync::Arc::new(type_name.clone()),
+            constructor: std::sync::Arc::new(constructor.clone()),
+            fields: fields.iter().map(map_key_to_value).collect(),
+            named_fields: None,
+        })),
+    }
+}
+
+/// A Value back into a map key; None for unhashable shapes.
+fn value_to_map_key(v: &Value) -> Option<crate::value::MapKey> {
+    use crate::value::MapKey;
+    Some(match v {
+        Value::Unit => MapKey::Unit,
+        Value::Bool(b) => MapKey::Bool(*b),
+        Value::Char(c) => MapKey::Char(*c),
+        Value::Int8(i) => MapKey::Int8(*i),
+        Value::Int16(i) => MapKey::Int16(*i),
+        Value::Int32(i) => MapKey::Int32(*i),
+        Value::Int64(i) => MapKey::Int64(*i),
+        Value::UInt8(i) => MapKey::UInt8(*i),
+        Value::UInt16(i) => MapKey::UInt16(*i),
+        Value::UInt32(i) => MapKey::UInt32(*i),
+        Value::UInt64(i) => MapKey::UInt64(*i),
+        Value::String(s) => MapKey::String(s.clone()),
+        Value::Tuple(items) => MapKey::Tuple(items.iter().map(value_to_map_key).collect::<Option<Vec<_>>>()?),
+        Value::Record(r) => MapKey::Record {
+            type_name: r.type_name.clone(),
+            field_names: r.field_names.clone(),
+            fields: r.fields.iter().map(value_to_map_key).collect::<Option<Vec<_>>>()?,
+        },
+        Value::Variant(var) => MapKey::Variant {
+            type_name: (*var.type_name).clone(),
+            constructor: (*var.constructor).clone(),
+            fields: var.fields.iter().map(value_to_map_key).collect::<Option<Vec<_>>>()?,
+        },
+        _ => return None,
+    })
+}
+
 // ============================================================================
 // Serializable Value (for constant pools)
 // ============================================================================
@@ -53,6 +116,22 @@ pub enum CachedValue {
         #[serde(default)]
         tag_index: u16,
     },
+    // A structured constant (a `const` whose value is a record or a variant,
+    // such as `const level = Info`), inlined whole into the constant pool.
+    Record {
+        type_name: String,
+        field_names: Vec<String>,
+        fields: Vec<CachedValue>,
+        mutable_fields: Vec<bool>,
+    },
+    Variant {
+        type_name: String,
+        constructor: String,
+        fields: Vec<CachedValue>,
+    },
+    // A map constant: entries as (key, value) pairs; keys are rebuilt into
+    // map keys on load.
+    Map(Vec<(CachedValue, CachedValue)>),
 }
 
 // ============================================================================
@@ -282,7 +361,32 @@ impl CachedValue {
                 discriminant: t.discriminant,
                 tag_index: t.tag_index,
             }),
-            // Other types (closures, records, variants) are not stored in constant pools
+            Value::Record(r) => {
+                let fields: Option<Vec<_>> = r.fields.iter().map(|v| CachedValue::from_value_with_fn_list(v, function_list)).collect();
+                Some(CachedValue::Record {
+                    type_name: r.type_name.clone(),
+                    field_names: r.field_names.clone(),
+                    fields: fields?,
+                    mutable_fields: r.mutable_fields.clone(),
+                })
+            }
+            Value::Variant(v) => {
+                let fields: Option<Vec<_>> = v.fields.iter().map(|f| CachedValue::from_value_with_fn_list(f, function_list)).collect();
+                Some(CachedValue::Variant {
+                    type_name: (*v.type_name).clone(),
+                    constructor: (*v.constructor).clone(),
+                    fields: fields?,
+                })
+            }
+            Value::Map(entries) => {
+                let cached: Option<Vec<_>> = entries.iter().map(|(k, v)| {
+                    let key = CachedValue::from_value_with_fn_list(&map_key_to_value(k), function_list)?;
+                    let val = CachedValue::from_value_with_fn_list(v, function_list)?;
+                    Some((key, val))
+                }).collect();
+                cached.map(CachedValue::Map)
+            }
+            // Other types (closures) are not stored in constant pools
             _ => None,
         }
     }
@@ -345,6 +449,31 @@ impl CachedValue {
                     discriminant: *discriminant,
                     tag_index: *tag_index,
                 }))
+            }
+            CachedValue::Record { type_name, field_names, fields, mutable_fields } => {
+                Value::Record(Arc::new(crate::value::RecordValue {
+                    type_name: type_name.clone(),
+                    field_names: field_names.clone(),
+                    fields: fields.iter().map(|f| f.to_value()).collect(),
+                    mutable_fields: mutable_fields.clone(),
+                }))
+            }
+            CachedValue::Variant { type_name, constructor, fields } => {
+                Value::Variant(Arc::new(crate::value::VariantValue {
+                    type_name: Arc::new(type_name.clone()),
+                    constructor: Arc::new(constructor.clone()),
+                    fields: fields.iter().map(|f| f.to_value()).collect(),
+                    named_fields: None,
+                }))
+            }
+            CachedValue::Map(pairs) => {
+                let mut map = std::collections::HashMap::new();
+                for (k, v) in pairs {
+                    if let Some(key) = value_to_map_key(&k.to_value()) {
+                        map.insert(key, v.to_value());
+                    }
+                }
+                Value::Map(Arc::new(map))
             }
         }
     }

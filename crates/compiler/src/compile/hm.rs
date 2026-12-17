@@ -236,7 +236,7 @@ impl Compiler {
         // by their literal value. Without this, HM has no type for a const
         // read and errors like `Int * STRING_CONST` surface only at runtime.
         for (const_name, const_info) in &self.constants {
-            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            let const_type = self.mvar_init_value_to_type(&const_info.value);
             env.constant_types.insert(const_name.clone(), const_type.clone());
             env.bindings.insert(const_name.clone(), (const_type, false));
             env.nonlocal_bindings.insert(const_name.clone());
@@ -447,7 +447,7 @@ impl Compiler {
         // module consts land in pass 1.5b, often later than the stdlib cache).
         for (const_name, const_info) in &self.constants {
             if !env.constant_types.contains_key(const_name) {
-                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                let const_type = self.mvar_init_value_to_type(&const_info.value);
                 env.constant_types.insert(const_name.clone(), const_type.clone());
                 env.bind(const_name.clone(), const_type, false);
                 env.nonlocal_bindings.insert(const_name.clone());
@@ -535,7 +535,7 @@ impl Compiler {
                     if let Some(dot_pos) = const_name.rfind('.') {
                         let local_name = &const_name[dot_pos + 1..];
                         if !env.bindings.contains_key(local_name) {
-                            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                            let const_type = self.mvar_init_value_to_type(&const_info.value);
                             env.bindings.insert(local_name.to_string(), (const_type, false));
                             env.nonlocal_bindings.insert(local_name.to_string());
                         }
@@ -545,7 +545,7 @@ impl Compiler {
             for (local_name, qualified) in &self.imports {
                 if let Some(const_info) = self.constants.get(qualified) {
                     if !env.bindings.contains_key(local_name) {
-                        let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                        let const_type = self.mvar_init_value_to_type(&const_info.value);
                         env.bindings.insert(local_name.clone(), (const_type, false));
                         env.nonlocal_bindings.insert(local_name.clone());
                     }
@@ -2080,7 +2080,7 @@ impl Compiler {
         // short-name binding blocks further down. lookup_constant_type
         // resolves short names through env.current_module and aliases.
         for (const_name, const_info) in &self.constants {
-            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            let const_type = self.mvar_init_value_to_type(&const_info.value);
             env.constant_types.insert(const_name.clone(), const_type);
         }
 
@@ -3148,7 +3148,7 @@ impl Compiler {
                     // Imported constants, under their short names.
                     if let Some(const_info) = self.constants.get(qualified) {
                         if !env.bindings.contains_key(short.as_str()) {
-                            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                            let const_type = self.mvar_init_value_to_type(&const_info.value);
                             env.bind(short.clone(), const_type, false);
                         }
                     }
@@ -3158,7 +3158,7 @@ impl Compiler {
             for (const_name, const_info) in &self.constants {
                 if let Some(rest) = const_name.strip_prefix(&current_module_prefix) {
                     if !rest.contains('.') && !env.bindings.contains_key(rest) {
-                        let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                        let const_type = self.mvar_init_value_to_type(&const_info.value);
                         env.bind(rest.to_string(), const_type, false);
                     }
                 }
@@ -3237,7 +3237,7 @@ impl Compiler {
         // Register compile-time constants in the type inference environment
         // so that constant references (e.g., Config.MAX ++ "hello") get proper type checking.
         for (const_name, const_info) in &self.constants {
-            let const_type = Self::mvar_init_value_to_type(&const_info.value);
+            let const_type = self.mvar_init_value_to_type(&const_info.value);
             // Register with qualified name (e.g., "Config.MAX")
             env.bind(const_name.clone(), const_type.clone(), false);
             // Also register with local name if it's been imported
@@ -4273,7 +4273,7 @@ impl Compiler {
     /// Handles parameterized types like "List[Int]" and "Map[String, Int]".
     /// Convert a compile-time constant value to its corresponding type.
     /// Used to register constants in the HM inference environment.
-    pub(super) fn mvar_init_value_to_type(value: &MvarInitValue) -> nostos_types::Type {
+    pub(super) fn mvar_init_value_to_type(&self, value: &MvarInitValue) -> nostos_types::Type {
         match value {
             MvarInitValue::Unit => nostos_types::Type::Unit,
             MvarInitValue::Bool(_) => nostos_types::Type::Bool,
@@ -4287,17 +4287,39 @@ impl Compiler {
             MvarInitValue::BoolList(_) => nostos_types::Type::List(Box::new(nostos_types::Type::Bool)),
             MvarInitValue::StringList(_) => nostos_types::Type::List(Box::new(nostos_types::Type::String)),
             MvarInitValue::Tuple(items) => {
-                nostos_types::Type::Tuple(items.iter().map(Self::mvar_init_value_to_type).collect())
+                nostos_types::Type::Tuple(items.iter().map(|i| self.mvar_init_value_to_type(i)).collect())
             }
             MvarInitValue::List(items) => {
                 if let Some(first) = items.first() {
-                    nostos_types::Type::List(Box::new(Self::mvar_init_value_to_type(first)))
+                    nostos_types::Type::List(Box::new(self.mvar_init_value_to_type(first)))
                 } else {
                     nostos_types::Type::List(Box::new(nostos_types::Type::Var(0)))
                 }
             }
             MvarInitValue::Record(type_name, _) => {
-                nostos_types::Type::Named { name: type_name.clone(), args: vec![] }
+                // A variant constructor's value has the PARENT type
+                // (`const level = Info` is a Level, not an "Info"), and a
+                // record name resolves to its registered type key.
+                let local = type_name.rsplit('.').next().unwrap_or(type_name);
+                let mut names: Vec<_> = self.types.keys().collect();
+                names.sort();
+                let parent = names.iter().find_map(|ty| {
+                    let info = self.types.get(*ty)?;
+                    let ctors = match &info.kind {
+                        TypeInfoKind::Variant { constructors } => constructors,
+                        _ => return None,
+                    };
+                    if ctors.iter().any(|(c, _)| c == type_name || c == local) {
+                        Some((*ty).clone())
+                    } else {
+                        None
+                    }
+                });
+                let name = parent.unwrap_or_else(|| {
+                    let resolved = self.resolve_name(type_name);
+                    if self.types.contains_key(&resolved) { resolved } else { type_name.clone() }
+                });
+                nostos_types::Type::Named { name, args: vec![] }
             }
             MvarInitValue::EmptyMap => nostos_types::Type::Map(
                 Box::new(nostos_types::Type::Var(0)),
@@ -4306,8 +4328,8 @@ impl Compiler {
             MvarInitValue::Map(entries) => {
                 if let Some((k, v)) = entries.first() {
                     nostos_types::Type::Map(
-                        Box::new(Self::mvar_init_value_to_type(k)),
-                        Box::new(Self::mvar_init_value_to_type(v)),
+                        Box::new(self.mvar_init_value_to_type(k)),
+                        Box::new(self.mvar_init_value_to_type(v)),
                     )
                 } else {
                     nostos_types::Type::Map(

@@ -887,7 +887,7 @@ impl Compiler {
             // Register compile-time constants (qualified) so const reads and
             // const patterns resolve in this phase too.
             for (const_name, const_info) in &self.constants {
-                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                let const_type = self.mvar_init_value_to_type(&const_info.value);
                 env.constant_types.insert(const_name.clone(), const_type.clone());
                 env.bind(const_name.clone(), const_type, false);
             }
@@ -1236,7 +1236,7 @@ impl Compiler {
                             // Imported constants, under their short names.
                             if let Some(const_info) = self.constants.get(qualified) {
                                 if !ctx.env.bindings.contains_key(short.as_str()) {
-                                    let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                    let const_type = self.mvar_init_value_to_type(&const_info.value);
                                     ctx.env.bind(short.clone(), const_type, false);
                                 }
                             }
@@ -1246,7 +1246,7 @@ impl Compiler {
                     for (const_name, const_info) in &self.constants {
                         if let Some(rest) = const_name.strip_prefix(&mvar_prefix) {
                             if !rest.contains('.') && !ctx.env.bindings.contains_key(rest) {
-                                let const_type = Self::mvar_init_value_to_type(&const_info.value);
+                                let const_type = self.mvar_init_value_to_type(&const_info.value);
                                 ctx.env.bind(rest.to_string(), const_type, false);
                             }
                         }

@@ -1,0 +1,23 @@
+# expect: "Pt(3, 4);On;Mixed(7);(1, "two");[[1, 2], [3]];2;4;true"
+# Structured compile-time constants: records, variant values (unit and
+# with payload), tuples, nested lists and maps, usable like any value.
+
+type Mode = On | Off | Mixed(Int)
+type Pt = Pt { x: Int, y: Int }
+
+const home = Pt(x: 3, y: 4)
+const started = On
+const blend = Mixed(7)
+const pair = (1, "two")
+const nested = [[1, 2], [3]]
+const lut = %{"a": 1, "b": 2}
+
+main() = {
+    parts = [
+        show(home), show(started), show(blend), show(pair),
+        show(nested), show(lut["b"]), show(home.x + 1), show(started == On)
+    ]
+    out = parts.join(";")
+    println(out)
+    out
+}
