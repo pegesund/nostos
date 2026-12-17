@@ -23,7 +23,13 @@ impl Compiler {
         }
 
         // Register known types from the compiler context
-        for (name, type_info) in &self.types {
+        // Builtin record types (HttpRequest, HttpResponse, ProcessInfo, ...)
+        // must be in the environment too: field access on them is otherwise
+        // a false NoSuchField once a specialization gives a parameter such a
+        // type. A user type of the same name shadows the builtin.
+        let builtin_types_not_shadowed = self.builtin_types.iter()
+            .filter(|(name, _)| !self.types.contains_key(*name));
+        for (name, type_info) in self.types.iter().chain(builtin_types_not_shadowed) {
             let type_params: Vec<nostos_types::TypeParam> = self.type_defs.get(name)
                 .map(|td| td.type_params.iter().map(|p| nostos_types::TypeParam {
                     name: p.name.node.clone(),
@@ -2089,7 +2095,13 @@ impl Compiler {
         }
 
         // Register known types from the compiler context
-        for (name, type_info) in &self.types {
+        // Builtin record types (HttpRequest, HttpResponse, ProcessInfo, ...)
+        // must be in the environment too: field access on them is otherwise
+        // a false NoSuchField once a specialization gives a parameter such a
+        // type. A user type of the same name shadows the builtin.
+        let builtin_types_not_shadowed = self.builtin_types.iter()
+            .filter(|(name, _)| !self.types.contains_key(*name));
+        for (name, type_info) in self.types.iter().chain(builtin_types_not_shadowed) {
             // Get type parameters from the original TypeDef if available,
             // falling back to type_param_names from TypeInfo for cached/external types.
             let type_params: Vec<nostos_types::TypeParam> = self.type_defs.get(name)
