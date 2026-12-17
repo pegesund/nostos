@@ -15472,9 +15472,17 @@ impl AsyncVM {
                 };
                 match path {
                     Some(path) => {
+                        let result_type = Arc::new("stdlib.list.Result".to_string());
                         match std::env::set_current_dir(&path) {
-                            Ok(_) => Ok(GcValue::Unit),
-                            Err(e) => Err(RuntimeError::Panic(format!("Failed to set cwd: {}", e)))
+                            Ok(_) => {
+                                let ptr = heap.alloc_variant(result_type, Arc::new("Ok".to_string()), vec![GcValue::Unit]);
+                                Ok(GcValue::Variant(ptr))
+                            }
+                            Err(e) => {
+                                let msg = GcValue::String(heap.alloc_string(format!("Failed to set cwd: {}", e)));
+                                let ptr = heap.alloc_variant(result_type, Arc::new("Err".to_string()), vec![msg]);
+                                Ok(GcValue::Variant(ptr))
+                            }
                         }
                     },
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))

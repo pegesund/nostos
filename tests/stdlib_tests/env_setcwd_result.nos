@@ -1,0 +1,10 @@
+# expect: "true;err"
+# Env.setCwd is documented as String -> Result () String but returned a
+# bare Unit on success and PANICKED on failure. It now returns real
+# Ok(())/Err(msg) variants.
+
+main() = {
+    ok = match Env.setCwd("/private/tmp") { Ok(_) -> Env.cwd().contains("tmp"); Err(_) -> false }
+    bad = match Env.setCwd("/nonexistent_zzz_dir") { Ok(_) -> "bad"; Err(_) -> "err" }
+    println(show(ok) ++ ";" ++ bad)
+}
