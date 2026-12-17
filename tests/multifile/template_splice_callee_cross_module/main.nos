@@ -1,0 +1,10 @@
+# expect: "42;7"
+use zmacros.*
+
+inc(n: Int) -> Int = n + 1
+
+main() = {
+    a = double(21)
+    b = applyTwice(inc, 5)
+    println(show(a) ++ ";" ++ show(b))
+}

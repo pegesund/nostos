@@ -4479,6 +4479,24 @@ impl Compiler {
                     }
                 }
 
+                // ~f(args...) where f is a template parameter: the splice
+                // binds to the callee - expand to (~f)(args...), processing
+                // nested splices in the arguments. Without this, the call
+                // fell through to compile-time evaluation and failed with
+                // "unknown variable" on the argument splices.
+                if let AstKind::Call { func, args } = &inner.kind {
+                    if let AstKind::Var(fn_name) = &func.kind {
+                        if let Some(replacement) = substitutions.get(fn_name) {
+                            return AstValue::new(AstKind::Call {
+                                func: Box::new(replacement.clone()),
+                                args: args.iter()
+                                    .map(|(name, a)| (name.clone(), self.substitute_splices_in_ast(a, substitutions)))
+                                    .collect(),
+                            });
+                        }
+                    }
+                }
+
                 // General handler for nested expressions like ~typeDef.fields[0].name
                 // Evaluate the inner expression with substitutions to resolve variables
                 let evaluated = self.compile_time_eval_to_ast_with_subs(inner, substitutions);

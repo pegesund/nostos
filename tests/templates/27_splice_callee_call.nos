@@ -1,0 +1,12 @@
+# expect: 7
+# ~f(~x) in a quote: the splice binds to the callee, so this expands as
+# (~f)(~x). It used to fall through to compile-time evaluation and fail
+# with "unknown variable x" on the argument splice. Nested calls too.
+
+template applyTwice(f, x) = quote {
+    ~f(~f(~x))
+}
+
+inc(n: Int) -> Int = n + 1
+
+main() = println(show(applyTwice(inc, 5)))

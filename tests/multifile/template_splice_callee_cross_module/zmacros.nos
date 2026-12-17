@@ -1,0 +1,7 @@
+pub template double(e) = quote {
+    ~e + ~e
+}
+
+pub template applyTwice(f, x) = quote {
+    ~f(~f(~x))
+}
