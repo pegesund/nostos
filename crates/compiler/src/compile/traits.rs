@@ -502,7 +502,7 @@ impl Compiler {
         }
 
         // Check that impl method signatures match the trait definition
-        if let Some(trait_info) = self.trait_defs.get(&trait_name).cloned() {
+        if let Some(trait_info) = self.resolve_trait_info(&trait_name).cloned() {
             for impl_method in &impl_def.methods {
                 let method_name = impl_method.name.node.as_str();
                 if let Some(trait_method) = trait_info.methods.iter().find(|m| m.name == method_name) {
@@ -1520,13 +1520,34 @@ impl Compiler {
         merged
     }
 
+    /// Look up a trait's info by the name an impl block resolved. Builtin
+    /// traits live under their defining module ("stdlib.traits.Ord") while an
+    /// impl in another module resolves the bare name ("Ord"): fall back to a
+    /// unique suffix match, like the default-method lookup does.
+    pub(super) fn resolve_trait_info(&self, trait_name: &str) -> Option<&TraitInfo> {
+        if let Some(info) = self.trait_defs.get(trait_name) {
+            return Some(info);
+        }
+        if let Some(info) = self.external_trait_reqs.get(trait_name) {
+            return Some(info);
+        }
+        let suffix = format!(".{}", trait_name);
+        for map in [&self.trait_defs, &self.external_trait_reqs] {
+            let mut it = map.iter().filter(|(k, _)| k.ends_with(&suffix));
+            if let (Some((_, info)), None) = (it.next(), it.next()) {
+                return Some(info);
+            }
+        }
+        None
+    }
+
     /// Check that all trait implementations have all required methods.
     /// Uses pending_trait_completeness data recorded during compile_trait_impl_inner.
     /// Called AFTER all impl blocks for the current scope have been pre-registered.
     pub(super) fn check_trait_impl_completeness(&mut self) -> Result<(), CompileError> {
         let pending = std::mem::take(&mut self.pending_trait_completeness);
         for ((unqualified_type_name, trait_name), (seen_methods, span)) in &pending {
-            if let Some(trait_info) = self.trait_defs.get(trait_name) {
+            if let Some(trait_info) = self.resolve_trait_info(trait_name) {
                 let methods = trait_info.methods.clone();
                 for trait_method in &methods {
                     if trait_method.has_default {

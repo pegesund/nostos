@@ -1254,6 +1254,10 @@ pub struct Compiler {
     /// Maps (unqualified_type, trait_name) → (method_names_seen, span).
     /// Collected during compile_trait_impl_inner, verified after all impl blocks are processed.
     pending_trait_completeness: HashMap<(String, String), (HashSet<String>, Span)>,
+    /// Trait method requirements restored from cached/external modules (warm
+    /// path), used only by impl completeness and signature checks. Never read
+    /// by method resolution: see register_external_trait_ast.
+    external_trait_reqs: HashMap<String, TraitInfo>,
     /// Types to their implemented traits: type_name -> [trait_name, ...]
     type_traits: HashMap<String, Vec<String>>,
     /// Local variable type tracking: variable name -> concrete Type
@@ -1812,6 +1816,7 @@ impl Compiler {
             trait_defs: HashMap::new(),
             trait_impls: HashMap::new(),
             pending_trait_completeness: HashMap::new(),
+            external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
@@ -2580,6 +2585,7 @@ impl Compiler {
             trait_defs: HashMap::new(),
             trait_impls: HashMap::new(),
             pending_trait_completeness: HashMap::new(),
+            external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
@@ -30196,17 +30202,32 @@ scope_depth: self.block_depth,
     /// a cached stdlib trait only gets the methods it writes out itself and
     /// calls to the defaults fail at runtime ("Function not found").
     pub fn register_external_trait_ast(&mut self, module_name: &str, def: &TraitDef) {
+        let name = if module_name.is_empty() {
+            def.name.node.clone()
+        } else {
+            format!("{}.{}", module_name, def.name.node)
+        };
         if def.methods.iter().any(|m| m.default_impl.is_some()) {
-            let name = if module_name.is_empty() {
-                def.name.node.clone()
-            } else {
-                format!("{}.{}", module_name, def.name.node)
-            };
-            self.trait_defs_ast.entry(name).or_insert_with(|| def.clone());
+            self.trait_defs_ast.entry(name.clone()).or_insert_with(|| def.clone());
             // Cache-restored trait_defs key builtin traits by their BARE name
             // (prelude traits resolve unqualified at impl sites), and the
             // default-method lookup uses that same key: register it too.
             self.trait_defs_ast.entry(def.name.node.clone()).or_insert_with(|| def.clone());
+        }
+        // Also record the trait's method requirements so impl completeness
+        // and signature checks work on the warm-cache path, where
+        // compile_trait_def never runs for stdlib modules. Kept OUT of
+        // trait_defs: entries there take part in method resolution, and a
+        // stdlib trait method name (Num.add) must not shadow user functions.
+        if !self.external_trait_reqs.contains_key(&name) {
+            let super_traits: Vec<String> = def.super_traits.iter().map(|t| t.node.clone()).collect();
+            let methods = self.build_trait_method_infos(&def.methods);
+            self.external_trait_reqs.insert(name.clone(), TraitInfo {
+                name,
+                visibility: def.visibility,
+                super_traits,
+                methods,
+            });
         }
     }
 

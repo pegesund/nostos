@@ -1,0 +1,12 @@
+# expect_error: does not implement method `lt` required by trait
+# An impl of a builtin trait (defined in stdlib.traits under its module-
+# qualified name) must be completeness-checked like a local trait: missing
+# the required lt must be a compile error, not a runtime Function-not-found
+# panic from a default method calling it.
+type Temp = { deg: Int }
+
+Temp: Ord
+    compare(self, other) = 0
+end
+
+main() = Temp(1) > Temp(2)
