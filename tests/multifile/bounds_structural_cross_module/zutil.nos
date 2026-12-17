@@ -1,0 +1,3 @@
+pub smallest[T: Ord](xs: List[T]) -> T = xs.sort().head()
+
+pub joinAll[T: Concat](xs: List[T], z: T) -> T = xs.fold(z, (acc, x) => acc ++ x)

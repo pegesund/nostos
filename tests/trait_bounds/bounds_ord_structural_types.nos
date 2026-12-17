@@ -1,0 +1,19 @@
+# expect: "1;(1, "a");Off"
+# An explicit [T: Ord] bound must accept types that are structurally
+# orderable: records of Ints, tuples and plain variants - not only
+# builtin scalars. The compiler-side bound check used to refuse them
+# even though HM and the runtime agreed they are Ord.
+
+type Pt = Pt { x: Int, y: Int }
+type Mode = Off | Mixed(Int) | Full
+
+smallest[T: Ord](xs: List[T]) -> T = xs.sort().head()
+
+main() = {
+    p = smallest([Pt(x: 3, y: 1), Pt(x: 1, y: 9)])
+    a = smallest([(2, "b"), (1, "a")])
+    b = smallest([Full, Mixed(3), Off])
+    out = show(p.x) ++ ";" ++ show(a) ++ ";" ++ show(b)
+    println(out)
+    out
+}

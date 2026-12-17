@@ -1,0 +1,13 @@
+# expect: "1;ab;[1, 2]"
+use zutil.*
+
+type Pt = Pt { x: Int, y: Int }
+
+main() = {
+    p = smallest([Pt(x: 3, y: 1), Pt(x: 1, y: 9)])
+    s = joinAll(["a", "b"], "")
+    l = joinAll([[1], [2]], [])
+    out = show(p.x) ++ ";" ++ s ++ ";" ++ show(l)
+    println(out)
+    out
+}

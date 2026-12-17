@@ -11195,14 +11195,12 @@ impl Compiler {
             for constraint in &type_param.constraints {
                 let trait_name = &constraint.node;
 
-                // Bindings discovered via the inferred signature (not annotations) are
-                // only checked against builtin value traits on decidable builtin types;
-                // structural bounds like HasMethod/HasField, user traits, and user-defined
-                // types (which may carry user impls or aliases) are left to HM inference.
-                if sig_inferred_bindings.contains(type_param_name) {
-                    if !matches!(trait_name.as_str(), "Num" | "Ord" | "Eq" | "Concat" | "Hash" | "Show") {
-                        continue;
-                    }
+                // Builtin value traits are only decided here for builtin scalar
+                // types; containers and Named types (which may be structurally
+                // Ord/Hash, carry user impls, or resolve through aliases) are
+                // left to HM inference's HasTrait constraints, which do the
+                // full structural check.
+                if matches!(trait_name.as_str(), "Num" | "Ord" | "Eq" | "Concat" | "Hash" | "Show") {
                     // Decidable only for builtin scalar types: containers and Named
                     // types depend on element types, aliases and user impls.
                     fn builtin_scalar_implements(ty: &nostos_types::Type, trait_name: &str) -> Option<bool> {
@@ -11230,6 +11228,11 @@ impl Compiler {
                             span,
                         });
                     }
+                    continue;
+                }
+
+                // Non-builtin bounds on signature-inferred bindings are left to HM.
+                if sig_inferred_bindings.contains(type_param_name) {
                     continue;
                 }
 
