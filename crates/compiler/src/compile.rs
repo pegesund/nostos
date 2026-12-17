@@ -12904,13 +12904,47 @@ impl Compiler {
                                             let arg_types: Vec<Option<String>> = ft.params.iter()
                                                 .map(|t| Some(t.display()))
                                                 .collect();
-                                            let call_name = self.resolve_function_call(&trait_fn, &arg_types)
+                                            let mut call_name = self.resolve_function_call(&trait_fn, &arg_types)
                                                 .unwrap_or(trait_fn);
+                                            // Cross-module the overload resolution can miss
+                                            // (module-qualified arg types vs unqualified
+                                            // impl signature): with exactly one keyed
+                                            // variant of the impl, use it.
+                                            if !call_name.contains('/') && !self.functions.contains_key(&call_name) {
+                                                let pref = format!("{}/", call_name);
+                                                let mut keyed = self.functions.keys().filter(|k| k.starts_with(&pref));
+                                                if let (Some(only), None) = (keyed.next(), keyed.next()) {
+                                                    call_name = only.clone();
+                                                }
+                                            }
+                                            // The impl may be a polymorphic stub (bounded
+                                            // generic impl, e.g. Box[T]: Render when T: Show)
+                                            // with empty bytecode: loading it as a value
+                                            // panics at runtime. The HM-inferred function
+                                            // type gives the concrete parameter types, so
+                                            // monomorphize and load the variant instead.
+                                            let is_stub = self.functions.get(&call_name)
+                                                .is_some_and(|f| f.code.code.is_empty());
+                                            if is_stub && ft.params.iter().all(|t| t.is_concrete()) {
+                                                let param_types: Vec<String> = ft.params.iter()
+                                                    .map(|t| t.display())
+                                                    .collect();
+                                                if let Some(fn_def) = self.fn_asts.get(&call_name) {
+                                                    let param_names: Vec<String> = fn_def.clauses[0].params.iter()
+                                                        .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                                                        .collect();
+                                                    if let Ok(mangled) = self.compile_monomorphized_variant(&call_name, &param_types, &param_names) {
+                                                        call_name = mangled;
+                                                    }
+                                                }
+                                            }
                                             if let Some(func) = self.functions.get(&call_name).cloned() {
-                                                let dst = self.alloc_reg();
-                                                let idx = self.chunk.add_constant(Value::Function(func));
-                                                self.chunk.emit(Instruction::LoadConst(dst, idx), line);
-                                                return Ok(dst);
+                                                if !func.code.code.is_empty() {
+                                                    let dst = self.alloc_reg();
+                                                    let idx = self.chunk.add_constant(Value::Function(func));
+                                                    self.chunk.emit(Instruction::LoadConst(dst, idx), line);
+                                                    return Ok(dst);
+                                                }
                                             }
                                             // Try loading by name at runtime
                                             let dst = self.alloc_reg();

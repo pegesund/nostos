@@ -1,0 +1,10 @@
+pub trait Render render(self) -> String end
+
+pub type Box[T] = Box(T)
+
+Box[T]: Render when T: Show
+    render(self) -> String = {
+        Box(x) = self
+        "<" ++ show(x) ++ ">"
+    }
+end

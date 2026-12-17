@@ -1,0 +1,20 @@
+# expect: "<1>,<2>"
+# A bounded generic impl's trait method used as a bare function value
+# (xs.map(render)) must monomorphize from the HM-inferred type instead of
+# loading the polymorphic stub (which has empty bytecode and panics).
+
+trait Render render(self) -> String end
+
+type Box[T] = Box(T)
+
+Box[T]: Render when T: Show
+    render(self) -> String = {
+        Box(x) = self
+        "<" ++ show(x) ++ ">"
+    }
+end
+
+main() = {
+    xs = [Box(1), Box(2)]
+    println(xs.map(render).join(","))
+}

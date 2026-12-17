@@ -1,0 +1,10 @@
+# expect: "<1>,<2>;<a>,<b>"
+use zr.*
+
+main() = {
+    xs = [Box(1), Box(2)]
+    a = xs.map(render).join(",")
+    ys = [Box("a"), Box("b")]
+    b = ys.map(x => x.render()).join(",")
+    println(a ++ ";" ++ b)
+}
