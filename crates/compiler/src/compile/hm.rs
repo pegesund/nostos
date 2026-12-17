@@ -418,10 +418,7 @@ impl Compiler {
     /// Try full Hindley-Milner type inference for a function.
     /// Returns None if inference fails, allowing fallback to AST-based signature.
     /// Also returns resolved expression types for the function body.
-    pub(super) fn try_hm_inference(&mut self, def: &FnDef) -> (Option<(String, Vec<(Span, nostos_types::Type)>)>, Option<(String, nostos_types::TypeError)>) {
-        // Set below when this call returns an error, so a span from an
-        // earlier call is never reported with it.
-        self.last_hm_error_span = None;
+    pub(super) fn try_hm_inference(&mut self, def: &FnDef) -> (Option<(String, Vec<(Span, nostos_types::Type)>)>, Option<(String, nostos_types::TypeError, Option<Span>)>) {
         // Typed phase boundary: cleared here, set when inference succeeds via
         // the main path below. Storage sites take() it right after they store
         // the display string, under the same function key.
@@ -1067,8 +1064,7 @@ impl Compiler {
                     if def.name.node.contains('$')
                         && matches!(e, nostos_types::TypeError::ArityMismatch { .. })
                     {
-                        self.last_hm_error_span = ctx.last_error_span();
-                        return (None, Some((def.name.node.clone(), e)));
+                        return (None, Some((def.name.node.clone(), e, ctx.last_error_span())));
                     }
                     return (None, None);
                 }
@@ -1091,8 +1087,7 @@ impl Compiler {
                 _ => false,
             };
             if keep {
-                self.last_hm_error_span = ctx.last_error_span();
-                return (None, Some((def.name.node.clone(), solve_err)));
+                return (None, Some((def.name.node.clone(), solve_err, ctx.last_error_span())));
             }
             return (None, None);
         }

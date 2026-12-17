@@ -1,0 +1,8 @@
+# expect_error: index_method_arithmetic_at_operator.nos:7:18
+# `c[0].toInt() * 2` is reported at the `*`, as `"5".toInt() * 2` is, not
+# over `c[0].toInt()` (issue #69, bug 10).
+main() = {
+    c = ["5"]
+    x = 1
+    c[0].toInt() * 2 + x
+}

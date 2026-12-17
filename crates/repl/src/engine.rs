@@ -16407,6 +16407,18 @@ mod check_module_tests {
     }
 
     #[test]
+    fn test_arithmetic_on_indexed_method_result_is_marked_at_the_operator() {
+        // Issue #69, bug 10: the editor marks the `*`, not `c[0].toInt()`.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "main() = {\n    c = [\"5\"]\n    c[0].toInt() * -1\n}\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let op = code.find(" * ").unwrap() + 1;
+        assert!(diags.iter().any(|d| d.message.contains("Option[Int] does not implement Num")
+                && d.range == Some((op, op + 1))),
+            "diagnostics: {:?}", diags);
+    }
+
+    #[test]
     fn test_method_on_int_variable() {
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "main() = { me = 42; me.xxx() }";

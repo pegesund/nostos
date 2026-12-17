@@ -1,0 +1,6 @@
+# expect_error: generic_method_arithmetic_at_operator.nos:4:18
+# In a generic function the error is at the operator, not over the whole
+# definition (issue #69, bug 10).
+f(s) = s.toInt() * 2
+
+main() = f("5")

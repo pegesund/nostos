@@ -1,0 +1,9 @@
+# expect_error: index_method_annotated_binding_position.nos:7:14
+# The annotation `Int` conflicts with `c[0].toInt()`, which gives an
+# Option[Int]. The error is at the call, not at the `+` below, which is
+# fine for an Int (issue #69, bug 10).
+main() = {
+    c = ["5"]
+    x: Int = c[0].toInt()
+    x + 1
+}

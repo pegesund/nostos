@@ -1,4 +1,4 @@
-# expect_error: type mismatch
+# expect_error: String does not implement Num
 # Option[String].unwrap() + 1 should fail
 main() = {
     x: Option[String] = Some("hello")

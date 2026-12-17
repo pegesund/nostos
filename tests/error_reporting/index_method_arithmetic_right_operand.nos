@@ -1,0 +1,7 @@
+# expect_error: index_method_arithmetic_right_operand.nos:6:7
+# With the method call on the right of the operator, the error is also at
+# the operator (issue #69, bug 10).
+main() = {
+    c = ["5"]
+    2 * c[0].toInt()
+}
