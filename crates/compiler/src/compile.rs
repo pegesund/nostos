@@ -23857,6 +23857,31 @@ impl Compiler {
         }
     }
 
+    /// Replace unresolved type variables/params with Unit so a synthesized
+    /// helper can be written and compiled for the concrete part of the type:
+    /// an unused variant arm's payload type (e.g. E in Ok(Money) : Result[
+    /// Money, ?e]) never materializes at runtime, so any concrete stand-in
+    /// compiles and the arm stays dead.
+    fn concretize_type_vars(ty: &nostos_types::Type) -> nostos_types::Type {
+        use nostos_types::Type;
+        match ty {
+            Type::Var(_) | Type::TypeParam(_) => Type::Unit,
+            Type::Named { name, args } => Type::Named {
+                name: name.clone(),
+                args: args.iter().map(Self::concretize_type_vars).collect(),
+            },
+            Type::List(t) => Type::List(Box::new(Self::concretize_type_vars(t))),
+            Type::Set(t) => Type::Set(Box::new(Self::concretize_type_vars(t))),
+            Type::Array(t) => Type::Array(Box::new(Self::concretize_type_vars(t))),
+            Type::Map(k, v) => Type::Map(
+                Box::new(Self::concretize_type_vars(k)),
+                Box::new(Self::concretize_type_vars(v)),
+            ),
+            Type::Tuple(ts) => Type::Tuple(ts.iter().map(Self::concretize_type_vars).collect()),
+            other => other.clone(),
+        }
+    }
+
     /// Synthesize (once) and compile a lexicographic comparison function
     /// ("lt" or "lte") for a tuple or record whose fields have user Ord
     /// impls: the native comparison is structural and skips them. Inner
@@ -23864,6 +23889,13 @@ impl Compiler {
     /// routing for nested structures).
     fn ensure_struct_cmp_fn(&mut self, ty: &nostos_types::Type, method: &str) -> Option<String> {
         use nostos_types::Type;
+        let concretized;
+        let ty = if ty.is_concrete() {
+            ty
+        } else {
+            concretized = Self::concretize_type_vars(ty);
+            &concretized
+        };
         let ty_display = ty.display();
         if !self.type_has_user_trait(ty, "lt") {
             return None;
@@ -24037,6 +24069,13 @@ impl Compiler {
     /// re-dispatches), while the native comparison is purely structural.
     fn ensure_struct_eq_fn(&mut self, ty: &nostos_types::Type) -> Option<String> {
         use nostos_types::Type;
+        let concretized;
+        let ty = if ty.is_concrete() {
+            ty
+        } else {
+            concretized = Self::concretize_type_vars(ty);
+            &concretized
+        };
         let ty_display = ty.display();
         if !self.type_has_user_trait(ty, "eq") {
             return None;
@@ -24200,12 +24239,19 @@ impl Compiler {
     /// native constructor-style rendering. Returns the compiled function's key.
     fn ensure_struct_show_fn(&mut self, ty: &nostos_types::Type) -> Option<String> {
         use nostos_types::Type;
+        let concretized;
+        let ty = if ty.is_concrete() {
+            ty
+        } else {
+            concretized = Self::concretize_type_vars(ty);
+            &concretized
+        };
         let ty_display = ty.display();
         if !self.type_has_user_show(ty) {
             return None;
         }
         let (type_module, body_src_parts): (String, String) = match ty {
-            Type::Named { name, .. } => {
+            Type::Named { name, args } => {
                 if self.find_trait_method(&ty_display, "show").is_some()
                     || self.find_trait_method(name, "show").is_some()
                 {
@@ -24231,13 +24277,23 @@ impl Compiler {
                     None => String::new(),
                 };
                 let short = resolved_name.rsplit('.').next().unwrap_or(&resolved_name);
+                // Substitute instantiated type args for the typedef's param
+                // names, so quoting decisions see the concrete field type
+                // (Err's payload "E" is String in Result[Money, String]).
+                let subst: std::collections::HashMap<&str, String> = info.type_param_names.iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (p.as_str(), a.display()))
+                    .collect();
+                let subst_ty = |t: &str| -> String {
+                    subst.get(t.trim()).cloned().unwrap_or_else(|| t.to_string())
+                };
                 let body = match &info.kind {
                     TypeInfoKind::Record { fields, .. } => {
                         if fields.is_empty() {
                             return None;
                         }
                         let parts: Vec<String> = fields.iter()
-                            .map(|(fname, fty)| format!("{}(v.{})", Self::struct_show_elem_fn(fty), fname))
+                            .map(|(fname, fty)| format!("{}(v.{})", Self::struct_show_elem_fn(&subst_ty(fty)), fname))
                             .collect();
                         format!("\"{}(\" ++ {} ++ \")\"", short, parts.join(" ++ \", \" ++ "))
                     }
@@ -24252,7 +24308,7 @@ impl Compiler {
                                     let n = tys.len();
                                     let pats: Vec<String> = (0..n).map(|i| format!("a{}", i)).collect();
                                     let parts: Vec<String> = tys.iter().enumerate()
-                                        .map(|(i, t)| format!("{}(a{})", Self::struct_show_elem_fn(t), i))
+                                        .map(|(i, t)| format!("{}(a{})", Self::struct_show_elem_fn(&subst_ty(t)), i))
                                         .collect();
                                     arms.push(format!(
                                         "    {}({}) -> \"{}(\" ++ {} ++ \")\"",
@@ -24264,7 +24320,7 @@ impl Compiler {
                                         .map(|(i, (fname, _))| format!("{}: a{}", fname, i))
                                         .collect();
                                     let parts: Vec<String> = fields.iter().enumerate()
-                                        .map(|(i, (_, fty))| format!("{}(a{})", Self::struct_show_elem_fn(fty), i))
+                                        .map(|(i, (_, fty))| format!("{}(a{})", Self::struct_show_elem_fn(&subst_ty(fty)), i))
                                         .collect();
                                     arms.push(format!(
                                         "    {}({}) -> \"{}(\" ++ {} ++ \")\"",

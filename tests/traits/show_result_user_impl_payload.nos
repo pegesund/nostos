@@ -1,0 +1,23 @@
+# expect: "Ok(7c);Err("bad");Ok(5c);%{"a": 5c};[1c]"
+# Result (and any generic variant) with a user-Show payload must render the
+# payload through the impl, with or without a fully resolved sibling type
+# argument (unresolved args concretize to Unit for the dead arms); string
+# payloads quote per the typedef's substituted param types.
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents) ++ "c"
+end
+
+mvar counter: Map[String, Money] = %{}
+
+main() = {
+    r = Ok(Money(cents: 7))
+    e: Result[Money, String] = Err("bad")
+    a: Result[Money, String] = Ok(Money(cents: 5))
+    counter = %{"a": Money(cents: 5)}
+    m = counter
+    piped = [Money(cents: 1)] |> show
+    println(show(r) ++ ";" ++ show(e) ++ ";" ++ show(a) ++ ";" ++ show(m) ++ ";" ++ piped)
+}
