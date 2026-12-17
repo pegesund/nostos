@@ -1,0 +1,16 @@
+# expect: "Order(7, 1.50);[5.5];true;hi"
+# User Show/Eq/Ord impls from another module must dispatch for fields and
+# container elements: synthesized structural helpers annotate parameters with
+# module-qualified type names (zmoney.Money), which the type parser accepts.
+
+use zmoney.*
+
+main() = {
+    o = Order(id: 7, total: Money(cents: 150))
+    s1 = show(o)
+    s2 = show([Money(cents: 505)])
+    e1 = [Money(cents: 100)] == [Money(cents: 100)]
+    xs = [(Money(cents: 100), "lo"), (Money(cents: 900), "hi")]
+    first = xs.sort().head().1
+    println(s1 ++ ";" ++ s2 ++ ";" ++ show(e1) ++ ";" ++ first)
+}

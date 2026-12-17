@@ -1,0 +1,18 @@
+pub type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents / 100) ++ "." ++ show(self.cents % 100)
+end
+
+Money: Eq
+    eq(self, other: Money) = self.cents == other.cents
+end
+
+Money: Ord
+    lt(self, other: Money) = self.cents > other.cents
+    lte(self, other: Money) = self.cents >= other.cents
+    gt(self, other: Money) = self.cents < other.cents
+    gte(self, other: Money) = self.cents <= other.cents
+end
+
+pub type Order = Order { id: Int, total: Money }

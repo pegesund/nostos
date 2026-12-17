@@ -1,0 +1,9 @@
+# expect: 7
+# Module-qualified type names with lowercase module segments must parse in
+# every type position, including inside tuple annotations.
+
+type Box = Box { n: Int }
+
+pick(p: (Box, String)) -> Int = p.0.n
+
+main() = pick((Box(n: 7), "x"))

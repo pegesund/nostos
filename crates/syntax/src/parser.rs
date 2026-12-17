@@ -340,19 +340,33 @@ fn type_name() -> impl Parser<Token, Ident, Error = Simple<Token>> + Clone {
 }
 
 /// Parser for qualified type names (e.g., Module.Type or just Type).
-/// Supports dotted paths like M.Pt for module-qualified type annotations.
+/// Supports dotted paths like M.Pt for module-qualified type annotations,
+/// including lowercase module segments (zmoney.Money, a.b.Type): each
+/// prefix segment is a lowercase identifier followed by a dot, and the
+/// type path proper starts at the first uppercase segment.
 fn qualified_type_name() -> impl Parser<Token, Ident, Error = Simple<Token>> + Clone {
-    type_name()
-        .then(
+    let lower_seg = filter_map(|span, tok| match tok {
+        Token::LowerIdent(s) => Ok(make_ident(s, to_span(span))),
+        _ => Err(Simple::expected_input_found(span, vec![], Some(tok))),
+    });
+    lower_seg
+        .then_ignore(just(Token::Dot))
+        .repeated()
+        .then(type_name().then(
             just(Token::Dot)
                 .ignore_then(type_name())
-                .repeated()
-        )
-        .map_with_span(|(first, rest), span| {
-            if rest.is_empty() {
+                .repeated(),
+        ))
+        .map_with_span(|(mods, (first, rest)), span| {
+            if mods.is_empty() && rest.is_empty() {
                 first
             } else {
-                let mut name = first.node;
+                let mut name = String::new();
+                for m in mods {
+                    name.push_str(&m.node);
+                    name.push('.');
+                }
+                name.push_str(&first.node);
                 for part in rest {
                     name.push('.');
                     name.push_str(&part.node);
