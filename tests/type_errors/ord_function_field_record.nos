@@ -1,0 +1,11 @@
+# expect_error: Blob does not implement Ord
+# A record with a function-typed field has no ordering: runtime comparison
+# would panic, so inference must refuse Ord structurally.
+
+type Blob = Blob { f: Int -> Int }
+
+main() = {
+    a = Blob(f: x => x)
+    b = Blob(f: x => x + 1)
+    show(a < b)
+}

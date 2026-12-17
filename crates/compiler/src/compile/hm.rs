@@ -56,6 +56,7 @@ impl Compiler {
                             params: type_params,
                             fields: field_types,
                             is_mutable: *mutable,
+                            is_reactive: false,
                         },
                     );
                 }
@@ -70,6 +71,7 @@ impl Compiler {
                             params: type_params,
                             fields: field_types,
                             is_mutable: true,
+                            is_reactive: true,
                         },
                     );
                 }
@@ -99,6 +101,7 @@ impl Compiler {
                         nostos_types::TypeDef::Variant {
                             params: type_params,
                             constructors: ctors,
+                            is_reactive: false,
                         },
                     );
                 }
@@ -128,6 +131,7 @@ impl Compiler {
                         nostos_types::TypeDef::Variant {
                             params: type_params,
                             constructors: ctors,
+                            is_reactive: true,
                         },
                     );
                 }
@@ -2129,6 +2133,7 @@ impl Compiler {
                             params: type_params,
                             fields: field_types,
                             is_mutable: *mutable,
+                            is_reactive: false,
                         },
                     );
                 }
@@ -2144,6 +2149,7 @@ impl Compiler {
                             params: type_params,
                             fields: field_types,
                             is_mutable: true,
+                            is_reactive: true,
                         },
                     );
                 }
@@ -2173,6 +2179,7 @@ impl Compiler {
                         nostos_types::TypeDef::Variant {
                             params: type_params,
                             constructors: ctors,
+                            is_reactive: false,
                         },
                     );
                 }
@@ -2203,6 +2210,7 @@ impl Compiler {
                         nostos_types::TypeDef::Variant {
                             params: type_params,
                             constructors: ctors,
+                            is_reactive: true,
                         },
                     );
                 }

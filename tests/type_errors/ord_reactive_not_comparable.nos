@@ -1,0 +1,10 @@
+# expect_error: Counter does not implement Ord
+# Reactive records are mutable cells with no structural comparison.
+
+reactive Counter = { value: Int }
+
+main() = {
+    a = Counter(value: 1)
+    b = Counter(value: 2)
+    [b, a].sort().len()
+}

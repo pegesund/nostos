@@ -538,6 +538,7 @@ impl Compiler {
                                 params: type_params,
                                 fields: field_types,
                                 is_mutable: *mutable,
+                            is_reactive: false,
                             },
                         );
                     }
@@ -552,10 +553,12 @@ impl Compiler {
                                 params: type_params,
                                 fields: field_types,
                                 is_mutable: true,
+                            is_reactive: true,
                             },
                         );
                     }
                     TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors } => {
+                        let is_reactive_variant = matches!(&type_info.kind, TypeInfoKind::ReactiveVariant { .. });
                         let ctors: Vec<nostos_types::Constructor> = constructors
                             .iter()
                             .map(|(ctor_name, fields_info)| {
@@ -583,6 +586,7 @@ impl Compiler {
                             nostos_types::TypeDef::Variant {
                                 params: type_params,
                                 constructors: ctors,
+                                is_reactive: is_reactive_variant,
                             },
                         );
                     }
@@ -735,6 +739,7 @@ impl Compiler {
                                 params: type_params,
                                 fields: field_types,
                                 is_mutable: *mutable,
+                            is_reactive: false,
                             },
                         );
                     }
@@ -749,10 +754,12 @@ impl Compiler {
                                 params: type_params,
                                 fields: field_types,
                                 is_mutable: true,
+                            is_reactive: true,
                             },
                         );
                     }
                     TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors } => {
+                        let is_reactive_variant = matches!(&type_info.kind, TypeInfoKind::ReactiveVariant { .. });
                         let ctors: Vec<nostos_types::Constructor> = constructors
                             .iter()
                             .map(|(ctor_name, fields_info)| {
@@ -780,6 +787,7 @@ impl Compiler {
                             nostos_types::TypeDef::Variant {
                                 params: type_params,
                                 constructors: ctors,
+                                is_reactive: is_reactive_variant,
                             },
                         );
                     }

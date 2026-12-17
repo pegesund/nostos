@@ -3545,7 +3545,7 @@ impl<'a> InferCtx<'a> {
                                             no_such_field!();
                                         }
                                     }
-                                    crate::TypeDef::Variant { params, constructors } => {
+                                    crate::TypeDef::Variant { params, constructors, .. } => {
                                         // Only allow field access on single-constructor variants
                                         // (which act like records). Multi-constructor variants
                                         // require pattern matching since the VM can't resolve
@@ -4013,7 +4013,7 @@ impl<'a> InferCtx<'a> {
                                     no_such_field!();
                                 }
                             }
-                            crate::TypeDef::Variant { params, constructors } => {
+                            crate::TypeDef::Variant { params, constructors, .. } => {
                                 // Only allow field access on single-constructor variants
                                 if constructors.len() == 1 {
                                     match constructors.first() {
@@ -9083,7 +9083,7 @@ impl<'a> InferCtx<'a> {
                                 Some(TypeDef::Record { params, fields: def_fields, .. }) => {
                                     Some((params.clone(), def_fields.clone()))
                                 }
-                                Some(TypeDef::Variant { params, constructors }) => {
+                                Some(TypeDef::Variant { params, constructors, .. }) => {
                                     // If it's a single Named constructor with the same name as the type
                                     // (i.e., `type Config = Config { ... }`), treat it as a record update target
                                     if constructors.len() == 1 {
@@ -9522,7 +9522,7 @@ impl<'a> InferCtx<'a> {
                                         let _ = self.unify_types(&field_ty, &substituted);
                                     }
                                 }
-                                crate::TypeDef::Variant { params, constructors } => {
+                                crate::TypeDef::Variant { params, constructors, .. } => {
                                     if constructors.len() == 1 {
                                         if let Some(crate::Constructor::Named(_, fields)) = constructors.first() {
                                             if let Some((_, actual_ty)) =
@@ -11436,7 +11436,7 @@ impl<'a> InferCtx<'a> {
                 }
             }
 
-            if let TypeDef::Variant { params, constructors } = def {
+            if let TypeDef::Variant { params, constructors, .. } = def {
                 for ctor in constructors {
                     let ctor_name = match ctor {
                         Constructor::Unit(n) => n.as_str(),
@@ -11533,7 +11533,7 @@ impl<'a> InferCtx<'a> {
         let name = resolved_name.as_str();
         let types_clone = self.env.types.clone();
         for (type_name, def) in &types_clone {
-            if let TypeDef::Variant { params, constructors } = def {
+            if let TypeDef::Variant { params, constructors, .. } = def {
                 for ctor in constructors {
                     if let Constructor::Named(ctor_name, fields) = ctor {
                         // Match by exact name, or by local part of a qualified name
@@ -12968,7 +12968,8 @@ impl<'a> InferCtx<'a> {
                     .map(|f| (f.name.node.clone(), self.type_from_ast(&f.ty), !f.private))
                     .collect(),
                 is_mutable: td.mutable,
-            },
+                is_reactive: false,
+                },
             nostos_syntax::ast::TypeBody::Variant(variants) => TypeDef::Variant {
                 params,
                 constructors: variants
@@ -12993,6 +12994,7 @@ impl<'a> InferCtx<'a> {
                         }
                     })
                     .collect(),
+                is_reactive: false,
             },
             nostos_syntax::ast::TypeBody::Alias(ty) => TypeDef::Alias {
                 params,

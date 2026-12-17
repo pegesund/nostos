@@ -1,5 +1,7 @@
-# expect_error: not comparable
-# Test: using < on type with function field (functions don't support comparison)
+# expect_error: Unordered does not implement Ord
+# Test: using < on a type with a function field. Since structural Ord
+# checking, this is refused at COMPILE time (it used to be the runtime
+# panic "values are not comparable").
 
 type Unordered = { data: Int -> Int }
 

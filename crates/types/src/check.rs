@@ -12,7 +12,7 @@ use crate::{Type, TypeError, TypeEnv, TypeDef, FunctionType, Constructor};
 /// Check that a type definition is well-formed.
 pub fn check_type_def(env: &TypeEnv, def: &TypeDef) -> Result<(), TypeError> {
     match def {
-        TypeDef::Record { params: _, fields, is_mutable: _ } => {
+        TypeDef::Record { params: _, fields, is_mutable: _, is_reactive: _ } => {
             // Check no duplicate fields
             let mut seen = std::collections::HashSet::new();
             for (name, _, _) in fields {
@@ -26,7 +26,7 @@ pub fn check_type_def(env: &TypeEnv, def: &TypeDef) -> Result<(), TypeError> {
             }
             Ok(())
         }
-        TypeDef::Variant { params: _, constructors } => {
+        TypeDef::Variant { params: _, constructors, .. } => {
             // Check no duplicate constructor names
             let mut seen = std::collections::HashSet::new();
             for ctor in constructors {

@@ -1,0 +1,24 @@
+# expect: "2;1;2;true"
+# Structural Ord recurses into nested records, generic instantiations and
+# recursive variants without refusing valid orderings.
+
+type Pt = Pt { x: Int, y: Int }
+type Seg = Seg { a: Pt, b: Pt }
+type Pair[T] = Pair { fst: T, snd: T }
+type Tree = Leaf | Node(Int, Tree)
+
+main() = {
+    s1 = Seg(a: Pt(x: 1, y: 2), b: Pt(x: 3, y: 4))
+    s2 = Seg(a: Pt(x: 0, y: 9), b: Pt(x: 3, y: 4))
+    a = show([s1, s2].sort().len())
+    p1 = Pair(fst: 2, snd: 3)
+    p2 = Pair(fst: 1, snd: 5)
+    b = show([p1, p2].sort().head().fst)
+    t1 = Node(2, Leaf)
+    t2 = Node(1, Node(3, Leaf))
+    c = show([t1, t2].sort().len())
+    d = show((1, "b") < (1, "c"))
+    out = a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d
+    println(out)
+    out
+}

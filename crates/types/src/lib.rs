@@ -845,11 +845,16 @@ pub enum TypeDef {
         params: Vec<TypeParam>,
         fields: Vec<(String, Type, bool)>,
         is_mutable: bool,
+        /// True for `reactive` types: mutable cells with callbacks. They are
+        /// a distinct runtime shape that supports no structural comparison.
+        is_reactive: bool,
     },
     /// Variant type definition
     Variant {
         params: Vec<TypeParam>,
         constructors: Vec<Constructor>,
+        /// True for `reactive` variants: mutable cells, no structural comparison.
+        is_reactive: bool,
     },
     /// Type alias
     Alias {
@@ -1302,6 +1307,97 @@ impl TypeEnv {
     }
 
     /// Check if a type implements a trait.
+    /// Substitute a type's TypeParam names by position with `args`,
+    /// following `params` order. Used when checking a named type's fields
+    /// against a concrete instantiation.
+    fn subst_type_params(ty: &Type, params: &[TypeParam], args: &[Type]) -> Type {
+        match ty {
+            Type::TypeParam(n) => {
+                match params.iter().position(|p| &p.name == n) {
+                    Some(i) if i < args.len() => args[i].clone(),
+                    _ => ty.clone(),
+                }
+            }
+            Type::Named { name, args: inner } => Type::Named {
+                name: name.clone(),
+                args: inner.iter().map(|t| Self::subst_type_params(t, params, args)).collect(),
+            },
+            Type::List(e) => Type::List(Box::new(Self::subst_type_params(e, params, args))),
+            Type::Array(e) => Type::Array(Box::new(Self::subst_type_params(e, params, args))),
+            Type::Set(e) => Type::Set(Box::new(Self::subst_type_params(e, params, args))),
+            Type::Map(k, v) => Type::Map(
+                Box::new(Self::subst_type_params(k, params, args)),
+                Box::new(Self::subst_type_params(v, params, args)),
+            ),
+            Type::Tuple(es) => Type::Tuple(es.iter().map(|t| Self::subst_type_params(t, params, args)).collect()),
+            _ => ty.clone(),
+        }
+    }
+
+    /// Ord check that threads a visiting set through named types so a
+    /// recursive type is not refuted by its own cycle.
+    fn ord_with_visiting(&self, ty: &Type, visiting: &mut Vec<String>) -> bool {
+        match ty {
+            Type::Named { name, args } => {
+                // An explicit user impl satisfies Ord regardless of shape.
+                if self.impls.iter().any(|i| {
+                    (i.trait_name == "Ord" || self.trait_names_match(&i.trait_name, "Ord"))
+                        && (self.types_match(&i.for_type, ty) || self.types_match_flexible(&i.for_type, ty))
+                }) {
+                    return true;
+                }
+                // Aliases resolve to their target.
+                let resolved_name = self.resolve_type_name(name);
+                if let Some(TypeDef::Alias { target, .. }) = self.types.get(&resolved_name) {
+                    return self.ord_with_visiting(target, visiting);
+                }
+                args.iter().all(|a| self.ord_with_visiting(a, visiting))
+                    && self.named_fields_implement_ord(name, args, visiting)
+            }
+            // Unresolved: do not refute.
+            Type::Var(_) | Type::TypeParam(_) => true,
+            _ => self.implements(ty, "Ord"),
+        }
+    }
+
+    /// Structural Ord for a named type's definition: every record field and
+    /// every variant constructor payload must itself be orderable, because
+    /// that is exactly what runtime comparison does. Reactive records are a
+    /// distinct runtime shape with no comparison at all.
+    fn named_fields_implement_ord(&self, name: &str, args: &[Type], visiting: &mut Vec<String>) -> bool {
+        let resolved = self.resolve_type_name(name);
+        if visiting.iter().any(|v| *v == resolved) {
+            return true;
+        }
+        let Some(def) = self.types.get(&resolved).or_else(|| self.types.get(name)) else {
+            // Unknown type (e.g. builtin not registered here): do not refute.
+            return true;
+        };
+        visiting.push(resolved);
+        let ok = match def {
+            TypeDef::Record { is_reactive: true, .. } => false,
+            TypeDef::Record { params, fields, .. } => fields.iter().all(|(_, fty, _)| {
+                let t = Self::subst_type_params(fty, params, args);
+                self.ord_with_visiting(&t, visiting)
+            }),
+            TypeDef::Variant { is_reactive: true, .. } => false,
+            TypeDef::Variant { params, constructors, .. } => constructors.iter().all(|c| {
+                let field_types: Vec<&Type> = match c {
+                    Constructor::Unit(_) => vec![],
+                    Constructor::Positional(_, ts) => ts.iter().collect(),
+                    Constructor::Named(_, fs) => fs.iter().map(|(_, t)| t).collect(),
+                };
+                field_types.into_iter().all(|fty| {
+                    let t = Self::subst_type_params(fty, params, args);
+                    self.ord_with_visiting(&t, visiting)
+                })
+            }),
+            TypeDef::Alias { .. } => true,
+        };
+        visiting.pop();
+        ok
+    }
+
     pub fn implements(&self, ty: &Type, trait_name: &str) -> bool {
         // Expand type aliases before checking trait implementation
         if let Type::Named { name, args: _ } = ty {
@@ -1363,9 +1459,17 @@ impl TypeEnv {
                 // as long as their type arguments also implement the trait.
                 // Ord uses structural field-by-field comparison at runtime.
                 match trait_name {
-                    "Eq" | "Show" | "Ord" => {
+                    "Eq" | "Show" => {
                         // Check if all type arguments implement the trait
                         args.is_empty() || args.iter().all(|arg| self.implements(arg, trait_name))
+                    }
+                    "Ord" => {
+                        // Runtime comparison recurses into record fields and
+                        // variant payloads, so the static answer must too: a
+                        // function-typed field, a reactive type or any other
+                        // unorderable field refutes Ord for the whole type.
+                        args.iter().all(|arg| self.implements(arg, trait_name))
+                            && self.named_fields_implement_ord(name, args, &mut Vec::new())
                     }
                     "Hash" => {
                         // Hash is auto-derived for container types if their element types implement it
@@ -1894,6 +1998,7 @@ pub fn standard_env() -> TypeEnv {
                 Constructor::Unit("None".to_string()),
                 Constructor::Positional("Some".to_string(), vec![Type::TypeParam("T".to_string())]),
             ],
+            is_reactive: false,
         },
     );
 
@@ -1914,6 +2019,7 @@ pub fn standard_env() -> TypeEnv {
                 Constructor::Positional("Ok".to_string(), vec![Type::TypeParam("T".to_string())]),
                 Constructor::Positional("Err".to_string(), vec![Type::TypeParam("E".to_string())]),
             ],
+            is_reactive: false,
         },
     );
 
@@ -1937,6 +2043,7 @@ pub fn standard_env() -> TypeEnv {
                     ],
                 ),
             ],
+            is_reactive: false,
         },
     );
 
