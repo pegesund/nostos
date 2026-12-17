@@ -3494,6 +3494,25 @@ impl<'a> InferCtx<'a> {
                         self.mark_error_span(Some(s));
                     }
                     let resolved = self.env.apply_subst(&ty);
+                    // A missing field is recorded like a failed trait
+                    // requirement, so the other mistakes in the function are
+                    // still found (issue #69, bug 11). The access's expected
+                    // type becomes an error type, which unifies with anything
+                    // and meets every bound, so later uses of the value give
+                    // no errors the user never made.
+                    macro_rules! no_such_field {
+                        () => {{
+                            self.additional_errors.push((TypeError::NoSuchField {
+                                ty: resolved.display(),
+                                field: field.clone(),
+                                resolved_type: Some(resolved.clone()),
+                            }, field_span.or(self.current_constraint_span)));
+                            let err_ty = self.error_type();
+                            let _ = self.unify_types(&expected_ty, &err_ty);
+                            deferred_count = 0;
+                            continue;
+                        }};
+                    }
                     match &resolved {
                         Type::Record(rec) => {
                             if let Some((_, actual_ty, _)) =
@@ -3501,11 +3520,7 @@ impl<'a> InferCtx<'a> {
                             {
                                 self.unify_types(&expected_ty, actual_ty)?;
                             } else {
-                                return Err(TypeError::NoSuchField {
-                                    ty: resolved.display(),
-                                    field,
-                                    resolved_type: Some(resolved.clone()),
-                                });
+                                no_such_field!();
                             }
                             deferred_count = 0; // Made progress
                         }
@@ -3527,11 +3542,7 @@ impl<'a> InferCtx<'a> {
                                             self.unify_types(&expected_ty, &substituted_ty)?;
                                             deferred_count = 0; // Made progress
                                         } else {
-                                            return Err(TypeError::NoSuchField {
-                                                ty: resolved.display(),
-                                                field,
-                                                resolved_type: Some(resolved.clone()),
-                                            });
+                                            no_such_field!();
                                         }
                                     }
                                     crate::TypeDef::Variant { params, constructors } => {
@@ -3551,11 +3562,7 @@ impl<'a> InferCtx<'a> {
                                                     self.unify_types(&expected_ty, &substituted_ty)?;
                                                     deferred_count = 0; // Made progress
                                                 } else {
-                                                    return Err(TypeError::NoSuchField {
-                                                        ty: resolved.display(),
-                                                        field,
-                                                        resolved_type: Some(resolved.clone()),
-                                                    });
+                                                    no_such_field!();
                                                 }
                                             }
                                             Some(Constructor::Positional(_, field_types)) => {
@@ -3570,50 +3577,26 @@ impl<'a> InferCtx<'a> {
                                                         self.unify_types(&expected_ty, &substituted_ty)?;
                                                         deferred_count = 0; // Made progress
                                                     } else {
-                                                        return Err(TypeError::NoSuchField {
-                                                            ty: resolved.display(),
-                                                            field,
-                                                            resolved_type: Some(resolved.clone()),
-                                                        });
+                                                        no_such_field!();
                                                     }
                                                 } else {
-                                                    return Err(TypeError::NoSuchField {
-                                                        ty: resolved.display(),
-                                                        field,
-                                                        resolved_type: Some(resolved.clone()),
-                                                    });
+                                                    no_such_field!();
                                                 }
                                             }
                                             _ => {
-                                                return Err(TypeError::NoSuchField {
-                                                    ty: resolved.display(),
-                                                    field,
-                                                    resolved_type: Some(resolved.clone()),
-                                                });
+                                                no_such_field!();
                                             }
                                             }
                                         } else {
-                                            return Err(TypeError::NoSuchField {
-                                                ty: resolved.display(),
-                                                field,
-                                                resolved_type: Some(resolved.clone()),
-                                            });
+                                            no_such_field!();
                                         }
                                     }
                                     _ => {
-                                        return Err(TypeError::NoSuchField {
-                                            ty: resolved.display(),
-                                            field,
-                                            resolved_type: Some(resolved.clone()),
-                                        });
+                                        no_such_field!();
                                     }
                                 }
                             } else {
-                                return Err(TypeError::NoSuchField {
-                                    ty: resolved.display(),
-                                    field,
-                                    resolved_type: Some(resolved.clone()),
-                                });
+                                no_such_field!();
                             }
                         }
                         Type::Var(_) => {
@@ -3637,35 +3620,19 @@ impl<'a> InferCtx<'a> {
                                     self.unify_types(&expected_ty, &elems[idx])?;
                                     deferred_count = 0; // Made progress
                                 } else {
-                                    return Err(TypeError::NoSuchField {
-                                        ty: resolved.display(),
-                                        field,
-                                        resolved_type: Some(resolved.clone()),
-                                    });
+                                    no_such_field!();
                                 }
                             } else {
-                                return Err(TypeError::NoSuchField {
-                                    ty: resolved.display(),
-                                    field,
-                                    resolved_type: Some(resolved.clone()),
-                                });
+                                no_such_field!();
                             }
                         }
                         Type::List(_) => {
                             // Lists don't support field access (.0, .1, etc.) -
                             // that's only for tuples. Use list.get(idx) instead.
-                            return Err(TypeError::NoSuchField {
-                                ty: resolved.display(),
-                                field,
-                                resolved_type: Some(resolved.clone()),
-                            });
+                            no_such_field!();
                         }
                         _ => {
-                            return Err(TypeError::NoSuchField {
-                                ty: resolved.display(),
-                                field,
-                                resolved_type: Some(resolved.clone()),
-                            });
+                            no_such_field!();
                         }
                     }
                 }
@@ -4007,16 +3974,28 @@ impl<'a> InferCtx<'a> {
             if !matches!(&resolved, Type::Var(_)) {
                 made_progress = true;
             }
+            // Collected, not returned, so the other mistakes in the function
+            // are still found (issue #69, bug 11); the expected type becomes
+            // an error type so no follow-on errors are invented. The earliest
+            // is reported at the end of solve when nothing else ended it.
+            macro_rules! no_such_field {
+                () => {{
+                    self.additional_errors.push((TypeError::NoSuchField {
+                        ty: resolved.display(),
+                        field: field.clone(),
+                        resolved_type: Some(resolved.clone()),
+                    }, field_span.or(self.current_constraint_span)));
+                    let err_ty = self.error_type();
+                    let _ = self.unify_types(&expected_ty, &err_ty);
+                    continue;
+                }};
+            }
             match &resolved {
                 Type::Record(rec) => {
                     if let Some((_, actual_ty, _)) = rec.fields.iter().find(|(n, _, _)| n == &field) {
                         self.unify_types(&expected_ty, actual_ty)?;
                     } else {
-                        return Err(TypeError::NoSuchField {
-                            ty: resolved.display(),
-                            field,
-                            resolved_type: Some(resolved.clone()),
-                        });
+                        no_such_field!();
                     }
                 }
                 Type::Named { name, args } => {
@@ -4031,11 +4010,7 @@ impl<'a> InferCtx<'a> {
                                     let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
                                     self.unify_types(&expected_ty, &substituted_ty)?;
                                 } else {
-                                    return Err(TypeError::NoSuchField {
-                                        ty: resolved.display(),
-                                        field,
-                                        resolved_type: Some(resolved.clone()),
-                                    });
+                                    no_such_field!();
                                 }
                             }
                             crate::TypeDef::Variant { params, constructors } => {
@@ -4051,11 +4026,7 @@ impl<'a> InferCtx<'a> {
                                             let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
                                             self.unify_types(&expected_ty, &substituted_ty)?;
                                         } else {
-                                            return Err(TypeError::NoSuchField {
-                                                ty: resolved.display(),
-                                                field,
-                                                resolved_type: Some(resolved.clone()),
-                                            });
+                                            no_such_field!();
                                         }
                                     }
                                     Some(Constructor::Positional(_, field_types)) => {
@@ -4069,50 +4040,26 @@ impl<'a> InferCtx<'a> {
                                                 let substituted_ty = Self::substitute_type_params(actual_ty, &subst);
                                                 self.unify_types(&expected_ty, &substituted_ty)?;
                                             } else {
-                                                return Err(TypeError::NoSuchField {
-                                                    ty: resolved.display(),
-                                                    field,
-                                                    resolved_type: Some(resolved.clone()),
-                                                });
+                                                no_such_field!();
                                             }
                                         } else {
-                                            return Err(TypeError::NoSuchField {
-                                                ty: resolved.display(),
-                                                field,
-                                                resolved_type: Some(resolved.clone()),
-                                            });
+                                            no_such_field!();
                                         }
                                     }
                                     _ => {
-                                        return Err(TypeError::NoSuchField {
-                                            ty: resolved.display(),
-                                            field,
-                                            resolved_type: Some(resolved.clone()),
-                                        });
+                                        no_such_field!();
                                     }
                                     }
                                 } else {
-                                    return Err(TypeError::NoSuchField {
-                                        ty: resolved.display(),
-                                        field,
-                                        resolved_type: Some(resolved.clone()),
-                                    });
+                                    no_such_field!();
                                 }
                             }
                             _ => {
-                                return Err(TypeError::NoSuchField {
-                                    ty: resolved.display(),
-                                    field,
-                                    resolved_type: Some(resolved.clone()),
-                                });
+                                no_such_field!();
                             }
                         }
                     } else {
-                        return Err(TypeError::NoSuchField {
-                            ty: resolved.display(),
-                            field,
-                            resolved_type: Some(resolved.clone()),
-                        });
+                        no_such_field!();
                     }
                 }
                 Type::Tuple(elems) => {
@@ -4120,29 +4067,17 @@ impl<'a> InferCtx<'a> {
                         if idx < elems.len() {
                             self.unify_types(&expected_ty, &elems[idx])?;
                         } else {
-                            return Err(TypeError::NoSuchField {
-                                ty: resolved.display(),
-                                field,
-                                resolved_type: Some(resolved.clone()),
-                            });
+                            no_such_field!();
                         }
                     } else {
-                        return Err(TypeError::NoSuchField {
-                            ty: resolved.display(),
-                            field,
-                            resolved_type: Some(resolved.clone()),
-                        });
+                        no_such_field!();
                     }
                 }
                 Type::List(_) => {
                     // Lists don't support field access (.0, .1, etc.) -
                     // that's only for tuples. Use list.get(idx) instead.
                     // Must match the solve() HasField handler behavior.
-                    return Err(TypeError::NoSuchField {
-                        ty: resolved.display(),
-                        field,
-                        resolved_type: Some(resolved.clone()),
-                    });
+                    no_such_field!();
                 }
                 Type::Var(_) => {
                     // Still unresolved - re-defer for another pass
@@ -4150,11 +4085,7 @@ impl<'a> InferCtx<'a> {
                 }
                 _ => {
                     // Other types don't support field access
-                    return Err(TypeError::NoSuchField {
-                        ty: resolved.display(),
-                        field,
-                        resolved_type: Some(resolved.clone()),
-                    });
+                    no_such_field!();
                 }
             }
         }
@@ -4678,6 +4609,19 @@ impl<'a> InferCtx<'a> {
             }
         }
         self.field_writes = writes;
+
+        // Field accesses that failed during solving were collected so the
+        // other mistakes were still found (issue #69, bug 11). Nothing else
+        // ended solving, so the earliest of them is the error; the rest stay
+        // for callers that report them all.
+        let mut field_errors = std::mem::take(&mut self.additional_errors);
+        if !field_errors.is_empty() {
+            Self::sort_by_source_position(&mut field_errors);
+            let (first, span) = field_errors.remove(0);
+            self.keep_additional_errors(field_errors);
+            self.mark_error_span(span);
+            return Err(first);
+        }
 
         Ok(())
     }

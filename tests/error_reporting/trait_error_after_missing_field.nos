@@ -1,0 +1,13 @@
+# expect_error: trait_error_after_missing_field.nos:8:9
+# The missing Concat on line 6 is found even though line 7 has a missing
+# field: a failing field access no longer aborts solving, so every
+# independent mistake is reported, earliest first (issue #69, bug 11).
+type P = P { x: Int }
+
+g(ps: List[P]) = {
+    a = ps[0].x ++ "s"
+    b = ps[1].nope
+    show(a) ++ show(b)
+}
+
+main() = g([P(x: 1)])

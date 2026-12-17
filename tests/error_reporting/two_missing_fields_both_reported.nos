@@ -1,0 +1,12 @@
+# expect_error: two_missing_fields_both_reported.nos:7:9
+# Both missing fields are reported, earliest first (issue #69, bug 11).
+# A failing field access used to end solving at the first mistake.
+type P = P { x: Int }
+
+g(ps: List[P]) = {
+    a = ps[0].whiff
+    b = ps[1].nope
+    show(a) ++ show(b)
+}
+
+main() = g([P(x: 1)])
