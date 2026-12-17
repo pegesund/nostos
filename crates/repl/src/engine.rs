@@ -16419,6 +16419,63 @@ mod check_module_tests {
     }
 
     #[test]
+    fn test_every_independent_type_error_in_a_function_is_reported() {
+        // Issue #69, bug 11: both mistakes are marked, at their operators,
+        // and `a + b` is not marked, since it only follows from them.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "g() = {\n    a = String.toInt(\"1\") * 2\n    b = String.toInt(\"2\") * 2\n    a + b\n}\n\nmain() = g()\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let first = code.find(") * 2").unwrap() + 2;
+        let second = code.rfind(") * 2").unwrap() + 2;
+        let follow_on = code.find("a + b").unwrap() + 2;
+        for op in [first, second] {
+            assert!(diags.iter().any(|d| d.message.contains("Option[Int] does not implement Num")
+                    && d.range == Some((op, op + 1))),
+                "expected an error at offset {}, got {:?}", op, diags);
+        }
+        assert!(!diags.iter().any(|d| d.range.map_or(false, |(start, _)| start == follow_on)),
+            "`a + b` only follows from the earlier errors, got {:?}", diags);
+    }
+
+    #[test]
+    fn test_using_an_error_result_twice_reports_only_the_error() {
+        // Issue #69, bug 11: `a` is the result of bad arithmetic. Using it as
+        // a number and as a condition must not give errors about types the
+        // user never wrote. Only line 2 is marked.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "g() = {\n    a = String.toInt(\"1\") * 2\n    b = a + 1\n    e = if a then 1 else 2\n    show(b) ++ show(e)\n}\n\nmain() = g()\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(!diags.is_empty(), "expected the error on line 2");
+        assert!(diags.iter().all(|d| d.line == Some(2)), "diagnostics: {:?}", diags);
+    }
+
+    #[test]
+    fn test_follow_on_use_of_method_on_parameter_is_not_marked() {
+        // Issue #69, bug 11: `n` gets its type after inference. The mistake
+        // on line 2 is marked, and the later use `n + 1` is not.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "g(s: String) = {\n    n = s.toInt() * 2\n    n + 1\n}\n\nmain() = g(\"1\")\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(diags.iter().any(|d| d.line == Some(2)), "diagnostics: {:?}", diags);
+        assert!(!diags.iter().any(|d| d.line == Some(3)), "diagnostics: {:?}", diags);
+    }
+
+    #[test]
+    fn test_two_type_errors_on_one_line_are_both_reported() {
+        // Issue #69, bug 11: the second `toInt` on the line is marked too.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "g(c: List[String]) = show(c[0].toInt() * -1) ++ \",\" ++ show(c[1].toInt() * -1)\n\nmain() = g([\"1\", \"2\"])\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let first = code.find("c[0]").unwrap();
+        let second = code.find("c[1]").unwrap();
+        for start in [first, second] {
+            assert!(diags.iter().any(|d| d.message.contains("Option[Int]")
+                    && d.range.map_or(false, |(s, _)| s == start)),
+                "expected an error at offset {}, got {:?}", start, diags);
+        }
+    }
+
+    #[test]
     fn test_method_on_int_variable() {
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "main() = { me = 42; me.xxx() }";
@@ -21591,6 +21648,26 @@ mod lsp_integration_tests {
         let edited = "use red.*\n\nmain() = {\n    m = Mark(6)\n    match m { Mark(n) -> n + 1, RPlain -> 0 }\n}\n";
         let recompile = engine.recompile_module_with_content("main", edited);
         assert!(recompile.is_ok(), "edited Mark(6) must still resolve to red's Mark(Int): {:?}", recompile.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_every_type_error_in_a_function_after_load_and_edit() {
+        // Issue #69, bug 11, along the LSP path: the project is loaded
+        // clean, then the user's edit adds two mistakes to one function.
+        let dir = create_temp_dir("bug11_two_errors");
+        std::fs::write(dir.join("main.nos"), "g() = 1\n\nmain() = g()\n").unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let edited = "g() = {\n    a = String.toInt(\"1\") * 2\n    b = String.toInt(\"2\") * 2\n    show(a) ++ show(b)\n}\n\nmain() = g()\n";
+        let _ = engine.recompile_module_with_content("main", edited);
+        let diags = engine.check_module_diagnostics("main", edited);
+        let lines: Vec<Option<usize>> = diags.iter()
+            .filter(|d| d.message.contains("Option[Int] does not implement Num"))
+            .map(|d| d.line)
+            .collect();
+        assert!(lines.contains(&Some(2)) && lines.contains(&Some(3)),
+            "expected errors on lines 2 and 3, got {:?}", diags);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

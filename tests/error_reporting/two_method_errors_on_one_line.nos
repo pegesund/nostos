@@ -1,0 +1,6 @@
+# expect_error: two_method_errors_on_one_line.nos:4:61
+# The second of two mistakes on one line is reported, not only the first
+# (issue #69, bug 11).
+g(c: List[String]) = show(c[0].toInt() * -1) ++ "," ++ show(c[1].toInt() * -1)
+
+main() = g(["1", "2"])

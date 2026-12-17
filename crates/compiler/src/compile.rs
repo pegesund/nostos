@@ -1291,6 +1291,14 @@ pub struct Compiler {
     /// these must be verified then (issue #69, bug 2). RefCell: type_check_fn
     /// takes &self.
     last_unknown_retry_names: std::cell::RefCell<Vec<(String, Span)>>,
+    /// Further type errors type_check_fn found in a function besides the
+    /// one it returned: (function, span of the returned error, error).
+    /// compile_all_collecting_errors reports them with that error (issue
+    /// #69, bug 11).
+    extra_type_errors: std::cell::RefCell<Vec<(String, Span, CompileError)>>,
+    /// The other errors of the function whose error compile_all returned,
+    /// in source order. See `take_more_errors`.
+    more_errors: Vec<(CompileError, String, Arc<String>)>,
     /// Current function name being compiled (for self-recursion optimization)
     current_function_name: Option<String>,
     /// When true, compile_fn_def skips qualify_name on the function name.
@@ -1797,6 +1805,8 @@ impl Compiler {
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
+            extra_type_errors: std::cell::RefCell::new(Vec::new()),
+            more_errors: Vec::new(),
             current_function_name: None,
             fn_name_already_qualified: false,
             current_fn_type_params: Vec::new(),
@@ -2563,6 +2573,8 @@ impl Compiler {
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
+            extra_type_errors: std::cell::RefCell::new(Vec::new()),
+            more_errors: Vec::new(),
             current_function_name: None,
             fn_name_already_qualified: false,
             current_fn_type_params: Vec::new(),

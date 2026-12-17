@@ -10,6 +10,7 @@ impl Compiler {
     /// Compile all pending functions.
     /// Returns (error, source_filename, source_code) on failure.
     pub fn compile_all(&mut self) -> Result<(), (CompileError, String, Arc<String>)> {
+        self.more_errors.clear();
         let mut errors = self.compile_all_collecting_errors();
         // Filter out false positive type errors from monomorphized variants that were
         // instantiated with incomplete type information (type variables like ?N in the name).
@@ -30,13 +31,48 @@ impl Compiler {
         }
         // Prioritize DefinitionErrors (e.g., builtin shadowing) over TypeErrors,
         // since DefinitionErrors cause cascading type errors that are confusing.
-        let best_error = errors.into_iter()
-            .min_by_key(|(_, e, _, _)| match e {
+        let best_index = errors.iter().enumerate()
+            .min_by_key(|(_, (_, e, _, _))| match e {
                 CompileError::DefinitionError { .. } => 0,
                 _ => 1,
             })
+            .map(|(i, _)| i)
             .unwrap();
-        let (_fn_name, error, source_name, source) = best_error;
+        let mut rest_errors = errors;
+        let best_error = rest_errors.remove(best_index);
+        let (fn_name, error, source_name, source) = best_error;
+        // The function's other errors, for callers that report them all.
+        // Errors from whole-program inference carry no function name, so the
+        // function is found from where the error is.
+        let function = self.function_containing(error.span());
+        let mut more: Vec<(CompileError, String, Arc<String>)> = rest_errors.into_iter()
+            .filter(|(name, other, other_source_name, _)| {
+                if other_source_name != &source_name {
+                    return false;
+                }
+                match function {
+                    Some((file_id, start, end)) => {
+                        let at = other.span();
+                        at.file_id == file_id && start <= at.start && at.end <= end
+                    }
+                    None => !fn_name.is_empty() && name == &fn_name,
+                }
+            })
+            .map(|(_, e, n, s)| (e, n, s))
+            .collect();
+        more.sort_by_key(|(e, _, _)| e.span().start);
+        // Both checks of a function can report the same error, with type
+        // variables that differ inside but are shown the same.
+        let mut seen: Vec<(Span, String)> = vec![(error.span(), error.to_source_error().message)];
+        more.retain(|(e, _, _)| {
+            let key = (e.span(), e.to_source_error().message);
+            if seen.contains(&key) {
+                return false;
+            }
+            seen.push(key);
+            true
+        });
+        self.more_errors = more;
         // The error is recorded against the function that failed to compile,
         // but its span may point into a DIFFERENT file (e.g. the call site in
         // main.nos of a monomorphization that failed inside lib.nos). Rendering
@@ -50,6 +86,29 @@ impl Compiler {
             }
         };
         Err((error, source_name, source))
+    }
+
+    /// The function whose clauses contain `span`, as (file id, start, end)
+    /// of its clauses together.
+    fn function_containing(&self, span: Span) -> Option<(u32, usize, usize)> {
+        self.fn_asts.values()
+            .filter_map(|def| {
+                let inside = def.clauses.iter().any(|c| c.span.file_id == span.file_id
+                    && c.span.start <= span.start && span.end <= c.span.end);
+                if !inside {
+                    return None;
+                }
+                let start = def.clauses.iter().map(|c| c.span.start).min()?;
+                let end = def.clauses.iter().map(|c| c.span.end).max()?;
+                Some((span.file_id, start, end))
+            })
+            .min_by_key(|(_, start, end)| end - start)
+    }
+
+    /// The other errors of the function whose error the last compile_all
+    /// returned, in source order (issue #69, bug 11).
+    pub fn take_more_errors(&mut self) -> Vec<(CompileError, String, Arc<String>)> {
+        std::mem::take(&mut self.more_errors)
     }
 
     /// Compile all pending functions, collecting all errors.
@@ -138,6 +197,39 @@ impl Compiler {
     /// 1. First pass: compile all functions (some may get placeholder type 'a' for dependencies)
     /// 2. Second pass: re-run HM inference for functions with 'a' in their signatures
     pub fn compile_all_collecting_errors(&mut self) -> Vec<(String, CompileError, String, Arc<String>)> {
+        self.extra_type_errors.borrow_mut().clear();
+        let mut errors = self.compile_all_collecting_errors_inner();
+        // A function can have several independent type errors (issue #69,
+        // bug 11). type_check_fn returns the first and keeps the others.
+        // They are reported only with the error that was returned, since
+        // the check also runs in probes whose errors are thrown away.
+        let extras = std::mem::take(&mut *self.extra_type_errors.borrow_mut());
+        let mut added: Vec<(Span, String)> = Vec::new();
+        for (fn_name, primary_span, extra) in extras {
+            let base_name = fn_name.split('/').next().unwrap_or(&fn_name).to_string();
+            let reported = errors.iter().find(|(name, e, _, _)| {
+                (name == &base_name || name.split('/').next() == Some(base_name.as_str()))
+                    && e.span() == primary_span
+            }).map(|(name, _, source_name, source)| (name.clone(), source_name.clone(), source.clone()));
+            let Some((name, source_name, source)) = reported else { continue };
+            // Not a hard error when reported first either (see the callers
+            // of type_check_fn).
+            if matches!(extra, CompileError::UnresolvedTraitMethod { .. }) {
+                continue;
+            }
+            let key = (extra.span(), extra.to_source_error().message);
+            let duplicate = added.contains(&key)
+                || errors.iter().any(|(_, e, _, _)| e.span() == key.0 && e.to_source_error().message == key.1);
+            if duplicate {
+                continue;
+            }
+            added.push(key);
+            errors.push((name, extra, source_name, source));
+        }
+        errors
+    }
+
+    fn compile_all_collecting_errors_inner(&mut self) -> Vec<(String, CompileError, String, Arc<String>)> {
         let pending = std::mem::take(&mut self.pending_functions);
         let mut errors: Vec<(String, CompileError, String, Arc<String>)> = Vec::new();
 
@@ -1184,7 +1276,30 @@ impl Compiler {
 
             // Solve user constraints - capture trait-bound errors for reporting
             let solve_result = ctx.solve();
+            // Every error the solver found, each with its own span: the one it
+            // returned and the further independent ones it collected (issue
+            // #69, bug 11). Each goes through the same checks.
+            let mut solve_errors: Vec<(nostos_types::TypeError, Option<Span>)> = Vec::new();
             if let Err(ref e) = solve_result {
+                solve_errors.push((e.clone(), ctx.last_error_span()));
+                solve_errors.extend(ctx.take_additional_errors());
+            }
+            // The file of the function an error is in. With several errors,
+            // the first file is not right for all of them. The clause spans
+            // carry the file id (a merged FnDef's own span may not).
+            let source_for_span = |span: Span| -> (String, Arc<String>) {
+                let in_function = user_fns.iter().find(|(_, (fn_def, _, _, _, _, _))| {
+                    fn_def.clauses.iter().any(|c| c.span.file_id == span.file_id
+                        && c.span.start <= span.start && span.end <= c.span.end)
+                });
+                let in_file = || user_fns.iter().find(|(_, (fn_def, _, _, _, _, _))| {
+                    fn_def.clauses.iter().any(|c| c.span.file_id == span.file_id)
+                });
+                in_function.or_else(in_file).or_else(|| user_fns.first())
+                    .map(|(_, (_, _, _, _, source, source_name))| (source_name.clone(), source.clone()))
+                    .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())))
+            };
+            for (e, solve_error_span) in &solve_errors {
                 use nostos_types::TypeError;
                 // Only surface MissingTraitImpl errors for types that can NEVER implement
                 // the trait (tuples, containers, Bool, etc.). User-defined Named types might
@@ -1230,7 +1345,7 @@ impl Compiler {
                             true
                         };
                         if !has_required_bound {
-                            let error_span = ctx.last_error_span().unwrap_or_else(|| Span::new(0, 0));
+                            let error_span = (*solve_error_span).unwrap_or_else(|| Span::new(0, 0));
                             let op_kind = if trait_name == "Ord" { "comparison" } else { "arithmetic" };
                             let compile_error = CompileError::TypeError {
                                 message: format!(
@@ -1240,9 +1355,7 @@ impl Compiler {
                                 ),
                                 span: error_span,
                             };
-                            let (source_name, source) = user_fns.first()
-                                .map(|(_, (_, _, _, _, source, source_name))| (source_name.clone(), source.clone()))
-                                .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())));
+                            let (source_name, source) = source_for_span(error_span);
                             errors.push(("".to_string(), compile_error, source_name, source));
                         }
                     }
@@ -1255,12 +1368,10 @@ impl Compiler {
                         false
                     };
                     if is_definitely_non_implementing {
-                        let error_span = ctx.last_error_span().unwrap_or_else(|| Span::new(0, 0));
+                        let error_span = (*solve_error_span).unwrap_or_else(|| Span::new(0, 0));
                         let compile_error = self.convert_type_error(e.clone(), error_span);
                         // Find the source file for this error span
-                        let (source_name, source) = user_fns.first()
-                            .map(|(_, (_, _, _, _, source, source_name))| (source_name.clone(), source.clone()))
-                            .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())));
+                        let (source_name, source) = source_for_span(error_span);
                         errors.push(("".to_string(), compile_error, source_name, source));
                     }
                 } else if let TypeError::Mismatch { ref expected, ref found } = e {
@@ -1273,11 +1384,9 @@ impl Compiler {
                     let has_type_var = |s: &str| s.contains('?');
                     let is_type_param = |s: &str| s.len() == 1 && s.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false);
                     if !has_type_var(expected) && !has_type_var(found) && !is_type_param(expected) && !is_type_param(found) {
-                        let error_span = ctx.last_error_span().unwrap_or_else(|| Span::new(0, 0));
+                        let error_span = (*solve_error_span).unwrap_or_else(|| Span::new(0, 0));
                         let compile_error = self.convert_type_error(e.clone(), error_span);
-                        let (source_name, source) = user_fns.first()
-                            .map(|(_, (_, _, _, _, source, source_name))| (source_name.clone(), source.clone()))
-                            .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())));
+                        let (source_name, source) = source_for_span(error_span);
                         errors.push(("".to_string(), compile_error, source_name, source));
                     }
                 } else if let TypeError::OccursCheck(ref var, ref ty_str) = e {
@@ -1289,11 +1398,9 @@ impl Compiler {
                     // The per-function type_check_fn pass will catch real cycles.
                     let has_type_var = var.contains('?') || ty_str.contains('?');
                     if !has_type_var {
-                        let error_span = ctx.last_error_span().unwrap_or_else(|| Span::new(0, 0));
+                        let error_span = (*solve_error_span).unwrap_or_else(|| Span::new(0, 0));
                         let compile_error = self.convert_type_error(e.clone(), error_span);
-                        let (source_name, source) = user_fns.first()
-                            .map(|(_, (_, _, _, _, source, source_name))| (source_name.clone(), source.clone()))
-                            .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())));
+                        let (source_name, source) = source_for_span(error_span);
                         errors.push(("".to_string(), compile_error, source_name, source));
                     }
                 } else if let TypeError::NoSuchField { ref ty, ref field, ref resolved_type } = e {
@@ -1320,11 +1427,9 @@ impl Compiler {
                             && !ty.starts_with('?')
                     };
                     if is_builtin_type {
-                        let error_span = ctx.last_error_span().unwrap_or_else(|| Span::new(0, 0));
+                        let error_span = (*solve_error_span).unwrap_or_else(|| Span::new(0, 0));
                         let compile_error = self.convert_type_error(e.clone(), error_span);
-                        let (source_name, source) = user_fns.first()
-                            .map(|(_, (_, _, _, _, source, source_name))| (source_name.clone(), source.clone()))
-                            .unwrap_or_else(|| ("unknown".to_string(), Arc::new(String::new())));
+                        let (source_name, source) = source_for_span(error_span);
                         errors.push(("".to_string(), compile_error, source_name, source));
                     }
                 }

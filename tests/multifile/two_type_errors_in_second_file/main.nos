@@ -1,0 +1,10 @@
+# expect_error: main.nos:8:27
+# Two mistakes in main.nos, which is not the first file of the project.
+# The second is reported too, in the right file (issue #69, bug 11).
+use helper.*
+
+main() = {
+    a = String.toInt("1") * 2
+    b = String.toInt("2") * 2
+    h(a + b)
+}

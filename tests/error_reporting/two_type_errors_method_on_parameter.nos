@@ -1,0 +1,10 @@
+# `s.toInt()` on a parameter is typed only after inference. Both mistakes are reported (issue #69, bug 11).
+# expect_error: two_type_errors_method_on_parameter.nos:6:19
+# The expectation is not on line 1, since an error at 1:1 shows line 1 in its source excerpt.
+g(s: String) = {
+    a = s.toInt() * 2
+    b = s.toInt() * 2
+    a + b
+}
+
+main() = g("1")

@@ -1,0 +1,10 @@
+# expect_error: two_type_errors_second_reported.nos:6:27
+# The second of two independent mistakes in one function is reported too
+# (issue #69, bug 11).
+g() = {
+    a = String.toInt("1") * 2
+    b = String.toInt("2") * 2
+    show(a) ++ show(b)
+}
+
+main() = g()
