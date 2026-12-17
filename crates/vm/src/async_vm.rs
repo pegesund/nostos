@@ -12374,13 +12374,88 @@ impl AsyncProcess {
             );
             return Ok(GcValue::Variant(some_ptr));
         }
+        if let Some((ok_ty, err_ty)) = Self::generic_two_args(type_name, "Result") {
+            let pairs = self.extract_json_object_pairs(&json)?;
+            if pairs.len() != 1 {
+                return Err(RuntimeError::Panic(format!(
+                    "Result json must have exactly one key (Ok or Err), found {}",
+                    pairs.len()
+                )));
+            }
+            let (ctor, payload) = pairs.into_iter().next().unwrap();
+            let inner_ty = match ctor.as_str() {
+                "Ok" => ok_ty,
+                "Err" => err_ty,
+                _ => {
+                    return Err(RuntimeError::Panic(format!(
+                        "Unknown Result constructor: {}", ctor
+                    )))
+                }
+            };
+            let v = self.json_to_primitive(&payload, &inner_ty)?;
+            let (canonical, tag) = match self.lookup_type_info("Result") {
+                Some(tv) => {
+                    let pos = tv.constructors.iter().position(|c| c.name == ctor)
+                        .unwrap_or(usize::from(ctor == "Ok"));
+                    (tv.name.clone(), pos as u16)
+                }
+                None => ("Result".to_string(), u16::from(ctor == "Ok")),
+            };
+            let ptr = self.heap.alloc_variant_with_tag(
+                Arc::new(canonical),
+                Arc::new(ctor),
+                vec![v],
+                tag,
+            );
+            return Ok(GcValue::Variant(ptr));
+        }
+        if let Some((k_ty, v_ty)) = Self::generic_two_args(type_name, "Map") {
+            let pairs = self.extract_json_object_pairs(&json)?;
+            let mut entries = imbl::HashMap::new();
+            for (k, v) in pairs {
+                let key_val = self.json_key_from_string(&k, &k_ty)?;
+                let key = key_val.to_gc_map_key(&self.heap).ok_or_else(|| {
+                    RuntimeError::Panic(format!("Type {} cannot be a Map key from json", k_ty))
+                })?;
+                let val = self.json_to_primitive(&v, &v_ty)?;
+                entries.insert(key, val);
+            }
+            return Ok(GcValue::Map(self.heap.alloc_map(entries)));
+        }
 
         // Look up type info (with suffix fallback for cross-module unqualified names)
         let type_info = self.lookup_type_info(type_name);
 
+        // A generic instantiation like Wrap[Pair] is registered under its base
+        // name: look that up and substitute the type parameters into the
+        // field type names, exactly as the stdlib fromJsonValue does.
+        let mut subst: Option<HashMap<String, String>> = None;
         let type_val = match type_info {
             Some(t) => t,
-            None => return Err(RuntimeError::Panic(format!("Unknown type: {}", type_name))),
+            None => {
+                let instantiated = type_name.find('[').and_then(|open| {
+                    if !type_name.ends_with(']') {
+                        return None;
+                    }
+                    let tv = self.lookup_type_info(&type_name[..open])?;
+                    let args = Self::split_top_level_args(&type_name[open + 1..type_name.len() - 1]);
+                    if tv.type_params.len() != args.len() || args.is_empty() {
+                        return None;
+                    }
+                    subst = Some(tv.type_params.iter().cloned().zip(args).collect());
+                    Some(tv)
+                });
+                match instantiated {
+                    Some(t) => t,
+                    None => return Err(RuntimeError::Panic(format!("Unknown type: {}", type_name))),
+                }
+            }
+        };
+        let field_type = |f: &str| -> String {
+            match &subst {
+                Some(m) => Self::substitute_type_params(f, m),
+                None => f.to_string(),
+            }
         };
 
         // Extract Json object pairs from the json value
@@ -12396,13 +12471,14 @@ impl AsyncProcess {
                     .find(|(k, _)| k == &field.name)
                     .map(|(_, v)| v.clone())
                     .ok_or_else(|| RuntimeError::Panic(format!("Missing field: {}", field.name)))?;
-                let field_value = self.json_to_primitive_with_option(&field_json, &field.type_name)?;
-                is_float.push(field.type_name == "Float" || field.type_name == "Float64" || field.type_name == "Float32");
+                let fty = field_type(&field.type_name);
+                let field_value = self.json_to_primitive_with_option(&field_json, &fty)?;
+                is_float.push(fty == "Float" || fty == "Float64" || fty == "Float32");
                 field_values.push(field_value);
             }
 
             let rec_ptr = self.heap.alloc_record(
-                type_name.to_string(),
+                type_val.name.clone(),
                 type_val.fields.iter().map(|f| f.name.clone()).collect(),
                 field_values,
                 is_float,
@@ -12439,7 +12515,8 @@ impl AsyncProcess {
             } else if ctor.fields.len() == 1 {
                 // Single-field variant: value is directly the field value (no _0 wrapper)
                 let field = &ctor.fields[0];
-                let field_value = self.json_to_primitive_with_option(fields_json, &field.type_name)?;
+                let fty = field_type(&field.type_name);
+                let field_value = self.json_to_primitive_with_option(fields_json, &fty)?;
                 let var_ptr = self.heap.alloc_variant_with_tag(
                     canonical_name,
                     Arc::new(ctor_name.clone()),
@@ -12460,7 +12537,8 @@ impl AsyncProcess {
 
                 let mut field_values = Vec::new();
                 for (i, field) in ctor.fields.iter().enumerate() {
-                    let field_value = self.json_to_primitive_with_option(&array_items[i], &field.type_name)?;
+                    let fty = field_type(&field.type_name);
+                    let field_value = self.json_to_primitive_with_option(&array_items[i], &fty)?;
                     field_values.push(field_value);
                 }
 
@@ -12591,6 +12669,101 @@ impl AsyncProcess {
         }
     }
 
+    /// If `type_name` applies the two-argument generic `want_base` (by final
+    /// path segment), return its two type arguments, split at the top-level
+    /// comma so nested generics stay intact.
+    fn generic_two_args(type_name: &str, want_base: &str) -> Option<(String, String)> {
+        let open = type_name.find('[')?;
+        if !type_name.ends_with(']') {
+            return None;
+        }
+        let head = &type_name[..open];
+        let base = head.rsplit('.').next().unwrap_or(head);
+        if base != want_base {
+            return None;
+        }
+        let inner = &type_name[open + 1..type_name.len() - 1];
+        let mut depth = 0i32;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    return Some((inner[..i].trim().to_string(), inner[i + 1..].trim().to_string()));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Convert a json object key (always a string) to a typed Map key value.
+    fn json_key_from_string(&mut self, key: &str, key_ty: &str) -> Result<GcValue, RuntimeError> {
+        let base = key_ty.rsplit('.').next().unwrap_or(key_ty);
+        match base {
+            "String" => Ok(GcValue::String(self.heap.alloc_string(key.to_string()))),
+            "Int" | "Int64" => key.parse::<i64>().map(GcValue::Int64)
+                .map_err(|_| RuntimeError::Panic(format!("Invalid Int map key in json: {}", key))),
+            "Float" | "Float64" => key.parse::<f64>().map(GcValue::Float64)
+                .map_err(|_| RuntimeError::Panic(format!("Invalid Float map key in json: {}", key))),
+            "Bool" => match key {
+                "true" => Ok(GcValue::Bool(true)),
+                "false" => Ok(GcValue::Bool(false)),
+                _ => Err(RuntimeError::Panic(format!("Invalid Bool map key in json: {}", key))),
+            },
+            _ => Err(RuntimeError::Panic(format!("Map key type {} not supported from json", key_ty))),
+        }
+    }
+
+    /// Split a generic argument list at top-level commas.
+    fn split_top_level_args(inner: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        for (i, c) in inner.char_indices() {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(inner[start..i].trim().to_string());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if start < inner.len() {
+            parts.push(inner[start..].trim().to_string());
+        }
+        parts
+    }
+
+    /// Replace type parameters (whole identifiers only) in a field type name
+    /// with their concrete arguments: T -> Pair turns "List[T]" into
+    /// "List[Pair]" but leaves "Tree" alone.
+    fn substitute_type_params(ty: &str, map: &HashMap<String, String>) -> String {
+        let mut out = String::with_capacity(ty.len());
+        let bytes = ty.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            if c.is_alphanumeric() || c == '_' {
+                let start = i;
+                while i < bytes.len() && ((bytes[i] as char).is_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &ty[start..i];
+                match map.get(word) {
+                    Some(rep) => out.push_str(rep),
+                    None => out.push_str(word),
+                }
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// If `type_name` is an Option application, return the inner type.
     /// Field type names are module-qualified when the record type lives in
     /// another module ("stdlib.list.Option[Int]"), so match on the final
@@ -12672,6 +12845,19 @@ impl AsyncProcess {
                     1,
                 );
                 return Ok(GcValue::Variant(some_ptr));
+            }
+        }
+
+        // Nested Result[T, E] / Map[K, V] targets: delegate raw json objects
+        // to construct_from_json so record fields and container elements of
+        // these types convert too. Already-converted values fall through.
+        if Self::generic_two_args(expected_type, "Result").is_some()
+            || Self::generic_two_args(expected_type, "Map").is_some()
+        {
+            if let GcValue::Variant(p) = json {
+                if self.heap.get_variant(*p).map(|v| v.constructor.as_ref() == "Object").unwrap_or(false) {
+                    return self.construct_from_json(expected_type, json.clone());
+                }
             }
         }
 
