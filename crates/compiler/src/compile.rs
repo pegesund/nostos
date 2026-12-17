@@ -13366,7 +13366,9 @@ impl Compiler {
                 // errors as before.
                 if type_args.is_empty() && args.len() == 1 {
                     if let Expr::Var(ident) = func.as_ref() {
-                        if ident.node == "fromJson" && !self.is_known_function_name("fromJson") {
+                        if matches!(ident.node.as_str(), "fromJson" | "jsonToType" | "makeRecord")
+                            && !self.is_known_function_name(&ident.node)
+                        {
                             if let Some(name) = self
                                 .inferred_expr_types
                                 .get(call_span)
@@ -13382,11 +13384,18 @@ impl Compiler {
                                 let const_idx = self.chunk.add_constant(Value::String(Arc::new(name)));
                                 self.chunk.emit(Instruction::LoadConst(type_reg, const_idx as u16), line);
                                 let dst = self.alloc_reg();
-                                self.chunk.emit(Instruction::Construct(dst, type_reg, arg_reg), line);
+                                if ident.node == "makeRecord" {
+                                    self.chunk.emit(Instruction::MakeRecordDyn(dst, type_reg, arg_reg), line);
+                                } else {
+                                    self.chunk.emit(Instruction::Construct(dst, type_reg, arg_reg), line);
+                                }
                                 return Ok(dst);
                             }
                             return Err(CompileError::TypeError {
-                                message: "cannot infer the target type for fromJson: annotate the result (p: Pt = fromJson(...)) or pass it explicitly (fromJson[Pt](...))".to_string(),
+                                message: format!(
+                                    "cannot infer the target type for {n}: annotate the result (p: Pt = {n}(...)) or pass it explicitly ({n}[Pt](...))",
+                                    n = ident.node
+                                ),
                                 span: *call_span,
                             });
                         }

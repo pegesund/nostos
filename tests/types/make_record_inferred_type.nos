@@ -1,0 +1,13 @@
+# expect: "7"
+# makeRecord without explicit type arguments takes its target type from
+# HM inference, like fromJson.
+
+type Pt = { x: Int, y: Int }
+
+main() = {
+    fields = %{"x": 3, "y": 4}
+    p: Pt = makeRecord(fields)
+    out = show(p.x + p.y)
+    println(out)
+    out
+}
