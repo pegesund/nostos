@@ -1,0 +1,19 @@
+# expect: "[1],[2];<q]"
+# Bounded generic impl with a defaulted parameter used as a function value.
+
+trait Fmt fmt(self, pre: String = "[") -> String end
+
+type Box[T] = Box(T)
+
+Box[T]: Fmt when T: Show
+    fmt(self, pre: String = "[") -> String = {
+        Box(x) = self
+        pre ++ show(x) ++ "]"
+    }
+end
+
+main() = {
+    a = [Box(1), Box(2)].map(fmt).join(",")
+    b = Box("q").fmt(pre: "<")
+    println(a ++ ";" ++ b)
+}

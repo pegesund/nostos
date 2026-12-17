@@ -917,8 +917,12 @@ impl Compiler {
                             format!("/{}", vec!["_"; method.param_count].join(","))
                         };
                         let fn_key = format!("{}{}", method_name, arity_suffix);
+                        // Carry the trait method's required_params: signatures
+                        // re-encoded without it make a defaulted method look
+                        // fixed-arity, so using it as a smaller-arity function
+                        // value (xs.map(fmt)) fails unification.
                         env.insert_function(fn_key, nostos_types::FunctionType {
-                            required_params: None,
+                            required_params: method.required_params,
                             type_params: vec![],
                             params: params.clone(),
                             ret: Box::new(ret.clone()),
@@ -927,7 +931,7 @@ impl Compiler {
                         // Also register bare name
                         if !env.functions.contains_key(method_name) {
                             env.insert_function(method_name.clone(), nostos_types::FunctionType {
-                                required_params: None,
+                                required_params: method.required_params,
                                 type_params: vec![],
                                 params,
                                 ret: Box::new(ret),

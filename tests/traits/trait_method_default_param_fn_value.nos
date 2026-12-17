@@ -1,0 +1,21 @@
+# expect: "1:2;3:4"
+# A trait method with a defaulted parameter used as a bare function value:
+# the batch-inference env must carry required_params (a re-encoded signature
+# without it fails unification), and the compiler must synthesize a wrapper
+# that fills the omitted defaults instead of loading the full-arity impl.
+
+trait Fmt fmt(self, sep: String = ":") -> String end
+
+type P = P(Int, Int)
+
+P: Fmt
+    fmt(self, sep: String = ":") -> String = {
+        P(a, b) = self
+        show(a) ++ sep ++ show(b)
+    }
+end
+
+main() = {
+    xs = [P(1, 2), P(3, 4)]
+    println(xs.map(fmt).join(";"))
+}

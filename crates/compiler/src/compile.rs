@@ -12900,6 +12900,52 @@ impl Compiler {
                                 if let Some(first_param) = ft.params.first() {
                                     if first_param.is_concrete() {
                                         let type_name = first_param.display();
+                                        // The method may have defaulted parameters the
+                                        // use-site omits (fmt(self, sep = ":") used as
+                                        // xs.map(fmt)): the impl's arity is then larger
+                                        // than the HM-inferred function type. Loading the
+                                        // impl directly would call it with too few
+                                        // registers, so synthesize a lambda
+                                        // (p0, ..) => p0.fmt(..) and let the normal
+                                        // method-call compilation fill the defaults.
+                                        // How many params the use-site actually
+                                        // supplies: the leading concrete ones. A
+                                        // defaulted trailing param the context
+                                        // omits stays an unbound var in the
+                                        // inferred type.
+                                        let supplied = ft.params.iter()
+                                            .take_while(|t| t.is_concrete())
+                                            .count();
+                                        let impl_req = self.find_trait_method(&type_name, name)
+                                            .and_then(|f| {
+                                                self.functions.get(&f)
+                                                    .map(|fv| (fv.arity, fv.required_params))
+                                                    .or_else(|| {
+                                                        let pref = format!("{}/", f);
+                                                        self.functions.iter()
+                                                            .find(|(k, _)| k.starts_with(&pref))
+                                                            .map(|(_, fv)| (fv.arity, fv.required_params))
+                                                    })
+                                            });
+                                        if let Some((impl_arity, required)) = impl_req {
+                                            let required = required.unwrap_or(impl_arity);
+                                            if impl_arity > supplied && supplied >= required {
+                                                use nostos_syntax::ast::{CallArg, Pattern};
+                                                let mk_ident = |s: String| nostos_syntax::Spanned::new(s, ident.span);
+                                                let params: Vec<Pattern> = (0..supplied)
+                                                    .map(|i| Pattern::Var(mk_ident(format!("__tmv{}", i))))
+                                                    .collect();
+                                                let recv = Expr::Var(mk_ident("__tmv0".to_string()));
+                                                let args: Vec<CallArg> = (1..supplied)
+                                                    .map(|i| CallArg::Positional(Expr::Var(mk_ident(format!("__tmv{}", i)))))
+                                                    .collect();
+                                                let body = Expr::MethodCall(Box::new(recv), mk_ident(name.clone()), args, ident.span);
+                                                let typed_params: Vec<(String, String)> = ft.params.iter().take(supplied).enumerate()
+                                                    .map(|(i, t)| (format!("__tmv{}", i), t.display()))
+                                                    .collect();
+                                                return self.compile_lambda_with_types(&params, &body, &typed_params);
+                                            }
+                                        }
                                         if let Some(trait_fn) = self.find_trait_method(&type_name, name) {
                                             let arg_types: Vec<Option<String>> = ft.params.iter()
                                                 .map(|t| Some(t.display()))
