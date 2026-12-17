@@ -1,0 +1,7 @@
+# expect_error: cannot infer the target type for fromJson
+use stdlib.json.jsonParse
+
+main() = {
+    x = fromJson(jsonParse("[1,2]"))
+    println("no")
+}

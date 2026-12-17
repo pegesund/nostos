@@ -1,0 +1,17 @@
+# expect: "2;Mixed(7);6"
+# fromJson without explicit type arguments: the target type comes from
+# HM inference (binding annotations), matching the fromJson[T] form.
+
+use stdlib.json.jsonParse
+
+type Pt = Pt { x: Int, y: Int }
+type Mode = Off | Mixed(Int) | Full
+
+main() = {
+    p: Pt = fromJson(jsonParse("{\"Pt\":[1,2]}"))
+    m: Mode = fromJson(jsonParse("{\"Mixed\":7}"))
+    xs: List[Int] = fromJson(jsonParse("[1,2,3]"))
+    out = show(p.y) ++ ";" ++ show(m) ++ ";" ++ show(xs.sum())
+    println(out)
+    out
+}

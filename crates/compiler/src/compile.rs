@@ -6498,6 +6498,15 @@ impl Compiler {
         Ok(name.to_string())
     }
 
+    /// Whether a bare name resolves to any user/stdlib function (so a user
+    /// definition shadows a builtin special form of the same name).
+    fn is_known_function_name(&self, name: &str) -> bool {
+        let resolved = self.resolve_name(name);
+        self.has_function_with_base(&resolved)
+            || self.has_function_with_base(name)
+            || self.imports.contains_key(name)
+    }
+
     /// Check if there's any function with the given base name (ignoring signature suffix).
     fn has_function_with_base(&self, base_name: &str) -> bool {
         // Check compiled functions using O(1) index lookup
@@ -13348,7 +13357,41 @@ impl Compiler {
             }
 
             // Function call
-            Expr::Call(func, type_args, args, _) => {
+            Expr::Call(func, type_args, args, call_span) => {
+                // fromJson(x) without explicit type args: the target type is
+                // whatever HM inferred for this call (e.g. from a binding
+                // annotation `p: Pt = fromJson(...)`). Rewrite to the same
+                // Construct the fromJson[T](x) form emits, using the stored
+                // phase-1 type; without a concrete type it falls through and
+                // errors as before.
+                if type_args.is_empty() && args.len() == 1 {
+                    if let Expr::Var(ident) = func.as_ref() {
+                        if ident.node == "fromJson" && !self.is_known_function_name("fromJson") {
+                            if let Some(name) = self
+                                .inferred_expr_types
+                                .get(call_span)
+                                .filter(|ty| self.is_type_structurally_resolved(ty))
+                                .map(|ty| ty.display())
+                            {
+                                let arg_reg = match &args[0] {
+                                    CallArg::Positional(e) => self.compile_expr_tail(e, false)?,
+                                    CallArg::Named(_, e) => self.compile_expr_tail(e, false)?,
+                                };
+                                let line = self.span_line(*call_span);
+                                let type_reg = self.alloc_reg();
+                                let const_idx = self.chunk.add_constant(Value::String(Arc::new(name)));
+                                self.chunk.emit(Instruction::LoadConst(type_reg, const_idx as u16), line);
+                                let dst = self.alloc_reg();
+                                self.chunk.emit(Instruction::Construct(dst, type_reg, arg_reg), line);
+                                return Ok(dst);
+                            }
+                            return Err(CompileError::TypeError {
+                                message: "cannot infer the target type for fromJson: annotate the result (p: Pt = fromJson(...)) or pass it explicitly (fromJson[Pt](...))".to_string(),
+                                span: *call_span,
+                            });
+                        }
+                    }
+                }
                 self.compile_call(func, type_args, args, is_tail)
             }
 
