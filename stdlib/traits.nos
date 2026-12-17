@@ -64,6 +64,43 @@ pub showElem(c: Char) -> String = "'" ++ show(c) ++ "'"
 
 pub showElem[T: Show](x: T) -> String = show(x)
 
+# Dynamic structural show: the VM routes show(x) here when x is a container
+# whose element types are only known at runtime (receive bindings, catch
+# values) and some nested record/variant has a user Show impl. The per-element
+# show() re-enters the VM's runtime dispatch, so impls apply at any depth.
+# These functions are compiled dynamically (never monomorphized), so they use
+# pattern recursion and natives only - no method calls on dynamic receivers.
+showDynEscape(s: String) -> String =
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+
+pub showElemDyn(x) -> String = {
+    t = typeOf(x)
+    if t == "String" then "\"" ++ showDynEscape(show(x)) ++ "\""
+    else if t == "Char" then "'" ++ show(x) ++ "'"
+    else show(x)
+}
+
+showDynStrs(xs) -> List[String] = match xs {
+    [] -> []
+    [x | rest] -> [showElemDyn(x) | showDynStrs(rest)]
+}
+
+showDynPairStrs(ps) -> List[String] = match ps {
+    [] -> []
+    [(k, v) | rest] -> [showElemDyn(k) ++ ": " ++ showElemDyn(v) | showDynPairStrs(rest)]
+}
+
+pub showDynList(xs) -> String = "[" ++ showDynStrs(xs).join(", ") ++ "]"
+
+pub showDynTuple(t) -> String = {
+    n = t.length()
+    "(" ++ range(0, n).map(i => showElemDyn(t[i])).join(", ") ++ ")"
+}
+
+pub showDynMap(m) -> String = "%{" ++ showDynPairStrs(Map.toList(m)).join(", ") ++ "}"
+
+pub showDynSet(s) -> String = "#{" ++ showDynStrs(Set.toList(s)).sort().join(", ") ++ "}"
+
 # Element-wise list equality through user Eq impls: the native comparison is
 # structural and cannot call user bytecode.
 pub eqListImpl[T: Eq](a: List[T], b: List[T]) -> Bool =

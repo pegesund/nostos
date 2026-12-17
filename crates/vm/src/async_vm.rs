@@ -599,6 +599,66 @@ impl AsyncProcess {
         Some(StepResult::Continue)
     }
 
+    /// Does this runtime value (recursively) contain a record or variant whose
+    /// type has a registered user Show impl? Used to decide whether a dynamic
+    /// show of a container must route through the stdlib dynamic walkers.
+    fn value_contains_user_show(&self, v: &GcValue, impls: &HashMap<String, u32>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let has = |t: &str| impls.contains_key(t) || impls.contains_key(t.rsplit('.').next().unwrap_or(t));
+        match v {
+            GcValue::Variant(p) => self.heap.get_variant(*p).map(|x| has(&x.type_name)).unwrap_or(false),
+            GcValue::Record(p) => self.heap.get_record(*p).map(|x| has(&x.type_name)).unwrap_or(false),
+            GcValue::List(l) => l.iter().any(|e| self.value_contains_user_show(e, impls, depth + 1)),
+            GcValue::Tuple(p) => self.heap.get_tuple(*p)
+                .map(|t| t.items.iter().any(|e| self.value_contains_user_show(e, impls, depth + 1)))
+                .unwrap_or(false),
+            GcValue::Map(p) => self.heap.get_map(*p)
+                .map(|m| m.entries.iter().any(|(k, val)| {
+                    Self::mapkey_contains_user_show(k, impls, depth + 1)
+                        || self.value_contains_user_show(val, impls, depth + 1)
+                }))
+                .unwrap_or(false),
+            GcValue::Set(p) => self.heap.get_set(*p)
+                .map(|s| s.items.iter().any(|k| Self::mapkey_contains_user_show(k, impls, depth + 1)))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn mapkey_contains_user_show(k: &crate::gc::GcMapKey, impls: &HashMap<String, u32>, depth: usize) -> bool {
+        use crate::gc::GcMapKey;
+        if depth > 8 {
+            return false;
+        }
+        let has = |t: &str| impls.contains_key(t) || impls.contains_key(t.rsplit('.').next().unwrap_or(t));
+        match k {
+            GcMapKey::Record { type_name, fields, .. } | GcMapKey::Variant { type_name, fields, .. } => {
+                has(type_name) || fields.iter().any(|f| Self::mapkey_contains_user_show(f, impls, depth + 1))
+            }
+            GcMapKey::Tuple(items) => items.iter().any(|f| Self::mapkey_contains_user_show(f, impls, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// If `arg_val` is a container holding user-Show records/variants, return
+    /// the function index of the stdlib dynamic walker that shows it.
+    fn dynamic_container_show_fn(&self, arg_val: &GcValue) -> Option<u32> {
+        let key = match arg_val {
+            GcValue::List(_) => "__dynList",
+            GcValue::Tuple(_) => "__dynTuple",
+            GcValue::Map(_) => "__dynMap",
+            GcValue::Set(_) => "__dynSet",
+            _ => return None,
+        };
+        let impls = self.shared.show_impls.read().unwrap();
+        if !self.value_contains_user_show(arg_val, &impls, 0) {
+            return None;
+        }
+        impls.get(key).copied()
+    }
+
     fn dispatch_by_base_types(
         funcs: &HashMap<String, Arc<FunctionValue>>,
         func_name: &str,
@@ -4167,6 +4227,24 @@ impl AsyncProcess {
                                 return Ok(StepResult::Continue);
                             }
                         }
+                    } else if let Some(func_idx) = self.dynamic_container_show_fn(&arg_val) {
+                        // Container with user-Show elements: route to the
+                        // stdlib dynamic walker (per-element show re-enters
+                        // this dispatch).
+                        let func = self.shared.function_list.read().unwrap()
+                            .get(func_idx as usize).cloned();
+                        if let Some(func) = func {
+                            let mut registers = self.alloc_registers(func.code.register_count);
+                            registers[0] = arg_val;
+                            self.frames.push(crate::process::CallFrame {
+                                function: func,
+                                ip: 0,
+                                registers,
+                                captures: Arc::from([] as [GcValue; 0]),
+                                return_reg: Some(*dst),
+                            });
+                            return Ok(StepResult::Continue);
+                        }
                     }
                 }
                 let native = self.shared.natives.get(&name)
@@ -4235,6 +4313,24 @@ impl AsyncProcess {
                                 // Don't fall through - we're calling the user function
                                 return Ok(StepResult::Continue);
                             }
+                        }
+                    } else if let Some(func_idx) = self.dynamic_container_show_fn(&arg_val) {
+                        // Container with user-Show elements: route to the
+                        // stdlib dynamic walker (per-element show re-enters
+                        // this dispatch).
+                        let func = self.shared.function_list.read().unwrap()
+                            .get(func_idx as usize).cloned();
+                        if let Some(func) = func {
+                            let mut registers = self.alloc_registers(func.code.register_count);
+                            registers[0] = arg_val;
+                            self.frames.push(crate::process::CallFrame {
+                                function: func,
+                                ip: 0,
+                                registers,
+                                captures: Arc::from([] as [GcValue; 0]),
+                                return_reg: Some(*dst),
+                            });
+                            return Ok(StepResult::Continue);
                         }
                     }
                 }
@@ -13031,6 +13127,20 @@ impl AsyncVM {
             // Match pattern: TypeName.*.show/TypeName where * includes "Show"
             // Function key format: "TypeName.Show.show/TypeName"
             // Also match user-defined Show impls with trait names like "Show"
+            if let Some(rest) = name.strip_prefix("stdlib.traits.showDyn") {
+                // Reserved keys for the dynamic container walkers; "(" etc.
+                // can never collide with a real type name.
+                let key = match rest.split('/').next().unwrap_or(rest) {
+                    "List" => Some("__dynList"),
+                    "Tuple" => Some("__dynTuple"),
+                    "Map" => Some("__dynMap"),
+                    "Set" => Some("__dynSet"),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    show_map.insert(key.to_string(), idx as u32);
+                }
+            }
             if name.contains(".Show.show") {
                 // Extract type name: everything before ".Show.show"
                 let base = if let Some(slash_pos) = name.rfind('/') {

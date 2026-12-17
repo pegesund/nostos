@@ -6735,6 +6735,15 @@ impl Compiler {
     /// direct call stands and the runtime recompile-on-use machinery resolves
     /// it.
     fn enclosing_can_defer_trait_method(&self) -> bool {
+        // The stdlib dynamic show walkers are invoked by the VM with
+        // runtime-typed values and are never monomorphized: they must compile
+        // to dynamic bytecode (native calls with runtime dispatch), so
+        // deferral-to-mono is never allowed inside them.
+        if self.current_function_name.as_deref().is_some_and(|n| {
+            n.starts_with("stdlib.traits.showDyn") || n.starts_with("stdlib.traits.showElemDyn")
+        }) {
+            return false;
+        }
         if self.current_fn_generic_hm || !self.current_fn_type_params.is_empty() {
             return true;
         }
@@ -20030,10 +20039,25 @@ impl Compiler {
                             };
                             // If we're in a function with type params and any has the required trait bound,
                             // this needs monomorphization
-                            let needs_monomorphization = !self.current_fn_type_params.is_empty() &&
+                            let needs_monomorphization = (!self.current_fn_type_params.is_empty() &&
                                 self.current_fn_type_params.iter().any(|tp| {
                                     tp.constraints.iter().any(|b| b.node == required_trait)
-                                });
+                                }))
+                                // HM-generic functions without declared bounds
+                                // (passthrough(x) = show(x)): defer so each
+                                // monomorphized variant sees the concrete type
+                                // and can route containers/structs through user
+                                // impls - but only where deferral is safe.
+                                || (self.current_fn_generic_hm
+                                    && matches!(builtin, "show" | "toString")
+                                    // Inside a monomorphized variant whose arg
+                                    // type is STILL unknown (dynamic callers,
+                                    // e.g. json values), deferring again would
+                                    // only re-fail and leave an empty stub:
+                                    // keep the native call, which dispatches
+                                    // user impls at runtime.
+                                    && !self.current_function_name.as_deref().is_some_and(|n| n.contains('$'))
+                                    && self.enclosing_can_defer_trait_method());
                             if needs_monomorphization {
                                 return Err(CompileError::UnresolvedTraitMethod {
                                     method: qualified_name.clone(),

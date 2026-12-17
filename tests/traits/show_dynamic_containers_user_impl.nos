@@ -1,0 +1,32 @@
+# expect: "(42c, "hi");[1c, 2c];%{"k": 3c};#{(4c, 1)};<[9c]>"
+# show() of containers whose element types are only known at runtime (receive
+# bindings) must dispatch user Show impls: the VM routes such values through
+# the stdlib dynamic walkers. Unbounded generic fns (passthrough) route via
+# per-call monomorphization.
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents) ++ "c"
+end
+
+passthrough(x) = show(x)
+
+main() = {
+    parent = self()
+    pid = spawn(() => {
+        receive { t -> parent <- show(t) }
+        receive { xs -> parent <- show(xs) }
+        receive { m -> parent <- show(m) }
+        receive { s -> parent <- show(s) }
+    })
+    pid <- (Money(cents: 42), "hi")
+    r1 = receive { x -> x }
+    pid <- [Money(cents: 1), Money(cents: 2)]
+    r2 = receive { x -> x }
+    pid <- %{"k": Money(cents: 3)}
+    r3 = receive { x -> x }
+    pid <- #{(Money(cents: 4), 1)}
+    r4 = receive { x -> x }
+    println(r1 ++ ";" ++ r2 ++ ";" ++ r3 ++ ";" ++ r4 ++ ";<" ++ passthrough([Money(cents: 9)]) ++ ">")
+}
