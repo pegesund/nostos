@@ -2398,36 +2398,31 @@ squares = parallelMap([1, 2, 3, 4, 5], x => x * x)
 ## Process Linking
 
 ```nostos
-# Link processes - if one dies, the other is notified
-spawnLink(() => {
-    # If this crashes, parent receives exit message
-    riskyOperation()
-})
-
-# Handle exit messages
-result = receive {
-    ("EXIT", pid, reason) -> "Process " ++ show(pid) ++ " exited: " ++ reason,
-    normalMsg -> handleNormal(normalMsg)
-}
+# spawn_link ties the child's fate to the parent: a crash in the child
+# takes the parent down too (there are no "EXIT" messages to trap).
+# Use it when the child dying should abort the whole computation.
+child = spawn_link(() => riskyOperation())
 ```
+
+A plain `spawn`ed child's crash also aborts the program: the crash is
+reported on stderr and the main process is interrupted (fail-fast by
+design - crashes never pass silently). For crash handling without dying,
+use `spawn_monitor`.
 
 ## Supervisors
 
 ```nostos
-# Restart failed processes
-supervisor(childFn) = {
-    child = spawnLink(childFn)
-
-    match receive() {
-        ("EXIT", _, _) -> {
-            println("Child crashed, restarting...")
-            supervisor(childFn)
-        },
-        msg -> {
-            send(child, msg)
-            supervisor(childFn)
-        }
-    }
+# Restart failed processes with spawn_monitor: the parent receives a
+# DOWN message (ref, pid, reason) when the child exits; reason is
+# "normal" on a clean exit, or the error text on a crash. A monitored
+# child's crash does NOT kill the parent.
+supervise(childFn) = {
+    (pid, ref) = spawn_monitor(childFn)
+    (r, p, reason) = receive { (a, b, c) -> (a, b, c) }
+    if reason != "normal" then {
+        println("Child crashed, restarting...")
+        supervise(childFn)
+    } else ()
 }
 ```
 
