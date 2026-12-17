@@ -1,0 +1,7 @@
+pub type Name = String
+pub type Score = Int
+pub type Scores = Map[Name, Score]
+
+pub best(m: Scores) -> Name = m.keys().sort().head()
+
+pub combine[T: Concat](a: T, b: T) -> T = a ++ b

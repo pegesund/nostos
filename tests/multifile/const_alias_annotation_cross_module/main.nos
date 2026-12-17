@@ -1,0 +1,15 @@
+# expect: "ann;zed!;xx"
+use zalias.*
+
+const champion: Name = "zed"
+
+main() = {
+    m: Scores = %{"ann": 3, "bo": 5}
+    a = best(m)
+    b = combine(champion, "!")
+    n: Name = "x"
+    c = combine(n, n)
+    out = a ++ ";" ++ b ++ ";" ++ c
+    println(out)
+    out
+}

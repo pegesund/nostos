@@ -1,0 +1,5 @@
+# expect_error: annotated as Float but its value has type Int
+# mvar rejects `mvar x: Float = 3`; const must be equally strict.
+const f: Float = 3
+
+main() = println(show(f))

@@ -740,6 +740,8 @@ pub struct MvarDef {
 pub struct ConstDef {
     pub visibility: Visibility,
     pub name: Ident,
+    /// Optional type annotation: `const x: Int = 5`
+    pub ty: Option<TypeExpr>,
     pub value: Expr,  // Must be a literal (validated at compile time)
     pub span: Span,
 }

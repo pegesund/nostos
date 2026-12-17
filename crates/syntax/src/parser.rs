@@ -2514,11 +2514,13 @@ fn const_def() -> impl Parser<Token, ConstDef, Error = Simple<Token>> + Clone {
     visibility
         .then_ignore(just(Token::Const))
         .then(any_ident())  // Allow both lowercase and UPPERCASE names
+        .then(just(Token::Colon).ignore_then(type_expr()).or_not())
         .then_ignore(just(Token::Eq))
         .then(expr())  // We accept any expr but will validate it's a literal at compile time
-        .map_with_span(|((vis, name), value), span| ConstDef {
+        .map_with_span(|(((vis, name), ty), value), span| ConstDef {
             visibility: vis,
             name,
+            ty,
             value,
             span: to_span(span),
         })

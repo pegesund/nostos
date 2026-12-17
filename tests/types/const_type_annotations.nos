@@ -1,0 +1,19 @@
+# expect: "5;2.5;hei;1;2;1;1"
+# Constants accept an optional type annotation, checked exactly like
+# mvar annotations (aliases resolve; no implicit Int->Float).
+
+type Pt = Pt { x: Int, y: Int }
+
+const n: Int = 5
+const f: Float = 2.5
+const s: String = "hei"
+const p: Pt = Pt(x: 1, y: 2)
+const xs: List[Int] = [1, 2]
+const m: Map[String, Int] = %{"a": 1}
+const t: (Int, String) = (1, "x")
+
+main() = {
+    out = show(n) ++ ";" ++ show(f) ++ ";" ++ s ++ ";" ++ show(p.x) ++ ";" ++ show(xs.len()) ++ ";" ++ show(m["a"]) ++ ";" ++ show(t.0)
+    println(out)
+    out
+}

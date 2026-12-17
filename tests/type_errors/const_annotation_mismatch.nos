@@ -1,0 +1,4 @@
+# expect_error: annotated as Int but its value has type String
+const bad: Int = "hei"
+
+main() = println(show(bad))

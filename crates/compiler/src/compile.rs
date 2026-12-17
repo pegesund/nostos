@@ -8591,6 +8591,21 @@ impl Compiler {
                 }
             })?;
 
+        // Check an explicit type annotation against the value's type.
+        if let Some(ty_expr) = &def.ty {
+            let annotated = self.type_expr_to_type(ty_expr);
+            let inferred = self.mvar_init_value_to_type(&value);
+            if !self.const_annotation_compatible(&annotated, &inferred) {
+                return Err(CompileError::TypeError {
+                    message: format!(
+                        "const `{}` is annotated as {} but its value has type {}",
+                        def.name.node, annotated, inferred
+                    ),
+                    span: def.span,
+                });
+            }
+        }
+
         // Register the constant
         self.constants.insert(qualified_name, ConstInfo {
             value,
@@ -8598,6 +8613,54 @@ impl Compiler {
         });
 
         Ok(())
+    }
+
+    /// Whether a const annotation accepts a value of the inferred type.
+    /// Aliases on the annotation resolve first. The check is exact, matching
+    /// mvar's annotated-initializer semantics (an Int literal is not a Float
+    /// or BigInt). Unresolved pieces (type params, vars) are accepted rather
+    /// than guessed at.
+    fn const_annotation_compatible(
+        &self,
+        annotated: &nostos_types::Type,
+        inferred: &nostos_types::Type,
+    ) -> bool {
+        use nostos_types::Type;
+        let annotated = match annotated {
+            Type::Named { name, args } if args.is_empty() => {
+                let resolved = self.resolve_type_alias_name(name);
+                if &resolved != name {
+                    self.type_name_to_type(&resolved)
+                } else {
+                    annotated.clone()
+                }
+            }
+            _ => annotated.clone(),
+        };
+        match (&annotated, inferred) {
+            (Type::Var(_), _) | (_, Type::Var(_)) => true,
+            (Type::TypeParam(_), _) | (_, Type::TypeParam(_)) => true,
+            // Int/Int64 and Float/Float64 are the same type under two names.
+            (Type::Int | Type::Int64, Type::Int | Type::Int64) => true,
+            (Type::Float | Type::Float64, Type::Float | Type::Float64) => true,
+            (Type::List(a), Type::List(b)) => self.const_annotation_compatible(a, b),
+            (Type::Set(a), Type::Set(b)) => self.const_annotation_compatible(a, b),
+            (Type::Map(ak, av), Type::Map(bk, bv)) => {
+                self.const_annotation_compatible(ak, bk)
+                    && self.const_annotation_compatible(av, bv)
+            }
+            (Type::Tuple(xs), Type::Tuple(ys)) => {
+                xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys.iter())
+                        .all(|(a, b)| self.const_annotation_compatible(a, b))
+            }
+            // An empty list literal (element type still a var) fits an
+            // annotated Set too; List-vs-List is covered above via Var.
+            (Type::Set(_), Type::List(e)) if matches!(**e, Type::Var(_)) => true,
+            (a, b) => a == b,
+        }
     }
 
     /// Find the first capitalized bare name in a const initializer that does
