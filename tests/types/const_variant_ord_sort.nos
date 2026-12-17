@@ -1,0 +1,20 @@
+# expect: "7;[Off, Mixed(7), Full];true"
+# A const variant value must carry its declaration-order tag so Ord and
+# sort agree with directly constructed variants.
+
+type Mode = Off | Mixed(Int) | Full
+
+const blend = Mixed(7)
+
+main() = {
+    a = match blend {
+        Off -> 0
+        Mixed(n) -> n
+        Full -> 99
+    }
+    b = show([Full, blend, Off].sort())
+    c = show(Off < blend && blend < Full)
+    out = show(a) ++ ";" ++ b ++ ";" ++ c
+    println(out)
+    out
+}

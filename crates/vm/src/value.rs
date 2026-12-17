@@ -1076,6 +1076,9 @@ pub struct VariantValue {
     pub fields: Vec<Value>,
     /// Named fields (if any)
     pub named_fields: Option<HashMap<String, Value>>,
+    /// Declaration-order constructor index (0-based), for Ord comparison.
+    /// 0 when unknown (runtime-built variants without type context).
+    pub tag_index: u16,
 }
 
 /// Debug symbol information for a local variable.

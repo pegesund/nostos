@@ -863,6 +863,7 @@ impl SendableValue {
                 constructor: Arc::new(var.constructor.clone()),
                 fields: var.fields.iter().map(|v| v.to_value()).collect(),
                 named_fields: None,
+                tag_index: var.tag_index,
             })),
             SendableValue::Map(entries) => {
                 let map: std::collections::HashMap<crate::value::MapKey, Value> = entries

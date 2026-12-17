@@ -1,0 +1,3 @@
+pub type Mode = Off | Mixed(Int) | Full
+
+pub const blend = Mixed(7)

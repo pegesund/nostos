@@ -36,6 +36,7 @@ fn map_key_to_value(k: &crate::value::MapKey) -> Value {
             constructor: std::sync::Arc::new(constructor.clone()),
             fields: fields.iter().map(map_key_to_value).collect(),
             named_fields: None,
+            tag_index: 0, // map keys compare by hash/eq, not declaration order
         })),
     }
 }
@@ -128,6 +129,8 @@ pub enum CachedValue {
         type_name: String,
         constructor: String,
         fields: Vec<CachedValue>,
+        #[serde(default)]
+        tag_index: u16,
     },
     // A map constant: entries as (key, value) pairs; keys are rebuilt into
     // map keys on load.
@@ -383,6 +386,7 @@ impl CachedValue {
                     type_name: (*v.type_name).clone(),
                     constructor: (*v.constructor).clone(),
                     fields: fields?,
+                    tag_index: v.tag_index,
                 })
             }
             Value::Map(entries) => {
@@ -465,12 +469,13 @@ impl CachedValue {
                     mutable_fields: mutable_fields.clone(),
                 }))
             }
-            CachedValue::Variant { type_name, constructor, fields } => {
+            CachedValue::Variant { type_name, constructor, fields, tag_index } => {
                 Value::Variant(Arc::new(crate::value::VariantValue {
                     type_name: Arc::new(type_name.clone()),
                     constructor: Arc::new(constructor.clone()),
                     fields: fields.iter().map(|f| f.to_value()).collect(),
                     named_fields: None,
+                    tag_index: *tag_index,
                 }))
             }
             CachedValue::Map(pairs) => {

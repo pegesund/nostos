@@ -3282,6 +3282,7 @@ impl Heap {
                         constructor: Arc::clone(&var.constructor),
                         fields: var.fields.clone(),
                         named_fields: var.named_fields.clone(),
+                        tag_index: var.tag_index,
                     });
                     GcValue::ReactiveVariant(Arc::new(ReactiveVariantValue::new(
                         rv.type_name.clone(),
@@ -3546,6 +3547,7 @@ impl Heap {
                         constructor: Arc::clone(&var.constructor),
                         fields: var.fields.clone(),
                         named_fields: var.named_fields.clone(),
+                        tag_index: var.tag_index,
                     });
                     GcValue::ReactiveVariant(Arc::new(ReactiveVariantValue::new(
                         rv.type_name.clone(),
@@ -3766,8 +3768,8 @@ impl Heap {
             // Variant - convert fields
             Value::Variant(v) => {
                 let gc_fields: Vec<GcValue> = v.fields.iter().map(|f| self.value_to_gc(f)).collect();
-                let ptr =
-                    self.alloc_variant(Arc::clone(&v.type_name), Arc::clone(&v.constructor), gc_fields);
+                let ptr = self.alloc_variant_with_tag(
+                    Arc::clone(&v.type_name), Arc::clone(&v.constructor), gc_fields, v.tag_index);
                 GcValue::Variant(ptr)
             }
 
@@ -3990,6 +3992,7 @@ impl Heap {
                     constructor: Arc::new(variant.constructor.to_string()),
                     fields,
                     named_fields: None,
+                    tag_index: variant.tag_index,
                 }))
             }
 
@@ -4150,6 +4153,7 @@ fn shared_value_to_value(value: &SharedMapValue) -> Value {
                 constructor: Arc::new(constructor.clone()),
                 fields: values,
                 named_fields: None,
+                tag_index: 0, // SharedMapValue carries no declaration order
             }))
         }
         SharedMapValue::Map(map) => {

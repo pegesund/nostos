@@ -29417,7 +29417,7 @@ scope_depth: self.block_depth,
                 }
                 Value::Map(Arc::new(map))
             }
-            MvarInitValue::Variant { type_name, constructor, fields, .. } => {
+            MvarInitValue::Variant { type_name, constructor, fields, tag_index } => {
                 let field_values: Vec<Value> = fields.iter()
                     .map(|(_, v)| self.const_init_to_value(v))
                     .collect::<Option<Vec<_>>>()?;
@@ -29426,6 +29426,7 @@ scope_depth: self.block_depth,
                     constructor: Arc::new(constructor.clone()),
                     fields: field_values,
                     named_fields: None,
+                    tag_index: *tag_index,
                 }))
             }
             MvarInitValue::Record(name, fields) => {
@@ -29440,13 +29441,10 @@ scope_depth: self.block_depth,
                         TypeInfoKind::Variant { constructors } => constructors,
                         _ => return None,
                     };
-                    if ctors.iter().any(|(c, _)| c == name || c == local) {
-                        Some((*ty_name).clone())
-                    } else {
-                        None
-                    }
+                    let idx = ctors.iter().position(|(c, _)| c == name || c == local)?;
+                    Some(((*ty_name).clone(), idx as u16))
                 });
-                if let Some(parent_type) = parent {
+                if let Some((parent_type, tag_index)) = parent {
                     let field_values: Vec<Value> = fields.iter()
                         .map(|(_, v)| self.const_init_to_value(v))
                         .collect::<Option<Vec<_>>>()?;
@@ -29455,6 +29453,7 @@ scope_depth: self.block_depth,
                         constructor: Arc::new(local.to_string()),
                         fields: field_values,
                         named_fields: None,
+                        tag_index,
                     }))
                 } else {
                     let resolved = self.resolve_name(name);

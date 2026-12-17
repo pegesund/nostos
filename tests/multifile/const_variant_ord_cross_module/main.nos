@@ -1,0 +1,8 @@
+# expect: "[Off, Mixed(7), Full];true"
+use zmode.*
+
+main() = {
+    out = show([Full, blend, Off].sort()) ++ ";" ++ show(Off < blend)
+    println(out)
+    out
+}

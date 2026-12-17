@@ -5077,6 +5077,7 @@ impl AsyncProcess {
                                     constructor: Arc::new(var_data.constructor.to_string()),
                                     fields: var_data.fields.iter().map(|f| self.heap.gc_to_value(f)).collect(),
                                     named_fields: None,
+                                    tag_index: var_data.tag_index,
                                 });
                                 rv.set(new_value_variant);
                             }
@@ -6962,6 +6963,7 @@ impl AsyncProcess {
                     constructor: Arc::new(constructor),
                     fields: value_fields,
                     named_fields: None,
+                    tag_index: 0, // reactive variants carry no declaration order here
                 });
                 // Create the reactive variant cell
                 let reactive_variant = Arc::new(ReactiveVariantValue::new(
