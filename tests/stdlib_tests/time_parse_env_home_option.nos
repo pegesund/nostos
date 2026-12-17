@@ -1,0 +1,16 @@
+# expect: "2024-03-15;2024;3;none;true"
+# Time.parse and Env.home are documented as returning Option but returned
+# bare Int/String (Unit on failure), so Some/None matches panicked
+# "Non-exhaustive match" - the Env.get disease (probe row 802) in two more
+# natives. Both now allocate real stdlib.list.Option variants.
+
+main() = {
+    ts = Time.parse("2024-03-15 10:30:00", "%Y-%m-%d %H:%M:%S")
+    r = match ts {
+        Some(t) -> Time.formatUtc(t, "%Y-%m-%d") ++ ";" ++ show(Time.year(t)) ++ ";" ++ show(Time.month(t))
+        None -> "parse-failed"
+    }
+    bad = match Time.parse("not a date", "%Y-%m-%d") { Some(_) -> "bad"; None -> "none" }
+    h = match Env.home() { Some(p) -> p.length() > 0; None -> false }
+    println(r ++ ";" ++ bad ++ ";" ++ show(h))
+}

@@ -15040,9 +15040,17 @@ impl AsyncVM {
                 };
                 match (s, fmt) {
                     (Some(s), Some(fmt)) => {
+                        let option_type = Arc::new("stdlib.list.Option".to_string());
                         match NaiveDateTime::parse_from_str(&s, &fmt) {
-                            Ok(dt) => Ok(GcValue::Int64(dt.and_utc().timestamp_millis())),
-                            Err(_) => Ok(GcValue::Unit) // Return None/Unit on parse failure
+                            Ok(dt) => {
+                                let v = GcValue::Int64(dt.and_utc().timestamp_millis());
+                                let ptr = heap.alloc_variant(option_type, Arc::new("Some".to_string()), vec![v]);
+                                Ok(GcValue::Variant(ptr))
+                            }
+                            Err(_) => {
+                                let ptr = heap.alloc_variant(option_type, Arc::new("None".to_string()), vec![]);
+                                Ok(GcValue::Variant(ptr))
+                            }
                         }
                     },
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
@@ -15478,9 +15486,17 @@ impl AsyncVM {
             name: "Env.home".to_string(),
             arity: 0,
             func: Box::new(|_args, heap| {
+                let option_type = Arc::new("stdlib.list.Option".to_string());
                 match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-                    Ok(home) => Ok(GcValue::String(heap.alloc_string(home))),
-                    Err(_) => Ok(GcValue::Unit) // Return None if not found
+                    Ok(home) => {
+                        let s = GcValue::String(heap.alloc_string(home));
+                        let ptr = heap.alloc_variant(option_type, Arc::new("Some".to_string()), vec![s]);
+                        Ok(GcValue::Variant(ptr))
+                    }
+                    Err(_) => {
+                        let ptr = heap.alloc_variant(option_type, Arc::new("None".to_string()), vec![]);
+                        Ok(GcValue::Variant(ptr))
+                    }
                 }
             }),
         }));
