@@ -1,0 +1,11 @@
+# expect_error: unclosed_paren_mid_block_position.nos:7:55
+# An unclosed `(` in a block is reported right after the last token of its
+# line, where the `)` is missing, not at the next line or the `}` (issue #64).
+describe(p) = {
+    name = p.0
+    age = p.1
+    println("Name: " ++ name ++ ", age: " ++ show(age)
+    age * 2
+}
+
+main() = describe(("Kari", 41))

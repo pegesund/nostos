@@ -273,15 +273,9 @@ impl NostosLanguageServer {
         trace!("Check result for {}: {:?}", module_name, result);
 
         // Build diagnostics from the check result
-        let error_diagnostics: Vec<Diagnostic> = result.iter().map(|d| {
-            Diagnostic {
-                range: Self::check_diagnostic_range(d, content),
-                severity: Some(DiagnosticSeverity::ERROR),
-                message: d.message.clone(),
-                source: Some("nostos".to_string()),
-                ..Default::default()
-            }
-        }).collect();
+        let error_diagnostics: Vec<Diagnostic> = result.iter()
+            .map(|d| Self::check_diagnostic_to_lsp(d, content, uri))
+            .collect();
 
         // Filter out cascading import errors from failed modules
         let error_diagnostics = Self::filter_cascading_import_errors(error_diagnostics, &failed_modules, &unanalyzed_modules);
@@ -453,6 +447,25 @@ impl NostosLanguageServer {
 
             self.file_errors.insert(uri.clone(), error_diagnostics.clone());
             self.client.publish_diagnostics(uri, error_diagnostics, None).await;
+        }
+    }
+
+    /// LSP diagnostic for an error from the pre-compile check. Places that
+    /// belong to the same error become related information.
+    fn check_diagnostic_to_lsp(diag: &nostos_repl::CheckDiagnostic, content: &str, uri: &Uri) -> Diagnostic {
+        let related: Vec<DiagnosticRelatedInformation> = diag.related.iter()
+            .map(|r| DiagnosticRelatedInformation {
+                location: Location { uri: uri.clone(), range: Self::check_diagnostic_range(r, content) },
+                message: r.message.clone(),
+            })
+            .collect();
+        Diagnostic {
+            range: Self::check_diagnostic_range(diag, content),
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: diag.message.clone(),
+            source: Some("nostos".to_string()),
+            related_information: if related.is_empty() { None } else { Some(related) },
+            ..Default::default()
         }
     }
 
@@ -916,15 +929,9 @@ impl LanguageServer for NostosLanguageServer {
                                         None => vec![],
                                     }
                                 };
-                                let mut diagnostics: Vec<Diagnostic> = check_diags.iter().map(|d| {
-                                    Diagnostic {
-                                        range: Self::check_diagnostic_range(d, &content),
-                                        severity: Some(DiagnosticSeverity::ERROR),
-                                        message: d.message.clone(),
-                                        source: Some("nostos".to_string()),
-                                        ..Default::default()
-                                    }
-                                }).collect();
+                                let mut diagnostics: Vec<Diagnostic> = check_diags.iter()
+                                    .map(|d| Self::check_diagnostic_to_lsp(d, &content, &uri))
+                                    .collect();
                                 if diagnostics.is_empty() {
                                     // The check pass found nothing: keep the
                                     // original load error for the file.
@@ -5376,7 +5383,7 @@ mod tests {
     use super::*;
 
     fn check_diag(line: usize, range: Option<(usize, usize)>) -> nostos_repl::CheckDiagnostic {
-        nostos_repl::CheckDiagnostic { line: Some(line), range, message: "m".to_string() }
+        nostos_repl::CheckDiagnostic { line: Some(line), range, message: "m".to_string(), related: Vec::new() }
     }
 
     #[test]

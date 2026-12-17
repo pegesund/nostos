@@ -185,11 +185,15 @@ pub struct CheckDiagnostic {
     /// to. `None` when only the line is known.
     pub range: Option<(usize, usize)>,
     pub message: String,
+    /// Places that belong to the same error, such as the opener of an
+    /// unclosed delimiter. Editors show them as related information, not
+    /// as errors of their own.
+    pub related: Vec<CheckDiagnostic>,
 }
 
 impl CheckDiagnostic {
     fn without_location(message: &str) -> Self {
-        Self { line: None, range: None, message: message.to_string() }
+        Self { line: None, range: None, message: message.to_string(), related: Vec::new() }
     }
 }
 
@@ -210,7 +214,7 @@ struct CheckLocation {
 
 impl CheckLocation {
     fn error(&self, message: String) -> CheckDiagnostic {
-        CheckDiagnostic { line: Some(self.line), range: self.range, message }
+        CheckDiagnostic { line: Some(self.line), range: self.range, message, related: Vec::new() }
     }
 }
 
@@ -7097,8 +7101,16 @@ impl ReplEngine {
             // Convert raw parse errors to SourceErrors and return ALL of them
             let source_errors = parse_errors_to_source_errors(&errors);
             if !source_errors.is_empty() {
+                // A secondary label (such as the opener of an unclosed
+                // delimiter) goes with its error as related information.
                 return (source_errors.iter()
-                    .map(|err| locate(err.span).error(err.message.clone()))
+                    .map(|err| {
+                        let mut diagnostic = locate(err.span).error(err.message.clone());
+                        diagnostic.related = err.labels.iter()
+                            .map(|(span, label)| locate(*span).error(label.clone()))
+                            .collect();
+                        diagnostic
+                    })
                     .collect(), None);
             }
             return (vec![CheckDiagnostic::without_location("Parse error")], None);
@@ -16336,6 +16348,25 @@ mod check_module_tests {
         assert!(diags.iter().any(|d| d.message.contains("nonexistent")
                 && d.range == Some((start, start + "nonexistent".len()))),
             "diagnostics: {:?}", diags);
+    }
+
+    #[test]
+    fn test_unclosed_paren_marks_missing_closer_and_opener() {
+        // Issue #64: the editor marks the end of the line where the `)` is
+        // missing, and the `(` that is never closed.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "describe(p) = {\n    age = p.1\n    println(\"age: \" ++ show(age)\n    age * 2\n}\n\nmain() = describe((\"Kari\", 41))\n";
+        let diags = engine.check_module_diagnostics("", code);
+        // One error. The opener is related information, not an error of
+        // its own.
+        assert_eq!(diags.len(), 1, "diagnostics: {:?}", diags);
+        let missing_at = code.find("show(age)").unwrap() + "show(age)".len();
+        assert_eq!(diags[0].message, "missing `)`");
+        assert_eq!(diags[0].line, Some(3));
+        assert_eq!(diags[0].range.map(|r| r.0), Some(missing_at), "diagnostics: {:?}", diags);
+        assert_eq!(diags[0].related.len(), 1, "diagnostics: {:?}", diags);
+        assert_eq!(diags[0].related[0].message, "unclosed `(`");
+        assert_eq!(diags[0].related[0].range.map(|r| r.0), Some(code.find("println(").unwrap() + 7), "diagnostics: {:?}", diags);
     }
 
     #[test]

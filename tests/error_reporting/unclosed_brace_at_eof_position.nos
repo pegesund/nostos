@@ -1,0 +1,8 @@
+# expect_error: unclosed_brace_at_eof_position.nos:6:10
+# A `{` left open to the end of the file is reported after the last line of
+# its body, found from the indentation of the next definition (issue #64).
+f() = {
+    x = 1
+    x + 1
+
+main() = f()

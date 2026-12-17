@@ -1,0 +1,11 @@
+# expect_error: unclosed_paren_in_match_arm_position.nos:6:30
+# An unclosed `(` in a match arm inside a lambda is reported at the end of
+# the arm, where the `)` is missing, not at the lambda's `=>` (issue #64).
+labels(xs) = xs.map(n => {
+    match n % 3 {
+        0 -> "fizz" ++ show(n
+        _ -> show(n)
+    }
+})
+
+main() = labels([1, 2, 3]).length()

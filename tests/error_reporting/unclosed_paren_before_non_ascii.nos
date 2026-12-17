@@ -1,0 +1,8 @@
+# expect_error: unclosed_paren_before_non_ascii.nos:6:14
+# A non-breaking space follows the last token on the line where the `)`
+# is missing. The error is reported there, and the CLI does not panic
+# (issue #64).
+main() = {
+    x = foo(1 
+    x
+}
