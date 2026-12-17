@@ -1,0 +1,19 @@
+# expect: "3;105;100"
+# mvar maps with sized-int keys and BigInt values: the shared-map key
+# and value paths must keep the numeric types intact (they used to
+# widen Int8 keys/values to Int64, so lookups missed or arithmetic
+# mixed types).
+
+mvar inventory: Map[String, Int8] = %{"a": 1i8}
+mvar sums: Map[Int8, BigInt] = %{1i8: 100n}
+
+main() = {
+    inventory = inventory.insert("b", 2i8)
+    a = inventory["b"] + 1i8
+    sums = sums.insert(2i8, 5n)
+    b = sums[1i8] + sums[2i8]
+    c = sums[1i8]
+    out = show(a) ++ ";" ++ show(b) ++ ";" ++ show(c)
+    println(out)
+    out
+}

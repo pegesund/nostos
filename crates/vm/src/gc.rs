@@ -2847,16 +2847,18 @@ impl Heap {
             GcValue::Unit => SharedMapValue::Unit,
             GcValue::Bool(b) => SharedMapValue::Bool(*b),
             GcValue::Char(c) => SharedMapValue::Char(*c),
-            GcValue::Int8(n) => SharedMapValue::Int64(*n as i64),
-            GcValue::Int16(n) => SharedMapValue::Int64(*n as i64),
-            GcValue::Int32(n) => SharedMapValue::Int64(*n as i64),
+            GcValue::Int8(n) => SharedMapValue::Int8(*n),
+            GcValue::Int16(n) => SharedMapValue::Int16(*n),
+            GcValue::Int32(n) => SharedMapValue::Int32(*n),
             GcValue::Int64(n) => SharedMapValue::Int64(*n),
-            GcValue::UInt8(n) => SharedMapValue::Int64(*n as i64),
-            GcValue::UInt16(n) => SharedMapValue::Int64(*n as i64),
-            GcValue::UInt32(n) => SharedMapValue::Int64(*n as i64),
-            GcValue::UInt64(n) => SharedMapValue::Int64(*n as i64),
-            GcValue::Float32(f) => SharedMapValue::Float64(*f as f64),
+            GcValue::UInt8(n) => SharedMapValue::UInt8(*n),
+            GcValue::UInt16(n) => SharedMapValue::UInt16(*n),
+            GcValue::UInt32(n) => SharedMapValue::UInt32(*n),
+            GcValue::UInt64(n) => SharedMapValue::UInt64(*n),
+            GcValue::Float32(f) => SharedMapValue::Float32(*f),
             GcValue::Float64(f) => SharedMapValue::Float64(*f),
+            GcValue::BigInt(ptr) => SharedMapValue::BigInt(self.get_bigint(*ptr)?.value.clone()),
+            GcValue::Decimal(d) => SharedMapValue::Decimal(*d),
             GcValue::Pid(p) => SharedMapValue::Pid(*p),
             GcValue::String(ptr) => {
                 let s = self.get_string(*ptr)?;
@@ -2932,7 +2934,7 @@ impl Heap {
                 SharedMapValue::Float32Array(arr.items.clone())
             }
             // Types that can't be shared
-            GcValue::Decimal(_) | GcValue::BigInt(_) | GcValue::Array(_) |
+            GcValue::Array(_) |
             GcValue::Closure(_, _) | GcValue::Function(_) | GcValue::NativeFunction(_) |
             GcValue::Ref(_) | GcValue::Type(_) | GcValue::Pointer(_) |
             GcValue::Int64List(_) | GcValue::Buffer(_) | GcValue::NativeHandle(_) |

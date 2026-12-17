@@ -1,0 +1,13 @@
+# expect: "one;three"
+# Maps with sized-int keys crossing a process boundary keep their key
+# types (the sendable key path used to widen Int8 to Int64).
+
+main() = {
+    me = self()
+    m = %{1i8: "one"}
+    spawn(() => send(me, %{3i8: "three"}))
+    rm = receive { x -> x }
+    out = m[1i8] ++ ";" ++ rm[3i8]
+    println(out)
+    out
+}

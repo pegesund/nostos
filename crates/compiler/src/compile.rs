@@ -5616,6 +5616,10 @@ impl Compiler {
 
         Some(AstValue::new(match key {
             SendableMapKey::Int64(n) => AstKind::Int(*n),
+            // Sized int keys have no distinct AST literal form here.
+            SendableMapKey::Int8(_) | SendableMapKey::Int16(_) | SendableMapKey::Int32(_)
+            | SendableMapKey::UInt8(_) | SendableMapKey::UInt16(_) | SendableMapKey::UInt32(_)
+            | SendableMapKey::UInt64(_) => return None,
             SendableMapKey::String(s) => AstKind::String(s.clone()),
             SendableMapKey::Bool(b) => AstKind::Bool(*b),
             SendableMapKey::Char(c) => AstKind::Char(*c),
