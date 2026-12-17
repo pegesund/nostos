@@ -8583,6 +8583,17 @@ impl Compiler {
                         span: def.span,
                     };
                 }
+                // Division/remainder by a constant zero folds to None; name
+                // it instead of calling the operation unsupported.
+                if self.const_expr_divides_by_zero(&def.value) {
+                    return CompileError::TypeError {
+                        message: format!(
+                            "const `{}` divides by zero",
+                            def.name.node
+                        ),
+                        span: def.span,
+                    };
+                }
                 // Describe the offending expression by kind, never by its
                 // AST debug dump (spans and node names are compiler internals).
                 let kind = match &def.value {
@@ -8674,6 +8685,40 @@ impl Compiler {
             // annotated Set too; List-vs-List is covered above via Var.
             (Type::Set(_), Type::List(e)) if matches!(**e, Type::Var(_)) => true,
             (a, b) => a == b,
+        }
+    }
+
+    /// Whether a const initializer contains a division or remainder whose
+    /// right side evaluates to a constant integer zero - for error reporting.
+    fn const_expr_divides_by_zero(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::BinOp(l, op, r, _) => {
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    use MvarInitValue as V;
+                    if matches!(
+                        self.eval_const_expr(r),
+                        Some(
+                            V::Int(0) | V::Int8(0) | V::Int16(0) | V::Int32(0)
+                            | V::UInt8(0) | V::UInt16(0) | V::UInt32(0) | V::UInt64(0)
+                        )
+                    ) {
+                        return true;
+                    }
+                }
+                self.const_expr_divides_by_zero(l) || self.const_expr_divides_by_zero(r)
+            }
+            Expr::UnaryOp(_, inner, _) => self.const_expr_divides_by_zero(inner),
+            Expr::Tuple(items, _) | Expr::List(items, _, _) => {
+                items.iter().any(|e| self.const_expr_divides_by_zero(e))
+            }
+            Expr::Map(pairs, _) => pairs
+                .iter()
+                .any(|(k, v)| self.const_expr_divides_by_zero(k) || self.const_expr_divides_by_zero(v)),
+            Expr::Record(_, fields, _) => fields.iter().any(|f| match f {
+                RecordField::Positional(e) => self.const_expr_divides_by_zero(e),
+                RecordField::Named(_, e) => self.const_expr_divides_by_zero(e),
+            }),
+            _ => false,
         }
     }
 

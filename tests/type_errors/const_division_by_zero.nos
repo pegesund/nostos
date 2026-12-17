@@ -1,0 +1,4 @@
+# expect_error: divides by zero
+const q = 1 / 0
+
+main() = println(show(q))
