@@ -22606,10 +22606,26 @@ impl Compiler {
         // Compile the specialized function in the original module context
         if let Err(e) = self.compile_fn_def(&specialized_def) {
             // Remove the placeholder to avoid runtime crash on empty code
-            self.functions.remove(&mangled_name);
+            // Removing the list ENTRY would shift every index assigned after
+            // this one (helpers and monos compiled nested inside this body),
+            // silently corrupting their already-emitted CallDirect sites.
+            // Instead retire the slot in place under a dead name that dynamic
+            // dispatch can never pick, keeping all other indices stable.
+            let placeholder = self.functions.remove(&mangled_name);
             self.function_indices.remove(&mangled_name);
             if let Some(pos) = self.function_list.iter().position(|n| n == &mangled_name) {
-                self.function_list.remove(pos);
+                let dead = format!("__dead${}", mangled_name);
+                if let Some(ph) = placeholder {
+                    self.functions.insert(dead.clone(), ph);
+                }
+                self.function_list[pos] = dead;
+            }
+            let base = mangled_name.split('/').next().unwrap_or(&mangled_name).to_string();
+            if let Some(set) = self.functions_by_base.get_mut(&base) {
+                set.remove(&mangled_name);
+            }
+            if let Some(set) = self.function_variants.get_mut(fn_base) {
+                set.remove(&mangled_name);
             }
             // Restore context even on error to avoid corrupting caller's state
             self.param_types = saved_param_types;
@@ -22824,10 +22840,26 @@ impl Compiler {
 
         // Compile the specialized function
         if let Err(e) = self.compile_fn_def(&specialized_def) {
-            self.functions.remove(&mangled_name);
+            // Removing the list ENTRY would shift every index assigned after
+            // this one (helpers and monos compiled nested inside this body),
+            // silently corrupting their already-emitted CallDirect sites.
+            // Instead retire the slot in place under a dead name that dynamic
+            // dispatch can never pick, keeping all other indices stable.
+            let placeholder = self.functions.remove(&mangled_name);
             self.function_indices.remove(&mangled_name);
             if let Some(pos) = self.function_list.iter().position(|n| n == &mangled_name) {
-                self.function_list.remove(pos);
+                let dead = format!("__dead${}", mangled_name);
+                if let Some(ph) = placeholder {
+                    self.functions.insert(dead.clone(), ph);
+                }
+                self.function_list[pos] = dead;
+            }
+            let base = mangled_name.split('/').next().unwrap_or(&mangled_name).to_string();
+            if let Some(set) = self.functions_by_base.get_mut(&base) {
+                set.remove(&mangled_name);
+            }
+            if let Some(set) = self.function_variants.get_mut(fn_base) {
+                set.remove(&mangled_name);
             }
             // Restore context even on error to avoid corrupting caller's state
             self.param_types = saved_param_types;
@@ -24009,7 +24041,21 @@ impl Compiler {
         let pref = format!("{}/", full_base);
         if let Some((k, f)) = self.functions.iter().find(|(k, _)| k.starts_with(&pref)) {
             if !f.code.code.is_empty() {
-                return Some(k.clone());
+                let k = k.clone();
+                let consistent = self.function_indices.get(&k).copied()
+                    .map(|idx| self.function_list.get(idx as usize).map(|n| n.as_str()) == Some(k.as_str()))
+                    .unwrap_or(false);
+                if consistent {
+                    return Some(k);
+                }
+                // Helper cached from an earlier compile pass: its bytecode
+                // holds that pass's CallDirect indices, which a reset of the
+                // function list has invalidated. Drop it and regenerate.
+                self.functions.remove(&k);
+                let base = k.split('/').next().unwrap_or(&k).to_string();
+                if let Some(set) = self.functions_by_base.get_mut(&base) {
+                    set.remove(&k);
+                }
             }
         }
         let src = format!("pub {}(a: {}, b: {}) -> Bool = {}", fn_short, ty_display, ty_display, body);
@@ -24017,7 +24063,14 @@ impl Compiler {
         if !errors.is_empty() {
             return None;
         }
-        let module = module?;
+        let mut module = module?;
+        // Give synthesized source its own file_id: spans from this parse must
+        // not collide with (and overwrite) the current file's entries in the
+        // span-keyed inference maps.
+        {
+            static SYNTH_FILE_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            module.set_file_id(60000 + SYNTH_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        }
         let fn_def = module.items.iter().find_map(|i| {
             if let nostos_syntax::ast::Item::FnDef(fd) = i { Some(fd.clone()) } else { None }
         })?;
@@ -24032,9 +24085,11 @@ impl Compiler {
         self.module_path = saved_mp;
         self.imports = saved_imports;
         res.ok()?;
-        self.functions.iter()
+        let key = self.functions.iter()
             .find(|(k, f)| k.starts_with(&pref) && !f.code.code.is_empty())
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k.clone())?;
+        self.ensure_fn_index_consistent(&key);
+        Some(key)
     }
 
     /// Route < / <= / > / >= through user Ord impls for tuples and records
@@ -24175,7 +24230,21 @@ impl Compiler {
         let pref = format!("{}/", full_base);
         if let Some((k, f)) = self.functions.iter().find(|(k, _)| k.starts_with(&pref)) {
             if !f.code.code.is_empty() {
-                return Some(k.clone());
+                let k = k.clone();
+                let consistent = self.function_indices.get(&k).copied()
+                    .map(|idx| self.function_list.get(idx as usize).map(|n| n.as_str()) == Some(k.as_str()))
+                    .unwrap_or(false);
+                if consistent {
+                    return Some(k);
+                }
+                // Helper cached from an earlier compile pass: its bytecode
+                // holds that pass's CallDirect indices, which a reset of the
+                // function list has invalidated. Drop it and regenerate.
+                self.functions.remove(&k);
+                let base = k.split('/').next().unwrap_or(&k).to_string();
+                if let Some(set) = self.functions_by_base.get_mut(&base) {
+                    set.remove(&k);
+                }
             }
         }
         let src = format!("pub {}(a: {}, b: {}) -> Bool = {}", fn_short, ty_display, ty_display, body);
@@ -24183,7 +24252,14 @@ impl Compiler {
         if !errors.is_empty() {
             return None;
         }
-        let module = module?;
+        let mut module = module?;
+        // Give synthesized source its own file_id: spans from this parse must
+        // not collide with (and overwrite) the current file's entries in the
+        // span-keyed inference maps.
+        {
+            static SYNTH_FILE_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            module.set_file_id(60000 + SYNTH_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        }
         let fn_def = module.items.iter().find_map(|i| {
             if let nostos_syntax::ast::Item::FnDef(fd) = i { Some(fd.clone()) } else { None }
         })?;
@@ -24198,9 +24274,11 @@ impl Compiler {
         self.module_path = saved_mp;
         self.imports = saved_imports;
         res.ok()?;
-        self.functions.iter()
+        let key = self.functions.iter()
             .find(|(k, f)| k.starts_with(&pref) && !f.code.code.is_empty())
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k.clone())?;
+        self.ensure_fn_index_consistent(&key);
+        Some(key)
     }
 
     /// Route == / != through user Eq impls when the operand type is a list,
@@ -24237,6 +24315,21 @@ impl Compiler {
     /// variant or tuple type that has NO direct user Show impl but contains a
     /// type that does, so fields print through their impls while keeping the
     /// native constructor-style rendering. Returns the compiled function's key.
+    /// Make sure `key` has a live, consistent slot in function_list /
+    /// function_indices. A recompile pass can reset the list while the
+    /// indices map (or a cached helper) survives, leaving several helpers
+    /// claiming the same index and dispatching to the wrong function.
+    fn ensure_fn_index_consistent(&mut self, key: &str) {
+        match self.function_indices.get(key).copied() {
+            Some(idx) if self.function_list.get(idx as usize).map(|n| n.as_str()) == Some(key) => {}
+            _ => {
+                let idx = self.function_list.len() as u16;
+                self.function_indices.insert(key.to_string(), idx);
+                self.function_list.push(key.to_string());
+            }
+        }
+    }
+
     fn ensure_struct_show_fn(&mut self, ty: &nostos_types::Type) -> Option<String> {
         use nostos_types::Type;
         let concretized;
@@ -24365,7 +24458,21 @@ impl Compiler {
         let pref = format!("{}/", full_base);
         if let Some((k, f)) = self.functions.iter().find(|(k, _)| k.starts_with(&pref)) {
             if !f.code.code.is_empty() {
-                return Some(k.clone());
+                let k = k.clone();
+                let consistent = self.function_indices.get(&k).copied()
+                    .map(|idx| self.function_list.get(idx as usize).map(|n| n.as_str()) == Some(k.as_str()))
+                    .unwrap_or(false);
+                if consistent {
+                    return Some(k);
+                }
+                // Helper cached from an earlier compile pass: its bytecode
+                // holds that pass's CallDirect indices, which a reset of the
+                // function list has invalidated. Drop it and regenerate.
+                self.functions.remove(&k);
+                let base = k.split('/').next().unwrap_or(&k).to_string();
+                if let Some(set) = self.functions_by_base.get_mut(&base) {
+                    set.remove(&k);
+                }
             }
         }
         let src = format!("pub {}(v: {}) -> String = {}", fn_short, ty_display, body_src_parts);
@@ -24373,7 +24480,14 @@ impl Compiler {
         if !errors.is_empty() {
             return None;
         }
-        let module = module?;
+        let mut module = module?;
+        // Give synthesized source its own file_id: spans from this parse must
+        // not collide with (and overwrite) the current file's entries in the
+        // span-keyed inference maps.
+        {
+            static SYNTH_FILE_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            module.set_file_id(60000 + SYNTH_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        }
         let fn_def = module.items.iter().find_map(|i| {
             if let nostos_syntax::ast::Item::FnDef(fd) = i { Some(fd.clone()) } else { None }
         })?;
@@ -24388,9 +24502,11 @@ impl Compiler {
         self.module_path = saved_mp;
         self.imports = saved_imports;
         res.ok()?;
-        self.functions.iter()
+        let key = self.functions.iter()
             .find(|(k, f)| k.starts_with(&pref) && !f.code.code.is_empty())
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k.clone())?;
+        self.ensure_fn_index_consistent(&key);
+        Some(key)
     }
 
     /// The stdlib helper to route show(container) through when an element type

@@ -1,0 +1,21 @@
+# expect: "Invoice(3, [Line("a", [5c, 7c])]);Line("b", [1c]);[Invoice(3, [Line("a", [5c, 7c])])]"
+# Two synthesized struct-show helpers in one program, one generated nested
+# inside a failing monomorphization attempt: used to corrupt function
+# indices (the failed mono was removed from the MIDDLE of function_list,
+# shifting every index assigned after it) so show(l) dispatched to
+# __showStruct_Invoice and panicked with a non-exhaustive match.
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents) ++ "c"
+end
+
+type Line = Line { label: String, amounts: List[Money] }
+type Invoice = Invoice { no: Int, lines: List[Line] }
+
+main() = {
+    inv = Invoice(no: 3, lines: [Line(label: "a", amounts: [Money(cents: 5), Money(cents: 7)])])
+    l: Line = Line(label: "b", amounts: [Money(cents: 1)])
+    println(show(inv) ++ ";" ++ show(l) ++ ";" ++ show([inv]))
+}
