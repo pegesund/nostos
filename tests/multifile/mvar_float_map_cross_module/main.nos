@@ -1,0 +1,10 @@
+# expect: "mid;high;zero;3"
+use zrates.*
+
+main() = {
+    a = rates[1.5]
+    addRate(2.5, "high")
+    out = a ++ ";" ++ rates[2.5] ++ ";" ++ rates[-0.0] ++ ";" ++ show(rates.size())
+    println(out)
+    out
+}

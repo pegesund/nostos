@@ -1056,6 +1056,10 @@ impl PartialEq for SharedMapKey {
             (SharedMapKey::UInt32(a), SharedMapKey::UInt32(b)) => a == b,
             (SharedMapKey::UInt64(a), SharedMapKey::UInt64(b)) => a == b,
             (SharedMapKey::String(a), SharedMapKey::String(b)) => a == b,
+            (SharedMapKey::Float32(a), SharedMapKey::Float32(b)) => a == b,
+            (SharedMapKey::Float64(a), SharedMapKey::Float64(b)) => a == b,
+            (SharedMapKey::BigInt(a), SharedMapKey::BigInt(b)) => a == b,
+            (SharedMapKey::Decimal(a), SharedMapKey::Decimal(b)) => a == b,
             (
                 SharedMapKey::Record { type_name: tn1, field_names: fn1, fields: f1 },
                 SharedMapKey::Record { type_name: tn2, field_names: fn2, fields: f2 },

@@ -1,0 +1,5 @@
+pub mvar rates: Map[Float, String] = %{1.5: "mid", 0.0: "zero"}
+
+pub addRate(k: Float, v: String) = {
+    rates = rates.insert(k, v)
+}

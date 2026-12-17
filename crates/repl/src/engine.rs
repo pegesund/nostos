@@ -2845,6 +2845,15 @@ impl ReplEngine {
             MvarInitValue::Int(n) => Some(SharedMapKey::Int64(*n)),
             MvarInitValue::String(s) => Some(SharedMapKey::String(s.clone())),
             MvarInitValue::Char(c) => Some(SharedMapKey::Char(*c)),
+            MvarInitValue::Float(f) => Some(SharedMapKey::Float64(nostos_vm::value::f64_key_bits(*f))),
+            MvarInitValue::Tuple(items) => Some(SharedMapKey::Tuple(
+                items.iter().map(|i| Self::mvar_init_to_shared_key(i)).collect::<Option<Vec<_>>>()?,
+            )),
+            MvarInitValue::Record(type_name, fields) => Some(SharedMapKey::Record {
+                type_name: type_name.clone(),
+                field_names: fields.iter().map(|(n, _)| n.clone()).collect(),
+                fields: fields.iter().map(|(_, v)| Self::mvar_init_to_shared_key(v)).collect::<Option<Vec<_>>>()?,
+            }),
             MvarInitValue::Variant { type_name, constructor, fields, .. } => Some(SharedMapKey::Variant {
                 type_name: type_name.clone(),
                 constructor: constructor.clone(),

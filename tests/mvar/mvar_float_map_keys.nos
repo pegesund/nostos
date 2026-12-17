@@ -1,0 +1,12 @@
+# expect: "mid;zero;2"
+# An mvar map with float keys: the initial value's keys go through the
+# shared-map path and must be found again by runtime lookups (with -0.0
+# and 0.0 as the same key).
+
+mvar rates: Map[Float, String] = %{1.5: "mid", 0.0: "zero"}
+
+main() = {
+    out = rates[1.5] ++ ";" ++ rates[-0.0] ++ ";" ++ show(rates.size())
+    println(out)
+    out
+}

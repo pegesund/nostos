@@ -531,6 +531,10 @@ impl PartialEq for ThreadSafeMapKey {
             (ThreadSafeMapKey::UInt32(a), ThreadSafeMapKey::UInt32(b)) => a == b,
             (ThreadSafeMapKey::UInt64(a), ThreadSafeMapKey::UInt64(b)) => a == b,
             (ThreadSafeMapKey::String(a), ThreadSafeMapKey::String(b)) => a == b,
+            (ThreadSafeMapKey::Float32(a), ThreadSafeMapKey::Float32(b)) => a == b,
+            (ThreadSafeMapKey::Float64(a), ThreadSafeMapKey::Float64(b)) => a == b,
+            (ThreadSafeMapKey::BigInt(a), ThreadSafeMapKey::BigInt(b)) => a == b,
+            (ThreadSafeMapKey::Decimal(a), ThreadSafeMapKey::Decimal(b)) => a == b,
             (
                 ThreadSafeMapKey::Record { type_name: tn1, field_names: fn1, fields: f1 },
                 ThreadSafeMapKey::Record { type_name: tn2, field_names: fn2, fields: f2 },

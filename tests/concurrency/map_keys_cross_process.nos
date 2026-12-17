@@ -1,0 +1,28 @@
+# expect: "b;2;mid;zero;2"
+# Record keys and float keys survive a process boundary: the sendable and
+# thread-safe key conversions keep equality (normalized float bits).
+
+type Pt = Pt { x: Int, y: Int }
+
+worker(parent: Pid) = {
+    send(parent, %{Pt(x: 1, y: 2): "a", Pt(x: 3, y: 4): "b"})
+    send(parent, %{1.5: "mid", 0.0: "zero"})
+}
+
+readPtMap() -> Map[Pt, String] = receive {
+    m -> m
+}
+
+readFloatMap() -> Map[Float, String] = receive {
+    m -> m
+}
+
+main() = {
+    me = self()
+    spawn(() => worker(me))
+    m1 = readPtMap()
+    m2 = readFloatMap()
+    out = m1[Pt(x: 3, y: 4)] ++ ";" ++ show(m1.size()) ++ ";" ++ m2[1.5] ++ ";" ++ m2[-0.0] ++ ";" ++ show(m2.size())
+    println(out)
+    out
+}
