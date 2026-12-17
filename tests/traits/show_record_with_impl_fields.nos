@@ -1,0 +1,25 @@
+# expect: "Crate{item: 5C};[Crate{item: 1C}];Crate{item: Crate{item: 2C}};Crate{item: 9C};Crate{item: 7}"
+# Default show of a record whose fields hold custom-Show values must keep the
+# record format Name{field: value}, same as records without impl-bearing
+# fields, on both the compile-time path and the runtime dynamic path (catch).
+type Temp = { deg: Int }
+type Crate[T] = { item: T }
+
+Temp: Show
+    show(self) = show(self.deg) ++ "C"
+end
+
+main() = {
+    v1 = show(Crate(Temp(5)))
+    v2 = show([Crate(Temp(1))])
+    v3 = show(Crate(Crate(Temp(2))))
+    v4 = try {
+        throw(Crate(Temp(9)))
+    } catch {
+        e -> show(e)
+    }
+    v5 = show(Crate(7))
+    out = v1 ++ ";" ++ v2 ++ ";" ++ v3 ++ ";" ++ v4 ++ ";" ++ v5
+    println(out)
+    out
+}

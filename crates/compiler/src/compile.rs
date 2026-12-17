@@ -24780,10 +24780,11 @@ impl Compiler {
                         if fields.is_empty() {
                             return None;
                         }
+                        // Keep the default record format Name{field: value, ...}.
                         let parts: Vec<String> = fields.iter()
-                            .map(|(fname, fty)| format!("{}(v.{})", Self::struct_show_elem_fn(&subst_ty(fty)), fname))
+                            .map(|(fname, fty)| format!("\"{}: \" ++ {}(v.{})", fname, Self::struct_show_elem_fn(&subst_ty(fty)), fname))
                             .collect();
-                        format!("\"{}(\" ++ {} ++ \")\"", short, parts.join(" ++ \", \" ++ "))
+                        format!("\"{}{{\" ++ {} ++ \"}}\"", short, parts.join(" ++ \", \" ++ "))
                     }
                     TypeInfoKind::Variant { constructors } => {
                         let mut arms: Vec<String> = Vec::new();

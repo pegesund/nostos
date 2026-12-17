@@ -652,15 +652,17 @@ impl AsyncProcess {
     /// impl-bearing values, return the __dynStructParts walker index plus the
     /// constructor name and field values to pass it.
     fn dynamic_struct_show_parts(&mut self, arg_val: &GcValue) -> Option<(u32, GcValue, GcValue)> {
-        let (ctor, fields): (String, Vec<GcValue>) = match arg_val {
+        // Records keep their field names (Name{field: v}); variants are
+        // positional (Ctor(v1, v2)). Each shape has its own stdlib walker.
+        let (ctor, field_names, fields): (String, Option<Vec<String>>, Vec<GcValue>) = match arg_val {
             GcValue::Record(p) => {
                 let r = self.heap.get_record(*p)?;
                 let short = r.type_name.rsplit('.').next().unwrap_or(&r.type_name).to_string();
-                (short, r.fields.clone())
+                (short, Some(r.field_names.to_vec()), r.fields.clone())
             }
             GcValue::Variant(p) => {
                 let v = self.heap.get_variant(*p)?;
-                (v.constructor.to_string(), v.fields.clone())
+                (v.constructor.to_string(), None, v.fields.clone())
             }
             _ => return None,
         };
@@ -668,10 +670,21 @@ impl AsyncProcess {
         if !fields.iter().any(|f| self.value_contains_user_show(f, &impls, 0)) {
             return None;
         }
-        let idx = impls.get("__dynStructParts").copied()?;
+        let walker_key = if field_names.is_some() { "__dynRecordParts" } else { "__dynStructParts" };
+        let idx = impls.get(walker_key).copied()?;
         drop(impls);
         let ctor_val = GcValue::String(self.heap.alloc_string(ctor));
-        let fields_val = GcValue::List(crate::gc::GcList::from_vec(fields));
+        let fields_val = match field_names {
+            Some(names) => {
+                // (fieldName, value) tuples for the record walker.
+                let pairs: Vec<GcValue> = names.into_iter().zip(fields).map(|(n, v)| {
+                    let name_val = GcValue::String(self.heap.alloc_string(n));
+                    GcValue::Tuple(self.heap.alloc_tuple(vec![name_val, v]))
+                }).collect();
+                GcValue::List(crate::gc::GcList::from_vec(pairs))
+            }
+            None => GcValue::List(crate::gc::GcList::from_vec(fields)),
+        };
         Some((idx, ctor_val, fields_val))
     }
 
@@ -13239,6 +13252,7 @@ impl AsyncVM {
                     "Map" => Some("__dynMap"),
                     "Set" => Some("__dynSet"),
                     "StructParts" => Some("__dynStructParts"),
+                    "RecordParts" => Some("__dynRecordParts"),
                     _ => None,
                 };
                 if let Some(key) = key {

@@ -105,6 +105,17 @@ pub showDynStructParts(ctor: String, parts) -> String = match parts {
     _ -> ctor ++ "(" ++ showDynStrs(parts).join(", ") ++ ")"
 }
 
+showDynFieldStrs(fs) -> List[String] = match fs {
+    [] -> []
+    [(n, v) | rest] -> [n ++ ": " ++ showElemDyn(v) | showDynFieldStrs(rest)]
+}
+
+# Record without a direct Show impl but with impl-bearing fields: the VM
+# passes the type name and a list of (fieldName, value) tuples, so the
+# output keeps the default record format Name{field: value, ...}.
+pub showDynRecordParts(name: String, fields) -> String =
+    name ++ "{" ++ showDynFieldStrs(fields).join(", ") ++ "}"
+
 pub showDynMap(m) -> String = "%{" ++ showDynPairStrs(Map.toList(m)).join(", ") ++ "}"
 
 pub showDynSet(s) -> String = "#{" ++ showDynStrs(Set.toList(s)).sort().join(", ") ++ "}"
