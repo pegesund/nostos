@@ -1,0 +1,17 @@
+# expect: "127;100;-128;-128;2.5;1000000000000000000001"
+# Typed numeric literals in constants and mvars: Int8/UInt8 literals,
+# wrapping const folding that matches runtime, Float32, BigInt.
+
+const a: Int8 = 127i8
+const b = 100u8
+const w = 127i8 + 1i8
+const f: Float32 = 2.5f32
+mvar big: BigInt = 1000000000000000000000n
+
+main() = {
+    x = a + 1i8
+    big = big + 1n
+    out = show(a) ++ ";" ++ show(b) ++ ";" ++ show(w) ++ ";" ++ show(x) ++ ";" ++ show(f) ++ ";" ++ show(big)
+    println(out)
+    out
+}

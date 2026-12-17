@@ -1,0 +1,11 @@
+# expect: "127;-128;123456789012345678901234567890;1000000000000000000001"
+use zsized.*
+
+main() = {
+    counter8 = small
+    a = counter8
+    b = total + 1n
+    out = show(a) ++ ";" ++ show(wrapped) ++ ";" ++ show(big) ++ ";" ++ show(b)
+    println(out)
+    out
+}

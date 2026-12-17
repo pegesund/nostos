@@ -1,0 +1,20 @@
+# expect: "6;123456789012345678901234567891;5.5;3.25"
+# Sized ints, BigInt, Decimal and Float32 must survive a process
+# boundary with their types intact (send used to panic on them).
+
+main() = {
+    me = self()
+    spawn(() => {
+        send(me, 5i8)
+        send(me, 123456789012345678901234567890n)
+        send(me, 3.0f32)
+        send(me, 1.25d)
+    })
+    a = receive { x -> x }
+    b = receive { x -> x }
+    c = receive { x -> x }
+    d = receive { x -> x }
+    out = show(a + 1i8) ++ ";" ++ show(b + 1n) ++ ";" ++ show(c + 2.5f32) ++ ";" ++ show(d + 2.0d)
+    println(out)
+    out
+}

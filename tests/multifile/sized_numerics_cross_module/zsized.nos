@@ -1,0 +1,5 @@
+pub const small: Int8 = 127i8
+pub const wrapped = 127i8 + 1i8
+pub const big = 123456789012345678901234567890n
+pub mvar counter8: Int8 = 0i8
+pub mvar total: BigInt = 1000000000000000000000n
