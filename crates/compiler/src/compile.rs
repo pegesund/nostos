@@ -29684,6 +29684,25 @@ scope_depth: self.block_depth,
     /// dispatch (find_trait_method) consults trait_defs for accessibility
     /// and method membership, so a scratch compiler without the defining
     /// module's trait declarations cannot dispatch its methods.
+    /// Register a trait definition AST from a cache-loaded module, so default
+    /// trait methods stay available for later impls. Without this, an impl of
+    /// a cached stdlib trait only gets the methods it writes out itself and
+    /// calls to the defaults fail at runtime ("Function not found").
+    pub fn register_external_trait_ast(&mut self, module_name: &str, def: &TraitDef) {
+        if def.methods.iter().any(|m| m.default_impl.is_some()) {
+            let name = if module_name.is_empty() {
+                def.name.node.clone()
+            } else {
+                format!("{}.{}", module_name, def.name.node)
+            };
+            self.trait_defs_ast.entry(name).or_insert_with(|| def.clone());
+            // Cache-restored trait_defs key builtin traits by their BARE name
+            // (prelude traits resolve unqualified at impl sites), and the
+            // default-method lookup uses that same key: register it too.
+            self.trait_defs_ast.entry(def.name.node.clone()).or_insert_with(|| def.clone());
+        }
+    }
+
     pub fn register_external_trait_defs(&mut self, defs: Vec<(String, TraitInfo)>) {
         for (k, v) in defs {
             self.trait_defs.entry(k).or_insert(v);

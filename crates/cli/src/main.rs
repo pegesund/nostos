@@ -1093,10 +1093,14 @@ fn try_load_stdlib_from_cache(
         .filter(|f| f.code.code.is_empty())
         .filter_map(|f| f.module.clone())
         .collect();
+    // stdlib.traits must always be parsed: default trait-method bodies live
+    // only in the AST (trait_defs_ast), and an impl of a cached trait needs
+    // them to synthesize the methods it does not write out itself.
     let modules_to_parse: Vec<_> = modules_to_load.iter()
         .filter(|(name, _)| {
             modules_with_defaults.iter().any(|m| name.starts_with(m))
                 || modules_with_deferred.contains(name.as_str())
+                || name == "stdlib.traits"
         })
         .map(|(name, path)| (name.clone(), path.clone()))
         .collect();
@@ -1117,8 +1121,14 @@ fn try_load_stdlib_from_cache(
     for handle in handles {
         if let Ok(Some((module_name, module))) = handle.join() {
             for item in &module.items {
-                if let nostos_syntax::ast::Item::FnDef(fn_def) = item {
-                    compiler.register_external_fn_ast(&module_name, fn_def);
+                match item {
+                    nostos_syntax::ast::Item::FnDef(fn_def) => {
+                        compiler.register_external_fn_ast(&module_name, fn_def);
+                    }
+                    nostos_syntax::ast::Item::TraitDef(trait_def) => {
+                        compiler.register_external_trait_ast(&module_name, trait_def);
+                    }
+                    _ => {}
                 }
             }
         }

@@ -1,0 +1,28 @@
+# expect: "9c;1c;[1c, 3c];2;true;true;false"
+# An Ord impl that defines only lt gets lte/gt/gte from the trait defaults
+# (stdlib.traits.Ord now derives them from lt). This also exercises the
+# cache path: builtin traits are keyed bare ("Ord") in trait_defs while the
+# AST with the default bodies is stored as "stdlib.traits.Ord" - the
+# default-method lookup falls back to a unique suffix match.
+
+type Money = Money { cents: Int }
+
+Money: Show
+    show(self) -> String = show(self.cents) ++ "c"
+end
+
+Money: Ord
+    lt(self, other: Money) -> Bool = self.cents < other.cents
+end
+
+showMax[T: Show + Ord](a: T, b: T) -> String = if a < b then show(b) else show(a)
+
+main() = {
+    m = %{Money(cents: 2): "two", Money(cents: 1): "one"}
+    ks = Map.keys(m).sort()
+    s = Set.toList(#{Money(cents: 3), Money(cents: 1)}).sort()
+    a = Money(cents: 4)
+    b = Money(cents: 9)
+    out = showMax(a, b) ++ ";" ++ show(ks[0]) ++ ";" ++ show(s) ++ ";" ++ showMax(1, 2) ++ ";" ++ show(a.lte(b)) ++ ";" ++ show(b.gt(a)) ++ ";" ++ show(a.gte(b))
+    println(out)
+}

@@ -12,9 +12,9 @@ end
 # Ordering comparison (lexicographic for String, numeric for numbers)
 trait Ord
     lt(self, other: Self) -> Bool
-    lte(self, other: Self) -> Bool
-    gt(self, other: Self) -> Bool
-    gte(self, other: Self) -> Bool
+    lte(self, other: Self) -> Bool = !other.lt(self)
+    gt(self, other: Self) -> Bool = other.lt(self)
+    gte(self, other: Self) -> Bool = !self.lt(other)
 end
 
 # Numeric operations

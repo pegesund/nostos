@@ -1237,7 +1237,18 @@ impl Compiler {
         let impl_method_names_set: HashSet<String> = impl_def.methods.iter()
             .map(|m| m.name.node.clone())
             .collect();
-        if let Some(trait_ast) = self.trait_defs_ast.get(&trait_name).cloned() {
+        // Builtin traits are keyed bare ("Ord") in trait_defs while their ASTs
+        // are stored under the defining module ("stdlib.traits.Ord"): fall
+        // back to a unique suffix match so default methods are found.
+        let trait_ast_opt = self.trait_defs_ast.get(&trait_name).cloned().or_else(|| {
+            let suffix = format!(".{}", trait_name);
+            let mut it = self.trait_defs_ast.iter().filter(|(k, _)| k.ends_with(&suffix));
+            match (it.next(), it.next()) {
+                (Some((_, ast)), None) => Some(ast.clone()),
+                _ => None,
+            }
+        });
+        if let Some(trait_ast) = trait_ast_opt {
             for trait_method in &trait_ast.methods {
                 if let Some(ref default_body) = trait_method.default_impl {
                     if !impl_method_names_set.contains(&trait_method.name.node) {
