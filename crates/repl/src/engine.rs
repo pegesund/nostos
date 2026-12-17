@@ -16462,12 +16462,13 @@ mod check_module_tests {
 
     #[test]
     fn test_two_type_errors_on_one_line_are_both_reported() {
-        // Issue #69, bug 11: the second `toInt` on the line is marked too.
+        // Issue #69, bug 11: the second `toInt` on the line is marked too,
+        // each at its operator (issue #69, bug 10).
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "g(c: List[String]) = show(c[0].toInt() * -1) ++ \",\" ++ show(c[1].toInt() * -1)\n\nmain() = g([\"1\", \"2\"])\n";
         let diags = engine.check_module_diagnostics("", code);
-        let first = code.find("c[0]").unwrap();
-        let second = code.find("c[1]").unwrap();
+        let first = code.find(" * ").unwrap() + 1;
+        let second = code.rfind(" * ").unwrap() + 1;
         for start in [first, second] {
             assert!(diags.iter().any(|d| d.message.contains("Option[Int]")
                     && d.range.map_or(false, |(s, _)| s == start)),

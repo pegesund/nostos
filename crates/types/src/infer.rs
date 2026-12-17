@@ -5327,6 +5327,7 @@ impl<'a> InferCtx<'a> {
                 // are still checked, so every independent mistake is reported
                 // (issue #69, bug 11).
                 let call_span = call.span;
+                let call_ret_ty = call.ret_ty.clone();
                 let span_before_call = self.last_error_span;
                 let call_result: Result<(), TypeError> = 'call: {
                 // Resolve the receiver type now that constraints are solved
@@ -6442,7 +6443,10 @@ impl<'a> InferCtx<'a> {
                                     if let Some(op_span) = operator_span {
                                         if self.env.definitely_not_implements(&resolved_ft_ret, "Num") {
                                             self.mark_error_span(op_span);
-                                            return Err(TypeError::MissingTraitImpl {
+                                            // Funnel into record_pending_call_error so the
+                                            // other pending calls are still checked
+                                            // (issue #69, bug 11).
+                                            break 'call Err(TypeError::MissingTraitImpl {
                                                 ty: resolved_ft_ret.display(),
                                                 trait_name: "Num".to_string(),
                                                 resolved_type: Some(resolved_ft_ret.clone()),
@@ -6824,7 +6828,9 @@ impl<'a> InferCtx<'a> {
                 if let (Type::Var(_), Some(call_span)) = (&resolved, call.span) {
                     if let Some(expected) = self.method_arity_impossible(&call.method_name, call.arg_types.len(), call_span) {
                         self.mark_error_span(call.span);
-                        return Err(TypeError::ArityMismatch {
+                        // Funnel into record_pending_call_error so the other
+                        // pending calls are still checked (issue #69, bug 11).
+                        break 'call Err(TypeError::ArityMismatch {
                             expected,
                             found: call.arg_types.len(),
                         });
@@ -6850,7 +6856,17 @@ impl<'a> InferCtx<'a> {
                 if let Err(e) = call_result {
                     // A span left from before this call is not this error's.
                     let marked = self.last_error_span.filter(|_| self.last_error_span != span_before_call);
-                    self.record_pending_call_error(e, marked.or(call_span));
+                    // A missing Num on the call's result, used in arithmetic
+                    // before its type was known, is the operator's mistake
+                    // (issue #69, bug 10), whichever path inside the call
+                    // raised it. Not when an annotation demands the type.
+                    let operator = match (&e, &call_ret_ty) {
+                        (TypeError::MissingTraitImpl { trait_name, .. }, Type::Var(id))
+                            if trait_name == "Num" && !self.annotated_value_vars.contains(id) =>
+                            self.arithmetic_operand_vars.get(id).copied(),
+                        _ => None,
+                    };
+                    self.record_pending_call_error(e, operator.or(marked).or(call_span));
                 }
             } // end for call in pending
 
@@ -7065,8 +7081,10 @@ impl<'a> InferCtx<'a> {
                         .map(|expected| (call.span, expected, call.arg_types.len()))
                 });
                 if let Some((span, expected, found)) = impossible {
-                    self.mark_error_span(span);
-                    return Err(TypeError::ArityMismatch { expected, found });
+                    // Recorded, not returned: errors already collected from
+                    // the other calls must still be reported (issue #69,
+                    // bug 11); they are all drained after the iteration loop.
+                    self.record_pending_call_error(TypeError::ArityMismatch { expected, found }, span);
                 }
 
                 // Before breaking, record any still-deferred method calls on unresolved
