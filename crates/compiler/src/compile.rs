@@ -10764,6 +10764,14 @@ impl Compiler {
             }
             let type_base = type_name.rsplit('.').next().unwrap_or(type_name);
 
+            // Comparison and equality methods are total: every concrete type
+            // compares natively (the Ord/Eq instructions order structurally
+            // and never panic), and tuples/records whose fields carry user
+            // impls route through synthesized comparators at codegen.
+            if matches!(method_name, "lt" | "lte" | "gt" | "gte" | "eq" | "neq") {
+                return Some(trait_name.to_string());
+            }
+
             // Check: is there ANY function `TypeBase.method` or `module.TypeBase.Trait.method`
             // registered? This means the type has a trait impl providing this method.
             for fn_name in self.functions.keys() {

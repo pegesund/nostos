@@ -21044,6 +21044,41 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_struct_trait_impls_in_containers_editor_paths() {
+        // Synthesized structural show/eq/ord helpers (user impls in fields
+        // and container elements, cross-module) must survive the editor
+        // paths: load, live-check, and recompile after an edit.
+        let dir = create_temp_dir("struct_impls_editor");
+        std::fs::write(
+            dir.join("zmoney.nos"),
+            "pub type Money = Money { cents: Int }\n\nMoney: Show\n    show(self) -> String = show(self.cents / 100) ++ \".\" ++ show(self.cents % 100)\nend\n\nMoney: Ord\n    lt(self, other: Money) = self.cents > other.cents\n    lte(self, other: Money) = self.cents >= other.cents\n    gt(self, other: Money) = self.cents < other.cents\n    gte(self, other: Money) = self.cents <= other.cents\nend\n\npub type Order = Order { id: Int, total: Money }\n",
+        ).unwrap();
+        let main_src = "use zmoney.*\n\nmain() = {\n    o = Order(id: 7, total: Money(cents: 150))\n    xs = [(Money(cents: 100), \"lo\"), (Money(cents: 900), \"hi\")]\n    println(show(o) ++ \";\" ++ xs.sort().head().1)\n}\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(_, s)| s.contains("Error")),
+            "struct-impl project must load cleanly: {:?}", status
+        );
+        let diags = engine.check_module_diagnostics("main", main_src);
+        assert!(diags.is_empty(), "live check must be clean, got {:?}", diags);
+
+        // An edit keeping the same shapes must recompile cleanly.
+        let edited = main_src.replace("cents: 150", "cents: 250");
+        let res = engine.recompile_module_with_content("main", &edited);
+        assert!(res.is_ok(), "edit must recompile: {:?}", res.err());
+        let status = engine.get_all_compile_status();
+        assert!(
+            !status.iter().any(|(n, s)| n.starts_with("main.") && s.contains("rror")),
+            "edited module must stay clean: {:?}", status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_trait_impl_signature_edit_flags_users_in_editor() {
         // Changing an impl method's return type must reach dependents: main
         // adds the result to an Int, so a String-returning triple is an error.
