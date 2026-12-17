@@ -1,0 +1,19 @@
+# expect: "true;false;false;true;true"
+# == on maps whose VALUES have a user Eq impl must route through the impl,
+# like lists, tuples, records and variants already do.
+type Temp = { deg: Int }
+
+Temp: Eq
+    eq(self, other) = self.deg % 100 == other.deg % 100
+end
+
+main() = {
+    v1 = %{1: Temp(5)} == %{1: Temp(105)}
+    v2 = %{1: Temp(5)} == %{1: Temp(6)}
+    v3 = %{1: Temp(5)} == %{2: Temp(5)}
+    v4 = %{1: Temp(5), 2: Temp(7)} == %{2: Temp(107), 1: Temp(205)}
+    v5 = %{1: Temp(5)} != %{1: Temp(6)}
+    out = show(v1) ++ ";" ++ show(v2) ++ ";" ++ show(v3) ++ ";" ++ show(v4) ++ ";" ++ show(v5)
+    println(out)
+    out
+}

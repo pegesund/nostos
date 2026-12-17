@@ -125,6 +125,12 @@ pub showDynSet(s) -> String = "#{" ++ showDynStrs(Set.toList(s)).sort().join(", 
 pub eqListImpl[T: Eq](a: List[T], b: List[T]) -> Bool =
     a.length() == b.length() && a.zip(b).all(p => p.0 == p.1)
 
+# Map equality through user Eq impls on the VALUES. Keys are structural
+# (a key type with a custom Eq/Hash impl is rejected at compile time),
+# so key lookup is exact; the values compare through eq.
+pub eqMapImpl[K, V: Eq](a: Map[K, V], b: Map[K, V]) -> Bool =
+    a.size() == b.size() && a.toList().all(e => b.contains(e.0) && b.get(e.0) == e.1)
+
 pub showListImpl[T: Show](xs: List[T]) -> String =
     "[" ++ xs.map(x => showElem(x)).join(", ") ++ "]"
 

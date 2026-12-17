@@ -24702,6 +24702,17 @@ impl Compiler {
                 let d = ty.display();
                 self.compile_monomorphized_variant(&key, &[d.clone(), d], &param_names).ok()?
             }
+            Type::Map(_, val) if self.type_has_user_trait(val, "eq") => {
+                let keys = self.fn_asts_by_base.get("stdlib.traits.eqMapImpl")?;
+                let key = if keys.len() == 1 { keys.iter().next().cloned()? } else { return None };
+                let param_names: Vec<String> = self.fn_asts.get(&key)
+                    .map(|fd| fd.clauses[0].params.iter()
+                        .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                        .collect())
+                    .unwrap_or_default();
+                let d = ty.display();
+                self.compile_monomorphized_variant(&key, &[d.clone(), d], &param_names).ok()?
+            }
             Type::Tuple(_) | Type::Named { .. } => self.ensure_struct_eq_fn(&ty)?,
             _ => return None,
         };
