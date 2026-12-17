@@ -274,7 +274,7 @@ mapAcc[T, U](list: List[T], f: (T) -> U, acc: List[U]) -> List[U] = match list {
 }
 
 # Apply function to each element for side effects only, returns unit
-each[T](list: List[T], f: (T) -> Unit) -> Unit = match list {
+each[T, U](list: List[T], f: (T) -> U) -> Unit = match list {
     [] -> ()
     [x | xs] -> { f(x); each(xs, f) }
 }

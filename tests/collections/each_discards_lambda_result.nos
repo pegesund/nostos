@@ -1,0 +1,15 @@
+# expect: 3
+# each is for side effects: its lambda may return any type and the result
+# is discarded. A spawn(...)-returning lambda on a CONCRETE List[String]
+# used to be a type error (expected (T) -> Unit) while the same shape
+# passed on unannotated lists - each is now (T) -> U.
+
+main() = {
+    me = self()
+    paths: List[String] = ["a", "bb"]
+    paths.enumerate().each(((i, p)) => spawn(() => me <- (i, p.length())))
+    got = paths.map(_ => receive { x -> x })
+    total = got.map(((_, n)) => n).sum()
+    [1, 2].each(x => x * 2)
+    println(show(total))
+}
