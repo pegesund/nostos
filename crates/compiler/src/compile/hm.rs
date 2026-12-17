@@ -2005,7 +2005,7 @@ impl Compiler {
     /// (e.g., "moduleB.main") which is used to prioritize same-module functions when
     /// resolving local names (to avoid cross-module conflicts when functions in different
     /// modules have the same local name but different arities).
-    pub fn type_check_fn(&self, def: &FnDef, qualified_name: &str) -> Result<Vec<(Span, nostos_types::Type)>, CompileError> {
+    pub fn type_check_fn(&self, def: &FnDef, qualified_name: &str) -> Result<(Vec<(Span, nostos_types::Type)>, HashMap<Span, usize>), CompileError> {
         // Create a fresh type environment for inference
         let mut env = nostos_types::standard_env();
         // Per-overload parameter names: the named-argument overload selection
@@ -3288,7 +3288,7 @@ impl Compiler {
             }
             // Inference failed with a suppressed error — constraints are incomplete,
             // so skip solve() and return empty resolved types.
-            return Ok(vec![]);
+            return Ok((vec![], HashMap::new()));
                 }
             }
         } // close retry block
@@ -3336,7 +3336,7 @@ impl Compiler {
                 let resolved_expr_types: Vec<(nostos_syntax::Span, nostos_types::Type)> = ctx.take_expr_types()
                     .into_iter()
                     .collect();
-                return Ok(resolved_expr_types);
+                return Ok((resolved_expr_types, std::mem::take(&mut ctx.trimmed_fn_arities)));
             }
             let e = _e;
             // Before returning the solve error, check for more specific errors that
@@ -3528,7 +3528,7 @@ impl Compiler {
             })
             .collect();
 
-        Ok(resolved_types)
+        Ok((resolved_types, std::mem::take(&mut ctx.trimmed_fn_arities)))
     }
 
     /// Check if a NoSuchField error should be suppressed by consulting the type registry.

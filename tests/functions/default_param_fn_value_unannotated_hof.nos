@@ -1,0 +1,17 @@
+# expect: "6,9;12"
+# Defaulted functions passed to an UNANNOTATED higher-order function and to
+# filter: the supplied arity comes from HM unification (trimmed_fn_arities),
+# since annotated defaults leave no unbound vars in the node type and the
+# HOF has no parameter annotations to read an expected arity from.
+
+big(x: Int, min: Int = 5) -> Bool = x > min
+
+twice(f, x) = f(f(x))
+
+inc(x: Int, by: Int = 1) -> Int = x + by
+
+main() = {
+    a = [1, 6, 9].filter(big).map(show).join(",")
+    b = twice(inc, 10)
+    println(a ++ ";" ++ show(b))
+}

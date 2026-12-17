@@ -309,6 +309,11 @@ pub struct InferCtx<'a> {
     erroring: bool,
     /// Current span being processed (for propagating to nested unifications)
     current_constraint_span: Option<Span>,
+    /// Spans of function-valued expressions whose type was unified against a
+    /// smaller arity via default-parameter trimming, with the arity the
+    /// context actually supplies. Codegen uses this to synthesize an adapter
+    /// of the right arity when the function is used as a first-class value.
+    pub trimmed_fn_arities: HashMap<Span, usize>,
     /// Span of the expression currently being inferred. Used as the fallback
     /// span for constraints emitted during function-type instantiation (e.g.
     /// HasTrait bounds re-emitted when a generic function is referenced at a
@@ -544,6 +549,7 @@ impl<'a> InferCtx<'a> {
             last_error_span: None,
             erroring: false,
             current_constraint_span: None,
+            trimmed_fn_arities: HashMap::new(),
             instantiation_span: None,
             source: None,
             expr_types: HashMap::new(),
@@ -7458,6 +7464,19 @@ impl<'a> InferCtx<'a> {
                 let min_required = func_with_more.required_params.unwrap_or(func_with_more.params.len());
                 let max_params = func_with_more.params.len();
                 let provided = func_with_less.params.len();
+
+                // A defaulted function unified against a smaller arity: remember
+                // the supplied arity for the expression this constraint spans, so
+                // codegen can adapt the function value (defaults are filled by
+                // call-site compilation and do not exist inside a function value).
+                if func_with_more.required_params.is_some()
+                    && provided >= min_required
+                    && provided < max_params
+                {
+                    if let Some(span) = self.current_constraint_span {
+                        self.trimmed_fn_arities.insert(span, provided);
+                    }
+                }
 
                 // Allow the call if provided args are between min_required and max_params
                 // When required_params is None, ALL params are required (no defaults)

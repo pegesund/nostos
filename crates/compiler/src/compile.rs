@@ -1421,6 +1421,9 @@ pub struct Compiler {
     /// Inferred expression types from HM inference, keyed by Span.
     /// Used for proper type-based method dispatch instead of string hacks.
     inferred_expr_types: HashMap<nostos_syntax::Span, nostos_types::Type>,
+    /// Spans of defaulted functions used as values where HM trimmed the arity
+    /// against the context (see InferCtx::trimmed_fn_arities).
+    inferred_trimmed_arities: HashMap<nostos_syntax::Span, usize>,
     /// Implicit conversions detected by HM inference: maps expression Span to conversion function name.
     /// During codegen, when compiling an expression at a Span in this map, wrap the result in a
     /// call to the conversion function. E.g., Span -> "tensorFromList" means the expression should
@@ -1838,6 +1841,7 @@ impl Compiler {
             extension_signatures: HashMap::new(),
             extension_types: HashMap::new(),
             inferred_expr_types: HashMap::new(),
+            inferred_trimmed_arities: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
             file_id_sources: HashMap::new(),
@@ -2603,6 +2607,7 @@ impl Compiler {
             extension_signatures: HashMap::new(),
             extension_types: HashMap::new(),
             inferred_expr_types: HashMap::new(),
+            inferred_trimmed_arities: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
             file_id_sources: HashMap::new(),
@@ -11250,7 +11255,8 @@ impl Compiler {
         let preprocessed_def = Self::preprocess_fn_def_for_arity_overloads(def);
         let def_for_inference = preprocessed_def.as_ref().unwrap_or(def);
         match self.type_check_fn(def_for_inference, &def.name.node) {
-        Ok(resolved_types) => {
+        Ok((resolved_types, trimmed_arities)) => {
+            self.inferred_trimmed_arities.extend(trimmed_arities);
             // Merge resolved types from per-function inference.
             // Overwrite entries that contain ANY unresolved type variables.
             for (span, ty) in resolved_types {
@@ -23665,7 +23671,17 @@ impl Compiler {
         // function arity when known, otherwise the leading concrete params of
         // the inferred type (a dropped defaulted param with no annotation
         // stays an unbound var there).
+        // The trim is recorded under the constraint's span (often the whole
+        // call expression); the identifier sits inside it. Use the smallest
+        // recorded span containing the identifier.
+        let trimmed = self.inferred_trimmed_arities.iter()
+            .filter(|(s, _)| s.file_id == ident.span.file_id
+                && s.start <= ident.span.start
+                && ident.span.end <= s.end)
+            .min_by_key(|(s, _)| s.end - s.start)
+            .map(|(_, n)| *n);
         let supplied = expected_params
+            .or(trimmed)
             .unwrap_or_else(|| ft.params.iter().take_while(|t| t.is_concrete()).count());
         if supplied == 0 || supplied < required || supplied >= arity {
             return None;

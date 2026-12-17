@@ -1,0 +1,9 @@
+# expect: "10,20;<q>;30,40"
+use zfx.*
+
+main() = {
+    a = [1, 2].map(scale).map(show).join(",")
+    b = ["q"].map(wrap).join("")
+    c = [3, 4] |> map(scale) |> map(show)
+    println(a ++ ";" ++ b ++ ";" ++ c.join(","))
+}

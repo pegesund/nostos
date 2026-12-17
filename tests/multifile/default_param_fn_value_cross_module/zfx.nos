@@ -1,0 +1,3 @@
+pub scale(x: Int, by: Int = 10) -> Int = x * by
+
+pub wrap(s: String, pre: String = "<", post: String = ">") -> String = pre ++ s ++ post

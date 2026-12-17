@@ -2779,9 +2779,10 @@ impl Compiler {
 
             // Run type checking with full knowledge of all function signatures
             match self.type_check_fn(fn_ast_for_check, fn_name) {
-            Ok(resolved_types) => {
+            Ok((resolved_types, trimmed_arities)) => {
                 // Collect resolved types from per-function inference
                 additional_expr_types.extend(resolved_types);
+                self.inferred_trimmed_arities.extend(trimmed_arities);
             }
             Err(e) => {
                 // Report type errors - only filter truly spurious ones from inference limitations
