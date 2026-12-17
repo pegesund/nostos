@@ -1,0 +1,28 @@
+# expect: "false;true;true;b;lo;y;true"
+# < / > / <= and sort/maximum/minimum must dispatch user Ord impls for tuple
+# elements and record fields (V reverses the order of its n field): the
+# native comparison is structural and skips impls.
+
+type V = V { n: Int }
+
+V: Ord
+    lt(self, other: V) = self.n > other.n
+    lte(self, other: V) = self.n >= other.n
+    gt(self, other: V) = self.n < other.n
+    gte(self, other: V) = self.n <= other.n
+end
+
+type Row = Row { v: V, tag: String }
+
+main() = {
+    t1 = (V(n: 1), 5) < (V(n: 3), 2)
+    t2 = (V(n: 1), 5) > (V(n: 3), 2)
+    t3 = Row(v: V(n: 1), tag: "a") <= Row(v: V(n: 1), tag: "a")
+    xs = [(V(n: 1), "a"), (V(n: 3), "b")]
+    first = xs.sort().head().1
+    rows = [Row(v: V(n: 1), tag: "lo"), Row(v: V(n: 9), tag: "hi")]
+    m = rows.maximum()
+    mn = [(V(n: 2), "x"), (V(n: 7), "y")].minimum()
+    c = [(V(n: 2), "x")].contains((V(n: 2), "x"))
+    println(show(t1) ++ ";" ++ show(t2) ++ ";" ++ show(t3) ++ ";" ++ first ++ ";" ++ m.tag ++ ";" ++ mn.1 ++ ";" ++ show(c))
+}

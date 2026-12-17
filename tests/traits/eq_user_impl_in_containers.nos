@@ -1,0 +1,25 @@
+# expect: "true;true;true;true;false;false;true;true"
+# == / != must dispatch user Eq impls for elements and fields: lists, tuples,
+# records and variants whose fields have an impl compare through it (the
+# native comparison is structural). contains already dispatched.
+
+type Tag = Tag { name: String }
+
+Tag: Eq
+    eq(self, other: Tag) = self.name.toUpper() == other.name.toUpper()
+end
+
+type Pair = Pair { t: Tag, n: Int }
+type Opt2 = Yes(Tag) | No
+
+main() = {
+    r1 = [Tag(name: "a")] == [Tag(name: "A")]
+    r2 = (Tag(name: "a"), 1) == (Tag(name: "A"), 1)
+    r3 = Pair(t: Tag(name: "a"), n: 1) == Pair(t: Tag(name: "A"), n: 1)
+    r4 = Yes(Tag(name: "q")) == Yes(Tag(name: "Q"))
+    r5 = Yes(Tag(name: "q")) == No
+    r6 = [Tag(name: "x")] != [Tag(name: "X")]
+    r7 = Pair(t: Tag(name: "a"), n: 1) != Pair(t: Tag(name: "A"), n: 2)
+    r8 = [Tag(name: "a")].contains(Tag(name: "A"))
+    println(show(r1) ++ ";" ++ show(r2) ++ ";" ++ show(r3) ++ ";" ++ show(r4) ++ ";" ++ show(r5) ++ ";" ++ show(r6) ++ ";" ++ show(r7) ++ ";" ++ show(r8))
+}

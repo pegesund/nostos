@@ -64,6 +64,11 @@ pub showElem(c: Char) -> String = "'" ++ show(c) ++ "'"
 
 pub showElem[T: Show](x: T) -> String = show(x)
 
+# Element-wise list equality through user Eq impls: the native comparison is
+# structural and cannot call user bytecode.
+pub eqListImpl[T: Eq](a: List[T], b: List[T]) -> Bool =
+    a.length() == b.length() && a.zip(b).all(p => p.0 == p.1)
+
 pub showListImpl[T: Show](xs: List[T]) -> String =
     "[" ++ xs.map(x => showElem(x)).join(", ") ++ "]"
 

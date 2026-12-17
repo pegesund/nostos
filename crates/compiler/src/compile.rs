@@ -17401,6 +17401,40 @@ impl Compiler {
                             });
                         }
 
+                        // Comparison/equality methods on tuples and records
+                        // whose fields carry user impls: no real method exists
+                        // (the native comparison is structural), so route to
+                        // the synthesized structural comparator.
+                        if args.len() == 1
+                            && matches!(name.as_str(), "lt" | "lte" | "gt" | "gte" | "eq" | "neq")
+                        {
+                            let rty = self.type_name_to_type(&receiver_type);
+                            if matches!(rty, nostos_types::Type::Tuple(_) | nostos_types::Type::Named { .. }) {
+                                let key = match name.as_str() {
+                                    "eq" | "neq" => self.ensure_struct_eq_fn(&rty),
+                                    "lt" | "gt" => self.ensure_struct_cmp_fn(&rty, "lt"),
+                                    _ => self.ensure_struct_cmp_fn(&rty, "lte"),
+                                };
+                                if let Some(key) = key {
+                                    let func_idx = self.function_indices.get(&key).copied();
+                                    if let Some(func_idx) = func_idx {
+                                        let obj_reg = self.compile_expr_tail(obj, false)?;
+                                        let arg_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                                        let swap = matches!(name.as_str(), "gt" | "gte");
+                                        let (a, b) = if swap { (arg_reg, obj_reg) } else { (obj_reg, arg_reg) };
+                                        let dst = self.alloc_reg();
+                                        self.current_fn_calls.insert(key);
+                                        let line = self.span_line(span);
+                                        self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![a, b].into()), line);
+                                        if name.as_str() == "neq" {
+                                            self.chunk.emit(Instruction::Not(dst, dst), line);
+                                        }
+                                        return Ok(dst);
+                                    }
+                                }
+                            }
+                        }
+
                         // Find similar methods for typo suggestions
                         let available_methods = get_methods_for_type(&receiver_type);
                         let similar = find_similar_names(&name, &available_methods, 3);
@@ -18511,12 +18545,18 @@ impl Compiler {
                 if is_float {
                     Instruction::EqFloat(dst, left_reg, right_reg)
                 } else {
+                    if let Some(r) = self.try_emit_user_eq(left, right, left_reg, right_reg, line) {
+                        return Ok(r);
+                    }
                     Instruction::Eq(dst, left_reg, right_reg)
                 }
             }
             BinOp::NotEq => {
                 if is_float {
                     self.chunk.emit(Instruction::EqFloat(dst, left_reg, right_reg), line);
+                } else if let Some(r) = self.try_emit_user_eq(left, right, left_reg, right_reg, line) {
+                    self.chunk.emit(Instruction::Not(dst, r), line);
+                    return Ok(dst);
                 } else {
                     self.chunk.emit(Instruction::Eq(dst, left_reg, right_reg), line);
                 }
@@ -18524,6 +18564,9 @@ impl Compiler {
                 return Ok(dst);
             }
             BinOp::Lt => {
+                if let Some(r) = self.try_emit_user_cmp(op, left, right, left_reg, right_reg, line) {
+                    return Ok(r);
+                }
                 if is_type_param || is_custom_type || is_char {
                     Instruction::Lt(dst, left_reg, right_reg)
                 } else if is_string {
@@ -18535,6 +18578,9 @@ impl Compiler {
                 }
             }
             BinOp::LtEq => {
+                if let Some(r) = self.try_emit_user_cmp(op, left, right, left_reg, right_reg, line) {
+                    return Ok(r);
+                }
                 if is_type_param || is_custom_type || is_char {
                     Instruction::Le(dst, left_reg, right_reg)
                 } else if is_string {
@@ -18546,6 +18592,9 @@ impl Compiler {
                 }
             }
             BinOp::Gt => {
+                if let Some(r) = self.try_emit_user_cmp(op, left, right, left_reg, right_reg, line) {
+                    return Ok(r);
+                }
                 if is_type_param || is_custom_type || is_char {
                     Instruction::Gt(dst, left_reg, right_reg)
                 } else if is_string {
@@ -18558,6 +18607,9 @@ impl Compiler {
                 }
             }
             BinOp::GtEq => {
+                if let Some(r) = self.try_emit_user_cmp(op, left, right, left_reg, right_reg, line) {
+                    return Ok(r);
+                }
                 if is_type_param || is_custom_type || is_char {
                     Instruction::Ge(dst, left_reg, right_reg)
                 } else if is_string {
@@ -19141,7 +19193,16 @@ impl Compiler {
                                     && (ty == &resolved_elem_base
                                         || ty.rsplit('.').next() == resolved_elem_base.rsplit('.').next())
                             });
-                        if has_user_impl && self.functions_by_base.contains_key(fallback_qualified.as_str()) {
+                        // Also route when the impl sits DEEPER in the element
+                        // (a tuple or record whose fields have one): the
+                        // fallback's inner ==/< re-dispatch per element.
+                        let deep_user_impl = !has_user_impl
+                            && self.inferred_expr_types
+                                .get(&Self::call_arg_expr(&args[list_idx]).span())
+                                .cloned()
+                                .is_some_and(|t| matches!(&t, nostos_types::Type::List(inner)
+                                    if self.type_has_user_trait(inner, defer_method)));
+                        if (has_user_impl || deep_user_impl) && self.functions_by_base.contains_key(fallback_qualified.as_str()) {
                             // Resolve through the prelude alias so the module-import
                             // check accepts the call the compiler itself synthesizes.
                             let resolved_fb = self.resolve_name(fallback_bare);
@@ -23699,15 +23760,21 @@ impl Compiler {
     /// Show impl, so the native structural show would print it wrongly.
     fn type_has_user_show(&self, ty: &nostos_types::Type) -> bool {
         let mut visited = std::collections::HashSet::new();
-        self.type_has_user_show_inner(ty, &mut visited)
+        self.type_has_user_trait_inner(ty, "show", &mut visited)
     }
 
-    fn type_has_user_show_inner(&self, ty: &nostos_types::Type, visited: &mut std::collections::HashSet<String>) -> bool {
+    /// Like type_has_user_show, for an arbitrary trait method (e.g. "eq").
+    fn type_has_user_trait(&self, ty: &nostos_types::Type, method: &str) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        self.type_has_user_trait_inner(ty, method, &mut visited)
+    }
+
+    fn type_has_user_trait_inner(&self, ty: &nostos_types::Type, method: &str, visited: &mut std::collections::HashSet<String>) -> bool {
         use nostos_types::Type;
         match ty {
             Type::Named { name, args } => {
-                if self.find_trait_method(name, "show").is_some()
-                    || args.iter().any(|a| self.type_has_user_show_inner(a, visited))
+                if self.find_trait_method(name, method).is_some()
+                    || args.iter().any(|a| self.type_has_user_trait_inner(a, method, visited))
                 {
                     return true;
                 }
@@ -23738,12 +23805,12 @@ impl Compiler {
                 };
                 field_tys.iter().any(|ts| {
                     let ft = self.type_name_to_type(ts);
-                    self.type_has_user_show_inner(&ft, visited)
+                    self.type_has_user_trait_inner(&ft, method, visited)
                 })
             }
-            Type::List(inner) | Type::Set(inner) | Type::Array(inner) => self.type_has_user_show_inner(inner, visited),
-            Type::Map(k, v) => self.type_has_user_show_inner(k, visited) || self.type_has_user_show_inner(v, visited),
-            Type::Tuple(elems) => elems.iter().any(|e| self.type_has_user_show_inner(e, visited)),
+            Type::List(inner) | Type::Set(inner) | Type::Array(inner) => self.type_has_user_trait_inner(inner, method, visited),
+            Type::Map(k, v) => self.type_has_user_trait_inner(k, method, visited) || self.type_has_user_trait_inner(v, method, visited),
+            Type::Tuple(elems) => elems.iter().any(|e| self.type_has_user_trait_inner(e, method, visited)),
             _ => false,
         }
     }
@@ -23756,6 +23823,343 @@ impl Compiler {
             "Char" => "stdlib.traits.showElemChar",
             _ => "stdlib.traits.showElemAny",
         }
+    }
+
+    /// Synthesize (once) and compile a lexicographic comparison function
+    /// ("lt" or "lte") for a tuple or record whose fields have user Ord
+    /// impls: the native comparison is structural and skips them. Inner
+    /// < / == re-dispatch (runtime impl dispatch for records, this same
+    /// routing for nested structures).
+    fn ensure_struct_cmp_fn(&mut self, ty: &nostos_types::Type, method: &str) -> Option<String> {
+        use nostos_types::Type;
+        let ty_display = ty.display();
+        if !self.type_has_user_trait(ty, "lt") {
+            return None;
+        }
+        let lex_body = |parts: &[(String, String)]| -> String {
+            // parts: (a_access, b_access) per field, in order.
+            let n = parts.len();
+            let mut clauses: Vec<String> = Vec::new();
+            for i in 0..n {
+                let mut conj: Vec<String> = (0..i)
+                    .map(|j| format!("{} == {}", parts[j].0, parts[j].1))
+                    .collect();
+                let last_op = if i == n - 1 && method == "lte" { "<=" } else { "<" };
+                conj.push(format!("{} {} {}", parts[i].0, last_op, parts[i].1));
+                clauses.push(format!("({})", conj.join(" && ")));
+            }
+            clauses.join(" || ")
+        };
+        let (type_module, body): (String, String) = match ty {
+            Type::Named { name, .. } => {
+                if self.find_trait_method(&ty_display, "lt").is_some()
+                    || self.find_trait_method(name, "lt").is_some()
+                {
+                    return None;
+                }
+                let resolved_name: String = if self.types.contains_key(name) {
+                    name.clone()
+                } else if !name.contains('.') {
+                    let suffix = format!(".{}", name);
+                    let matches: Vec<&String> = self.types.keys().filter(|k| k.ends_with(&suffix)).collect();
+                    match matches.as_slice() {
+                        [k] => (*k).clone(),
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                let info = self.types.get(&resolved_name)?.clone();
+                let type_module = match resolved_name.rfind('.') {
+                    Some(p) => resolved_name[..p].to_string(),
+                    None => String::new(),
+                };
+                match &info.kind {
+                    TypeInfoKind::Record { fields, .. } => {
+                        if fields.is_empty() {
+                            return None;
+                        }
+                        let parts: Vec<(String, String)> = fields.iter()
+                            .map(|(fname, _)| (format!("a.{}", fname), format!("b.{}", fname)))
+                            .collect();
+                        (type_module, lex_body(&parts))
+                    }
+                    // Brace-syntax record types register as single-constructor
+                    // variants; order their fields lexicographically. Ordering
+                    // between DIFFERENT constructors has no defined semantics,
+                    // so multi-constructor variants are left alone.
+                    TypeInfoKind::Variant { constructors } if constructors.len() == 1 => {
+                        let (c, vf) = &constructors[0];
+                        let (a_pat, b_pat, parts): (String, String, Vec<(String, String)>) = match vf {
+                            VariantFieldsInfo::Unit => return None,
+                            VariantFieldsInfo::Positional(tys) => {
+                                let n = tys.len();
+                                let xs: Vec<String> = (0..n).map(|i| format!("x{}", i)).collect();
+                                let ys: Vec<String> = (0..n).map(|i| format!("y{}", i)).collect();
+                                let parts = (0..n).map(|i| (format!("x{}", i), format!("y{}", i))).collect();
+                                (format!("{}({})", c, xs.join(", ")), format!("{}({})", c, ys.join(", ")), parts)
+                            }
+                            VariantFieldsInfo::Named(fields) => {
+                                let xs: Vec<String> = fields.iter().enumerate()
+                                    .map(|(i, (fname, _))| format!("{}: x{}", fname, i)).collect();
+                                let ys: Vec<String> = fields.iter().enumerate()
+                                    .map(|(i, (fname, _))| format!("{}: y{}", fname, i)).collect();
+                                let parts = (0..fields.len()).map(|i| (format!("x{}", i), format!("y{}", i))).collect();
+                                (format!("{}({})", c, xs.join(", ")), format!("{}({})", c, ys.join(", ")), parts)
+                            }
+                        };
+                        if parts.is_empty() {
+                            return None;
+                        }
+                        let body = format!(
+                            "match (a, b) {{
+    ({}, {}) -> {}
+}}",
+                            a_pat, b_pat, lex_body(&parts)
+                        );
+                        (type_module, body)
+                    }
+                    _ => return None,
+                }
+            }
+            Type::Tuple(elems) => {
+                if elems.is_empty() {
+                    return None;
+                }
+                let parts: Vec<(String, String)> = (0..elems.len())
+                    .map(|i| (format!("a.{}", i), format!("b.{}", i)))
+                    .collect();
+                (String::new(), lex_body(&parts))
+            }
+            _ => return None,
+        };
+        let sanitized: String = ty_display.chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
+        let fn_short = format!("__{}Struct_{}", method, sanitized);
+        let full_base = if type_module.is_empty() {
+            fn_short.clone()
+        } else {
+            format!("{}.{}", type_module, fn_short)
+        };
+        let pref = format!("{}/", full_base);
+        if let Some((k, f)) = self.functions.iter().find(|(k, _)| k.starts_with(&pref)) {
+            if !f.code.code.is_empty() {
+                return Some(k.clone());
+            }
+        }
+        let src = format!("pub {}(a: {}, b: {}) -> Bool = {}", fn_short, ty_display, ty_display, body);
+        let (module, errors) = nostos_syntax::parse(&src);
+        if !errors.is_empty() {
+            return None;
+        }
+        let module = module?;
+        let fn_def = module.items.iter().find_map(|i| {
+            if let nostos_syntax::ast::Item::FnDef(fd) = i { Some(fd.clone()) } else { None }
+        })?;
+        let module_vec: Vec<String> = if type_module.is_empty() {
+            vec![]
+        } else {
+            type_module.split('.').map(|s| s.to_string()).collect()
+        };
+        let saved_mp = std::mem::replace(&mut self.module_path, module_vec);
+        let saved_imports = std::mem::take(&mut self.imports);
+        let res = self.compile_fn_def(&fn_def);
+        self.module_path = saved_mp;
+        self.imports = saved_imports;
+        res.ok()?;
+        self.functions.iter()
+            .find(|(k, f)| k.starts_with(&pref) && !f.code.code.is_empty())
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Route < / <= / > / >= through user Ord impls for tuples and records
+    /// whose fields have one. > and >= reuse lt/lte with swapped operands.
+    fn try_emit_user_cmp(&mut self, op: &BinOp, left: &Expr, right: &Expr, left_reg: Reg, right_reg: Reg, line: usize) -> Option<Reg> {
+        use nostos_types::Type;
+        let (method, swap) = match op {
+            BinOp::Lt => ("lt", false),
+            BinOp::LtEq => ("lte", false),
+            BinOp::Gt => ("lt", true),
+            BinOp::GtEq => ("lte", true),
+            _ => return None,
+        };
+        let ty = self.inferred_expr_types.get(&left.span())
+            .or_else(|| self.inferred_expr_types.get(&right.span()))?
+            .clone();
+        if !matches!(ty, Type::Tuple(_) | Type::Named { .. }) {
+            return None;
+        }
+        let key = self.ensure_struct_cmp_fn(&ty, method)?;
+        let func_idx = *self.function_indices.get(&key)?;
+        let dst = self.alloc_reg();
+        self.current_fn_calls.insert(key);
+        let (a, b) = if swap { (right_reg, left_reg) } else { (left_reg, right_reg) };
+        self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![a, b].into()), line);
+        Some(dst)
+    }
+
+    /// Synthesize (once) and compile a structural equality function for a
+    /// record, variant or tuple whose FIELDS have user Eq impls but which has
+    /// no direct impl itself: fields compare through their impls (inner ==
+    /// re-dispatches), while the native comparison is purely structural.
+    fn ensure_struct_eq_fn(&mut self, ty: &nostos_types::Type) -> Option<String> {
+        use nostos_types::Type;
+        let ty_display = ty.display();
+        if !self.type_has_user_trait(ty, "eq") {
+            return None;
+        }
+        let (type_module, body): (String, String) = match ty {
+            Type::Named { name, .. } => {
+                if self.find_trait_method(&ty_display, "eq").is_some()
+                    || self.find_trait_method(name, "eq").is_some()
+                {
+                    // The VM's Eq instruction dispatches direct impls itself.
+                    return None;
+                }
+                let resolved_name: String = if self.types.contains_key(name) {
+                    name.clone()
+                } else if !name.contains('.') {
+                    let suffix = format!(".{}", name);
+                    let matches: Vec<&String> = self.types.keys().filter(|k| k.ends_with(&suffix)).collect();
+                    match matches.as_slice() {
+                        [k] => (*k).clone(),
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                let info = self.types.get(&resolved_name)?.clone();
+                let type_module = match resolved_name.rfind('.') {
+                    Some(p) => resolved_name[..p].to_string(),
+                    None => String::new(),
+                };
+                let body = match &info.kind {
+                    TypeInfoKind::Record { fields, .. } => {
+                        if fields.is_empty() {
+                            return None;
+                        }
+                        let parts: Vec<String> = fields.iter()
+                            .map(|(fname, _)| format!("a.{} == b.{}", fname, fname))
+                            .collect();
+                        parts.join(" && ")
+                    }
+                    TypeInfoKind::Variant { constructors } => {
+                        let mut arms: Vec<String> = Vec::new();
+                        for (c, vf) in constructors {
+                            match vf {
+                                VariantFieldsInfo::Unit => {
+                                    arms.push(format!("    ({}, {}) -> true", c, c));
+                                }
+                                VariantFieldsInfo::Positional(tys) => {
+                                    let n = tys.len();
+                                    let xs: Vec<String> = (0..n).map(|i| format!("x{}", i)).collect();
+                                    let ys: Vec<String> = (0..n).map(|i| format!("y{}", i)).collect();
+                                    let parts: Vec<String> = (0..n).map(|i| format!("x{} == y{}", i, i)).collect();
+                                    arms.push(format!(
+                                        "    ({}({}), {}({})) -> {}",
+                                        c, xs.join(", "), c, ys.join(", "), parts.join(" && ")
+                                    ));
+                                }
+                                VariantFieldsInfo::Named(fields) => {
+                                    let xs: Vec<String> = fields.iter().enumerate()
+                                        .map(|(i, (fname, _))| format!("{}: x{}", fname, i)).collect();
+                                    let ys: Vec<String> = fields.iter().enumerate()
+                                        .map(|(i, (fname, _))| format!("{}: y{}", fname, i)).collect();
+                                    let parts: Vec<String> = (0..fields.len()).map(|i| format!("x{} == y{}", i, i)).collect();
+                                    arms.push(format!(
+                                        "    ({}({}), {}({})) -> {}",
+                                        c, xs.join(", "), c, ys.join(", "), parts.join(" && ")
+                                    ));
+                                }
+                            }
+                        }
+                        arms.push("    _ -> false".to_string());
+                        format!("match (a, b) {{\n{}\n}}", arms.join("\n"))
+                    }
+                    _ => return None,
+                };
+                (type_module, body)
+            }
+            Type::Tuple(elems) => {
+                if elems.is_empty() {
+                    return None;
+                }
+                let parts: Vec<String> = (0..elems.len())
+                    .map(|i| format!("a.{} == b.{}", i, i))
+                    .collect();
+                (String::new(), parts.join(" && "))
+            }
+            _ => return None,
+        };
+        let sanitized: String = ty_display.chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .collect();
+        let fn_short = format!("__eqStruct_{}", sanitized);
+        let full_base = if type_module.is_empty() {
+            fn_short.clone()
+        } else {
+            format!("{}.{}", type_module, fn_short)
+        };
+        let pref = format!("{}/", full_base);
+        if let Some((k, f)) = self.functions.iter().find(|(k, _)| k.starts_with(&pref)) {
+            if !f.code.code.is_empty() {
+                return Some(k.clone());
+            }
+        }
+        let src = format!("pub {}(a: {}, b: {}) -> Bool = {}", fn_short, ty_display, ty_display, body);
+        let (module, errors) = nostos_syntax::parse(&src);
+        if !errors.is_empty() {
+            return None;
+        }
+        let module = module?;
+        let fn_def = module.items.iter().find_map(|i| {
+            if let nostos_syntax::ast::Item::FnDef(fd) = i { Some(fd.clone()) } else { None }
+        })?;
+        let module_vec: Vec<String> = if type_module.is_empty() {
+            vec![]
+        } else {
+            type_module.split('.').map(|s| s.to_string()).collect()
+        };
+        let saved_mp = std::mem::replace(&mut self.module_path, module_vec);
+        let saved_imports = std::mem::take(&mut self.imports);
+        let res = self.compile_fn_def(&fn_def);
+        self.module_path = saved_mp;
+        self.imports = saved_imports;
+        res.ok()?;
+        self.functions.iter()
+            .find(|(k, f)| k.starts_with(&pref) && !f.code.code.is_empty())
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Route == / != through user Eq impls when the operand type is a list,
+    /// tuple, record or variant whose elements/fields have one (the native
+    /// comparison is structural). Returns the Bool result register.
+    fn try_emit_user_eq(&mut self, left: &Expr, right: &Expr, left_reg: Reg, right_reg: Reg, line: usize) -> Option<Reg> {
+        use nostos_types::Type;
+        let ty = self.inferred_expr_types.get(&left.span())
+            .or_else(|| self.inferred_expr_types.get(&right.span()))?
+            .clone();
+        let key: String = match &ty {
+            Type::List(inner) if self.type_has_user_trait(inner, "eq") => {
+                let keys = self.fn_asts_by_base.get("stdlib.traits.eqListImpl")?;
+                let key = if keys.len() == 1 { keys.iter().next().cloned()? } else { return None };
+                let param_names: Vec<String> = self.fn_asts.get(&key)
+                    .map(|fd| fd.clauses[0].params.iter()
+                        .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                        .collect())
+                    .unwrap_or_default();
+                let d = ty.display();
+                self.compile_monomorphized_variant(&key, &[d.clone(), d], &param_names).ok()?
+            }
+            Type::Tuple(_) | Type::Named { .. } => self.ensure_struct_eq_fn(&ty)?,
+            _ => return None,
+        };
+        let func_idx = *self.function_indices.get(&key)?;
+        let dst = self.alloc_reg();
+        self.current_fn_calls.insert(key);
+        self.chunk.emit(Instruction::CallDirect(dst, func_idx, vec![left_reg, right_reg].into()), line);
+        Some(dst)
     }
 
     /// Synthesize (once) and compile a structural show function for a record,
