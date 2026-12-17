@@ -21044,6 +21044,55 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_type_field_removed_flags_dependent_editor() {
+        // Removing a record field in module A must flag module B that reads it.
+        let dir = create_temp_dir("field_removed");
+        std::fs::write(dir.join("zdef.nos"), "pub type P = P { x: Int, y: Int }\n").unwrap();
+        let main_src = "use zdef.*\n\nmain() = P(x: 1, y: 2).y\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")), "must load cleanly: {:?}",
+            status.iter().filter(|(_, s)| s.contains("Error")).collect::<Vec<_>>());
+        let _ = engine.recompile_module_with_content("zdef", "pub type P = P { x: Int }\n");
+        let res = engine.recompile_module_with_content("main", main_src);
+        let status = engine.get_all_compile_status();
+        let flagged = res.is_err()
+            || status.iter().any(|(n, s)| n.starts_with("main.") && s.contains("rror"));
+        assert!(flagged, "removed field must flag dependent, status: {:?}", status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_show_impl_edit_keeps_synthesized_helpers_clean() {
+        // Editing a Show impl's BODY must recompile cleanly in modules whose
+        // synthesized structural helpers reference it.
+        let dir = create_temp_dir("show_impl_edit");
+        let zdef_v1 = "pub type Money = Money { cents: Int }\n\nMoney: Show\n    show(self) -> String = show(self.cents) ++ \"c\"\nend\n\npub type Order = Order { id: Int, total: Money }\n";
+        std::fs::write(dir.join("zdef.nos"), zdef_v1).unwrap();
+        let main_src = "use zdef.*\n\nmain() = println(show(Order(id: 1, total: Money(cents: 5))))\n";
+        std::fs::write(dir.join("main.nos"), main_src).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")), "must load cleanly: {:?}",
+            status.iter().filter(|(_, s)| s.contains("Error")).collect::<Vec<_>>());
+        let zdef_v2 = zdef_v1.replace("++ \"c\"", "++ \" cents\"");
+        let res = engine.recompile_module_with_content("zdef", &zdef_v2);
+        assert!(res.is_ok(), "impl body edit must recompile: {:?}", res.err());
+        let res = engine.recompile_module_with_content("main", main_src);
+        assert!(res.is_ok(), "dependent must recompile: {:?}", res.err());
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(n, s)| !n.starts_with("stdlib") && s.contains("rror")),
+            "all clean after impl edit: {:?}",
+            status.iter().filter(|(_, s)| s.contains("rror")).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_struct_trait_impls_in_containers_editor_paths() {
         // Synthesized structural show/eq/ord helpers (user impls in fields
         // and container elements, cross-module) must survive the editor
