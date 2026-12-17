@@ -1,0 +1,18 @@
+# expect: "[3, 2, 1];["a", "bb", "ccc"];2;a"
+# sortOn sorts by an extracted key: numbers, strings, tuples, and user
+# Ord types (via the Ord machinery behind the < operator).
+
+type Money = Money { cents: Int }
+
+Money: Ord
+    lt(self, other: Money) -> Bool = self.cents < other.cents
+end
+
+main() = {
+    a = [3, 1, 2].sortOn(x => -x)
+    b = ["bb", "a", "ccc"].sortOn(s => s.length())
+    ms = [Money(cents: 5), Money(cents: 2)]
+    c = ms.sortOn(m => m)
+    d = [(2, "b"), (1, "a")].sortOn(p => p.0)
+    println(show(a) ++ ";" ++ show(b) ++ ";" ++ show(c[0].cents) ++ ";" ++ show(d[0].1))
+}

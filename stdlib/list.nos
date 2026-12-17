@@ -279,6 +279,11 @@ each[T, U](list: List[T], f: (T) -> U) -> Unit = match list {
     [x | xs] -> { f(x); each(xs, f) }
 }
 
+# Sort by a key extracted from each element (ascending). The key only
+# needs an ordering: numbers, strings, tuples, or a user Ord type.
+pub sortOn[T, K](list: List[T], key: (T) -> K) -> List[T] =
+    sortBy(list, (a, b) => if key(a) < key(b) then -1 else if key(b) < key(a) then 1 else 0)
+
 # Keep elements that satisfy predicate
 filter[T](list: List[T], pred: (T) -> Bool) -> List[T] = filterAcc(list, pred, [])
 filterAcc[T](list: List[T], pred: (T) -> Bool, acc: List[T]) -> List[T] = match list {

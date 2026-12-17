@@ -619,7 +619,7 @@ list.indexOf(3)         # Some(2)
 
 # Sort and reverse
 list.sort()             # [1, 2, 3, 4, 5]
-list.sortBy(x => -x)    # [5, 4, 3, 2, 1]
+list.sortOn(x => -x)    # [5, 4, 3, 2, 1] (sortOn takes a key; sortBy takes a 2-arg comparator)
 list.reverse()          # [5, 4, 3, 2, 1]
 
 # Slice
@@ -2517,7 +2517,7 @@ channelReceive(ch: Channel[T]) -> T = {
 receive { msg -> handle(msg)  after 5000 -> giveUp() }
 
 # 3. Handle process failures
-spawnLink for supervised processes
+spawn_monitor for supervised processes (a spawn_link crash kills the parent)
 
 # 4. Keep messages small
 # Send IDs, not large data structures
