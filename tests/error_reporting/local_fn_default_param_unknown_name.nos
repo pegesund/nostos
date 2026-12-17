@@ -1,0 +1,7 @@
+# expect_error: local_fn_default_param_unknown_name.nos:5:32
+# An unknown name in a local function with a default parameter is a compile
+# error at the name. It used to be a runtime panic, even when not called.
+main() = {
+    helper(a, b = 2) = a + b + localMissing
+    0
+}

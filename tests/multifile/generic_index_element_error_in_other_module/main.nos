@@ -1,0 +1,5 @@
+# The element type of a generic function's parameter is known in its
+# specialization for a list of strings, where `* 2` on an Option is an error.
+# expect_error: util.nos:3:15
+use util.{pick}
+main() = pick(["5"])

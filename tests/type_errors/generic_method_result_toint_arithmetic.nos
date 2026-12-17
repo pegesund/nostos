@@ -1,0 +1,6 @@
+# The receiver of toInt is the result of a method on a generic parameter.
+# expect_error: generic_method_result_toint_arithmetic.nos:4:11
+# The expectation is not on line 1, since an error at 1:1 shows line 1.
+pick(c) = c.head().toInt() * 2
+
+main() = pick(["5"])

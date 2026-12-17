@@ -1,0 +1,7 @@
+# expect_error: interpolation_type_error_at_compile_time.nos:6:17
+# A type error inside `${...}` is found by the compiler, at the place it is,
+# not as a runtime error.
+main() = {
+    n = 5
+    "total: ${n + "a"}"
+}

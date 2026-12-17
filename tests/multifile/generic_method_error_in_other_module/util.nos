@@ -1,0 +1,4 @@
+# Helpers for main.nos. The error is in this file, at the `*`.
+pub other(x: Int) = x + 1
+
+pub twice(s) = s.toInt()  * 2

@@ -226,6 +226,22 @@ impl Compiler {
             added.push(key);
             errors.push((name, extra, source_name, source));
         }
+        // An error is recorded against the function that failed to compile,
+        // but its span may point into a different file: the call site in
+        // main.nos of a monomorphization of a lib.nos function, or the body
+        // of a generic lib.nos function specialized for a call in main.nos.
+        // Rendering a span against the wrong source drops or misplaces the
+        // location, so each error is attributed to the file its span names.
+        for (_, error, source_name, source) in errors.iter_mut() {
+            let fid = error.span().file_id;
+            match self.file_id_sources.get(&fid) {
+                Some((n, s)) if fid != 0 && n != source_name => {
+                    *source_name = n.clone();
+                    *source = s.clone();
+                }
+                _ => {}
+            }
+        }
         errors
     }
 
@@ -3077,7 +3093,7 @@ impl Compiler {
         // Report structural type errors from try_hm_inference.
         {
             let mut reported_fns: HashSet<String> = HashSet::new();
-            for (fn_name, type_err, error_span) in std::mem::take(&mut self.hm_inference_errors) {
+            for (fn_name, type_err, err_span) in std::mem::take(&mut self.hm_inference_errors) {
                 // Skip errors where top-level types are unresolved (noise from batch inference).
                 // But keep errors where top-level constructors differ (e.g., List vs Function)
                 // even if inner types have unresolved vars.
@@ -3157,6 +3173,16 @@ impl Compiler {
                     // output like "ArityMismatch { expected: 2, found: 1 }" to users.
                     other => other.to_string(),
                 };
+                // Where inference marked the error, when that file is known. A
+                // specialization of another module's function is named without
+                // its module, so the lookup by name below does not find it.
+                if let Some(span) = err_span.filter(|s| s.file_id != 0) {
+                    if let Some((source_name, source)) = self.file_id_sources.get(&span.file_id).cloned() {
+                        let compile_error = CompileError::TypeError { message: error_message, span };
+                        errors.push((fn_name.clone(), compile_error, source_name, source));
+                        continue;
+                    }
+                }
                 let fn_key = self.fn_sources.keys()
                     .find(|k| k.starts_with(&fn_name) || k.split('/').next() == Some(&fn_name))
                     .cloned();
@@ -3165,7 +3191,7 @@ impl Compiler {
                         if let Some(fn_ast) = self.fn_asts.get(&key) {
                             // At the expression where the type checker found
                             // the error, or else at the function.
-                            let span = error_span.unwrap_or(fn_ast.name.span);
+                            let span = err_span.unwrap_or(fn_ast.name.span);
                             let compile_error = CompileError::TypeError { message: error_message, span };
                             errors.push((fn_name.clone(), compile_error, source_name, source));
                         }

@@ -1,0 +1,10 @@
+# expect_error: unknown variable `interpMissing`
+# f is generic and never called, so its body is only type checked. An
+# unknown name inside `${...}` there is still reported.
+f(x) = {
+    y = x.isSome()
+    s = "value: ${interpMissing} end"
+    s
+}
+
+main() = 0

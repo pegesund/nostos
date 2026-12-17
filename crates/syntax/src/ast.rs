@@ -916,6 +916,21 @@ impl TypeExpr {
 }
 
 impl FnDef {
+    /// A local function with default parameters (`f(a, b = 2) = body` in a
+    /// block) as the lambda it is compiled and type checked as. Default
+    /// values are filled in at the call site, so the lambda takes every
+    /// parameter. A typed parameter keeps its annotation.
+    pub fn local_fn_lambda(&self) -> Option<Expr> {
+        let clause = self.clauses.first()?;
+        let params = clause.params.iter()
+            .map(|p| match &p.ty {
+                Some(ty) => Pattern::TypeAnnotated(Box::new(p.pattern.clone()), ty.clone(), p.pattern.span()),
+                None => p.pattern.clone(),
+            })
+            .collect();
+        Some(Expr::Lambda(params, Box::new(clause.body.clone()), clause.span))
+    }
+
     /// Generate a type signature string for this function.
     ///
     /// Uses simple constraint analysis to unify type variables for parameters

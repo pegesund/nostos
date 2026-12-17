@@ -1,0 +1,6 @@
+# expect: 10
+# toInt on an element of a generic parameter converts each specialization's
+# element type: Float and Int here.
+pick(c) = c[0].toInt() * 2
+
+main() = pick([2.5]) + pick([3])

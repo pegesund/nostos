@@ -1,0 +1,7 @@
+# expect: 10
+# A recursive local function with a default parameter. The recursive call
+# gives every argument, the outer call leaves the default out.
+main() = {
+    go(n, acc = 0) = if n == 0 then acc else go(n - 1, acc + n)
+    go(4)
+}

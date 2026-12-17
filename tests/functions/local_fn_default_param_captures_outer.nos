@@ -1,0 +1,9 @@
+# expect: 103
+# A local function with a default parameter uses a variable of the enclosing
+# block, and a default that uses an earlier parameter. It used to panic at
+# runtime with "Function not found".
+main() = {
+    s = 100
+    f(a, b = a * 2) = a + b + s
+    f(1)
+}

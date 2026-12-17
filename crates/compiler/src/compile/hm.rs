@@ -418,6 +418,8 @@ impl Compiler {
     /// Try full Hindley-Milner type inference for a function.
     /// Returns None if inference fails, allowing fallback to AST-based signature.
     /// Also returns resolved expression types for the function body.
+    /// The error, when one is returned, comes with the span inference marked
+    /// for it, if any.
     pub(super) fn try_hm_inference(&mut self, def: &FnDef) -> (Option<(String, Vec<(Span, nostos_types::Type)>)>, Option<(String, nostos_types::TypeError, Option<Span>)>) {
         // Typed phase boundary: cleared here, set when inference succeeds via
         // the main path below. Storage sites take() it right after they store

@@ -1,0 +1,5 @@
+# expect: 42
+# A parameter named like a builtin is the function passed in.
+apply(show, x) = show(x)
+
+main() = apply(n => n + 1, 41)

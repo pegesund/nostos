@@ -1,0 +1,7 @@
+# The field's own function type checks the argument.
+# expect_error: type mismatch: expected Int, found String
+type Cfg = { length: Int -> Int }
+
+f(c: Cfg) = c.length("x")
+
+main() = f(Cfg(length: n => n * 2))

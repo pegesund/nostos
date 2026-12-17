@@ -1,0 +1,9 @@
+# expect: 141
+# A local lambda named like a builtin is the one called, directly and from
+# another lambda that captures it. The builtin used to be called instead.
+main() = {
+    length = (x) => 99
+    println = (x) => x * 2
+    g = () => length([1, 2])
+    length([1, 2]) + println(21) - g() + g()
+}

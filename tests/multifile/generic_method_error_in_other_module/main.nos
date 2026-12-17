@@ -1,0 +1,6 @@
+# A generic function of another module, called with a String. String.toInt
+# gives Option[Int], so `* 2` in util.nos is a type error, not a runtime crash.
+# expect_error: util.nos:4:27
+use util.{twice}
+# ** The operator is looked for in util.nos, not in this file. **
+main() = twice("5")

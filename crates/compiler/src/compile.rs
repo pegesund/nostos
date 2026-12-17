@@ -187,12 +187,12 @@ fn resolve_builtin_method(base_type: &str, method_name: &str) -> Option<&'static
 }
 
 /// Look up an Option method alias.
-fn resolve_option_method(method_name: &str) -> Option<&'static str> {
+pub fn resolve_option_method(method_name: &str) -> Option<&'static str> {
     OPTION_METHODS.get(method_name).copied()
 }
 
 /// Look up a Result method alias.
-fn resolve_result_method(method_name: &str) -> Option<&'static str> {
+pub fn resolve_result_method(method_name: &str) -> Option<&'static str> {
     RESULT_METHODS.get(method_name).copied()
 }
 
@@ -1331,9 +1331,10 @@ pub struct Compiler {
     /// When true, functions that were never monomorphized are compiled with best-effort types,
     /// using the generic numeric toFloat/toInt dispatch instead of triggering monomorphization.
     compiling_stranded_fn: bool,
-    /// Maps local function name (user-visible) → internal qualified name (used for default lookup).
-    /// Populated by compile_local_fn_def so callers can find param defaults for local fns.
-    local_fn_internal_names: HashMap<String, String>,
+    /// Parameter names and defaults of the local functions with default
+    /// parameters in scope, by name. A call fills in the defaults it leaves
+    /// out. Populated by compile_local_fn_def, scoped like `locals`.
+    local_fn_params: HashMap<String, (Vec<Option<String>>, Vec<Option<Expr>>)>,
     /// Maps local variable name → function name when a variable is assigned a function reference.
     /// e.g., `f = add` stores "f" → "add". Used to look up param defaults when calling via var.
     local_var_fn_refs: HashMap<String, String>,
@@ -1815,7 +1816,7 @@ impl Compiler {
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
-            local_fn_internal_names: HashMap::new(),
+            local_fn_params: HashMap::new(),
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
@@ -2583,7 +2584,7 @@ impl Compiler {
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
-            local_fn_internal_names: HashMap::new(),
+            local_fn_params: HashMap::new(),
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
@@ -10495,6 +10496,19 @@ impl Compiler {
         }
     }
 
+    /// Whether toInt/toFloat on a receiver of unresolved type is left to
+    /// monomorphization rather than dispatched on the runtime value. In a
+    /// generic function the receiver's type is known in each specialization,
+    /// where the result type (an Option for a String, a number otherwise) is
+    /// checked: dispatching at runtime let `c[0].toInt() * 2` on a list of
+    /// strings crash. A stranded generic function is compiled only once, and
+    /// a specialization has nothing left to defer to.
+    fn defer_unresolved_conversion(&self) -> bool {
+        (self.current_fn_generic_hm || !self.current_fn_type_params.is_empty())
+            && !self.compiling_stranded_fn
+            && !self.current_fn_is_variant
+    }
+
     /// Check if a method name also exists as a generic builtin (with type variable
     /// first param). Methods like toFloat/toInt have both a String-specific version
     /// AND a generic numeric version — when receiver type is unknown, we should NOT
@@ -11285,16 +11299,18 @@ impl Compiler {
                     for (span, ty) in expr_types {
                         self.inferred_expr_types.insert(span, ty);
                     }
-                } else if let Some((_, e @ nostos_types::TypeError::ArityMismatch { .. }, error_span)) = hm_err {
-                    // A wrong argument count to a method on a formerly-generic
-                    // parameter is only checkable once the variant has concrete
-                    // types; the base function's inference left the call pending
-                    // on a type-variable receiver. Without this the bad call
-                    // reaches the VM (issue #69, bug 9). Other variant inference
-                    // errors stay ignored: they can be false positives from
-                    // specialized function types. The error is reported where
-                    // the type checker found it, or else at the function.
-                    return Err(self.convert_type_error(e, error_span.unwrap_or(def.name.span)));
+                } else if let Some((_, e, span)) = hm_err.filter(|(_, e, _)| Self::definite_variant_error(e)) {
+                    // Some mistakes on a formerly-generic parameter are only
+                    // checkable once the variant has concrete types; the base
+                    // function's inference left the call pending on a
+                    // type-variable receiver. Without this the bad code
+                    // reaches the VM (issue #69, bug 9, and `s.toInt() * 2`
+                    // in a generic function of another module). Other variant
+                    // inference errors stay ignored: they can be false
+                    // positives from specialized function types.
+                    // The variant's body has the spans of the generic function,
+                    // so the error is shown in that function's file.
+                    return Err(self.convert_type_error(e, span.unwrap_or(def.name.span)));
                 }
             }
         } else {
@@ -18944,12 +18960,21 @@ impl Compiler {
             }
         }
 
+        // A bare name bound in this scope (a parameter, a pattern or let
+        // binding, a local function, or a variable the lambda being compiled
+        // captures) is not the global function of the same name: its
+        // parameter types and argument checks are not that function's.
+        let callee_is_local = maybe_qualified_name.as_ref().is_some_and(|qname| {
+            !qname.contains('.')
+                && (self.locals.contains_key(qname.as_str())
+                    || self.capture_indices.contains_key(qname.as_str()))
+        });
+
         // Get expected parameter types from the called function (if known)
         // This is needed to monomorphize polymorphic function arguments
-        let expected_param_types: Vec<Option<TypeExpr>> = if let Some(ref qname) = maybe_qualified_name {
-            self.get_function_param_types(qname)
-        } else {
-            vec![]
+        let expected_param_types: Vec<Option<TypeExpr>> = match maybe_qualified_name {
+            Some(ref qname) if !callee_is_local => self.get_function_param_types(qname),
+            _ => vec![],
         };
 
         // If the callee is a bare name bound to a LOCAL VALUE (parameter, pattern
@@ -18958,9 +18983,8 @@ impl Compiler {
         // function. Without this, `p(h)` inside a function with parameter `p` filled
         // in stdlib.rhtml.p's five defaults and called the local value with 6 args.
         let callee_is_local_value = if let Some(ref qname) = maybe_qualified_name {
-            !qname.contains('.')
-                && self.locals.contains_key(qname.as_str())
-                && !self.local_fn_internal_names.contains_key(qname.as_str())
+            callee_is_local
+                && !self.local_fn_params.contains_key(qname.as_str())
                 && !self.local_var_fn_refs.contains_key(qname.as_str())
         } else {
             false
@@ -18971,12 +18995,16 @@ impl Compiler {
         let (param_names, param_defaults): (Vec<Option<String>>, Vec<Option<Expr>>) =
             if callee_is_local_value {
                 (vec![], vec![])
+            } else if let Some((names, defaults)) = maybe_qualified_name.as_ref()
+                .filter(|q| !q.contains('.'))
+                .and_then(|q| self.local_fn_params.get(q.as_str()))
+            {
+                // A local function with default parameters
+                (names.clone(), defaults.clone())
             } else if let Some(ref qname) = maybe_qualified_name {
-                // Check if this is a local function variable with defaults
-                // Try local_fn_internal_names first (for locally-defined functions with defaults)
-                // then local_var_fn_refs (for variables assigned from functions with defaults, e.g. f = add)
-                let effective_name = self.local_fn_internal_names.get(qname.as_str())
-                    .or_else(|| self.local_var_fn_refs.get(qname.as_str()))
+                // Check local_var_fn_refs (for variables assigned from
+                // functions with defaults, e.g. f = add)
+                let effective_name = self.local_var_fn_refs.get(qname.as_str())
                     .cloned()
                     .unwrap_or_else(|| qname.clone());
                 // Get arg types from provided args so we can select the right overload's defaults
@@ -19078,7 +19106,7 @@ impl Compiler {
 
         // Validate argument types against expected parameter types (overload-aware)
         // For overloaded functions, check if ANY clause matches the argument types
-        if let Some(ref qname) = maybe_qualified_name {
+        if let Some(qname) = maybe_qualified_name.as_ref().filter(|_| !callee_is_local) {
             let all_clause_types = self.get_all_function_param_types(qname);
             if !all_clause_types.is_empty() {
                 // Get inferred types for all arguments
@@ -19381,7 +19409,7 @@ impl Compiler {
             // Check for implicit conversion: if the argument expression has a different type
             // than expected, wrap it in a conversion function call.
             let reg = if let Some(conv_fn_name) = self.check_implicit_conversion_for_call(
-                expr, maybe_qualified_name.as_deref(), i
+                expr, maybe_qualified_name.as_deref().filter(|_| !callee_is_local), i
             ) {
                 self.emit_implicit_conversion(reg, &conv_fn_name, line)?
             } else {
@@ -19391,7 +19419,9 @@ impl Compiler {
             arg_regs.push(reg);
         }
 
-        if let Some(qualified_name) = maybe_qualified_name {
+        // A local callee takes the generic call path below: a builtin or
+        // global function of the same name is not the one called.
+        if let Some(qualified_name) = maybe_qualified_name.filter(|_| !callee_is_local) {
             // Compile-time resolved builtins - no string lookup, no HashMap, no runtime dispatch!
             if !qualified_name.contains('.') {
                 // Check if first arg is a numeric type (for numeric conversion builtin guards).
@@ -19940,6 +19970,11 @@ impl Compiler {
                         let dst = self.alloc_reg();
                         if first_arg_definitely_numeric {
                             self.chunk.emit(Instruction::IntToFloat(dst, arg_regs[0]), line);
+                        } else if self.defer_unresolved_conversion() {
+                            return Err(CompileError::UnresolvedTraitMethod {
+                                method: qualified_name.clone(),
+                                span: func.span(),
+                            });
                         } else {
                             // Unresolved receiver: dispatch on the runtime value (it may be a
                             // String, where toFloat means parsing and returns an Option).
@@ -19951,6 +19986,11 @@ impl Compiler {
                         let dst = self.alloc_reg();
                         if first_arg_definitely_numeric {
                             self.chunk.emit(Instruction::FloatToInt(dst, arg_regs[0]), line);
+                        } else if self.defer_unresolved_conversion() {
+                            return Err(CompileError::UnresolvedTraitMethod {
+                                method: qualified_name.clone(),
+                                span: func.span(),
+                            });
                         } else {
                             // Unresolved receiver: dispatch on the runtime value (it may be a
                             // String, where toInt means parsing and returns an Option).
@@ -20252,24 +20292,11 @@ impl Compiler {
 
             }
 
-            // CRITICAL: If this is a local variable (function parameter or let binding),
-            // do NOT resolve it as a global function. Fall through to generic call path.
-            // This ensures local variables shadow global/stdlib functions when called.
-            if !qualified_name.contains('.') && self.locals.contains_key(&qualified_name) {
-                // Skip function resolution - this is a local variable being called as a function
-                // Fall through to generic call path at the end of compile_call
-            } else {
+            // A local callee does not reach this block (see callee_is_local).
+            {
 
-            // Check if this is a recursive call to a local function with defaults.
-            // Local fn names map to internal qualified names (e.g., "go" -> "main/.__local_go_2").
-            // By resolving to the internal name, the self-recursion check (CallSelf) will work.
-            let resolved_name = if let Some(internal_base) = self.local_fn_internal_names.get(&qualified_name).cloned() {
-                // Use the internal name directly - it's already fully qualified
-                internal_base
-            } else {
-                // Resolve the name (handles imports and module path) with ambiguity checking
-                self.resolve_name_checked(&qualified_name, func.span())?
-            };
+            // Resolve the name (handles imports and module path) with ambiguity checking
+            let resolved_name = self.resolve_name_checked(&qualified_name, func.span())?;
 
             // Check if the resolved name is a known constructor (e.g., Trees.Leaf, Trees.Branch)
             // Constructors are not in self.functions, so resolve_function_call would fail.
@@ -21188,7 +21215,7 @@ impl Compiler {
                 }
                 // Fall through to generic call path for simple identifiers
             }
-            } // Close the else block for local variable check
+            } // Close the block of the global name resolution
         }
 
         // Generic function call (lambdas, higher-order functions)
@@ -22499,6 +22526,13 @@ impl Compiler {
         // Use extend (not replace) to keep caller's context available too.
         let saved_param_types = std::mem::take(&mut self.param_types);
         let saved_module_path = std::mem::replace(&mut self.module_path, original_module_path.clone());
+        // Inference finds operators in the source text, which is the generic
+        // function's own file, not the caller's.
+        let own_source = self.fn_sources.get(base_name).map(|(_, source)| source.clone());
+        let saved_source = match own_source {
+            Some(source) => std::mem::replace(&mut self.current_source, Some(source)),
+            None => self.current_source.clone(),
+        };
         let saved_imports = self.imports.clone();
         if let Some(original_imports) = self.fn_ast_imports.get(base_name) {
             self.imports.extend(original_imports.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -22662,6 +22696,7 @@ impl Compiler {
             // Restore context even on error to avoid corrupting caller's state
             self.param_types = saved_param_types;
             self.module_path = saved_module_path;
+            self.current_source = saved_source;
             self.imports = saved_imports;
             self.current_type_bindings = saved_type_bindings;
             self.inferred_expr_types = saved_inferred_expr_types;
@@ -22706,6 +22741,7 @@ impl Compiler {
         self.inferred_expr_types.extend(variant_expr_types);
         self.param_types = saved_param_types;
         self.module_path = saved_module_path;
+        self.current_source = saved_source;
         self.imports = saved_imports;
         self.current_type_bindings = saved_type_bindings;
 
@@ -22817,6 +22853,13 @@ impl Compiler {
         // Save current context and merge the original module's imports
         let saved_param_types = std::mem::take(&mut self.param_types);
         let saved_module_path = std::mem::replace(&mut self.module_path, original_module_path.clone());
+        // Inference finds operators in the source text, which is the generic
+        // function's own file, not the caller's.
+        let own_source = self.fn_sources.get(base_name).map(|(_, source)| source.clone());
+        let saved_source = match own_source {
+            Some(source) => std::mem::replace(&mut self.current_source, Some(source)),
+            None => self.current_source.clone(),
+        };
         let saved_imports = self.imports.clone();
         if let Some(original_imports) = self.fn_ast_imports.get(base_name) {
             self.imports.extend(original_imports.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -22896,6 +22939,7 @@ impl Compiler {
             // Restore context even on error to avoid corrupting caller's state
             self.param_types = saved_param_types;
             self.module_path = saved_module_path;
+            self.current_source = saved_source;
             self.imports = saved_imports;
             self.current_type_bindings = saved_type_bindings;
             self.inferred_expr_types = saved_inferred_expr_types;
@@ -22934,6 +22978,7 @@ impl Compiler {
         self.inferred_expr_types.extend(variant_expr_types);
         self.param_types = saved_param_types;
         self.module_path = saved_module_path;
+        self.current_source = saved_source;
         self.imports = saved_imports;
         self.current_type_bindings = saved_type_bindings;
 
@@ -26266,6 +26311,7 @@ impl Compiler {
         let saved_locals = self.locals.clone();
         let saved_local_types = self.local_types.clone();
         let saved_local_var_fn_refs = self.local_var_fn_refs.clone();
+        let saved_local_fn_params = self.local_fn_params.clone();
         self.block_depth += 1;
 
         // Pre-process: merge multiple Stmt::LocalFnDef with the same name into one
@@ -26387,6 +26433,7 @@ scope_depth: self.block_depth,
         self.locals = saved_locals;
         self.local_types = saved_local_types;
         self.local_var_fn_refs = saved_local_var_fn_refs;
+        self.local_fn_params = saved_local_fn_params;
         self.closure_mutated_vars = saved_closure_mutated;
         self.local_arity_overloads = saved_arity_overloads;
 
@@ -26929,106 +26976,60 @@ scope_depth: self.block_depth,
         }
     }
 
+    /// An error from the inference of a monomorphized variant that is
+    /// certain: a wrong argument count, or a missing trait implementation for
+    /// a fully known built-in type, whose implementations are all known.
+    /// A user-defined type may implement the trait in code not seen yet.
+    fn definite_variant_error(e: &nostos_types::TypeError) -> bool {
+        fn builtin(ty: &nostos_types::Type) -> bool {
+            use nostos_types::Type;
+            match ty {
+                Type::Var(_) | Type::TypeParam(_) | Type::Record(_) | Type::Variant(_) => false,
+                Type::List(t) | Type::Set(t) | Type::Array(t) | Type::IO(t) => builtin(t),
+                Type::Map(k, v) => builtin(k) && builtin(v),
+                Type::Tuple(items) => items.iter().all(builtin),
+                Type::Function(ft) => ft.params.iter().all(builtin) && builtin(&ft.ret),
+                Type::Named { name, args } => {
+                    matches!(name.as_str(), "Option" | "Result") && args.iter().all(builtin)
+                }
+                _ => true,
+            }
+        }
+        match e {
+            nostos_types::TypeError::ArityMismatch { .. } => true,
+            nostos_types::TypeError::MissingTraitImpl { resolved_type: Some(ty), .. } => builtin(ty),
+            _ => false,
+        }
+    }
+
     /// Compile a local function definition with default parameters.
     /// This is emitted by the parser for `f(a, b = default) = body` inside blocks.
-    /// The function is compiled as a named function and stored as a local variable.
+    /// It is compiled as a binding of the name to a lambda that takes every
+    /// parameter (FnDef::local_fn_lambda), like a local function without
+    /// defaults, so it captures the variables of the enclosing scope and can
+    /// call itself. A call fills in the defaults it leaves out, from
+    /// `local_fn_params`.
     fn compile_local_fn_def(&mut self, fn_def: &FnDef) -> Result<Reg, CompileError> {
-        // Generate a unique name for this local function to avoid collisions
-        // with other local functions of the same name in other scopes.
-        let local_fn_name = {
-            let module_prefix = if self.module_path.is_empty() {
-                String::new()
-            } else {
-                format!("{}.", self.module_path.join("."))
-            };
-            let current_fn = self.current_function_name.as_deref().unwrap_or("__top__");
-            let arity = fn_def.clauses.first().map(|c| c.params.len()).unwrap_or(0);
-            format!("{}{}.__local_{}_{}", module_prefix, current_fn, fn_def.name.node, arity)
+        let (Some(clause), Some(lambda)) = (fn_def.clauses.first(), fn_def.local_fn_lambda()) else {
+            let reg = self.alloc_reg();
+            self.chunk.emit(Instruction::LoadUnit(reg), 0);
+            return Ok(reg);
         };
-
-        // Compile the function definition under this unique name
-        let saved_fn_name_qualified = self.fn_name_already_qualified;
-        self.fn_name_already_qualified = true;
-
-        // Save context and set up for local function compilation
-        let saved_module_path = self.module_path.clone();
-        // (module_path stays the same for local functions)
-
-        // Register a forward declaration so the function can call itself (recursion)
-        // Use the user-visible name as well as the unique internal name
-        let arity = fn_def.clauses.first().map(|c| c.params.len()).unwrap_or(0);
-        let wildcard_key = format!("{}/{}", local_fn_name, vec!["_"; arity].join(","));
-
-        // Use a synthetic FnDef with the unique name
-        let mut local_def = fn_def.clone();
-        local_def.name = Spanned::new(local_fn_name.clone(), fn_def.name.span);
-
-        // Register the mapping from user-visible name to internal qualified name BEFORE
-        // compiling the function body, so that recursive calls inside the body can
-        // resolve the local fn name to its internal name and use CallSelf.
-        self.local_fn_internal_names.insert(fn_def.name.node.clone(), local_fn_name.clone());
-
-        // Temporarily remove this local function's HM signature from pending_fn_signatures.
-        // This prevents the inner function from being treated as a polymorphic generic function
-        // just because its parameters reference outer generic type params (like 'a' from the
-        // enclosing generic function). Without this, local recursive functions inside generic
-        // functions fail at runtime with "Function not found" because they are marked as
-        // polymorphic and never registered in self.functions.
-        // Example: applyN[a](f: a -> a, x: a, n: Int) = { go(curr: a, rem: Int) = ... }
-        // Without this fix, go is never registered and LoadFunctionByName fails.
-        let saved_local_pending_sigs: Vec<_> = {
-            let wildcard_local_key = format!("{}/{}", local_fn_name, vec!["_"; arity].join(","));
-            let keys_to_remove: Vec<String> = self.pending_fn_signatures.keys()
-                .filter(|k| k.starts_with(&format!("{}/", local_fn_name)) || *k == &wildcard_local_key)
-                .cloned()
-                .collect();
-            keys_to_remove.into_iter().map(|k| {
-                let v = self.pending_fn_signatures.remove(&k).unwrap();
-                (k, v)
-            }).collect()
-        };
-
-        // Compile the function using compile_fn_def
-        // This registers it in self.functions under the unique name
-        let prev_locals = self.locals.clone();
-        let _ = self.compile_fn_def(&local_def);
-
-        // Restore the removed pending signatures
-        for (k, v) in saved_local_pending_sigs {
-            self.pending_fn_signatures.insert(k, v);
-        }
-        self.fn_name_already_qualified = saved_fn_name_qualified;
-        self.locals = prev_locals;
-
-        // Now bind the user-visible name as a local variable pointing to this function
-        // We load the function by name at runtime
-        let fn_reg = self.alloc_reg();
-        let wildcard_key_used = if self.functions.contains_key(&wildcard_key) {
-            wildcard_key
-        } else {
-            // Try to find the actual registered key
-            let prefix = format!("{}/", local_fn_name);
-            self.functions.keys()
-                .find(|k| k.starts_with(&prefix))
-                .cloned()
-                .unwrap_or_else(|| format!("{}/{}", local_fn_name, vec!["_"; arity].join(",")))
-        };
-        let fn_name_const = self.chunk.add_constant(Value::String(Arc::new(wildcard_key_used)));
-        self.chunk.emit(Instruction::LoadFunctionByName(fn_reg, fn_name_const), 0);
-
-        // Store as local variable with the user's chosen name
-        self.locals.insert(fn_def.name.node.clone(), LocalInfo {
-            reg: fn_reg,
-            is_float: false,
+        let names = clause.params.iter()
+            .map(|p| p.pattern.simple_name().map(|n| n.to_string()))
+            .collect();
+        let defaults = clause.params.iter().map(|p| p.default.clone()).collect();
+        // Registered before the body, so a recursive call gets the defaults.
+        self.local_fn_params.insert(fn_def.name.node.clone(), (names, defaults));
+        let binding = Binding {
+            visibility: Visibility::Private,
             mutable: false,
-            is_cell: false,
-scope_depth: self.block_depth,
-        });
-
-        // Note: local_fn_internal_names mapping was already inserted before compile_fn_def
-        // (needed for recursive calls inside the function body to resolve correctly).
-
-        Ok(fn_reg)
+            pattern: Pattern::Var(fn_def.name.clone()),
+            ty: None,
+            value: lambda,
+            span: fn_def.span,
+        };
+        self.compile_binding(&binding)
     }
 
     /// Compile a let binding.

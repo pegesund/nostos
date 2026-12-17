@@ -1,0 +1,8 @@
+# expect: 13
+# A record field holding a function is called like a method, also when its
+# name is a String or List method (split, length).
+type Cfg = { split: () -> Int, length: Int -> Int }
+
+f(c: Cfg) = c.split() + c.length(3)
+
+main() = f(Cfg(split: () => 7, length: n => n * 2))

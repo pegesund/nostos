@@ -924,6 +924,22 @@ impl<'a> InferCtx<'a> {
         self.constraints.insert(0, Constraint::Equal(t1, t2, Some(span)));
     }
 
+    /// The function type of the field `name` of the record type `receiver`,
+    /// when that field holds a function.
+    fn record_function_field(&self, receiver: &Type, name: &str) -> Option<FunctionType> {
+        let Type::Named { name: type_name, .. } = receiver else { return None };
+        let resolved_name = self.env.resolve_type_name(type_name);
+        match self.env.types.get(&resolved_name) {
+            Some(TypeDef::Record { fields, .. }) => fields.iter()
+                .find(|(fname, _, _)| fname == name)
+                .and_then(|(_, fty, _)| match fty {
+                    Type::Function(ft) => Some(ft.clone()),
+                    _ => None,
+                }),
+            _ => None,
+        }
+    }
+
     /// Set the source text of the function that is inferred next, so that
     /// errors about a binary operator can point at the operator itself.
     pub fn set_source(&mut self, source: Option<std::sync::Arc<String>>) {
@@ -6541,7 +6557,11 @@ impl<'a> InferCtx<'a> {
                     let is_tuple_length = type_name == "Tuple"
                         && matches!(call.method_name.as_str(), "length" | "len");
 
-                    if (is_list_only || is_string_method) && !is_tuple_length {
+                    // A record field holding a function is called like a method,
+                    // and may have the name of a List or String method.
+                    let field_fn = self.record_function_field(&resolved_receiver, &call.method_name);
+
+                    if (is_list_only || is_string_method) && !is_tuple_length && field_fn.is_none() {
                         self.mark_error_span(call.span);
                         break 'call Err(TypeError::UndefinedMethod {
                             method: call.method_name.clone(),
@@ -6625,18 +6645,7 @@ impl<'a> InferCtx<'a> {
                     // function. Type-check the call against the field's function type
                     // (only when it is fully concrete; generic fields still need the
                     // receiver's type arguments linked and are left to the compiler).
-                    if let Type::Named { name, .. } = &resolved_receiver {
-                        let resolved_name = self.env.resolve_type_name(name);
-                        let field_fn = self.env.types.get(&resolved_name).and_then(|td| {
-                            if let TypeDef::Record { fields, .. } = td {
-                                fields.iter().find(|(fname, _, _)| fname == &call.method_name)
-                                    .and_then(|(_, fty, _)| {
-                                        if let Type::Function(ft) = fty { Some(ft.clone()) } else { None }
-                                    })
-                            } else {
-                                None
-                            }
-                        });
+                    {
                         if let Some(ft) = field_fn {
                             let fully_concrete = ft.params.iter().all(|p| !p.has_any_type_var() && !p.has_type_params())
                                 && !ft.ret.has_any_type_var() && !ft.ret.has_type_params();
@@ -9808,17 +9817,14 @@ impl<'a> InferCtx<'a> {
                         }
                         Stmt::LocalFnDef(fn_def) => {
                             // Local function definition with default params.
-                            // Infer the function type and bind the name to it.
-                            if let Some(clause) = fn_def.clauses.first() {
-                                let mut param_tys = Vec::new();
-                                for param in &clause.params {
-                                    let ty = self.fresh();
-                                    if let nostos_syntax::ast::Pattern::Var(ident) = &param.pattern {
-                                        self.env.bind(ident.node.clone(), ty.clone(), false);
-                                    }
-                                    param_tys.push(ty);
-                                }
-                                let body_ty = self.infer_expr(&clause.body).unwrap_or_else(|_| self.fresh());
+                            // It is checked as the lambda it is compiled as
+                            // (see FnDef::local_fn_lambda). The name is bound
+                            // first so the function can call itself, with the
+                            // number of required parameters, so a call may
+                            // leave out the ones with defaults.
+                            if let (Some(clause), Some(lambda)) = (fn_def.clauses.first(), fn_def.local_fn_lambda()) {
+                                let param_tys: Vec<Type> = clause.params.iter().map(|_| self.fresh()).collect();
+                                let ret_ty = self.fresh();
                                 let required_count = clause.params.iter()
                                     .filter(|p| p.default.is_none())
                                     .count();
@@ -9827,14 +9833,41 @@ impl<'a> InferCtx<'a> {
                                 } else {
                                     None
                                 };
-                                let fn_ty = Type::Function(FunctionType {
-                                    params: param_tys,
-                                    ret: Box::new(body_ty),
+                                self.env.bind(fn_def.name.node.clone(), Type::Function(FunctionType {
+                                    params: param_tys.clone(),
+                                    ret: Box::new(ret_ty.clone()),
                                     type_params: vec![],
                                     required_params,
                                     var_bounds: vec![],
-                                });
-                                self.env.bind(fn_def.name.node.clone(), fn_ty, false);
+                                }), false);
+                                let lambda_ty = self.infer_expr(&lambda)?;
+                                self.unify(Type::Function(FunctionType {
+                                    params: param_tys.clone(),
+                                    ret: Box::new(ret_ty),
+                                    type_params: vec![],
+                                    required_params: None,
+                                    var_bounds: vec![],
+                                }), lambda_ty);
+                                // A default value may use the parameters
+                                // before it, and has its parameter's type.
+                                let outer_bindings = self.env.bindings.clone();
+                                let mut defaults: Result<(), TypeError> = Ok(());
+                                for (param, ty) in clause.params.iter().zip(param_tys.iter()) {
+                                    if let Some(default) = &param.default {
+                                        match self.infer_expr(default) {
+                                            Ok(default_ty) => self.unify(ty.clone(), default_ty),
+                                            Err(e) => {
+                                                defaults = Err(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let nostos_syntax::ast::Pattern::Var(ident) = &param.pattern {
+                                        self.env.bind(ident.node.clone(), ty.clone(), false);
+                                    }
+                                }
+                                self.env.bindings = outer_bindings;
+                                defaults?;
                             }
                         }
                     }

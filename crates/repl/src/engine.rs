@@ -7474,6 +7474,16 @@ impl ReplEngine {
             }
         }
 
+        // Constructors of other modules' and the stdlib's types (Some is an
+        // Option). Without them the constructor's name was taken for the
+        // type, and `f = Some(k); f.isSome()` reported `Some.isSome`.
+        for (type_name, type_val) in self.compiler.get_all_types() {
+            let local_type = type_name.rsplit('.').next().unwrap_or(&type_name).to_string();
+            for ctor in &type_val.constructors {
+                variant_constructors.entry(ctor.name.clone()).or_insert_with(|| local_type.clone());
+            }
+        }
+
         // Helper to infer type from an expression (for method call validation)
         fn infer_expr_type(
             expr: &Expr,
@@ -7783,6 +7793,11 @@ impl ReplEngine {
                     // Pid has no methods, so any method call is invalid
                     false
                 }
+                // The compiler maps these to stdlib functions (isSome is optIsSome).
+                "Option" => nostos_compiler::resolve_option_method(method).is_some()
+                    || known_functions.contains(&format!("Option.{}", method)),
+                "Result" => nostos_compiler::resolve_result_method(method).is_some()
+                    || known_functions.contains(&format!("Result.{}", method)),
                 _ => {
                     // For other types (like Server, String, Int, etc.), check Type.method
                     let qualified = format!("{}.{}", base_type, method);
@@ -16474,6 +16489,38 @@ mod check_module_tests {
                     && d.range.map_or(false, |(s, _)| s == start)),
                 "expected an error at offset {}, got {:?}", start, diags);
         }
+    }
+
+    #[test]
+    fn test_option_method_on_local_bound_to_some_is_known() {
+        // `f = Some(k)` makes f an Option, whose methods are known. The
+        // editor check used to report "unknown function `Some.isSome`".
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().expect("load stdlib");
+        let code = "g(k) = {\n    f = Some(k)\n    if f.isSome() { 1 } else { 0 }\n}\n\nmain() = g(1)\n";
+        let diags = engine.check_module_diagnostics("", code);
+        assert!(diags.is_empty(), "expected no diagnostics, got {:?}", diags);
+        let diags = engine.check_module_diagnostics("opts", code);
+        assert!(diags.is_empty(), "expected no diagnostics in a module, got {:?}", diags);
+        // An Option has no method optBogus.
+        let bad = code.replace("isSome", "optBogus");
+        let diags = engine.check_module_diagnostics("", &bad);
+        assert!(diags.iter().any(|d| d.message.contains("optBogus") && d.line == Some(3)),
+            "expected an unknown-method error, got {:?}", diags);
+    }
+
+    #[test]
+    fn test_unknown_name_in_interpolation_marked_at_the_name() {
+        // The editor marks an unknown name inside `${...}` where it is, not
+        // at the start of the file.
+        let engine = ReplEngine::new(ReplConfig::default());
+        let code = "main() = {\n    n = 1\n    s = \"value: ${interpMissing} end\"\n    s\n}\n";
+        let diags = engine.check_module_diagnostics("", code);
+        let at = code.find("interpMissing").unwrap();
+        let diag = diags.iter().find(|d| d.message.contains("interpMissing"))
+            .unwrap_or_else(|| panic!("expected an unknown-name error, got {:?}", diags));
+        assert_eq!(diag.line, Some(3), "diagnostics: {:?}", diags);
+        assert_eq!(diag.range, Some((at, at + "interpMissing".len())), "diagnostics: {:?}", diags);
     }
 
     #[test]
