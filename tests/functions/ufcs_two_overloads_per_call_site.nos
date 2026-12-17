@@ -1,0 +1,13 @@
+# expect: "<meow mia>;<beep 7>"
+# Two same-name UFCS receivers: the unannotated receiver stays deferred
+# and each call site dispatches to its own overload.
+type Cat = { n: String }
+type Bot = { id: Int }
+speak(c: Cat) -> String = "meow " ++ c.n
+speak(b: Bot) -> String = "beep " ++ show(b.id)
+announce(x) = "<" ++ x.speak() ++ ">"
+main() = {
+    out = announce(Cat("mia")) ++ ";" ++ announce(Bot(7))
+    println(out)
+    out
+}

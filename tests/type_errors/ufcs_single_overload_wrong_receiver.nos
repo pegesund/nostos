@@ -1,0 +1,9 @@
+# expect_error: type mismatch
+# With exactly one speak(Cat) visible, calling announce(Bot) must be a
+# compile-time mismatch, not a wrong UFCS dispatch into speak(Cat) that
+# panics at runtime.
+type Cat = { n: String }
+type Bot = { id: Int }
+speak(c: Cat) -> String = "meow " ++ c.n
+announce(x) = "<" ++ x.speak() ++ ">"
+main() = announce(Bot(7))

@@ -6560,6 +6560,57 @@ impl<'a> InferCtx<'a> {
                     };
                     if let Some(fallback) = fallback_fn {
                         let receiver_kind = builtin_kind(&resolved_receiver);
+                        if receiver_kind.is_none() {
+                            // Same dispatch check for a NAMED (user-type) receiver:
+                            // announce(x) = x.speak() with only speak(Cat) visible
+                            // dispatched a Bot receiver into speak(Cat) and panicked
+                            // at runtime. When no overload's first parameter is this
+                            // type (or generic), the call is wrong for this receiver.
+                            // Trait methods and function-typed fields are dispatched
+                            // elsewhere and stay exempt.
+                            if let Type::Named { name: recv_name, .. } = &resolved_receiver {
+                                let is_trait_method = self.env.traits.values().any(|td| {
+                                    td.required.iter().chain(td.defaults.iter())
+                                        .any(|m| m.name == call.method_name)
+                                });
+                                // Reactive records/variants have dedicated
+                                // instruction methods (get/set/onChange/onRead)
+                                // that no env function describes.
+                                let is_reactive_recv = matches!(
+                                    self.env.lookup_type(recv_name),
+                                    Some(crate::TypeDef::Record { is_reactive: true, .. })
+                                        | Some(crate::TypeDef::Variant { is_reactive: true, .. })
+                                );
+                                if !is_trait_method && !is_reactive_recv && field_fn.is_none() {
+                                    let recv_short = recv_name.rsplit('.').next().unwrap_or(recv_name);
+                                    let overloads = self.env.lookup_all_functions_with_arity(
+                                        &call.method_name, call.arg_types.len());
+                                    let candidates: Vec<&FunctionType> = if overloads.is_empty() {
+                                        vec![&fallback]
+                                    } else {
+                                        overloads
+                                    };
+                                    let any_compatible = candidates.iter().any(|ft| {
+                                        match ft.params.first() {
+                                            Some(Type::Named { name: p, .. }) =>
+                                                p.rsplit('.').next() == Some(recv_short),
+                                            Some(Type::Var(_) | Type::TypeParam(_)) | None => true,
+                                            Some(_) => false,
+                                        }
+                                    });
+                                    if !any_compatible {
+                                        let expected = fallback.params.first()
+                                            .map(|p| p.display())
+                                            .unwrap_or_default();
+                                        self.mark_error_span(call.span);
+                                        break 'call Err(TypeError::Mismatch {
+                                            expected,
+                                            found: resolved_receiver.display(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         if let Some(receiver_kind) = receiver_kind {
                             let overloads = self.env.lookup_all_functions_with_arity(
                                 &call.method_name, call.arg_types.len());
