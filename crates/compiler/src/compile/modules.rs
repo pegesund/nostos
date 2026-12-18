@@ -3580,6 +3580,7 @@ impl Compiler {
         });
         if let Some(fid) = module_file_id {
             self.file_id_sources.insert(fid, (source_name.clone(), source.clone()));
+            self.file_id_modules.insert(fid, module_path.join("."));
         }
         self.record_binding_sources(module, &module_path, &source, &source_name);
         // Update line_starts for this file
@@ -4276,6 +4277,7 @@ impl Compiler {
         });
         if let Some(fid) = module_file_id {
             self.file_id_sources.insert(fid, (source_name.clone(), source.clone()));
+            self.file_id_modules.insert(fid, module_path.join("."));
         }
 
         // Update line_starts for error reporting

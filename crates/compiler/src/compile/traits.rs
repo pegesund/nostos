@@ -1356,11 +1356,37 @@ impl Compiler {
                         }).collect();
                         let subst_return_type = trait_method.return_type.as_ref()
                             .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span));
+                        // The default body was written in the trait's defining
+                        // module and may call that module's own helpers by bare
+                        // name. Compiled here, in the IMPL's module context,
+                        // those names would resolve in the wrong scope (or not
+                        // at all): hygienize exactly as template expansion does,
+                        // rewriting names the trait's module defines into
+                        // qualified ones. Method params (self included) are
+                        // seeded as locals so they are never rewritten.
+                        let trait_def_module: String = trait_name
+                            .rsplit_once('.')
+                            .map(|(m, _)| m.to_string())
+                            .unwrap_or_default();
+                        let hygienic_body = if !trait_def_module.is_empty()
+                            && trait_def_module != self.module_path.join(".")
+                        {
+                            let ast = self.expr_to_ast_value(default_body);
+                            let mut locals: Vec<HashSet<String>> = vec![trait_method
+                                .params
+                                .iter()
+                                .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                                .collect()];
+                            let hyg = self.hygienize_ast(&ast, &trait_def_module, &mut locals);
+                            self.ast_value_to_expr(&hyg)?
+                        } else {
+                            default_body.clone()
+                        };
                         let clause = FnClause {
                             params: subst_params,
                             guard: None,
                             return_type: subst_return_type,
-                            body: default_body.clone(),
+                            body: hygienic_body,
                             span: trait_method.span,
                         };
                         let synthetic_def = FnDef {

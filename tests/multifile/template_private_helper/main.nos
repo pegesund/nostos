@@ -1,0 +1,9 @@
+# expect: "[hello]"
+# A template's quoted code may call its defining module's PRIVATE helpers:
+# expansion in another module keeps home-module access (span provenance).
+use t.{sec}
+
+@sec
+greet() -> String = "hello"
+
+main() = greet()

@@ -1,0 +1,7 @@
+# expect: "<<ruby>>"
+# A trait default-method body may call its own module's PRIVATE helpers by
+# bare name. Compiled for an impl in another module it must keep its home
+# module's scope and access rights (hygiene + span-provenance visibility).
+use a.{Gem}
+use t.{Fancy}
+main() = Gem("ruby").fancy()

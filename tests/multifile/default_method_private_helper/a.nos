@@ -1,0 +1,5 @@
+use t.{Fancy}
+pub type Gem = { n: String }
+Gem: Fancy
+    base(self) = self.n
+end

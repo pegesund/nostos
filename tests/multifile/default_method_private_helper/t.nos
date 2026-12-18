@@ -1,0 +1,6 @@
+decorate(s: String) -> String = "<<" ++ s ++ ">>"
+
+pub trait Fancy
+    base(self) -> String
+    fancy(self) -> String = decorate(self.base())
+end

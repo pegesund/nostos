@@ -1,0 +1,5 @@
+secret(s: String) -> String = "[" ++ s ++ "]"
+
+pub template sec(fn) = quote {
+    secret(~fn.body)
+}

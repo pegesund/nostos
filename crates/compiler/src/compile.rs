@@ -1461,6 +1461,13 @@ pub struct Compiler {
     /// drops the location entirely.
     pub file_id_sources: HashMap<u32, (String, std::sync::Arc<String>)>,
 
+    /// Which module each file_id's source belongs to. Code carries its origin
+    /// in its spans: hygienized code (template expansions, trait default
+    /// methods) compiled inside ANOTHER module still has spans pointing into
+    /// its defining module's file, and may call that module's private
+    /// functions. check_visibility consults this to honor that provenance.
+    pub(crate) file_id_modules: HashMap<u32, String>,
+
     /// When compiling a single file: the directory it lives in, used only
     /// to improve "module not found" errors by pointing at sibling .nos
     /// files that would be picked up in project (directory) mode.
@@ -1903,6 +1910,7 @@ impl Compiler {
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
             file_id_sources: HashMap::new(),
+            file_id_modules: HashMap::new(),
             single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
@@ -2674,6 +2682,7 @@ impl Compiler {
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
             file_id_sources: HashMap::new(),
+            file_id_modules: HashMap::new(),
             single_file_dir: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
@@ -26477,6 +26486,15 @@ impl Compiler {
 
         // Different module - check if it's imported
         let function_module_string = function_module.join(".");
+        // Provenance: code whose span points into the function's own module's
+        // file was WRITTEN in that module (a template expansion or a trait
+        // default-method body compiled inside another module) and keeps its
+        // home module's access rights - no import or pub needed.
+        if let Some(origin) = self.file_id_modules.get(&span.file_id) {
+            if *origin == function_module_string {
+                return Ok(());
+            }
+        }
         // Use base_name_no_type_args so we extract the real function name, not a type arg component
         let function_name_with_sig = base_name_no_type_args.rsplit('.').next().unwrap_or(base_name_no_type_args);
         let function_name = function_name_with_sig.split('/').next().unwrap_or(function_name_with_sig);
