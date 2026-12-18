@@ -1250,6 +1250,10 @@ pub struct Compiler {
     trait_defs: HashMap<String, TraitInfo>,
     /// Trait implementations: (type_name, trait_name) -> TraitImplInfo
     trait_impls: HashMap<(String, String), TraitImplInfo>,
+    /// Which module implemented each trait method: (type, trait, method) -> module path.
+    /// Blocks within one module merge clauses; a second MODULE implementing the
+    /// same method is a duplicate-impl error (it would silently overwrite).
+    pub(crate) trait_impl_method_owner: HashMap<(String, String, String), String>,
     /// Pending trait impl completeness checks.
     /// Maps (unqualified_type, trait_name) → (method_names_seen, span).
     /// Collected during compile_trait_impl_inner, verified after all impl blocks are processed.
@@ -1832,6 +1836,7 @@ impl Compiler {
             type_visibility: HashMap::new(),
             trait_defs: HashMap::new(),
             trait_impls: HashMap::new(),
+            trait_impl_method_owner: HashMap::new(),
             pending_trait_completeness: HashMap::new(),
             external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),
@@ -2602,6 +2607,7 @@ impl Compiler {
             type_visibility: HashMap::new(),
             trait_defs: HashMap::new(),
             trait_impls: HashMap::new(),
+            trait_impl_method_owner: HashMap::new(),
             pending_trait_completeness: HashMap::new(),
             external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),

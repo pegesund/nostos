@@ -472,6 +472,30 @@ impl Compiler {
             unqualified_trait_name
         };
 
+        // Impl blocks for the same (type, trait) within ONE module merge their
+        // clauses (pattern-dispatching trait methods split across blocks are a
+        // feature). A method implemented again from a DIFFERENT module is a
+        // conflict: the blocks cannot merge, so one silently overwrote the
+        // other with the winner decided by compilation order.
+        let owner_module = self.module_path.join(".");
+        for method in &impl_def.methods {
+            let key = (qualified_type_name.clone(), trait_name.clone(), method.name.node.clone());
+            if let Some(prev_module) = self.trait_impl_method_owner.get(&key) {
+                if *prev_module != owner_module {
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "duplicate implementation of `{}.{}` for type `{}`: already implemented in module `{}`",
+                            trait_name, method.name.node, qualified_type_name,
+                            if prev_module.is_empty() { "<main>" } else { prev_module }
+                        ),
+                        span: impl_def.span,
+                    });
+                }
+            } else {
+                self.trait_impl_method_owner.insert(key, owner_module.clone());
+            }
+        }
+
         // Check that all supertraits are already implemented for this type
         if let Some(trait_info) = self.trait_defs.get(&trait_name) {
             let super_traits = trait_info.super_traits.clone();

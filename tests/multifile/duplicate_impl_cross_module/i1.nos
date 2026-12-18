@@ -1,0 +1,5 @@
+use t.{T}
+T: Show
+    show(self) = "one:" ++ show(self.v)
+end
+pub touch1() = ()

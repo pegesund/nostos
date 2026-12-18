@@ -1,0 +1,26 @@
+# expect: "11;12;neg"
+# Impl blocks for the same (type, trait) in ONE module merge: methods can
+# be spread across blocks, and same-named methods extend the clause list
+# (pattern dispatch), exactly like multi-clause functions.
+type P = { v: Int }
+
+trait Dual
+    one(self) -> Int
+    two(self) -> Int
+    sign(self) -> String
+end
+
+P: Dual
+    one(self) = self.v + 1
+    sign(P(v)) when v < 0 = "neg"
+end
+
+P: Dual
+    two(self) = self.v + 2
+    sign(_) = "pos"
+end
+
+main() = {
+    p = P(10)
+    show(p.one()) ++ ";" ++ show(p.two()) ++ ";" ++ P(-5).sign()
+}

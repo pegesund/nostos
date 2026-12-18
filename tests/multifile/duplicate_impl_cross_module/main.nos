@@ -1,0 +1,8 @@
+# expect_error: duplicate implementation of `Show.show`
+# The same trait method implemented for the same type in TWO modules was
+# silently accepted with the winner decided by compilation order.
+use t.{T}
+use i1.*
+use i2.*
+
+main() = show(T(5))
