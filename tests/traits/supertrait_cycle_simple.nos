@@ -1,5 +1,7 @@
-# expect_error: unknown trait
-# Trait cycle prevented by definition order: A requires B which doesn't exist yet
+# expect: 0
+# A supertrait clause may reference a trait defined later in the file: this
+# is a forward reference, not a cycle. (It used to error "unknown trait"
+# because trait names were only registered in textual order.)
 
 trait A: B
     getA(self) -> Int

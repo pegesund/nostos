@@ -1,0 +1,7 @@
+# expect_error: trait cycle detected
+# A supertrait cycle spanning two modules compiled silently: forward
+# registration of public traits made compile_trait_def early-return before
+# its supertrait validation. The check now runs for pre-registered traits,
+# resolving supertrait names in each trait's own module context.
+use a.{Ta}
+main() = 0

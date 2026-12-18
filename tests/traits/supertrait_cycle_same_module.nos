@@ -1,0 +1,11 @@
+# expect_error: trait cycle detected
+# Mutually recursive supertraits form a cycle and must be rejected with the
+# full path (Ta -> Tb -> Ta). The visited-set skip used to hide every cycle
+# back to the target, and forward registration bypassed the check entirely.
+trait Ta: Tb
+    fa(self) -> Int
+end
+trait Tb: Ta
+    fb(self) -> Int
+end
+main() = 0

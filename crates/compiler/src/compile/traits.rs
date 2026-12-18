@@ -9,18 +9,21 @@ impl Compiler {
     /// Compile a trait definition.
     pub(super) fn compile_trait_def(&mut self, def: &TraitDef) -> Result<(), CompileError> {
         // Skip if already registered (idempotent - avoids double registration
-        // when pre_register_module_metadata runs before compile_items)
+        // when pre_register_module_metadata runs before compile_items).
+        // Supertrait validation still runs below: forward declaration (Pass 1)
+        // registers trait NAMES without checking supertraits, and skipping the
+        // check here let cross-module supertrait cycles compile silently.
         let check_name = self.qualify_name(&def.name.node);
-        if self.trait_defs.contains_key(&check_name) {
+        let already_registered = self.trait_defs.contains_key(&check_name);
+        if already_registered {
             // Even though trait_defs was populated by forward declarations (Pass 1),
             // we still need to store the full AST for default method compilation.
             // Pass 1 doesn't have access to store trait_defs_ast.
             if def.methods.iter().any(|m| m.default_impl.is_some()) {
                 if !self.trait_defs_ast.contains_key(&check_name) {
-                    self.trait_defs_ast.insert(check_name, def.clone());
+                    self.trait_defs_ast.insert(check_name.clone(), def.clone());
                 }
             }
-            return Ok(());
         }
 
         // Check that trait method names don't shadow built-in functions
@@ -98,12 +101,16 @@ impl Compiler {
                 supertrait_name.clone()
             };
 
-            if let Some(cycle) = self.detect_trait_cycle(&name, &resolved_supertrait, &mut vec![name.clone()]) {
+            if let Some(cycle) = self.detect_trait_cycle(&name, &resolved_supertrait, &mut vec![name.clone(), resolved_supertrait.clone()]) {
                 return Err(CompileError::TraitCycle {
                     cycle,
                     span: supertrait_ident.span,
                 });
             }
+        }
+
+        if already_registered {
+            return Ok(());
         }
 
         let methods = self.build_trait_method_infos(&def.methods);

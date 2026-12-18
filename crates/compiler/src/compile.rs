@@ -11232,9 +11232,9 @@ impl Compiler {
     /// Detect if adding a supertrait would create a cycle.
     /// Returns Some(cycle_description) if a cycle is detected, None otherwise.
     fn detect_trait_cycle(&self, target_trait: &str, current_trait: &str, visited: &mut Vec<String>) -> Option<String> {
-        // If we've reached back to the target trait, we have a cycle
+        // If we've reached back to the target trait, we have a cycle.
+        // The call site already pushed current_trait onto `visited`.
         if current_trait == target_trait {
-            visited.push(current_trait.to_string());
             return Some(visited.join(" -> "));
         }
 
@@ -11245,11 +11245,27 @@ impl Compiler {
             None => return None,
         };
 
+        // The supertrait names were written in CURRENT_TRAIT's defining
+        // module: resolve them in that module's context (its own prefix,
+        // then its imports), falling back to the compiling module's view.
+        let def_module = current_trait.rsplit_once('.').map(|(m, _)| m.to_string());
         // Recursively check all supertraits
         for supertrait in &trait_info.super_traits {
             // Resolve the supertrait name
+            let in_def_module = def_module.as_ref()
+                .map(|m| format!("{}.{}", m, supertrait))
+                .filter(|q| self.trait_defs.contains_key(q));
+            let from_def_imports = def_module.as_ref()
+                .and_then(|m| self.module_imports.get(m))
+                .and_then(|imp| imp.get(supertrait))
+                .filter(|q| self.trait_defs.contains_key(*q))
+                .cloned();
             let qualified_supertrait = self.qualify_name(supertrait);
-            let resolved = if self.trait_defs.contains_key(&qualified_supertrait) {
+            let resolved = if let Some(q) = in_def_module {
+                q
+            } else if let Some(q) = from_def_imports {
+                q
+            } else if self.trait_defs.contains_key(&qualified_supertrait) {
                 qualified_supertrait
             } else if let Some(imported) = self.imports.get(supertrait) {
                 imported.clone()
@@ -11257,6 +11273,14 @@ impl Compiler {
                 supertrait.clone()
             };
 
+            // Reaching the target closes a cycle. This must be checked BEFORE
+            // the visited-skip: the target is seeded into `visited`, so the
+            // skip would otherwise hide every cycle back to it (Ta: Tb,
+            // Tb: Ta compiled silently).
+            if resolved == target_trait {
+                visited.push(resolved);
+                return Some(visited.join(" -> "));
+            }
             // Check if we've already visited this trait (to avoid infinite loops)
             if visited.contains(&resolved) {
                 continue;

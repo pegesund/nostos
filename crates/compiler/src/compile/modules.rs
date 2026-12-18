@@ -3811,9 +3811,13 @@ impl Compiler {
                     });
                 }
             }
-            // Register public trait definitions so cross-file `use module.*` can find them
+            // Register trait definitions so cross-file `use module.*` can find
+            // them. Private traits are registered too (their visibility is
+            // kept, so cross-module access checks still apply): a same-module
+            // supertrait clause may reference a trait defined LATER in the
+            // file, and functions/types already support such forward refs.
             if let Item::TraitDef(trait_def) = item {
-                if matches!(trait_def.visibility, Visibility::Public) {
+                {
                     let qualified_name = self.qualify_name(&trait_def.name.node);
                     let super_traits: Vec<String> = trait_def.super_traits
                         .iter()

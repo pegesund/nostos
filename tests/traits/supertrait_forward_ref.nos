@@ -1,0 +1,18 @@
+# expect: "9"
+# A supertrait clause may reference a trait defined LATER in the same file,
+# like forward references to functions and types. Trait names are now
+# forward-registered for all visibilities.
+trait Ta: Tb
+    fa(self) -> Int
+end
+trait Tb
+    fb(self) -> Int
+end
+type P = { n: Int }
+P: Tb
+    fb(self) = self.n * 2
+end
+P: Ta
+    fa(self) = self.n
+end
+main() = show(P(3).fa() + P(3).fb())

@@ -1,5 +1,7 @@
-# expect_error: unknown trait
-# Trait cycle prevented by definition order: C requires A which doesn't exist yet
+# expect_error: trait cycle detected
+# C -> A -> B -> C is a supertrait cycle and is reported as one, with the
+# full path. (It used to error "unknown trait" as a definition-order
+# artifact; forward references are legal now.)
 
 trait C: A
     getC(self) -> Int

@@ -1,0 +1,4 @@
+use a.{Ta}
+pub trait Tb: Ta
+    fb(self) -> Int
+end

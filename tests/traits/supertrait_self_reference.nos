@@ -1,5 +1,5 @@
-# expect_error: unknown trait
-# Self-referential trait: A requires itself (prevented by definition order)
+# expect_error: trait cycle detected
+# A trait that names itself as its supertrait is a cycle (A -> A).
 
 trait A: A
     getA(self) -> Int
