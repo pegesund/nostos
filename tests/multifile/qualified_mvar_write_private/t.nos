@@ -1,0 +1,2 @@
+mvar secretCount: Int = 0
+pub touchIt() -> Int = { secretCount = secretCount + 1; secretCount }

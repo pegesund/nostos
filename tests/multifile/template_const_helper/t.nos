@@ -1,0 +1,5 @@
+const tagv = "T:"
+
+pub template tag(fn) = quote {
+    tagv ++ ~fn.body
+}

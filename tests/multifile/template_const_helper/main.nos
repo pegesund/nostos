@@ -1,0 +1,9 @@
+# expect: "T:hi"
+# A template's quoted code may reference its defining module's private CONST:
+# hygiene qualifies it and provenance admits the access.
+use t.{tag}
+
+@tag
+greet() -> String = "hi"
+
+main() = greet()

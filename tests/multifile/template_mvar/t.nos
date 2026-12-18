@@ -1,0 +1,8 @@
+mvar calls: Int = 0
+
+pub template counted(fn) = quote {
+    {
+        calls = calls + 1
+        ~fn.body
+    }
+}

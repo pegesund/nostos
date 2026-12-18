@@ -1,0 +1,18 @@
+# expect: "40"
+# A template's quoted code may read AND write its defining module's private
+# mvar: hygiene qualifies the write, and the expansion keeps home-module
+# access rights even though quote nodes carry no source spans.
+use t.{counted}
+
+@counted
+foo() -> Int = 10
+
+@counted
+bar() -> Int = 20
+
+main() = {
+    a = foo()
+    b = bar()
+    c = foo()
+    show(a + b + c)
+}

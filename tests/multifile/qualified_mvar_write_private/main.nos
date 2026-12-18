@@ -1,0 +1,7 @@
+# expect_error: cannot access private
+# Writing another module's PRIVATE mvar by qualified name is refused.
+use t.*
+main() = {
+    t.secretCount = 99
+    show(t.secretCount)
+}

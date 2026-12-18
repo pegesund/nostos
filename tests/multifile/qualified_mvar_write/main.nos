@@ -1,0 +1,8 @@
+# expect: "5"
+# A qualified public mvar can be WRITTEN as module.name = value; it parses
+# as a field assignment but names an mvar, and must compile to an mvar write.
+use t.*
+main() = {
+    t.calls = t.calls + 5
+    show(t.calls)
+}

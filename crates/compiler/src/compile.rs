@@ -3522,6 +3522,8 @@ impl Compiler {
         let qualified = format!("{}.{}", module, name);
         self.function_visibility.contains_key(&qualified)
             || self.constants.contains_key(&qualified)
+            || self.mvars.contains_key(&qualified)
+            || self.mvar_visibility.contains_key(&qualified)
     }
 
     /// Build the AST for `module.name` as a nested field-access chain.
@@ -3668,6 +3670,26 @@ impl Compiler {
                 // own initializer, and rebinding (`sum = sum + 1`) refers to
                 // the existing local, which an earlier Let already recorded.
                 let value = Box::new(self.hygienize_ast(value, def_module, locals));
+                // `name = v` where the defining module declares the MVAR
+                // `name` is an mvar WRITE there, not a fresh binding: qualify
+                // the target (ast_value_to_stmt turns a dotted target into an
+                // assignment), or the expansion would silently bind a local.
+                if let AstKind::PatternVar(name) = &pattern.kind {
+                    if !name.contains('.')
+                        && !is_local(locals, name)
+                        && (self.mvars.contains_key(&format!("{}.{}", def_module, name))
+                            || self.mvar_visibility.contains_key(&format!("{}.{}", def_module, name)))
+                    {
+                        let qualified = AstValue::with_span(
+                            AstKind::PatternVar(format!("{}.{}", def_module, name)),
+                            pattern.file_id, pattern.start, pattern.end,
+                        );
+                        return AstValue::with_span(
+                            AstKind::Let { pattern: Box::new(qualified), value },
+                            ast.file_id, ast.start, ast.end,
+                        );
+                    }
+                }
                 let mut bound = HashSet::new();
                 Self::collect_ast_pattern_locals(pattern, &mut bound);
                 if let Some(scope) = locals.last_mut() {
@@ -6286,6 +6308,42 @@ impl Compiler {
         match &ast.kind {
             AstKind::Let { pattern, value } => {
                 let span = Span { file_id: ast.file_id, start: ast.start, end: ast.end };
+                // A dotted target (`t.calls = v`) is an assignment - hygiene
+                // qualifies mvar writes this way - never a fresh binding.
+                if let AstKind::PatternVar(name) = &pattern.kind {
+                    if let Some((head, rest)) = name.split_once('.') {
+                        // Only hygiene produces a dotted PatternVar, and only
+                        // for names its defining module declares: when the
+                        // quote's nodes carry no spans, stamp the target with
+                        // that module's file so the write keeps home-module
+                        // access rights (provenance), exactly as spanned code
+                        // written in that file does.
+                        let mvar_module = name.rsplit_once('.').map(|(m, _)| m).unwrap_or(head);
+                        let provenance_fid = if pattern.file_id == 0 {
+                            self.file_id_modules.iter()
+                                .find(|(_, m)| m.as_str() == mvar_module)
+                                .map(|(fid, _)| *fid)
+                                .unwrap_or(0)
+                        } else {
+                            pattern.file_id
+                        };
+                        let pspan = Span { file_id: provenance_fid, start: pattern.start, end: pattern.end };
+                        let mut target_expr = Expr::Var(nostos_syntax::ast::Ident { node: head.to_string(), span: pspan });
+                        let mut segments: Vec<&str> = rest.split('.').collect();
+                        let last = segments.pop().expect("split_once guarantees one segment");
+                        for seg in segments {
+                            target_expr = Expr::FieldAccess(Box::new(target_expr), nostos_syntax::ast::Ident { node: seg.to_string(), span: pspan }, pspan);
+                        }
+                        return Ok(Stmt::Assign(
+                            nostos_syntax::ast::AssignTarget::Field(
+                                Box::new(target_expr),
+                                nostos_syntax::ast::Ident { node: last.to_string(), span: pspan },
+                            ),
+                            self.ast_value_to_expr(value)?,
+                            span,
+                        ));
+                    }
+                }
                 Ok(Stmt::Let(Binding {
                     visibility: Visibility::Private,
                     mutable: false,
@@ -13100,7 +13158,7 @@ impl Compiler {
                     // Check if it's a compile-time constant
                     let const_name = self.resolve_name(name);
                     if let Some(const_info) = self.constants.get(&const_name).cloned() {
-                        self.check_const_visibility(&const_name, &const_info, Span { start: line, end: line, file_id: 0 })?;
+                        self.check_const_visibility(&const_name, &const_info, ident.span)?;
                         self.record_const_use(&const_name);
                         return self.emit_const_value(&const_info.value, line);
                     }
@@ -13633,7 +13691,7 @@ impl Compiler {
 
                     // Check for constant
                     if let Some(const_info) = self.constants.get(&full_path).cloned() {
-                        self.check_const_visibility(&full_path, &const_info, Span { start: line, end: line, file_id: 0 })?;
+                        self.check_const_visibility(&full_path, &const_info, *fa_span)?;
                         self.record_const_use(&full_path);
                         return self.emit_const_value(&const_info.value, line);
                     }
@@ -26579,6 +26637,15 @@ impl Compiler {
             return Ok(());
         }
 
+        // Provenance: code whose span points into the const's own module's
+        // file was written there (template expansion / trait default method)
+        // and keeps its home module's access rights.
+        if let Some(origin) = self.file_id_modules.get(&span.file_id) {
+            if *origin == const_module.join(".") {
+                return Ok(());
+            }
+        }
+
         // Private constant from different module - access denied
         let module_name = if const_module.is_empty() {
             "<root>".to_string()
@@ -27975,7 +28042,102 @@ scope_depth: self.block_depth,
     }
 
     /// Compile an assignment.
+    /// The mvar a qualified assignment target names, if any: `t.calls = v`
+    /// parses as a FIELD assignment on the variable `t`, but when the dotted
+    /// chain is a module path naming an mvar it is an mvar write.
+    fn assign_target_qualified_mvar(&self, target: &AssignTarget) -> Option<(String, Span)> {
+        let AssignTarget::Field(obj, field) = target else { return None };
+        // Flatten Var/FieldAccess chain into a dotted path.
+        fn flatten(e: &Expr, out: &mut Vec<String>) -> bool {
+            match e {
+                Expr::Var(id) => { out.push(id.node.clone()); true }
+                Expr::FieldAccess(inner, f, _) => {
+                    if !flatten(inner, out) { return false; }
+                    out.push(f.node.clone());
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut parts = Vec::new();
+        if !flatten(obj, &mut parts) { return None; }
+        // Not a module path if the head is a local variable (record field assign).
+        if let Some(head) = parts.first() {
+            if self.locals.contains_key(head) { return None; }
+        }
+        parts.push(field.node.clone());
+        let path = parts.join(".");
+        if self.mvars.contains_key(&path) {
+            Some((path, field.span))
+        } else {
+            // The head may be an imported module alias.
+            let resolved = self.resolve_name(&path);
+            if resolved != path && self.mvars.contains_key(&resolved) {
+                Some((resolved, field.span))
+            } else {
+                None
+            }
+        }
+    }
+
     fn compile_assign(&mut self, target: &AssignTarget, value: &Expr) -> Result<Reg, CompileError> {
+        // A dotted target naming an mvar is an mvar write, not a field assign.
+        if let Some((mvar_name, span)) = self.assign_target_qualified_mvar(target) {
+            // Writing another module's mvar requires it to be public, unless
+            // the writing code's span proves it was written in that module
+            // (template expansion / trait default method provenance).
+            let mvar_module = mvar_name.rsplit_once('.').map(|(m, _)| m.to_string()).unwrap_or_default();
+            let current = self.module_path.join(".");
+            let same_module = current == mvar_module
+                || current.starts_with(&format!("{}.", mvar_module));
+            let provenance = self.file_id_modules.get(&span.file_id)
+                .map(|m| *m == mvar_module)
+                .unwrap_or(false);
+            let is_public = self.mvar_visibility.get(&mvar_name)
+                .map(|v| v.is_public())
+                .unwrap_or(false);
+            if !same_module && !provenance && !is_public {
+                return Err(CompileError::PrivateAccess {
+                    function: mvar_name.rsplit('.').next().unwrap_or(&mvar_name).to_string(),
+                    module: mvar_module,
+                    span,
+                });
+            }
+            // Same atomicity rule as a bare mvar assignment: a RHS that reads
+            // the target mvar takes a write lock around the whole update, and
+            // a RHS that WRITES it would deadlock.
+            let has_fn_lock = self.current_fn_mvar_locks.iter()
+                .any(|(name, _, _)| name == &mvar_name);
+            let needs_lock = if has_fn_lock {
+                false
+            } else {
+                if self.collect_mvar_writes(value).contains(&mvar_name) {
+                    return Err(CompileError::NestedMvarWrite {
+                        mvar_name: mvar_name.clone(),
+                        span,
+                    });
+                }
+                self.collect_mvar_refs(value).contains(&mvar_name)
+            };
+            let lock_idx = if needs_lock {
+                let name_idx = self.chunk.add_constant(Value::String(Arc::new(mvar_name.clone())));
+                self.chunk.emit(Instruction::MvarLock(name_idx, true), 0);
+                Some(name_idx)
+            } else {
+                None
+            };
+            let value_reg = self.compile_expr_tail(value, false)?;
+            let name_idx = self.chunk.add_constant(Value::String(Arc::new(mvar_name.clone())));
+            self.chunk.emit(Instruction::MvarWrite(name_idx, value_reg), 0);
+            self.current_fn_mvar_writes.insert(mvar_name);
+            if let Some(idx) = lock_idx {
+                self.chunk.emit(Instruction::MvarUnlock(idx, true), 0);
+            }
+            let unit = self.alloc_reg();
+            self.chunk.emit(Instruction::LoadUnit(unit), 0);
+            return Ok(unit);
+        }
+
         // Check if this is an mvar assignment that needs atomic locking
         // BUT skip if we already have a function-level lock on this mvar
         let needs_atomic_lock = if let AssignTarget::Var(ident) = target {
