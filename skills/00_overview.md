@@ -87,9 +87,8 @@ identity[T](x: T) -> T = x
 ## Program Structure
 
 ```nostos
-# Imports (optional)
-import json
-import http
+# Imports (optional) - core stdlib modules are auto-imported
+use stdlib.json.*
 
 # Type definitions
 type User = { id: Int, name: String }
@@ -99,7 +98,7 @@ const API_URL = "https://api.example.com"
 
 # Functions
 fetchUser(id: Int) -> Result[User, String] = {
-    # ...
+    Ok(User(id, "Alice"))   # real code would call an API here
 }
 
 # Entry point
@@ -119,8 +118,8 @@ pub add(a: Int, b: Int) = a + b      # Public
 helper(x: Int) = x * 2               # Private (no pub)
 
 # main.nos
-import math
-main() = math.add(1, 2)              # Use qualified name
+use math.*
+main() = math.add(1, 2)              # Qualified and bare names both work
 ```
 
 ## Concurrency Model
@@ -128,17 +127,17 @@ main() = math.add(1, 2)              # Use qualified name
 Nostos uses lightweight tasks (green threads) with message passing:
 
 ```nostos
-import concurrent
-
 main() = {
-    # Spawn concurrent task
-    handle = spawn(() => {
+    me = self()
+
+    # Spawn a concurrent process; collect its result as a message
+    spawn(() => {
         sleep(100)
-        42
+        me.send(42)
     })
 
-    # Wait for result
-    result = await(handle)  # 42
+    result = receive { n -> n }   # 42
+    result
 }
 ```
 

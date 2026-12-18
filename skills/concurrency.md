@@ -26,23 +26,20 @@ spawn(() => worker(2))
 # Processes communicate via messages
 # self() returns current process ID
 
-# Send a message
-send(pid, "Hello!")
-
-# Receive a message (blocks until received)
-msg = receive()
+# Send a message:         send(pid, "Hello!")
+# Receive one (blocks; always takes pattern arms):  msg = receive { m -> m }
 
 # Basic ping-pong
 main() = {
     parent = self()
 
     child = spawn(() => {
-        msg = receive()
+        msg = receive { m -> m }
         send(parent, "Got: " ++ msg)
     })
 
     send(child, "Hello")
-    reply = receive()
+    reply = receive { r -> r }
     println(reply)      # "Got: Hello"
 }
 ```
@@ -65,12 +62,12 @@ result = receive {
 ## Receive with Timeout
 
 ```nostos
-# Receive with timeout (milliseconds)
-result = receiveTimeout(1000) {
-    msg -> "Got: " ++ msg
+# Receive with timeout: an `after <ms>` arm inside the receive block
+result = receive {
+    msg -> Some("Got: " ++ msg)
+    after 1000 -> None
 }
 
-# Returns Option - None if timeout
 match result {
     Some(value) -> println(value),
     None -> println("Timed out!")
@@ -108,37 +105,40 @@ result = mv.tryPut(42)
 ```nostos
 # Process pool for parallel work
 
+# Messages to one mailbox must share a type - use a variant
+type Msg = Task(Int, Pid) | Stop
+
+processData(data: Int) = data * 10
+
 workerLoop(id: Int) = {
-    match receive() {
-        ("task", data, replyTo) -> {
-            result = processData(data)
-            send(replyTo, ("result", id, result))
+    receive {
+        Task(data, replyTo) -> {
+            send(replyTo, (id, processData(data)))
             workerLoop(id)
-        },
-        "stop" -> ()
+        }
+        Stop -> ()
     }
 }
 
-createWorkers(n: Int) -> List[Pid] = {
-    range(1, n + 1).map(id => spawn(() => workerLoop(id)))
-}
+createWorkers(n: Int) = range(1, n + 1).map(id => spawn(() => workerLoop(id)))
 
 main() = {
     workers = createWorkers(4)
     me = self()
 
-    # Distribute work
+    # Distribute work round-robin
     tasks = [1, 2, 3, 4, 5, 6, 7, 8]
-    tasks.zip(cycle(workers)).forEach((task, worker) => {
-        send(worker, ("task", task, me))
+    tasks.enumerate().each(p => {
+        (i, task) = p
+        send(workers.get(i % workers.length()), Task(task, me))
     })
 
     # Collect results
-    results = tasks.map(_ => receive())
-    println(show(results))
+    results = tasks.map(_ => receive { (_, r) -> r })
+    println(show(results.sum()))
 
     # Stop workers
-    workers.forEach(w => send(w, "stop"))
+    workers.each(w => send(w, Stop))
 }
 ```
 
@@ -204,9 +204,9 @@ supervisor(childFn) = {
 ```nostos
 # Classic concurrency benchmark: message ring
 
-ringNode(next: Pid) = {
-    match receive() {
-        0 -> send(next, 0),
+ringNode(next) = {
+    receive {
+        0 -> send(next, 0)
         n -> {
             send(next, n - 1)
             ringNode(next)
@@ -215,20 +215,18 @@ ringNode(next: Pid) = {
 }
 
 main() = {
-    n = 1000    # Ring size
-    m = 10000   # Messages
+    n = 100     # Ring size
+    m = 1000    # Messages
 
-    # Create ring of processes
+    # Create ring of processes, each forwarding to the previous one
     first = self()
-    last = range(1, n).fold(first, (prev, _) => {
-        spawn(() => ringNode(prev))
-    })
+    last = range(1, n).fold(first, (prev, _) => spawn(() => ringNode(prev)))
 
-    # Connect last to first
+    # Send the counter into the ring
     send(last, m)
 
-    # Wait for completion
-    receive()
+    # Wait for it to come back down to zero
+    receive { _ -> () }
     println("Ring complete!")
 }
 ```
@@ -294,10 +292,11 @@ channelReceive(ch: Channel[T]) -> T = {
 # Avoid: shared mutable variables
 
 # 2. Use timeouts to prevent deadlocks
-receiveTimeout(5000) { ... }
+receive { msg -> handle(msg), after 5000 -> giveUp() }
 
-# 3. Handle process failures
-spawnLink for supervised processes
+# 3. Handle process failures with monitors
+(pid, ref) = spawn_monitor(() => work())
+# a ("DOWN", ref, reason) message arrives when the process exits
 
 # 4. Keep messages small
 # Send IDs, not large data structures

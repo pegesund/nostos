@@ -29,8 +29,8 @@ main() = 21 * 2
 ```
 
 ```nostos
-# expect_error: type mismatch
-# This test expects a compilation error containing "type mismatch"
+# expect_error: String does not implement Num
+# This test expects a compilation error containing the given text
 
 main() = "hello" + 5
 ```
@@ -65,9 +65,9 @@ main() = {
 
 ```nostos
 # Setup helper
-withTestData(test: List[Int] -> T) -> T = {
+withTestData(check: (List[Int]) -> T) -> T = {
     data = [1, 2, 3, 4, 5]  # Setup
-    result = test(data)
+    result = check(data)
     # Cleanup (if needed)
     result
 }
@@ -149,6 +149,9 @@ testProperty(name: String, gen: () -> T, prop: T -> Bool, iterations: Int) = {
     println("Property '" ++ name ++ "' passed " ++ show(iterations) ++ " tests")
 }
 
+randomList(n: Int) -> List[Int] =
+    range(0, n).map(_ => Random.int(0, 100))
+
 # Usage
 main() = {
     # Test that reversing a list twice gives original
@@ -166,19 +169,19 @@ main() = {
 
 ```nostos
 # Test with timeout
-testWithTimeout(name: String, timeoutMs: Int, test: () -> T) = {
+testWithTimeout(name: String, timeoutMs: Int, body: () -> T) = {
     me = self()
     spawn(() => {
-        result = test()
+        result = body()
         send(me, ("done", result))
     })
 
-    match receiveTimeout(timeoutMs) {
-        Some(("done", result)) -> {
+    receive {
+        ("done", result) -> {
             println("Test '" ++ name ++ "' passed")
             result
         }
-        None -> {
+        after timeoutMs -> {
             println("Test '" ++ name ++ "' timed out!")
             assert(false)
         }
@@ -189,7 +192,7 @@ testWithTimeout(name: String, timeoutMs: Int, test: () -> T) = {
 testMessagePassing() = {
     parent = self()
     child = spawn(() => {
-        msg = receive()
+        msg = receive { m -> m }
         send(parent, msg * 2)
     })
     send(child, 21)
@@ -291,11 +294,11 @@ testGetUsersEndpoint() = {
 
 ```nostos
 benchmark(name: String, iterations: Int, fn: () -> T) = {
-    start = currentTimeMillis()
+    start = Time.now()
     for i = 0 to iterations {
         fn()
     }
-    elapsed = currentTimeMillis() - start
+    elapsed = Time.now() - start
     perOp = elapsed / iterations
     println(name ++ ": " ++ show(elapsed) ++ "ms total, " ++ show(perOp) ++ "ms/op")
 }
@@ -318,17 +321,15 @@ main() = {
 ```nostos
 type TestResult = Pass(String) | Fail(String, String)
 
-runTest(name: String, test: () -> ()) -> TestResult = {
+runTest(name: String, body: () -> ()) -> TestResult = {
     try {
-        test()
+        body()
         Pass(name)
-    } catch e {
-        Fail(name, e)
-    }
+    } catch { e -> Fail(name, show(e)) }
 }
 
-runSuite(tests: List[(String, () -> ())]) = {
-    results = tests.map((name, test) => runTest(name, test))
+runSuite(tests) = {
+    results = tests.map(p => { (name, body) = p; runTest(name, body) })
 
     passed = results.filter(r => match r { Pass(_) -> true, _ -> false }).length()
     failed = results.filter(r => match r { Fail(_, _) -> true, _ -> false }).length()
@@ -342,12 +343,14 @@ runSuite(tests: List[(String, () -> ())]) = {
     failed == 0
 }
 
+testArithmetic() = assert_eq(4, 2 + 2)
+testStrings() = assert_eq("ab", "a" ++ "b")
+
 # Usage
 main() = {
     success = runSuite([
         ("arithmetic", testArithmetic),
-        ("strings", testStrings),
-        ("options", testOption)
+        ("strings", testStrings)
     ])
     if success then 0 else 1
 }

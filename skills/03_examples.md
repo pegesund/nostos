@@ -1,40 +1,29 @@
 # Nostos End-to-End Examples
 
-Complete working examples for common tasks.
+Complete, runnable programs using the real stdlib APIs.
 
 ## Read JSON File and Extract Data
 
 ```nostos
-import file
-import json
+use stdlib.json.{jsonParse}
 
 type User = { id: Int, name: String, email: String }
 type UsersFile = { users: List[User] }
 
 main() = {
-    # Read and parse JSON file
-    content = match file.read("users.json") {
-        Ok(s) -> s,
-        Err(e) -> {
-            println("Failed to read file: " ++ e)
-            return ()
-        }
-    }
+    # File.readAll throws on error; catch to handle it
+    content = try { File.readAll("users.json") } catch { e -> {
+        println("Failed to read file: " ++ show(e))
+        "{\"users\": []}"
+    }}
 
-    # Parse JSON into typed structure
-    data = match json.decode[UsersFile](content) {
-        Ok(d) -> d,
-        Err(e) -> {
-            println("Failed to parse JSON: " ++ e)
-            return ()
-        }
-    }
+    # Parse JSON into a typed structure with fromJson + annotation
+    data: UsersFile = fromJson(jsonParse(content))
 
-    # Process the data
     activeUsers = data.users.filter(u => u.email.contains("@"))
 
     println("Found " ++ show(activeUsers.length()) ++ " users:")
-    activeUsers.map(u => println("  - " ++ u.name ++ " <" ++ u.email ++ ">"))
+    activeUsers.each(u => println("  - " ++ u.name ++ " <" ++ u.email ++ ">"))
 }
 ```
 
@@ -51,82 +40,64 @@ main() = {
 ## HTTP Request and Parse Response
 
 ```nostos
-import http
-import json
+use stdlib.json.{jsonParse}
 
 type Post = { id: Int, title: String, body: String, userId: Int }
 
-# Fetch a single post
+# Http.get throws on network errors and returns a response
+# with .status and .body
 fetchPost(id: Int) -> Result[Post, String] = {
-    response = http.get("https://jsonplaceholder.typicode.com/posts/" ++ show(id))
-    match response {
-        Ok(r) -> {
-            if r.status == 200 {
-                json.decode[Post](r.body)
-            } else {
-                Err("HTTP " ++ show(r.status))
-            }
-        },
-        Err(e) -> Err(e)
-    }
-}
-
-# Fetch multiple posts concurrently
-fetchPosts(ids: List[Int]) -> List[Result[Post, String]] = {
-    ids.parMap(id => fetchPost(id))
+    try {
+        resp = Http.get("https://jsonplaceholder.typicode.com/posts/" ++ show(id))
+        if resp.status == 200 then {
+            p: Post = fromJson(jsonParse(resp.body))
+            Ok(p)
+        } else {
+            Err("HTTP " ++ show(resp.status))
+        }
+    } catch { e -> Err(show(e)) }
 }
 
 main() = {
-    # Single request
     match fetchPost(1) {
-        Ok(post) -> println("Title: " ++ post.title),
-        Err(e) -> println("Error: " ++ e)
+        Ok(post) -> println("Title: " ++ post.title)
+        Err(e) -> println("Failed: " ++ e)
     }
-
-    # Multiple concurrent requests
-    results = fetchPosts([1, 2, 3, 4, 5])
-    successes = results.filter(r => r.isOk()).map(r => r.unwrap())
-    println("Fetched " ++ show(successes.length()) ++ " posts")
 }
 ```
 
 ## POST Request with JSON Body
 
 ```nostos
-import http
-import json
+use stdlib.json.{jsonParse, toJson}
 
 type CreateUser = { name: String, email: String }
 type UserResponse = { id: Int, name: String, email: String }
 
 createUser(user: CreateUser) -> Result[UserResponse, String] = {
-    body = json.encode(user)
-    response = http.post(
-        "https://api.example.com/users",
-        body: body,
-        headers: %{
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " ++ getApiKey()
+    headers = [("Content-Type", "application/json"),
+               ("Authorization", "Bearer " ++ apiKey())]
+    try {
+        resp = Http.request("POST", "https://api.example.com/users",
+                            headers, toJson(user))
+        if resp.status >= 200 && resp.status < 300 then {
+            created: UserResponse = fromJson(jsonParse(resp.body))
+            Ok(created)
+        } else {
+            Err("HTTP " ++ show(resp.status) ++ ": " ++ resp.body)
         }
-    )
-    match response {
-        Ok(r) -> {
-            if r.status >= 200 && r.status < 300 {
-                json.decode[UserResponse](r.body)
-            } else {
-                Err("HTTP " ++ show(r.status) ++ ": " ++ r.body)
-            }
-        },
-        Err(e) -> Err(e)
-    }
+    } catch { e -> Err(show(e)) }
 }
 
-getApiKey() = env("API_KEY").unwrapOr("default-key")
+apiKey() = match Env.get("API_KEY") {
+    Some(k) -> k
+    None -> "default-key"
+}
 
 main() = {
     newUser = CreateUser(name: "Alice", email: "alice@example.com")
     match createUser(newUser) {
-        Ok(created) -> println("Created user with ID: " ++ show(created.id)),
+        Ok(created) -> println("Created user with ID: " ++ show(created.id))
         Err(e) -> println("Failed: " ++ e)
     }
 }
@@ -135,58 +106,33 @@ main() = {
 ## Simple CLI Tool
 
 ```nostos
-import file
-import env
-
 # Word count tool: count lines, words, chars in files
 
 countFile(path: String) -> Result[(Int, Int, Int), String] = {
-    match file.read(path) {
-        Ok(content) -> {
-            lines = content.split("\n").length()
-            words = content.split(" ").flatMap(s => s.split("\n")).filter(s => s.length() > 0).length()
-            chars = content.length()
-            Ok((lines, words, chars))
-        },
-        Err(e) -> Err(e)
-    }
-}
-
-printUsage() = {
-    println("Usage: wc <file1> [file2] ...")
-    println("Count lines, words, and characters in files")
+    try {
+        content = File.readAll(path)
+        lines = content.split("\n").length()
+        words = content.split("\n").flatMap(l => l.split(" "))
+                       .filter(s => s.length() > 0).length()
+        chars = content.length()
+        Ok((lines, words, chars))
+    } catch { e -> Err(show(e)) }
 }
 
 main() = {
-    args = env.args()  # Get command line arguments
-
-    if args.length() < 2 {
-        printUsage()
-        return ()
-    }
-
-    files = args.drop(1)  # Skip program name
-
-    var totalLines = 0
-    var totalWords = 0
-    var totalChars = 0
-
-    files.map(path => {
-        match countFile(path) {
-            Ok((lines, words, chars)) -> {
-                println(show(lines) ++ "\t" ++ show(words) ++ "\t" ++ show(chars) ++ "\t" ++ path)
-                totalLines = totalLines + lines
-                totalWords = totalWords + words
-                totalChars = totalChars + chars
-            },
-            Err(e) -> println("Error reading " ++ path ++ ": " ++ e)
-        }
-    })
-
-    if files.length() > 1 {
-        println(show(totalLines) ++ "\t" ++ show(totalWords) ++ "\t" ++ show(totalChars) ++ "\ttotal")
+    args = Env.args()
+    if args.length() < 2 then {
+        println("Usage: wc <file1> [file2] ...")
     } else {
-        ()
+        files = args.drop(1)
+        files.each(path => {
+            match countFile(path) {
+                Ok((lines, words, chars)) ->
+                    println(show(lines) ++ "\t" ++ show(words) ++ "\t" ++
+                            show(chars) ++ "\t" ++ path)
+                Err(e) -> println("Error reading " ++ path ++ ": " ++ e)
+            }
+        })
     }
 }
 ```
@@ -194,10 +140,11 @@ main() = {
 ## Simple HTTP Server
 
 ```nostos
-import http.server
-import json
+use stdlib.server.*
+use stdlib.json.{jsonParse, toJson}
 
 type Todo = { id: Int, title: String, done: Bool }
+type NewTodo = { title: String }
 
 mvar todos: List[Todo] = [
     Todo(1, "Learn Nostos", false),
@@ -206,160 +153,85 @@ mvar todos: List[Todo] = [
 
 mvar nextId: Int = 3
 
-handleRequest(req: Request) -> Response = {
-    match (req.method, req.path) {
-        ("GET", "/todos") -> {
-            Response(
-                status: 200,
-                body: json.encode(todos),
-                headers: %{"Content-Type": "application/json"}
-            )
-        },
-
-        ("POST", "/todos") -> {
-            match json.decode[{title: String}](req.body) {
-                Ok(data) -> {
-                    newTodo = Todo(nextId, data.title, false)
-                    nextId = nextId + 1
-                    todos = todos.push(newTodo)
-                    Response(
-                        status: 201,
-                        body: json.encode(newTodo),
-                        headers: %{"Content-Type": "application/json"}
-                    )
-                },
-                Err(e) -> Response(status: 400, body: "Invalid JSON: " ++ e)
-            }
-        },
-
-        ("DELETE", path) -> {
-            if path.startsWith("/todos/") {
-                idStr = path.substring(7, path.length())
-                match idStr.parseInt() {
-                    Some(id) -> {
-                        todos = todos.filter(t => t.id != id)
-                        Response(status: 204, body: "")
-                    },
-                    None -> Response(status: 400, body: "Invalid ID")
-                }
-            } else {
-                Response(status: 404, body: "Not found")
-            }
-        },
-
-        _ -> Response(status: 404, body: "Not found")
+handler(req) = match (req.method, req.path) {
+    ("GET", "/todos") -> respondJson(req, toJson(todos))
+    ("POST", "/todos") -> {
+        data: NewTodo = fromJson(jsonParse(req.body))
+        todo = Todo(nextId, data.title, false)
+        nextId = nextId + 1
+        todos = todos ++ [todo]
+        respondJson(req, toJson(todo))
     }
+    _ -> respond404(req)
 }
 
 main() = {
     println("Server running on http://localhost:8080")
-    http.server.run(8080, handleRequest)
+    serve(8080, handler)   # spawns one process per request
 }
 ```
 
 ## Data Pipeline with Error Handling
 
 ```nostos
-import file
-import json
+use stdlib.json.{jsonParse}
 
-type RawRecord = { id: String, value: String, timestamp: String }
-type ProcessedRecord = { id: Int, value: Float, timestamp: Int }
+type RawRecord = { id: String, value: String }
+type ProcessedRecord = { id: Int, value: Float }
 
-# Parse a raw record, returning errors for invalid data
-parseRecord(raw: RawRecord) -> Result[ProcessedRecord, String] = {
-    id = match raw.id.parseInt() {
-        Some(n) -> n,
-        None -> return Err("Invalid id: " ++ raw.id)
+parseRecord(raw: RawRecord) -> Result[ProcessedRecord, String] =
+    match (raw.id.toInt(), raw.value.toFloat()) {
+        (Some(id), Some(v)) -> Ok(ProcessedRecord(id, v))
+        (None, _) -> Err("Invalid id: " ++ raw.id)
+        _ -> Err("Invalid value: " ++ raw.value)
     }
 
-    value = match raw.value.parseFloat() {
-        Some(f) -> f,
-        None -> return Err("Invalid value: " ++ raw.value)
-    }
-
-    timestamp = match raw.timestamp.parseInt() {
-        Some(t) -> t,
-        None -> return Err("Invalid timestamp: " ++ raw.timestamp)
-    }
-
-    Ok(ProcessedRecord(id, value, timestamp))
-}
-
-# Process a file, collecting successes and errors
-processFile(path: String) -> (List[ProcessedRecord], List[String]) = {
-    content = file.read(path).unwrapOr("[]")
-    records = json.decode[List[RawRecord]](content).unwrapOr([])
-
-    results = records.map(r => parseRecord(r))
-
-    successes = results.filter(r => r.isOk()).map(r => r.unwrap())
-    errors = results.filter(r => r.isErr()).map(r => r.unwrapErr())
-
-    (successes, errors)
+processContent(content: String) -> (List[ProcessedRecord], List[String]) = {
+    records: List[RawRecord] = fromJson(jsonParse(content))
+    results = records.map(parseRecord)
+    oks = results.flatMap(r => match r { Ok(p) -> [p], _ -> [] })
+    errs = results.flatMap(r => match r { Err(e) -> [e], _ -> [] })
+    (oks, errs)
 }
 
 main() = {
-    (records, errors) = processFile("data.json")
+    content = "[{\"id\": \"1\", \"value\": \"2.5\"}, {\"id\": \"x\", \"value\": \"3\"}]"
+    (records, errors) = processContent(content)
 
     println("Processed " ++ show(records.length()) ++ " records")
+    errors.each(e => println("  error: " ++ e))
 
-    if errors.nonEmpty() {
-        println("Errors:")
-        errors.map(e => println("  - " ++ e))
-    } else {
-        ()
-    }
-
-    # Calculate statistics
-    if records.nonEmpty() {
-        values = records.map(r => r.value)
-        avg = values.sum() / values.length().toFloat()
+    if records.length() > 0 then {
+        avg = records.map(r => r.value).sum() / records.length().toFloat()
         println("Average value: " ++ show(avg))
-    } else {
-        ()
-    }
+    } else { () }
 }
 ```
 
 ## WebSocket Client
 
 ```nostos
-import websocket
-import json
-
-type Message = { type: String, content: String }
-
 main() = {
-    ws = websocket.connect("wss://echo.websocket.org")
+    ws = WebSocket.connect("wss://echo.websocket.org")
 
-    # Send a message
-    msg = Message(type: "greeting", content: "Hello!")
-    ws.send(json.encode(msg))
+    WebSocket.send(ws, "Hello!")
 
-    # Receive response
-    response = ws.receive()
+    response = WebSocket.recv(ws)   # blocks until a message arrives
     println("Received: " ++ response)
 
-    # Close connection
-    ws.close()
+    WebSocket.close(ws)
 }
 ```
 
 ## Concurrent Task Processing
 
 ```nostos
-import concurrent
-
 type Task = { id: Int, data: String }
 type TaskResult = { id: Int, result: String, success: Bool }
 
-# Simulate processing a task
 processTask(task: Task) -> TaskResult = {
-    # Simulate work
-    sleep(100)
-
-    if task.data.length() > 0 {
+    sleep(100)   # simulate work
+    if task.data.length() > 0 then {
         TaskResult(task.id, "Processed: " ++ task.data.toUpper(), true)
     } else {
         TaskResult(task.id, "Empty data", false)
@@ -367,79 +239,41 @@ processTask(task: Task) -> TaskResult = {
 }
 
 main() = {
-    tasks = [
-        Task(1, "hello"),
-        Task(2, "world"),
-        Task(3, ""),
-        Task(4, "nostos"),
-        Task(5, "rocks")
-    ]
+    tasks = [Task(1, "hello"), Task(2, "world"), Task(3, ""),
+             Task(4, "nostos"), Task(5, "rocks")]
 
-    # Process all tasks concurrently
     println("Processing " ++ show(tasks.length()) ++ " tasks...")
 
-    results = tasks.parMap(t => processTask(t))
+    # parMap runs the function on each element in parallel processes
+    results = tasks.parMap(processTask)
 
     successes = results.filter(r => r.success)
     failures = results.filter(r => !r.success)
 
     println("Completed: " ++ show(successes.length()) ++ " succeeded, " ++
             show(failures.length()) ++ " failed")
-
-    successes.map(r => println("  [" ++ show(r.id) ++ "] " ++ r.result))
+    successes.each(r => println("  [" ++ show(r.id) ++ "] " ++ r.result))
 }
 ```
 
 ## Configuration with Defaults
 
 ```nostos
-import file
-import json
-import env
+use stdlib.json.{jsonParse}
 
-type Config = {
-    host: String,
-    port: Int,
-    debug: Bool,
-    maxConnections: Int
-}
+type Config = { host: String, port: Int, debug: Bool }
 
-defaultConfig = Config(
-    host: "localhost",
-    port: 8080,
-    debug: false,
-    maxConnections: 100
-)
+defaultConfig() = Config(host: "localhost", port: 8080, debug: false)
 
-# Load config from file, falling back to defaults
-loadConfig(path: String) -> Config = {
-    # Try file first
-    fileConfig = match file.read(path) {
-        Ok(content) -> json.decode[Config](content).ok(),
-        Err(_) -> None
-    }
-
-    match fileConfig {
-        Some(c) -> c,
-        None -> {
-            # Fall back to environment variables
-            Config(
-                host: env("HOST").unwrapOr(defaultConfig.host),
-                port: env("PORT").flatMap(s => s.parseInt()).unwrapOr(defaultConfig.port),
-                debug: env("DEBUG").map(s => s == "true").unwrapOr(defaultConfig.debug),
-                maxConnections: env("MAX_CONN").flatMap(s => s.parseInt()).unwrapOr(defaultConfig.maxConnections)
-            )
-        }
-    }
-}
+# Load config from a file, falling back to defaults
+loadConfig(path: String) -> Config =
+    try {
+        c: Config = fromJson(jsonParse(File.readAll(path)))
+        c
+    } catch { _ -> defaultConfig() }
 
 main() = {
     config = loadConfig("config.json")
-
-    println("Starting server with config:")
-    println("  Host: " ++ config.host)
-    println("  Port: " ++ show(config.port))
-    println("  Debug: " ++ show(config.debug))
-    println("  Max connections: " ++ show(config.maxConnections))
+    println("Starting on " ++ config.host ++ ":" ++ show(config.port))
 }
 ```

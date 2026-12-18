@@ -234,6 +234,8 @@ fetchAll(urls: List[String]) -> List[String] = {
 ## Graceful Shutdown
 
 ```nostos
+use stdlib.server.*
+
 mvar running: Bool = true
 
 handler(req) = match req.path {

@@ -15,35 +15,32 @@ project/
 ## Importing Modules
 
 ```nostos
-# Import a module (file in same directory)
-import utils
+# Import all public names from a module (file in same directory).
+# Bare `use utils` is NOT valid - always .* or a {name} list.
+use utils.*
 
-# Use qualified names
+# Both qualified and bare names work after use utils.*
 utils.helper()
+helper()
 utils.Config
 
-# Import nested module
-import models.user
+# Nested module (file models/user.nos)
+use models.user.*
 
-models.user.createUser("Alice")
+user.createUser("Alice")
 ```
 
-## Using Imports
+## Selective Imports
 
 ```nostos
-# Import and bring names into scope
-import utils
-use utils.*             # Import all public names
-
-helper()                # Can use directly now
-Config                  # Type is available
-
-# Selective import
+# Import specific names only
 use utils.{helper, Config}
 
-# Alias imports
-import models.user as u
-u.createUser("Alice")
+helper()                # Imported names are in scope
+Config
+
+# There is no alias form (`use x as y` is not supported);
+# use the qualified name instead.
 ```
 
 ## Public vs Private
@@ -110,7 +107,6 @@ pub clampedSquare(x: Float) = square(clamp(x, 0.0, 100.0))
 ```nostos
 # main.nos
 
-import math_utils
 use math_utils.*
 
 main() = {
@@ -123,15 +119,12 @@ main() = {
 ## Standard Library Imports
 
 ```nostos
-# The stdlib is auto-imported, but you can be explicit
-import json
-import io
-import url
-import logging
+# Core stdlib modules are auto-imported; non-core ones need a use
+use stdlib.json.{jsonParse}
+use stdlib.url.*
 
 # Using stdlib
-json.parse('{"key": "value"}')
-io.readFile("data.txt")
+jsonParse("{\"key\": \"value\"}")
 ```
 
 ## Circular Dependencies
@@ -141,11 +134,11 @@ io.readFile("data.txt")
 # But prefer avoiding them for clarity
 
 # a.nos
-import b
-pub aFunc() = b.bFunc() + 1
+use b.*
+pub aFunc() = bFunc() + 1
 
 # b.nos
-import a
+use a.*
 pub bFunc() = 10
 # Avoid calling a.aFunc() here - would cause infinite loop
 ```
@@ -197,7 +190,6 @@ pub validateEmail(email: String) -> Bool =
 
 ```nostos
 # main.nos
-import models.user
 use models.user.{User, createUser}
 
 main() = {
@@ -206,41 +198,22 @@ main() = {
 }
 ```
 
-## Re-exporting
+## No Re-exporting
+
+There is no `pub use`: a module's imports are not visible through it.
+Import each module directly where you need it.
+
+## Module-Level State
+
+Statements do not run at module level (there is no "runs on import" code).
+Module-level bindings are `pub const` for constants and `mvar` for mutable
+state:
 
 ```nostos
-# lib.nos - re-export from submodules
-
-import models.user
-import models.order
-import utils
-
-# Re-export for convenient access
-pub use models.user.User
-pub use models.order.Order
-pub use utils.helper
-```
-
-```nostos
-# main.nos
-import lib
-use lib.*
-
-# Can now use User, Order, helper directly
-user = User(1, "Alice")
-```
-
-## Module Initialization
-
-```nostos
-# Code at module level runs when imported
-# Use for initialization
-
 # config.nos
-println("Config module loaded")  # Runs on import
-
 pub const DEBUG = true
-pub var connectionCount = 0      # Module-level mutable state
+
+mvar connectionCount: Int = 0    # Module-level mutable state
 ```
 
 ## Best Practices
@@ -250,19 +223,14 @@ pub var connectionCount = 0      # Module-level mutable state
 # Good: user.nos for user-related code
 # Bad: utils.nos with everything
 
-# 2. Explicit exports
-pub type User = ...     # Document public API
+# 2. Explicit exports: mark the public API with pub
+pub type User = { id: Int, name: String }
 
-# 3. Use qualified names for clarity
-import json
-json.parse(data)        # Clear where parse comes from
+# 3. Qualified names work after use mod.* and make origins clear
+use models.user.*
+models.user.createUser("Alice")
 
-# 4. Group related imports
-import models.user
-import models.order
-import models.product
-
-use models.user.User
-use models.order.Order
-use models.product.Product
+# 4. Selective imports keep the namespace clean
+use models.order.{Order}
+use models.product.{Product}
 ```

@@ -177,10 +177,10 @@ template validatePositive(fn) = quote {
 }
 
 @validatePositive
-sqrt(n: Int) = n * n
+square(n: Int) = n * n
 
-main() = sqrt(5)    # 25
-# sqrt(-1) would throw "sqrt: must be positive"
+main() = square(5)    # 25
+# square(-1) would throw "square: must be positive"
 ```
 
 The `~param(n)` shorthand is equivalent to `~toVar(fn.params[n].name)`.

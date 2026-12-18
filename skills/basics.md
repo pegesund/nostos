@@ -130,11 +130,9 @@ main() = println(GREETING ++ ", PI is " ++ show(PI))
 
 ```nostos
 # assert_eq checks equality, panics on failure
-assert_eq(4, 2 + 2)
-assert_eq("hello", "hel" ++ "lo")
-
-# Useful in tests
 main() = {
+    assert_eq(4, 2 + 2)
+    assert_eq("hello", "hel" ++ "lo")
     assert_eq(42, 6 * 7)
     println("All assertions passed!")
 }
