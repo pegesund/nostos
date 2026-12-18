@@ -1,0 +1,9 @@
+# expect_error: out of range for Int8
+# `a - 128i8` is a binary subtraction with an out-of-range literal. The
+# -128i8 negated-minimum merge must only fire for a PREFIX minus, or the
+# subtraction operator gets absorbed into the literal and the parse fails
+# with a baffling "unexpected `-128i8`".
+main() = {
+    a = 1i8
+    show(a - 128i8)
+}

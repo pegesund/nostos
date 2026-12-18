@@ -1,0 +1,9 @@
+# expect: "-128;-10;-127"
+# Prefix negation of the sized-int minimum keeps working in binding,
+# collection, operator and double-minus positions.
+main() = {
+    xs = [ -128i8 ]
+    b = (5i8 * -2i8)
+    c = 1i8 - -128i8
+    show(xs.get(0)) ++ ";" ++ show(b) ++ ";" ++ show(c)
+}

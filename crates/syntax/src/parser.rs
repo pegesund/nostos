@@ -2900,11 +2900,50 @@ fn negated_in_range(text: &str) -> bool {
     }
 }
 
+/// Whether a token can END an expression. A `-` right after such a token is
+/// the binary operator, so a following out-of-range literal must NOT absorb
+/// it: `a - 128i8` is a subtraction with an invalid literal, not `a (-128i8)`.
+fn token_ends_expr(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::LowerIdent(_)
+            | Token::UpperIdent(_)
+            | Token::Int(_)
+            | Token::HexInt(_)
+            | Token::BinInt(_)
+            | Token::Int8(_)
+            | Token::Int16(_)
+            | Token::Int32(_)
+            | Token::UInt8(_)
+            | Token::UInt16(_)
+            | Token::UInt32(_)
+            | Token::UInt64(_)
+            | Token::BigInt(_)
+            | Token::OutOfRangeInt(_)
+            | Token::Float(_)
+            | Token::Float32(_)
+            | Token::String(_)
+            | Token::SingleQuoteString(_)
+            | Token::Char(_)
+            | Token::RParen
+            | Token::RBracket
+            | Token::RBrace
+            | Token::SelfKw
+    )
+}
+
+/// Whether the Minus at index `i` is in PREFIX position (negation), judged by
+/// the token before it.
+fn minus_is_prefix(tokens: &[(Token, std::ops::Range<usize>)], i: usize) -> bool {
+    i == 0 || !token_ends_expr(&tokens[i - 1].0)
+}
+
 fn extract_out_of_range_int_errors(tokens: &[(Token, std::ops::Range<usize>)]) -> Vec<Simple<Token>> {
     tokens.iter().enumerate().filter_map(|(i, (tok, span))| {
         if let Token::OutOfRangeInt(s) = tok {
-            // Check if preceded by a Minus token - if so, -value might be in range
-            let preceded_by_minus = i > 0 && tokens[i - 1].0 == Token::Minus;
+            // Check if preceded by a PREFIX Minus token - if so, -value might be in range
+            let preceded_by_minus =
+                i > 0 && tokens[i - 1].0 == Token::Minus && minus_is_prefix(tokens, i - 1);
             if preceded_by_minus && negated_in_range(s) {
                 // -32768i16 is valid even though 32768i16 overflows: allow it
                 return None;
@@ -2924,7 +2963,7 @@ fn merge_negated_out_of_range_ints(tokens: Vec<(Token, std::ops::Range<usize>)>)
     let mut result = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i].0 == Token::Minus && i + 1 < tokens.len() {
+        if tokens[i].0 == Token::Minus && i + 1 < tokens.len() && minus_is_prefix(&tokens, i) {
             if let Token::OutOfRangeInt(ref s) = tokens[i + 1].0 {
                 if negated_in_range(s) {
                     // Merge the two tokens into a single negative typed int token
