@@ -1,0 +1,1 @@
+pub type Wrap[T] = { v: T }

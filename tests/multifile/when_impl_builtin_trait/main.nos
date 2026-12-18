@@ -1,0 +1,9 @@
+# expect: "W(42);W(W(x))"
+# A when-clause bounded impl of a BUILTIN trait (Show) on a generic type,
+# defined in another module, must work through the function-call form
+# show(x): the method is a monomorphization stub, and calling it directly
+# executed empty bytecode. Also covers nested instantiation (Wrap[Wrap[String]]).
+use w.{Wrap}
+use i.*
+
+main() = show(Wrap(42)) ++ ";" ++ show(Wrap(Wrap("x")))

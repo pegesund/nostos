@@ -687,6 +687,23 @@ impl Compiler {
                                 }
                             }
                         }
+                        // Builtin traits (Show, Eq, Hash, Copy) have no trait
+                        // definition to take parameter types from, but the
+                        // `self` parameter still has the implementing type.
+                        // Without it, a when-clause bounded impl's method is
+                        // forward-declared with no self annotation, and its
+                        // monomorphization cannot bind the type parameters
+                        // (show on Wrap[Int] inferred self as Int).
+                        if i == 0 {
+                            if let Pattern::Var(id) = &p.pattern {
+                                if id.node == "self" {
+                                    if let Some(ref gen_ty) = generic_self_type {
+                                        return gen_ty.clone();
+                                    }
+                                    return unqualified_type_name.clone();
+                                }
+                            }
+                        }
                         "_".to_string()
                     })
                     .collect())
@@ -1163,6 +1180,33 @@ impl Compiler {
                                     };
                                     let resolved_ty = trait_ty.replace("Self", self_sub);
                                     if let Some(type_expr) = self.parse_return_type_expr(&resolved_ty) {
+                                        param.ty = Some(type_expr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Builtin traits (Show, Eq, Hash, Copy) have no trait definition
+            // to take parameter types from, but the `self` parameter still has
+            // the implementing type. Inject it here too, so the compiled
+            // method's signature matches its forward declaration (both use the
+            // implementing type, not "_") and callers resolve to the compiled
+            // body instead of the empty placeholder.
+            if trait_method_params.get(&method_name).is_none() {
+                for clause in &mut modified_def.clauses {
+                    if let Some(param) = clause.params.first_mut() {
+                        if param.ty.is_none() {
+                            if let Pattern::Var(id) = &param.pattern {
+                                if id.node == "self" {
+                                    let self_type_str = if let Some(ref gen_ty) = generic_self_type {
+                                        gen_ty.as_str()
+                                    } else {
+                                        unqualified_type_name.as_str()
+                                    };
+                                    if let Some(type_expr) = self.parse_return_type_expr(self_type_str) {
                                         param.ty = Some(type_expr);
                                     }
                                 }

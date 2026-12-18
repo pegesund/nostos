@@ -10845,7 +10845,6 @@ impl Compiler {
                         let prefix = format!("{}/", method_base);
                         let func_exists = self.functions.keys().any(|k| k.starts_with(&prefix))
                             || self.fn_asts.keys().any(|k| k.starts_with(&prefix));
-
                         if func_exists {
                             return Some(method_base);
                         }
@@ -20843,8 +20842,62 @@ impl Compiler {
                                 // Use resolve_function_call to find the actual function with signature
                                 // The trait method takes the concrete type as argument
                                 let method_arg_types = vec![Some(concrete_type.clone())];
-                                if let Some(resolved_method) = self.resolve_function_call(&qualified_method, &method_arg_types) {
-                                    if self.functions.contains_key(&resolved_method) {
+                                let resolved_opt = self.resolve_function_call(&qualified_method, &method_arg_types)
+                                    .or_else(|| {
+                                        // A generic impl's method (e.g. Wrap: Show when
+                                        // T: Show) registers under a parameterized
+                                        // signature ("Wrap.Show.show/Wrap[t]") that
+                                        // call-site resolution does not match against a
+                                        // concrete arg (Wrap[Int]): fall back to the
+                                        // method's own key so it can be monomorphized.
+                                        let prefix = format!("{}/", qualified_method);
+                                        self.fn_asts.keys()
+                                            .filter(|k| k.starts_with(&prefix))
+                                            .min()
+                                            .cloned()
+                                            .or_else(|| self.functions.keys()
+                                                .filter(|k| k.starts_with(&prefix))
+                                                .min()
+                                                .cloned())
+                                    });
+                                if let Some(resolved_method) = resolved_opt {
+                                    // A generic impl's method (e.g. a when-clause bounded
+                                    // `Wrap: Show when T: Show`) is only a STUB under its
+                                    // base name: its body deferred to monomorphization, so
+                                    // a direct call would execute empty bytecode.
+                                    // Monomorphize it for the concrete argument type and
+                                    // call the variant instead.
+                                    let is_generic_stub = self.fn_asts.get(&resolved_method)
+                                        .map(|fd| !fd.type_params.is_empty())
+                                        .unwrap_or(false);
+                                    if is_generic_stub {
+                                        let mono_ty = self.expr_type(Self::call_arg_expr(&args[0]))
+                                            .map(|t| t.display())
+                                            .unwrap_or_else(|| concrete_type.clone());
+                                        let param_names: Vec<String> = self.fn_asts.get(&resolved_method)
+                                            .map(|fd| fd.clauses[0].params.iter()
+                                                .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                                                .collect())
+                                            .unwrap_or_default();
+                                        if let Ok(mangled) = self.compile_monomorphized_variant(&resolved_method, &[mono_ty], &param_names) {
+                                            if let Some(&func_idx) = self.function_indices.get(&mangled) {
+                                                let dst = self.alloc_reg();
+                                                self.current_fn_calls.insert(mangled.clone());
+                                                if is_tail {
+                                                    for (_, name_idx, is_write) in self.current_fn_mvar_locks.iter().rev() {
+                                                        self.chunk.emit(Instruction::MvarUnlock(*name_idx, *is_write), 0);
+                                                    }
+                                                    self.chunk.emit(Instruction::TailCallDirect(func_idx, arg_regs.into()), line);
+                                                    return Ok(0);
+                                                }
+                                                self.chunk.emit(Instruction::CallDirect(dst, func_idx, arg_regs.into()), line);
+                                                return Ok(dst);
+                                            }
+                                        }
+                                        // Monomorphization failed: fall through to the
+                                        // native call, which dispatches user impls at
+                                        // runtime - never call the empty stub directly.
+                                    } else if self.functions.contains_key(&resolved_method) {
                                         let dst = self.alloc_reg();
                                         let func_idx = *self.function_indices.get(&resolved_method)
                                             .expect("Function should have been assigned an index");

@@ -1,0 +1,5 @@
+use w.{Wrap}
+
+Wrap: Show when T: Show
+    show(self) = "W(" ++ show(self.v) ++ ")"
+end

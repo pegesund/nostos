@@ -1,0 +1,10 @@
+# expect: "W(42);W(W(x));W(42)"
+# Function-form show() on a when-clause bounded generic impl monomorphizes
+# instead of calling the empty stub; method form stays equivalent.
+type Wrap[T] = { v: T }
+
+Wrap: Show when T: Show
+    show(self) = "W(" ++ show(self.v) ++ ")"
+end
+
+main() = show(Wrap(42)) ++ ";" ++ show(Wrap(Wrap("x"))) ++ ";" ++ Wrap(42).show()
