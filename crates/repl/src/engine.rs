@@ -26964,3 +26964,35 @@ main() = {
 
 }
 
+
+#[cfg(test)]
+mod trait_default_mvar_lsp_tests {
+    use super::*;
+
+    /// Cross-module trait default methods using the trait module's private
+    /// helpers/consts/mvars must compile through the LSP's load_directory and
+    /// recompile_module_with_content paths, not only the CLI pipeline.
+    #[test]
+    fn test_default_method_mvar_cross_module_lsp() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.nos"),
+            "mvar hits: Int = 0\n\npub trait Counted\n    label(self) -> String\n    touch(self) -> String = {\n        hits = hits + 1\n        self.label() ++ \":\" ++ show(hits)\n    }\nend\n").unwrap();
+        std::fs::write(dir.path().join("a.nos"),
+            "use t.{Counted}\npub type W = { n: String }\nW: Counted\n    label(self) = self.n\nend\n").unwrap();
+        std::fs::write(dir.path().join("main.nos"),
+            "use a.{W}\nuse t.{Counted}\nmain() = W(\"a\").touch()\n").unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")),
+            "load_directory should compile cleanly, got: {:?}", status);
+
+        // Simulate an edit in the impl module (touch the default-method path again)
+        let new_a = "use t.{Counted}\npub type W = { n: String }\nW: Counted\n    label(self) = self.n ++ \"!\"\nend\n";
+        engine.recompile_module_with_content("a", new_a).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")),
+            "recompile should stay clean, got: {:?}", status);
+    }
+}
