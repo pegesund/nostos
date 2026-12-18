@@ -1,0 +1,14 @@
+# expect: "2;3"
+# Map and Set literals must survive the quote AST roundtrip.
+template mk(fn) = quote {
+    {
+        m = %{ "a": 1, "b": ~fn.body }
+        s = #{1, 2, ~fn.body}
+        show(m.size()) ++ ";" ++ show(s.size())
+    }
+}
+
+@mk
+v() -> String = 3
+
+main() = v()

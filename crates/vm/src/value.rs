@@ -349,6 +349,30 @@ pub enum AstKind {
     /// back to a pattern is an error (never a silent wildcard).
     PatternUnsupported(String),
 
+    /// Set literal: #{a, b, c}
+    Set(Vec<AstValue>),
+    /// Spawn: spawn/spawn_link/spawn_monitor(closure, args...)
+    Spawn {
+        kind: String,
+        func: Box<AstValue>,
+        args: Vec<AstValue>,
+    },
+    /// Message send: send(target, msg)
+    Send {
+        target: Box<AstValue>,
+        msg: Box<AstValue>,
+    },
+    /// Receive block with optional after-arm
+    Receive {
+        arms: Vec<(AstValue, Option<AstValue>, AstValue)>, // (pattern, guard, body)
+        after: Option<(Box<AstValue>, Box<AstValue>)>,     // (timeout ms, body)
+    },
+    /// break (optionally with a value)
+    Break(Option<Box<AstValue>>),
+    /// continue
+    Continue,
+    /// return (optionally with a value)
+    Return(Option<Box<AstValue>>),
     /// While loop: while cond { body }
     While {
         cond: Box<AstValue>,
@@ -454,6 +478,35 @@ impl fmt::Display for AstValue {
             AstKind::Unit => write!(f, "()"),
             AstKind::Var(name) => write!(f, "{}", name),
             AstKind::BinOp { op, left, right } => write!(f, "({} {} {})", left, op, right),
+            AstKind::Set(items) => {
+                write!(f, "#{{")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", item)?;
+                }
+                write!(f, "}}")
+            }
+            AstKind::Spawn { kind, func, args } => {
+                write!(f, "{}({}", kind, func)?;
+                for a in args { write!(f, ", {}", a)?; }
+                write!(f, ")")
+            }
+            AstKind::Send { target, msg } => write!(f, "send({}, {})", target, msg),
+            AstKind::Receive { arms, after } => {
+                write!(f, "receive {{ ")?;
+                for (pat, _, body) in arms { write!(f, "{} -> {}, ", pat, body)?; }
+                if let Some((t, b)) = after { write!(f, "after {} -> {}", t, b)?; }
+                write!(f, "}}")
+            }
+            AstKind::Break(v) => match v {
+                Some(v) => write!(f, "break {}", v),
+                None => write!(f, "break"),
+            },
+            AstKind::Continue => write!(f, "continue"),
+            AstKind::Return(v) => match v {
+                Some(v) => write!(f, "return {}", v),
+                None => write!(f, "return"),
+            },
             AstKind::While { cond, body } => write!(f, "while {} {{ {} }}", cond, body),
             AstKind::For { var, start, end, body } => write!(f, "for {} = {} to {} {{ {} }}", var, start, end, body),
             AstKind::UnaryOp { op, operand } => write!(f, "({}{})", op, operand),

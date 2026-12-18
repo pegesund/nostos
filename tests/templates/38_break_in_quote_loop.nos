@@ -1,0 +1,19 @@
+# expect: "8"
+# break inside a quoted for-loop must survive the quote roundtrip.
+template firstBig(fn) = quote {
+    {
+        var found = -1
+        for i = 0 to 100 {
+            if i * i > ~fn.body then {
+                found = i
+                break
+            } else { () }
+        }
+        found
+    }
+}
+
+@firstBig
+v() -> Int = 50
+
+main() = show(v())

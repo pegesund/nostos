@@ -3001,6 +3001,39 @@ impl Compiler {
             },
 
             // Everything else - represent as a variable for now
+            Expr::Set(items, _) => AstKind::Set(
+                items.iter().map(|i| self.expr_to_ast_value(i)).collect()
+            ),
+            Expr::Spawn(kind, func, args, _) => AstKind::Spawn {
+                kind: match kind {
+                    nostos_syntax::ast::SpawnKind::Normal => "spawn".to_string(),
+                    nostos_syntax::ast::SpawnKind::Linked => "spawn_link".to_string(),
+                    nostos_syntax::ast::SpawnKind::Monitored => "spawn_monitor".to_string(),
+                },
+                func: Box::new(self.expr_to_ast_value(func)),
+                args: args.iter().map(|a| self.expr_to_ast_value(a)).collect(),
+            },
+            Expr::Send(target, msg, _) => AstKind::Send {
+                target: Box::new(self.expr_to_ast_value(target)),
+                msg: Box::new(self.expr_to_ast_value(msg)),
+            },
+            Expr::Receive(arms, after, _) => AstKind::Receive {
+                arms: arms.iter().map(|arm| {
+                    (self.pattern_to_ast_value(&arm.pattern),
+                     arm.guard.as_ref().map(|g| self.expr_to_ast_value(g)),
+                     self.expr_to_ast_value(&arm.body))
+                }).collect(),
+                after: after.as_ref().map(|(t, b)| {
+                    (Box::new(self.expr_to_ast_value(t)), Box::new(self.expr_to_ast_value(b)))
+                }),
+            },
+            Expr::Break(v, _) => AstKind::Break(
+                v.as_ref().map(|v| Box::new(self.expr_to_ast_value(v)))
+            ),
+            Expr::Continue(_) => AstKind::Continue,
+            Expr::Return(v, _) => AstKind::Return(
+                v.as_ref().map(|v| Box::new(self.expr_to_ast_value(v)))
+            ),
             Expr::While(cond, body, _) => AstKind::While {
                 cond: Box::new(self.expr_to_ast_value(cond)),
                 body: Box::new(self.expr_to_ast_value(body)),
@@ -3682,6 +3715,41 @@ impl Compiler {
                 cond: Box::new(self.hygienize_ast(cond, def_module, locals)),
                 body: Box::new(self.hygienize_ast(body, def_module, locals)),
             },
+            AstKind::Set(items) => AstKind::Set(
+                items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
+            ),
+            AstKind::Spawn { kind, func, args } => AstKind::Spawn {
+                kind: kind.clone(),
+                func: Box::new(self.hygienize_ast(func, def_module, locals)),
+                args: args.iter().map(|a| self.hygienize_ast(a, def_module, locals)).collect(),
+            },
+            AstKind::Send { target, msg } => AstKind::Send {
+                target: Box::new(self.hygienize_ast(target, def_module, locals)),
+                msg: Box::new(self.hygienize_ast(msg, def_module, locals)),
+            },
+            AstKind::Receive { arms, after } => AstKind::Receive {
+                arms: arms.iter().map(|(pat, guard, body)| {
+                    locals.push({
+                        let mut bound = HashSet::new();
+                        Self::collect_ast_pattern_locals(pat, &mut bound);
+                        bound
+                    });
+                    let guard = guard.as_ref().map(|g| self.hygienize_ast(g, def_module, locals));
+                    let body = self.hygienize_ast(body, def_module, locals);
+                    locals.pop();
+                    (pat.clone(), guard, body)
+                }).collect(),
+                after: after.as_ref().map(|(t, b)| {
+                    (Box::new(self.hygienize_ast(t, def_module, locals)),
+                     Box::new(self.hygienize_ast(b, def_module, locals)))
+                }),
+            },
+            AstKind::Break(v) => AstKind::Break(
+                v.as_ref().map(|v| Box::new(self.hygienize_ast(v, def_module, locals)))
+            ),
+            AstKind::Return(v) => AstKind::Return(
+                v.as_ref().map(|v| Box::new(self.hygienize_ast(v, def_module, locals)))
+            ),
             AstKind::For { var, start, end, body } => {
                 let start = Box::new(self.hygienize_ast(start, def_module, locals));
                 let end = Box::new(self.hygienize_ast(end, def_module, locals));
@@ -4640,6 +4708,36 @@ impl Compiler {
                 cond: Box::new(self.substitute_splices_in_ast(cond, substitutions)),
                 body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
             },
+            AstKind::Set(items) => AstKind::Set(
+                items.iter().map(|i| self.substitute_splices_in_ast(i, substitutions)).collect()
+            ),
+            AstKind::Spawn { kind, func, args } => AstKind::Spawn {
+                kind: kind.clone(),
+                func: Box::new(self.substitute_splices_in_ast(func, substitutions)),
+                args: args.iter().map(|a| self.substitute_splices_in_ast(a, substitutions)).collect(),
+            },
+            AstKind::Send { target, msg } => AstKind::Send {
+                target: Box::new(self.substitute_splices_in_ast(target, substitutions)),
+                msg: Box::new(self.substitute_splices_in_ast(msg, substitutions)),
+            },
+            AstKind::Receive { arms, after } => AstKind::Receive {
+                arms: arms.iter().map(|(pat, guard, body)| {
+                    (self.substitute_splices_in_ast(pat, substitutions),
+                     guard.as_ref().map(|g| self.substitute_splices_in_ast(g, substitutions)),
+                     self.substitute_splices_in_ast(body, substitutions))
+                }).collect(),
+                after: after.as_ref().map(|(t, b)| {
+                    (Box::new(self.substitute_splices_in_ast(t, substitutions)),
+                     Box::new(self.substitute_splices_in_ast(b, substitutions)))
+                }),
+            },
+            AstKind::Break(v) => AstKind::Break(
+                v.as_ref().map(|v| Box::new(self.substitute_splices_in_ast(v, substitutions)))
+            ),
+            AstKind::Continue => AstKind::Continue,
+            AstKind::Return(v) => AstKind::Return(
+                v.as_ref().map(|v| Box::new(self.substitute_splices_in_ast(v, substitutions)))
+            ),
             AstKind::For { var, start, end, body } => AstKind::For {
                 var: var.clone(),
                 start: Box::new(self.substitute_splices_in_ast(start, substitutions)),
@@ -5065,6 +5163,35 @@ impl Compiler {
                 cond: Box::new(Self::substitute_template_vars(cond, substitutions)),
                 body: Box::new(Self::substitute_template_vars(body, substitutions)),
             },
+            AstKind::Set(items) => AstKind::Set(
+                items.iter().map(|i| Self::substitute_template_vars(i, substitutions)).collect()
+            ),
+            AstKind::Spawn { kind, func, args } => AstKind::Spawn {
+                kind: kind.clone(),
+                func: Box::new(Self::substitute_template_vars(func, substitutions)),
+                args: args.iter().map(|a| Self::substitute_template_vars(a, substitutions)).collect(),
+            },
+            AstKind::Send { target, msg } => AstKind::Send {
+                target: Box::new(Self::substitute_template_vars(target, substitutions)),
+                msg: Box::new(Self::substitute_template_vars(msg, substitutions)),
+            },
+            AstKind::Receive { arms, after } => AstKind::Receive {
+                arms: arms.iter().map(|(pat, guard, body)| {
+                    (Self::substitute_template_vars(pat, substitutions),
+                     guard.as_ref().map(|g| Self::substitute_template_vars(g, substitutions)),
+                     Self::substitute_template_vars(body, substitutions))
+                }).collect(),
+                after: after.as_ref().map(|(t, b)| {
+                    (Box::new(Self::substitute_template_vars(t, substitutions)),
+                     Box::new(Self::substitute_template_vars(b, substitutions)))
+                }),
+            },
+            AstKind::Break(v) => AstKind::Break(
+                v.as_ref().map(|v| Box::new(Self::substitute_template_vars(v, substitutions)))
+            ),
+            AstKind::Return(v) => AstKind::Return(
+                v.as_ref().map(|v| Box::new(Self::substitute_template_vars(v, substitutions)))
+            ),
             AstKind::For { var, start, end, body } => AstKind::For {
                 var: var.clone(),
                 start: Box::new(Self::substitute_template_vars(start, substitutions)),
@@ -6276,6 +6403,54 @@ impl Compiler {
             AstKind::While { cond, body } => Expr::While(
                 Box::new(self.ast_value_to_expr(cond)?),
                 Box::new(self.ast_value_to_expr(body)?),
+                span,
+            ),
+            AstKind::Set(items) => {
+                let exprs: Result<Vec<_>, _> = items.iter().map(|i| self.ast_value_to_expr(i)).collect();
+                Expr::Set(exprs?, span)
+            }
+            AstKind::Spawn { kind, func, args } => {
+                let spawn_kind = match kind.as_str() {
+                    "spawn_link" => nostos_syntax::ast::SpawnKind::Linked,
+                    "spawn_monitor" => nostos_syntax::ast::SpawnKind::Monitored,
+                    _ => nostos_syntax::ast::SpawnKind::Normal,
+                };
+                let args: Result<Vec<_>, _> = args.iter().map(|a| self.ast_value_to_expr(a)).collect();
+                Expr::Spawn(spawn_kind, Box::new(self.ast_value_to_expr(func)?), args?, span)
+            }
+            AstKind::Send { target, msg } => Expr::Send(
+                Box::new(self.ast_value_to_expr(target)?),
+                Box::new(self.ast_value_to_expr(msg)?),
+                span,
+            ),
+            AstKind::Receive { arms, after } => {
+                let match_arms: Result<Vec<_>, _> = arms.iter().map(|(pat, guard, body)| {
+                    Ok(MatchArm {
+                        pattern: self.ast_value_to_pattern(pat)?,
+                        guard: match guard {
+                            Some(g) => Some(self.ast_value_to_expr(g)?),
+                            None => None,
+                        },
+                        body: self.ast_value_to_expr(body)?,
+                        span,
+                    })
+                }).collect::<Result<Vec<_>, CompileError>>();
+                let after = match after {
+                    Some((t, b)) => Some((
+                        Box::new(self.ast_value_to_expr(t)?),
+                        Box::new(self.ast_value_to_expr(b)?),
+                    )),
+                    None => None,
+                };
+                Expr::Receive(match_arms?, after, span)
+            }
+            AstKind::Break(v) => Expr::Break(
+                match v { Some(v) => Some(Box::new(self.ast_value_to_expr(v)?)), None => None },
+                span,
+            ),
+            AstKind::Continue => Expr::Continue(span),
+            AstKind::Return(v) => Expr::Return(
+                match v { Some(v) => Some(Box::new(self.ast_value_to_expr(v)?)), None => None },
                 span,
             ),
             AstKind::For { var, start, end, body } => Expr::For(

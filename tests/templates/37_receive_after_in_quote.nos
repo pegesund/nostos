@@ -1,0 +1,18 @@
+# expect: "small:7"
+# receive with guards and an after-arm must survive the quote roundtrip.
+template collect(fn) = quote {
+    {
+        me = self()
+        spawn(() => send(me, ~fn.body))
+        receive {
+            v when v > 100 -> "big:" ++ show(v)
+            v -> "small:" ++ show(v)
+            after 2000 -> "timeout"
+        }
+    }
+}
+
+@collect
+v() -> String = 7
+
+main() = v()

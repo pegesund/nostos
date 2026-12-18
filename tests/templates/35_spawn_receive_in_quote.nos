@@ -1,0 +1,14 @@
+# expect: "42"
+# spawn + send + receive must survive the quote AST roundtrip.
+template bg(fn) = quote {
+    {
+        me = self()
+        spawn(() => send(me, ~fn.body))
+        receive { v -> v }
+    }
+}
+
+@bg
+v() -> Int = 42
+
+main() = show(v())
