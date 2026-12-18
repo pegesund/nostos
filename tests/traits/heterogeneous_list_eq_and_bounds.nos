@@ -1,0 +1,35 @@
+# expect: "true;false;18;18"
+# Heterogeneous lists dispatch Eq by runtime type (Cat's all-equal impl for
+# cats, Dog's field eq for dogs), and trait-bound generics + UFCS method
+# calls on mixed elements each find the right impl.
+type Cat = { n: String }
+type Dog = { n: String }
+
+Cat: Eq
+    eq(self, other) = true
+end
+Dog: Eq
+    eq(self, other) = self.n == other.n
+end
+
+trait Area
+    area(self) -> Int
+end
+type Rect = { w: Int, h: Int }
+type Circle = { r: Int }
+Rect: Area
+    area(self) = self.w * self.h
+end
+Circle: Area
+    area(self) = 3 * self.r * self.r
+end
+
+sumAreas[T: Area](xs: [T]) -> Int = xs.map(x => x.area()).sum()
+
+main() = {
+    xs = [Cat("a")] ++ [Dog("b")]
+    ys = [Cat("z")] ++ [Dog("b")]
+    zs = [Cat("z")] ++ [Dog("other")]
+    mixed = [Rect(2, 3)] ++ [Circle(2)]
+    show(xs == ys) ++ ";" ++ show(xs == zs) ++ ";" ++ show(sumAreas(mixed)) ++ ";" ++ show(mixed.map(x => x.area()).sum())
+}
