@@ -1,0 +1,18 @@
+# expect: "w7"
+# Positional record construction in a quote (single-file case of the
+# "_"-field roundtrip bug).
+type Wrapped = { tag: String, v: Int }
+
+template wrapv(fn) = quote {
+    Wrapped("w", ~fn.body)
+}
+
+@wrapv
+mk() -> Wrapped = 7
+
+main() = {
+    w = mk()
+    out = w.tag ++ show(w.v)
+    println(out)
+    out
+}

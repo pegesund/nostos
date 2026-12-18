@@ -1,0 +1,5 @@
+pub type Wrapped = { tag: String, v: Int }
+
+pub template wrapv(fn) = quote {
+    Wrapped("w", ~fn.body)
+}

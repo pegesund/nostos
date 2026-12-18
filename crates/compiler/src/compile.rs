@@ -6206,7 +6206,14 @@ impl Compiler {
                 let record_fields: Result<Vec<_>, _> = fields.iter()
                     .map(|(name, val)| {
                         let expr = self.ast_value_to_expr(val)?;
-                        Ok(RecordField::Named(Ident { node: name.clone(), span }, expr))
+                        // expr_to_ast_value encodes a positional field as "_":
+                        // converting it back as a NAMED field "_" breaks
+                        // positional construction (no field is called _).
+                        if name == "_" {
+                            Ok(RecordField::Positional(expr))
+                        } else {
+                            Ok(RecordField::Named(Ident { node: name.clone(), span }, expr))
+                        }
                     })
                     .collect();
                 // Use preserved type name, or empty string for anonymous records

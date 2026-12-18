@@ -1,0 +1,13 @@
+# expect: "w7"
+# Positional record construction inside a template quote: the AstValue
+# roundtrip encoded positional fields as named "_" fields, which broke
+# construction after expansion ("Type has no field _").
+use t.{wrapv, Wrapped}
+
+@wrapv
+mk() -> Wrapped = 7
+
+main() = {
+    w = mk()
+    w.tag ++ show(w.v)
+}
