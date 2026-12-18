@@ -7503,3 +7503,130 @@ fn test_lsp_hover_polymorphic_param_shows_auto() {
     client.exit();
     cleanup_test_project(&project_path);
 }
+
+/// Waits for the server process to end, returning false on timeout.
+fn wait_for_server_exit(client: &mut LspClient, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if client.process.try_wait().expect("try_wait failed").is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Starts a REPL evaluation that never finishes, without waiting for its response.
+fn start_endless_eval(client: &mut LspClient) {
+    client.request_id += 1;
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": client.request_id,
+        "method": "workspace/executeCommand",
+        "params": { "command": "nostos.eval", "arguments": ["spinner.spin(0)"] }
+    });
+    client.send_message(&request);
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+fn create_spinner_project(name: &str) -> PathBuf {
+    let project_path = create_test_project(name);
+    fs::write(project_path.join("main.nos"), "main() = 1\n").unwrap();
+    fs::write(project_path.join("spinner.nos"), "pub spin(n) = spin(n + 1)\n").unwrap();
+    project_path
+}
+
+/// The server must end soon after the client closes stdin, even while a request is still running.
+#[test]
+fn test_lsp_exits_when_stdin_closes_with_running_request() {
+    let project_path = create_spinner_project("exit_on_stdin_eof");
+
+    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    start_endless_eval(&mut client);
+
+    drop(client.process.stdin.take());
+
+    assert!(
+        wait_for_server_exit(&mut client, Duration::from_secs(10)),
+        "server kept running after stdin was closed"
+    );
+    cleanup_test_project(&project_path);
+}
+
+/// A running REPL evaluation must not hold up other requests.
+#[test]
+fn test_lsp_answers_requests_during_running_eval() {
+    let project_path = create_spinner_project("answer_during_eval");
+
+    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    start_endless_eval(&mut client);
+
+    let server_pid = client.process.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let answered = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send(client.shutdown());
+        });
+        let answered = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        if !answered {
+            // Ends the blocked read in the other thread.
+            let _ = Command::new("kill").arg("-9").arg(server_pid.to_string()).status();
+        }
+        answered
+    });
+    cleanup_test_project(&project_path);
+    assert!(answered, "shutdown was not answered while eval was running");
+}
+
+/// The server must end after the exit notification even though stdin stays open.
+#[test]
+fn test_lsp_exits_on_exit_notification() {
+    let project_path = create_test_project("exit_on_notification");
+    fs::write(project_path.join("main.nos"), "main() = 1\n").unwrap();
+
+    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let _ = client.shutdown();
+    client.exit();
+
+    assert!(
+        wait_for_server_exit(&mut client, Duration::from_secs(10)),
+        "server kept running after the exit notification"
+    );
+    cleanup_test_project(&project_path);
+}
+
+/// The server must end when the client process from `initialize` dies, even
+/// though stdin stays open.
+#[cfg(unix)]
+#[test]
+fn test_lsp_exits_when_client_process_dies() {
+    let project_path = create_test_project("exit_on_client_death");
+    fs::write(project_path.join("main.nos"), "main() = 1\n").unwrap();
+
+    let mut fake_client = Command::new("sleep").arg("60").spawn().expect("Failed to start sleep");
+
+    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let root_uri = format!("file://{}", project_path.display());
+    let _ = client.send_request("initialize", json!({
+        "processId": fake_client.id(),
+        "rootUri": root_uri,
+        "capabilities": {},
+        "workspaceFolders": [{ "uri": root_uri, "name": "test" }]
+    }));
+    client.initialized_and_wait();
+
+    fake_client.kill().unwrap();
+    fake_client.wait().unwrap();
+
+    assert!(
+        wait_for_server_exit(&mut client, Duration::from_secs(15)),
+        "server kept running after its client process died"
+    );
+    cleanup_test_project(&project_path);
+}
