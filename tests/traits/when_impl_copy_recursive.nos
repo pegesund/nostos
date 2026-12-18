@@ -1,0 +1,17 @@
+# expect: "[1, 2];true;7"
+# A when-clause bounded Copy impl whose body calls the builtin copy on its
+# field: the bare name `copy` must keep its generic builtin signature in
+# inference (a trait-method impl must not overwrite it), or the inner call
+# resolves to the impl itself and fails with "expected Wrap[a]".
+type Wrap[T] = { v: T }
+
+Wrap: Copy when T: Copy
+    copy(self) = Wrap(copy(self.v))
+end
+
+main() = {
+    a = Wrap([1, 2])
+    b = copy(a)
+    c = copy(Wrap(7))
+    show(b.v) ++ ";" ++ show(a == b) ++ ";" ++ show(c.v)
+}

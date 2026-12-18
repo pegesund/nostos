@@ -623,7 +623,7 @@ impl Compiler {
             .collect();
         // Also include builtin trait methods (Show, Eq, etc.) which are not in self.trait_defs
         // but whose concrete impls should NOT overwrite the generic builtins.
-        for builtin_method in &["show", "eq", "hash", "compare"] {
+        for builtin_method in &["show", "toString", "eq", "hash", "compare", "copy"] {
             trait_method_names.insert(builtin_method.to_string());
         }
 
@@ -2647,7 +2647,7 @@ impl Compiler {
             .collect();
         // Also include builtin trait methods (Show, Eq, etc.) which are not in self.trait_defs
         // but whose concrete impls should NOT overwrite the generic builtins.
-        for builtin_method in &["show", "eq", "hash", "compare"] {
+        for builtin_method in &["show", "toString", "eq", "hash", "compare", "copy"] {
             trait_method_names_tc.insert(builtin_method.to_string());
         }
 
