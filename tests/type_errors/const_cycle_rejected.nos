@@ -1,0 +1,7 @@
+# expect_error: const initializers form a cycle: A, B
+# Mutually recursive const initializers must be reported as a cycle,
+# not as "unknown constant" (both names are defined right there).
+const A = B + 1
+const B = A + 1
+
+main() = show(A)

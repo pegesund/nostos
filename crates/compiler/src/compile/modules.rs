@@ -3912,6 +3912,13 @@ impl Compiler {
     pub fn resolve_pending_const_defs(&mut self) -> Result<(), CompileError> {
         self.retry_pending_const_defs();
         let pending = std::mem::take(&mut self.pending_const_defs);
+        // Names of every still-unresolvable const: if the first one's error is
+        // "unknown constant `X`" and X is itself in this set, the consts refer
+        // to each other and the real problem is a cycle, not an unknown name.
+        let pending_names: Vec<String> = pending
+            .iter()
+            .map(|(def, _, _)| def.name.node.clone())
+            .collect();
         if let Some((const_def, module_path, imports)) = pending.into_iter().next() {
             self.pending_const_module = Some(module_path.join("."));
             let saved_path = std::mem::replace(&mut self.module_path, module_path);
@@ -3919,6 +3926,22 @@ impl Compiler {
             let result = self.compile_const_def(&const_def);
             self.module_path = saved_path;
             self.imports = saved_imports;
+            if let Err(CompileError::TypeError { message, span }) = &result {
+                if let Some(unknown) = message
+                    .strip_prefix("unknown constant `")
+                    .and_then(|m| m.split('`').next())
+                {
+                    if pending_names.iter().any(|n| n == unknown) {
+                        return Err(CompileError::TypeError {
+                            message: format!(
+                                "const initializers form a cycle: {}",
+                                pending_names.join(", ")
+                            ),
+                            span: *span,
+                        });
+                    }
+                }
+            }
             result?;
         }
         Ok(())

@@ -1,0 +1,5 @@
+# expect_error: const initializers form a cycle: C
+# A self-referential const initializer is a cycle of one.
+const C = C + 1
+
+main() = show(C)
