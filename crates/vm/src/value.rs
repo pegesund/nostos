@@ -280,6 +280,8 @@ pub enum AstKind {
     Let {
         pattern: Box<AstValue>,
         value: Box<AstValue>,
+        /// Declared with `var` (reassignable)
+        mutable: bool,
     },
 
     // === Collections ===
@@ -346,6 +348,19 @@ pub enum AstKind {
     /// A source pattern form that quoting cannot represent yet; converting it
     /// back to a pattern is an error (never a silent wildcard).
     PatternUnsupported(String),
+
+    /// While loop: while cond { body }
+    While {
+        cond: Box<AstValue>,
+        body: Box<AstValue>,
+    },
+    /// For loop: for var = start to end { body }
+    For {
+        var: String,
+        start: Box<AstValue>,
+        end: Box<AstValue>,
+        body: Box<AstValue>,
+    },
 
     // === Splice (for template expansion) ===
     /// Splice marker: ~expr (to be replaced during template expansion)
@@ -439,6 +454,8 @@ impl fmt::Display for AstValue {
             AstKind::Unit => write!(f, "()"),
             AstKind::Var(name) => write!(f, "{}", name),
             AstKind::BinOp { op, left, right } => write!(f, "({} {} {})", left, op, right),
+            AstKind::While { cond, body } => write!(f, "while {} {{ {} }}", cond, body),
+            AstKind::For { var, start, end, body } => write!(f, "for {} = {} to {} {{ {} }}", var, start, end, body),
             AstKind::UnaryOp { op, operand } => write!(f, "({}{})", op, operand),
             AstKind::Call { func, args } => {
                 write!(f, "{}(", func)?;
@@ -494,7 +511,10 @@ impl fmt::Display for AstValue {
                 }
                 write!(f, "}}")
             }
-            AstKind::Let { pattern, value } => write!(f, "{} = {}", pattern, value),
+            AstKind::Let { pattern, value, mutable } => {
+                if *mutable { write!(f, "var ")?; }
+                write!(f, "{} = {}", pattern, value)
+            }
             AstKind::List(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {

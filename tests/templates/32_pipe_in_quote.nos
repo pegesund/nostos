@@ -1,0 +1,10 @@
+# expect: 12
+# The pipe operator must survive the quote AST roundtrip.
+template piped(fn) = quote {
+    [~fn.body, 2, 3] |> map(x => x * 2) |> sum
+}
+
+@piped
+v() -> Int = 1
+
+main() = show(v())

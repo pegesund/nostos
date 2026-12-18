@@ -1,0 +1,17 @@
+# expect: 10
+# for-loops (with a var binding and assignment) must survive the quote
+# AST roundtrip; the For node and the var-flag on Let were both lost.
+template looped(fn) = quote {
+    {
+        var acc = 0
+        for i = 0 to ~fn.body {
+            acc = acc + i
+        }
+        acc
+    }
+}
+
+@looped
+v() -> Int = 5
+
+main() = show(v())

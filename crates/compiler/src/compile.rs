@@ -3001,6 +3001,17 @@ impl Compiler {
             },
 
             // Everything else - represent as a variable for now
+            Expr::While(cond, body, _) => AstKind::While {
+                cond: Box::new(self.expr_to_ast_value(cond)),
+                body: Box::new(self.expr_to_ast_value(body)),
+            },
+            Expr::For(var, start, end, body, _) => AstKind::For {
+                var: var.node.clone(),
+                start: Box::new(self.expr_to_ast_value(start)),
+                end: Box::new(self.expr_to_ast_value(end)),
+                body: Box::new(self.expr_to_ast_value(body)),
+            },
+
             _ => AstKind::Var(format!("<unsupported: {:?}>", expr)),
         };
 
@@ -3016,6 +3027,7 @@ impl Compiler {
             Stmt::Let(binding) => AstValue::new(AstKind::Let {
                 pattern: Box::new(self.pattern_to_ast_value(&binding.pattern)),
                 value: Box::new(self.expr_to_ast_value(&binding.value)),
+                mutable: binding.mutable,
             }),
             Stmt::Assign(target, value, _) => {
                 // Convert assignment to a let-like structure
@@ -3026,6 +3038,7 @@ impl Compiler {
                 AstValue::new(AstKind::Let {
                     pattern: Box::new(AstValue::new(AstKind::PatternVar(target_name))),
                     value: Box::new(self.expr_to_ast_value(value)),
+                    mutable: false,
                 })
             }
             Stmt::LocalFnDef(_) => AstValue::new(AstKind::Unit),
@@ -3665,7 +3678,19 @@ impl Compiler {
                 locals.pop();
                 AstKind::Block { stmts, result }
             }
-            AstKind::Let { pattern, value } => {
+            AstKind::While { cond, body } => AstKind::While {
+                cond: Box::new(self.hygienize_ast(cond, def_module, locals)),
+                body: Box::new(self.hygienize_ast(body, def_module, locals)),
+            },
+            AstKind::For { var, start, end, body } => {
+                let start = Box::new(self.hygienize_ast(start, def_module, locals));
+                let end = Box::new(self.hygienize_ast(end, def_module, locals));
+                locals.push(std::iter::once(var.clone()).collect());
+                let body = Box::new(self.hygienize_ast(body, def_module, locals));
+                locals.pop();
+                AstKind::For { var: var.clone(), start, end, body }
+            }
+            AstKind::Let { pattern, value, mutable } => {
                 // Hygienize the value first: the binding is not visible in its
                 // own initializer, and rebinding (`sum = sum + 1`) refers to
                 // the existing local, which an earlier Let already recorded.
@@ -3685,7 +3710,7 @@ impl Compiler {
                             pattern.file_id, pattern.start, pattern.end,
                         );
                         return AstValue::with_span(
-                            AstKind::Let { pattern: Box::new(qualified), value },
+                            AstKind::Let { pattern: Box::new(qualified), value, mutable: false },
                             ast.file_id, ast.start, ast.end,
                         );
                     }
@@ -3695,7 +3720,7 @@ impl Compiler {
                 if let Some(scope) = locals.last_mut() {
                     scope.extend(bound);
                 }
-                AstKind::Let { pattern: pattern.clone(), value }
+                AstKind::Let { pattern: pattern.clone(), value, mutable: *mutable }
             }
             AstKind::If { cond, then_branch, else_branch } => AstKind::If {
                 cond: Box::new(self.hygienize_ast(cond, def_module, locals)),
@@ -4611,6 +4636,16 @@ impl Compiler {
                 left: Box::new(self.substitute_splices_in_ast(left, substitutions)),
                 right: Box::new(self.substitute_splices_in_ast(right, substitutions)),
             },
+            AstKind::While { cond, body } => AstKind::While {
+                cond: Box::new(self.substitute_splices_in_ast(cond, substitutions)),
+                body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
+            },
+            AstKind::For { var, start, end, body } => AstKind::For {
+                var: var.clone(),
+                start: Box::new(self.substitute_splices_in_ast(start, substitutions)),
+                end: Box::new(self.substitute_splices_in_ast(end, substitutions)),
+                body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
+            },
             AstKind::UnaryOp { op, operand } => AstKind::UnaryOp {
                 op: op.clone(),
                 operand: Box::new(self.substitute_splices_in_ast(operand, substitutions)),
@@ -4916,7 +4951,8 @@ impl Compiler {
                      self.substitute_splices_in_ast(e, substitutions))
                 }).collect(),
             },
-            AstKind::Let { pattern, value } => AstKind::Let {
+            AstKind::Let { pattern, value, mutable } => AstKind::Let {
+                mutable: *mutable,
                 pattern: Box::new(self.substitute_splices_in_ast(pattern, substitutions)),
                 value: Box::new(self.substitute_splices_in_ast(value, substitutions)),
             },
@@ -5024,6 +5060,16 @@ impl Compiler {
                 op: op.clone(),
                 left: Box::new(Self::substitute_template_vars(left, substitutions)),
                 right: Box::new(Self::substitute_template_vars(right, substitutions)),
+            },
+            AstKind::While { cond, body } => AstKind::While {
+                cond: Box::new(Self::substitute_template_vars(cond, substitutions)),
+                body: Box::new(Self::substitute_template_vars(body, substitutions)),
+            },
+            AstKind::For { var, start, end, body } => AstKind::For {
+                var: var.clone(),
+                start: Box::new(Self::substitute_template_vars(start, substitutions)),
+                end: Box::new(Self::substitute_template_vars(end, substitutions)),
+                body: Box::new(Self::substitute_template_vars(body, substitutions)),
             },
             AstKind::UnaryOp { op, operand } => AstKind::UnaryOp {
                 op: op.clone(),
@@ -5818,10 +5864,14 @@ impl Compiler {
             }
 
             // Let binding
-            AstKind::Let { pattern, value } => {
+            AstKind::Let { pattern, value, mutable } => {
                 let p = Self::ast_to_code_string(pattern)?;
                 let v = Self::ast_to_code_string(value)?;
-                format!("{} = {}", p, v)
+                if *mutable {
+                    format!("var {} = {}", p, v)
+                } else {
+                    format!("{} = {}", p, v)
+                }
             }
 
             // List
@@ -5943,6 +5993,7 @@ impl Compiler {
                     ast_items.push(AstValue::new(AstKind::Let {
                         pattern: Box::new(pattern),
                         value: Box::new(value),
+                        mutable: binding.mutable,
                     }));
                 }
                 Item::TraitImpl(trait_impl) => {
@@ -6051,6 +6102,7 @@ impl Compiler {
                     "Or" => BinOp::Or,
                     "Concat" => BinOp::Concat,
                     "Cons" => BinOp::Cons,
+                    "Pipe" => BinOp::Pipe,
                     _ => return Err(CompileError::TypeError {
                         message: format!("unknown binary operator in template expansion: {}", op),
                         span,
@@ -6187,13 +6239,13 @@ impl Compiler {
                 Expr::Tuple(exprs?, span)
             }
 
-            AstKind::Let { pattern, value } => {
+            AstKind::Let { pattern, value, mutable } => {
                 // Let becomes a block with a single binding followed by the value expression
                 // This way the binding evaluates to its value
                 let value_expr = self.ast_value_to_expr(value)?;
                 let binding = Binding {
                     visibility: Visibility::Private,
-                    mutable: false,
+                    mutable: *mutable,
                     pattern: self.ast_value_to_pattern(pattern)?,
                     ty: None,
                     value: value_expr.clone(),
@@ -6221,6 +6273,18 @@ impl Compiler {
                 Expr::Record(Ident { node: name, span }, record_fields?, span)
             }
 
+            AstKind::While { cond, body } => Expr::While(
+                Box::new(self.ast_value_to_expr(cond)?),
+                Box::new(self.ast_value_to_expr(body)?),
+                span,
+            ),
+            AstKind::For { var, start, end, body } => Expr::For(
+                nostos_syntax::ast::Ident { node: var.clone(), span },
+                Box::new(self.ast_value_to_expr(start)?),
+                Box::new(self.ast_value_to_expr(end)?),
+                Box::new(self.ast_value_to_expr(body)?),
+                span,
+            ),
             AstKind::Try { body, catch_arms, finally } => {
                 let body_expr = self.ast_value_to_expr(body)?;
                 let arms: Result<Vec<_>, _> = catch_arms.iter()
@@ -6313,7 +6377,7 @@ impl Compiler {
         use value::AstKind;
 
         match &ast.kind {
-            AstKind::Let { pattern, value } => {
+            AstKind::Let { pattern, value, mutable } => {
                 let span = Span { file_id: ast.file_id, start: ast.start, end: ast.end };
                 // A dotted target (`t.calls = v`) is an assignment - hygiene
                 // qualifies mvar writes this way - never a fresh binding.
@@ -6353,7 +6417,7 @@ impl Compiler {
                 }
                 Ok(Stmt::Let(Binding {
                     visibility: Visibility::Private,
-                    mutable: false,
+                    mutable: *mutable,
                     pattern: self.ast_value_to_pattern(pattern)?,
                     ty: None,
                     value: self.ast_value_to_expr(value)?,

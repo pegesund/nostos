@@ -1,0 +1,18 @@
+# expect: 10
+# while-loops with var bindings must survive the quote AST roundtrip.
+template countdown(fn) = quote {
+    {
+        var n = ~fn.body
+        var acc = 0
+        while n > 0 {
+            acc = acc + n
+            n = n - 1
+        }
+        acc
+    }
+}
+
+@countdown
+v() -> Int = 4
+
+main() = show(v())
