@@ -1,0 +1,43 @@
+# expect: "((. 1 .) 2 .);W7;Wx;10;[1, 2, 3]"
+# when-clause impls across the seam batch 283-285 churned: on a variant type
+# (recursive match), through runtime-typed values (catch, receive), with
+# operator traits (Num add) and Ord-based sort.
+type Tree[T] = Leaf | Node(Tree[T], T, Tree[T])
+
+Tree: Show when T: Show
+    show(self) = match self {
+        Leaf -> "."
+        Node(l, v, r) -> "(" ++ show(l) ++ " " ++ show(v) ++ " " ++ show(r) ++ ")"
+    }
+end
+
+type W[T] = { v: T }
+
+W: Show when T: Show
+    show(self) = "W" ++ show(self.v)
+end
+
+W: Num when T: Num
+    add(self, other) = W(self.v + other.v)
+    sub(self, other) = W(self.v - other.v)
+    mul(self, other) = W(self.v * other.v)
+    div(self, other) = W(self.v / other.v)
+end
+
+W: Ord when T: Ord
+    lt(self, other) = self.v < other.v
+    gt(self, other) = self.v > other.v
+    lte(self, other) = self.v <= other.v
+    gte(self, other) = self.v >= other.v
+end
+
+main() = {
+    t = show(Node(Node(Leaf, 1, Leaf), 2, Leaf))
+    a = try { throw(W(7)) } catch { e -> show(e) }
+    parent = self()
+    spawn(() => parent.send(W("x")))
+    b = receive { m -> show(m) }
+    c = (W(6) + W(4)).v
+    xs = [W(3), W(1), W(2)].sort()
+    t ++ ";" ++ a ++ ";" ++ b ++ ";" ++ show(c) ++ ";" ++ show(xs.map(w => w.v))
+}
