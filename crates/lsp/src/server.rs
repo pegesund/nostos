@@ -75,7 +75,9 @@ impl NostosLanguageServer {
         };
 
         // Use consolidated initialization
-        match ReplEngine::init_with_project(config, Some(root_path)) {
+        let initialized = std::panic::catch_unwind(|| ReplEngine::init_with_project(config, Some(root_path)))
+            .unwrap_or_else(|_| Err("project initialization panicked".to_string()));
+        match initialized {
             Ok(engine) => {
                 if engine.get_prelude_imports_count() == 0 {
                     warn!("Warning: Stdlib loaded but 0 prelude imports registered - stdlib may not have been found");
@@ -873,8 +875,16 @@ impl LanguageServer for NostosLanguageServer {
                 Ok(mut engine) => {
                     let path_clone = path.clone();
                     tokio::task::spawn_blocking(move || {
-                        if let Err(e) = engine.load_directory(path_clone.to_str().unwrap_or(".")) {
-                            warn!("Warning: Failed to load directory: {}", e);
+                        // A panic while loading one module must not cost the
+                        // whole engine: keep what was loaded so the editor
+                        // still gets diagnostics.
+                        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            engine.load_directory(path_clone.to_str().unwrap_or("."))
+                        }));
+                        match loaded {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => warn!("Warning: Failed to load directory: {}", e),
+                            Err(_) => warn!("Warning: Loading the directory panicked; continuing with what was loaded"),
                         }
                         engine
                     }).await

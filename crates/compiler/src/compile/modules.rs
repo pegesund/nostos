@@ -2414,7 +2414,7 @@ impl Compiler {
             // signature cannot connect parameters to its return type. Record
             // the failure and retry below once everything else has compiled;
             // only errors that survive the retry rounds are reported.
-            match self.compile_fn_def(&fn_def) {
+            match self.compile_fn_def_guarded(&fn_def) {
                 Ok(()) => {}
                 Err(e) => {
                     failed_first_pass.push((fn_compile_info.len() - 1, fn_name, e, source_name.clone(), source.clone()));
@@ -2640,7 +2640,7 @@ impl Compiler {
                 let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name.clone()));
 
                 // Recompile to replace CallDirect/TailCallDirect with monomorphized variant calls.
-                if let Err(e) = self.compile_fn_def(fn_def) {
+                if let Err(e) = self.compile_fn_def_guarded(fn_def) {
                     if matches!(e, CompileError::TypeError { .. }
                         | CompileError::TraitBoundNotSatisfied { .. }
                         | CompileError::UnresolvedTraitMethod { .. }) {
@@ -2697,7 +2697,7 @@ impl Compiler {
                     let saved_source = std::mem::replace(&mut self.current_source, Some(source.clone()));
                     let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name.clone()));
 
-                    if self.compile_fn_def(fn_def).is_ok() {
+                    if self.compile_fn_def_guarded(fn_def).is_ok() {
                         // Successfully recompiled - remove from errors
                         errors.retain(|(name, _, _, _)| name != fn_name);
                     }
@@ -2741,7 +2741,7 @@ impl Compiler {
                     let saved_source = std::mem::replace(&mut self.current_source, Some(source.clone()));
                     let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name.clone()));
 
-                    if self.compile_fn_def(fn_def).is_ok() {
+                    if self.compile_fn_def_guarded(fn_def).is_ok() {
                         errors.retain(|(name, _, _, _)| name != fn_name);
                     }
 
@@ -2821,7 +2821,7 @@ impl Compiler {
                     self.compiling_stranded_fn = true;
 
                     // Try recompilation - if it succeeds, the function now has real code
-                    let _ = self.compile_fn_def(fn_def);
+                    let _ = self.compile_fn_def_guarded(fn_def);
 
                     self.compiling_stranded_fn = saved_stranded;
 
@@ -3031,7 +3031,7 @@ impl Compiler {
                 let saved_line_starts = std::mem::replace(&mut self.line_starts, line_starts);
                 let saved_source = std::mem::replace(&mut self.current_source, Some(source));
                 let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name));
-                match self.compile_fn_def(&fn_def) {
+                match self.compile_fn_def_guarded(&fn_def) {
                     Ok(()) => { progress = true; }
                     Err(e) => {
                         still_failed.push((idx, fn_name, e, err_source_name, err_source));
@@ -3219,7 +3219,7 @@ impl Compiler {
                 };
                 let saved_path = std::mem::replace(&mut self.module_path, module_path.clone());
                 let saved_imports = std::mem::replace(&mut self.imports, imports.clone());
-                let check_result = self.compile_fn_def(&synth);
+                let check_result = self.compile_fn_def_guarded(&synth);
                 self.module_path = saved_path;
                 self.imports = saved_imports;
                 if let Err(e) = check_result {
@@ -3294,7 +3294,7 @@ impl Compiler {
                 };
                 let saved_path = std::mem::replace(&mut self.module_path, module_path.clone());
                 let saved_imports = std::mem::replace(&mut self.imports, imports.clone());
-                let check_result = self.compile_fn_def(&synth);
+                let check_result = self.compile_fn_def_guarded(&synth);
                 self.module_path = saved_path;
                 self.imports = saved_imports;
                 if let Err(e) = check_result {
@@ -3538,7 +3538,7 @@ impl Compiler {
                 let saved_path = std::mem::replace(&mut self.module_path, module_path);
                 let saved_source = std::mem::replace(&mut self.current_source, Some(source));
                 let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name));
-                let compile_result = self.compile_fn_def(&fn_def);
+                let compile_result = self.compile_fn_def_guarded(&fn_def);
                 self.module_path = saved_path;
                 self.current_source = saved_source;
                 self.current_source_name = saved_source_name;
