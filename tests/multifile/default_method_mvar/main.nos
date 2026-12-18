@@ -1,0 +1,11 @@
+# expect: "a:1;b:2"
+# A trait default-method body may read AND write its own module's mvar by
+# bare name: the body compiles in the trait module's context, and the mvar
+# name is pre-registered before any impl module compiles.
+use a.{W}
+use t.{Counted}
+main() = {
+    x = W("a").touch()
+    y = W("b").touch()
+    x ++ ";" ++ y
+}

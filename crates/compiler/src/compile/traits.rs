@@ -1302,7 +1302,20 @@ impl Compiler {
                         // below so qualify_name is a no-op).
                         let is_cross_module_default = qualified_type_name.contains('.')
                             && qualified_type_name != self.qualify_name(&unqualified_type_name);
-                        let fn_def_name = if is_cross_module_default {
+                        // The default body was written in the trait's module:
+                        // compile it in THAT module's context (module_path +
+                        // imports), so bare names - helpers, consts, mvars -
+                        // resolve in the scope the author wrote them in, with
+                        // that module's access rights. The function name is
+                        // then pre-qualified, since qualify_name would prefix
+                        // the trait's module instead of the type's.
+                        let trait_def_module: String = trait_name
+                            .rsplit_once('.')
+                            .map(|(m, _)| m.to_string())
+                            .unwrap_or_default();
+                        let compile_in_trait_module = !trait_def_module.is_empty()
+                            && trait_def_module != self.module_path.join(".");
+                        let fn_def_name = if is_cross_module_default || compile_in_trait_module {
                             qualified_method_name.clone()
                         } else {
                             local_method_name.clone()
@@ -1356,37 +1369,11 @@ impl Compiler {
                         }).collect();
                         let subst_return_type = trait_method.return_type.as_ref()
                             .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span));
-                        // The default body was written in the trait's defining
-                        // module and may call that module's own helpers by bare
-                        // name. Compiled here, in the IMPL's module context,
-                        // those names would resolve in the wrong scope (or not
-                        // at all): hygienize exactly as template expansion does,
-                        // rewriting names the trait's module defines into
-                        // qualified ones. Method params (self included) are
-                        // seeded as locals so they are never rewritten.
-                        let trait_def_module: String = trait_name
-                            .rsplit_once('.')
-                            .map(|(m, _)| m.to_string())
-                            .unwrap_or_default();
-                        let hygienic_body = if !trait_def_module.is_empty()
-                            && trait_def_module != self.module_path.join(".")
-                        {
-                            let ast = self.expr_to_ast_value(default_body);
-                            let mut locals: Vec<HashSet<String>> = vec![trait_method
-                                .params
-                                .iter()
-                                .filter_map(|p| self.pattern_binding_name(&p.pattern))
-                                .collect()];
-                            let hyg = self.hygienize_ast(&ast, &trait_def_module, &mut locals);
-                            self.ast_value_to_expr(&hyg)?
-                        } else {
-                            default_body.clone()
-                        };
                         let clause = FnClause {
                             params: subst_params,
                             guard: None,
                             return_type: subst_return_type,
-                            body: hygienic_body,
+                            body: default_body.clone(),
                             span: trait_method.span,
                         };
                         let synthetic_def = FnDef {
@@ -1452,21 +1439,42 @@ impl Compiler {
                             }
                         }
 
-                        // For cross-module trait impls, temporarily clear module_path so
-                        // compile_fn_def's qualify_name doesn't add the wrong module prefix.
-                        // The synthetic_def.name already contains the fully qualified name.
-                        let saved_module_path_for_default = if is_cross_module_default {
-                            Some(std::mem::take(&mut self.module_path))
+                        // Compile in the trait's defining module's context:
+                        // module_path and imports both switch, so the body
+                        // resolves names exactly as code written in that
+                        // module does. The name is pre-qualified, so tell
+                        // compile_fn_def not to qualify it again.
+                        let saved_ctx = if compile_in_trait_module {
+                            let saved_path = std::mem::replace(
+                                &mut self.module_path,
+                                trait_def_module.split('.').map(|s| s.to_string()).collect(),
+                            );
+                            let trait_imports = self.module_imports
+                                .get(&trait_def_module)
+                                .cloned()
+                                .unwrap_or_default();
+                            let saved_imports = std::mem::replace(&mut self.imports, trait_imports);
+                            self.fn_name_already_qualified = true;
+                            Some((saved_path, saved_imports))
+                        } else if is_cross_module_default {
+                            // Trait defined in the CURRENT module, type from
+                            // another: name is pre-qualified; body already
+                            // compiles in the trait's (= current) context.
+                            let saved_path = std::mem::take(&mut self.module_path);
+                            self.fn_name_already_qualified = true;
+                            Some((saved_path, self.imports.clone()))
                         } else {
                             None
                         };
 
-                        self.compile_fn_def(&synthetic_def)?;
+                        let compile_result = self.compile_fn_def(&synthetic_def);
 
-                        // Restore module_path if it was saved
-                        if let Some(saved_path) = saved_module_path_for_default {
+                        if let Some((saved_path, saved_imports)) = saved_ctx {
                             self.module_path = saved_path;
+                            self.imports = saved_imports;
+                            self.fn_name_already_qualified = false;
                         }
+                        compile_result?;
 
                         self.param_types = saved_param_types;
 

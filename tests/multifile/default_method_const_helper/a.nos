@@ -1,0 +1,5 @@
+use t.{Tag}
+pub type Gem = { n: String }
+Gem: Tag
+    base(self) = self.n
+end

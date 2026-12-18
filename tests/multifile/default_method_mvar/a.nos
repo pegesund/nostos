@@ -1,0 +1,5 @@
+use t.{Counted}
+pub type W = { n: String }
+W: Counted
+    label(self) = self.n
+end

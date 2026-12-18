@@ -3794,7 +3794,22 @@ impl Compiler {
             // Register mvar visibility so `use module.*` can import public mvars
             if let Item::MvarDef(mvar_def) = item {
                 let qualified_name = self.qualify_name(&mvar_def.name.node);
-                self.mvar_visibility.insert(qualified_name, mvar_def.visibility.clone());
+                self.mvar_visibility.insert(qualified_name.clone(), mvar_def.visibility.clone());
+                // Register the mvar's NAME and type up front: a trait
+                // default-method body compiles in the trait's module context
+                // during an impl module's add_module, which may run before the
+                // trait module's own add_module has compiled the mvar. The
+                // placeholder makes the name resolvable; compile_mvar_def
+                // later overwrites it with the real initial value (and is the
+                // only place that pushes mvar_order, so init runs once).
+                if !self.mvars.contains_key(&qualified_name) {
+                    let type_name = self.type_expr_name(&mvar_def.ty);
+                    self.mvars.insert(qualified_name, crate::compile::MvarInfo {
+                        type_name,
+                        initial_value: crate::compile::MvarInitValue::Unit,
+                        init_expr: None,
+                    });
+                }
             }
             // Register public trait definitions so cross-file `use module.*` can find them
             if let Item::TraitDef(trait_def) = item {

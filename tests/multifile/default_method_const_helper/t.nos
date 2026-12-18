@@ -1,0 +1,6 @@
+const prefix = ">> "
+
+pub trait Tag
+    base(self) -> String
+    tagged(self) -> String = prefix ++ self.base()
+end

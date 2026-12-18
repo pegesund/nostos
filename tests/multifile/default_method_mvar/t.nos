@@ -1,0 +1,9 @@
+mvar hits: Int = 0
+
+pub trait Counted
+    label(self) -> String
+    touch(self) -> String = {
+        hits = hits + 1
+        self.label() ++ ":" ++ show(hits)
+    }
+end

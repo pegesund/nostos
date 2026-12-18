@@ -1,0 +1,6 @@
+# expect: ">> opal"
+# A trait default-method body may reference its own module's private CONST
+# by bare name; it compiles in the trait module's context for every impl.
+use a.{Gem}
+use t.{Tag}
+main() = Gem("opal").tagged()
