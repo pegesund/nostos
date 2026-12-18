@@ -20870,10 +20870,19 @@ impl Compiler {
                                     let is_generic_stub = self.fn_asts.get(&resolved_method)
                                         .map(|fd| !fd.type_params.is_empty())
                                         .unwrap_or(false);
-                                    if is_generic_stub {
-                                        let mono_ty = self.expr_type(Self::call_arg_expr(&args[0]))
-                                            .map(|t| t.display())
-                                            .unwrap_or_else(|| concrete_type.clone());
+                                    let mono_ty = self.expr_type(Self::call_arg_expr(&args[0]))
+                                        .map(|t| t.display())
+                                        .unwrap_or_else(|| concrete_type.clone());
+                                    // Monomorphize only for a fully CONCRETE argument type:
+                                    // in a generic context (a trait default-method body,
+                                    // where self is still Wrap[t]) the type prints with
+                                    // holes ("Wrap", "Wrap[?206]"), and a variant built
+                                    // from it runs on wrongly-typed values at runtime.
+                                    // Those calls fall through to the native call, which
+                                    // dispatches by runtime type.
+                                    let mono_ty_concrete = !mono_ty.contains('?')
+                                        && self.is_type_concrete(&mono_ty);
+                                    if is_generic_stub && mono_ty_concrete {
                                         let param_names: Vec<String> = self.fn_asts.get(&resolved_method)
                                             .map(|fd| fd.clauses[0].params.iter()
                                                 .filter_map(|p| self.pattern_binding_name(&p.pattern))
@@ -20897,7 +20906,7 @@ impl Compiler {
                                         // Monomorphization failed: fall through to the
                                         // native call, which dispatches user impls at
                                         // runtime - never call the empty stub directly.
-                                    } else if self.functions.contains_key(&resolved_method) {
+                                    } else if !is_generic_stub && self.functions.contains_key(&resolved_method) {
                                         let dst = self.alloc_reg();
                                         let func_idx = *self.function_indices.get(&resolved_method)
                                             .expect("Function should have been assigned an index");

@@ -1,0 +1,20 @@
+# expect: "<W7>;<Wx>"
+# A default method (pretty) from a trait with a Show supertrait, provided by a
+# bare when-impl, calls show(self) on a generic receiver. The call must NOT be
+# monomorphized against the generic context's holey type ("Wrap", "Wrap[?N]"):
+# that variant ran show(self.v) on an Int and panicked in GetFieldByIdx.
+trait Pretty: Show
+    pretty(self) -> String
+    pretty(self) = "<" ++ show(self) ++ ">"
+end
+
+type Wrap[T] = { v: T }
+
+Wrap: Show when T: Show
+    show(self) = "W" ++ show(self.v)
+end
+
+Wrap: Pretty when T: Show
+end
+
+main() = Wrap(7).pretty() ++ ";" ++ pretty(Wrap("x"))
