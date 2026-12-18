@@ -7167,7 +7167,16 @@ impl AsyncProcess {
                 self.current_exception = Some(exception);
 
                 // Find the most recent handler
-                if let Some(handler) = self.handlers.pop() {
+                if let Some(handler) = {
+                            // Discard handlers whose frame no longer exists (defensive:
+                            // a leaked handler must not unwind into a dead frame).
+                            let mut h = self.handlers.pop();
+                            while let Some(ref hh) = h {
+                                if hh.frame_index < self.frames.len() { break; }
+                                h = self.handlers.pop();
+                            }
+                            h
+                        } {
                     // Unwind stack to handler's frame
                     while self.frames.len() > handler.frame_index + 1 {
                         self.frames.pop();
@@ -10698,7 +10707,16 @@ impl AsyncProcess {
                         self.current_exception = Some(GcValue::String(str_ptr));
 
                         // Find handler (same as Throw instruction)
-                        if let Some(handler) = self.handlers.pop() {
+                        if let Some(handler) = {
+                            // Discard handlers whose frame no longer exists (defensive:
+                            // a leaked handler must not unwind into a dead frame).
+                            let mut h = self.handlers.pop();
+                            while let Some(ref hh) = h {
+                                if hh.frame_index < self.frames.len() { break; }
+                                h = self.handlers.pop();
+                            }
+                            h
+                        } {
                             while self.frames.len() > handler.frame_index + 1 {
                                 self.frames.pop();
                             }
@@ -10732,7 +10750,16 @@ impl AsyncProcess {
                         let str_ptr = self.heap.alloc_string(error_msg.clone());
                         self.current_exception = Some(GcValue::String(str_ptr));
 
-                        if let Some(handler) = self.handlers.pop() {
+                        if let Some(handler) = {
+                            // Discard handlers whose frame no longer exists (defensive:
+                            // a leaked handler must not unwind into a dead frame).
+                            let mut h = self.handlers.pop();
+                            while let Some(ref hh) = h {
+                                if hh.frame_index < self.frames.len() { break; }
+                                h = self.handlers.pop();
+                            }
+                            h
+                        } {
                             while self.frames.len() > handler.frame_index + 1 {
                                 self.frames.pop();
                             }
@@ -10774,7 +10801,16 @@ impl AsyncProcess {
                         let str_ptr = self.heap.alloc_string(error_msg.clone());
                         self.current_exception = Some(GcValue::String(str_ptr));
 
-                        if let Some(handler) = self.handlers.pop() {
+                        if let Some(handler) = {
+                            // Discard handlers whose frame no longer exists (defensive:
+                            // a leaked handler must not unwind into a dead frame).
+                            let mut h = self.handlers.pop();
+                            while let Some(ref hh) = h {
+                                if hh.frame_index < self.frames.len() { break; }
+                                h = self.handlers.pop();
+                            }
+                            h
+                        } {
                             while self.frames.len() > handler.frame_index + 1 {
                                 self.frames.pop();
                             }
@@ -11814,7 +11850,16 @@ impl AsyncProcess {
         self.current_exception = Some(exception);
 
         // Find the most recent handler
-        if let Some(handler) = self.handlers.pop() {
+        if let Some(handler) = {
+                            // Discard handlers whose frame no longer exists (defensive:
+                            // a leaked handler must not unwind into a dead frame).
+                            let mut h = self.handlers.pop();
+                            while let Some(ref hh) = h {
+                                if hh.frame_index < self.frames.len() { break; }
+                                h = self.handlers.pop();
+                            }
+                            h
+                        } {
             // Unwind stack to handler's frame
             while self.frames.len() > handler.frame_index + 1 {
                 self.frames.pop();
@@ -11839,7 +11884,16 @@ impl AsyncProcess {
         self.current_exception = Some(exception);
 
         // Find the most recent handler
-        if let Some(handler) = self.handlers.pop() {
+        if let Some(handler) = {
+                            // Discard handlers whose frame no longer exists (defensive:
+                            // a leaked handler must not unwind into a dead frame).
+                            let mut h = self.handlers.pop();
+                            while let Some(ref hh) = h {
+                                if hh.frame_index < self.frames.len() { break; }
+                                h = self.handlers.pop();
+                            }
+                            h
+                        } {
             // Unwind stack to handler's frame
             while self.frames.len() > handler.frame_index + 1 {
                 self.frames.pop();

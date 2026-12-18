@@ -1,0 +1,19 @@
+# expect: "1;clean;[fin-return]"
+# return inside try must pop the handler (a leaked one unwound into the
+# returned function's DEAD frame and crashed the VM) and run finally.
+mvar log: List[String] = []
+
+leak() -> Int = {
+    try {
+        return 1
+    } finally {
+        log = log ++ ["fin-return"]
+    }
+    0
+}
+
+main() = {
+    a = leak()
+    v = try { throw("clean") } catch { e -> e }
+    show(a) ++ ";" ++ v ++ ";" ++ show(log)
+}

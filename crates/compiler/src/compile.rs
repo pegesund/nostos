@@ -1351,6 +1351,8 @@ pub struct Compiler {
     current_type_bindings: HashMap<String, nostos_types::Type>,
     /// Loop context stack for break/continue
     loop_stack: Vec<LoopContext>,
+    /// Enclosing try scopes in the CURRENT function being compiled (see TryScopeInfo).
+    pub(crate) try_scopes: Vec<TryScopeInfo>,
     /// Current block nesting depth (incremented on entering compile_block, decremented on exit).
     /// Used to allow inner-scope shadowing of outer-scope immutable bindings.
     block_depth: usize,
@@ -1627,6 +1629,21 @@ struct LoopContext {
     break_jumps: Vec<usize>,
     /// Register that holds the loop's result value (for break-with-value)
     result_reg: Reg,
+    /// self.try_scopes.len() when the loop was entered: break/continue must
+    /// unwind (PopHandler + finally) every try scope above this before jumping.
+    try_depth_at_entry: usize,
+}
+
+/// One syntactically enclosing `try` while compiling its body/arms/finally.
+/// break/continue/return escaping it must pop its live handler and run its
+/// finally block, or the VM's handler stack is left pointing into dead code
+/// (a later throw then resumes the loop or unwinds into a popped frame).
+#[derive(Clone)]
+pub(crate) struct TryScopeInfo {
+    /// True while compiling the try BODY (handler is pushed and not yet popped).
+    pub(crate) handler_active: bool,
+    /// The finally expression, inlined before any escaping jump.
+    pub(crate) finally: Option<Expr>,
 }
 
 /// Type information for code generation.
@@ -1844,6 +1861,7 @@ impl Compiler {
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
             loop_stack: Vec::new(),
+            try_scopes: Vec::new(),
             block_depth: 0,
             line_starts: vec![0],
             pending_functions: Vec::new(),
@@ -2613,6 +2631,7 @@ impl Compiler {
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
             loop_stack: Vec::new(),
+            try_scopes: Vec::new(),
             block_depth: 0,
             line_starts,
             pending_functions: Vec::new(),
@@ -11697,6 +11716,8 @@ impl Compiler {
 
         // Reset for new function
         self.chunk = Chunk::new();
+        self.loop_stack.clear();
+        self.try_scopes.clear();
         self.locals = HashMap::new();
         // For REPL eval/var wrapper functions, propagate outer local_types so that
         // variable types set by the REPL (e.g., Buffer for `a`) are available for
@@ -18260,6 +18281,7 @@ impl Compiler {
             continue_jumps: Vec::new(),
             break_jumps: Vec::new(),
             result_reg: dst,
+            try_depth_at_entry: self.try_scopes.len(),
         });
 
         // Compile condition
@@ -18317,6 +18339,7 @@ impl Compiler {
             continue_jumps: Vec::new(),
             break_jumps: Vec::new(),
             result_reg: dst,
+            try_depth_at_entry: self.try_scopes.len(),
         });
 
         // Check if counter < end
@@ -18367,6 +18390,27 @@ impl Compiler {
         Ok(dst)
     }
 
+    /// Emit the unwinding a non-local jump needs for every try scope above
+    /// `base`: pop the live handler and inline the finally block, innermost
+    /// first. Without this, break/continue/return escaping a try leaks an
+    /// exception handler (a later throw then jumps back into the loop, or
+    /// unwinds into a dead frame and crashes the VM) and skips finally.
+    fn emit_try_unwind(&mut self, base: usize) -> Result<(), CompileError> {
+        if self.try_scopes.len() <= base {
+            return Ok(());
+        }
+        let scopes: Vec<TryScopeInfo> = self.try_scopes[base..].to_vec();
+        for scope in scopes.iter().rev() {
+            if scope.handler_active {
+                self.chunk.emit(Instruction::PopHandler, 0);
+            }
+            if let Some(fin) = &scope.finally {
+                let _ = self.compile_expr_tail(fin, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Compile a break statement.
     fn compile_break(&mut self, value: Option<&Expr>, span: Span) -> Result<Reg, CompileError> {
         if self.loop_stack.is_empty() {
@@ -18391,6 +18435,10 @@ impl Compiler {
             r
         };
 
+        // Unwind try scopes entered inside the loop (pop handlers, run finally)
+        let unwind_base = self.loop_stack.last().map(|c| c.try_depth_at_entry).unwrap_or(0);
+        self.emit_try_unwind(unwind_base)?;
+
         // Emit jump to be patched later
         let jump_idx = self.chunk.emit(Instruction::Jump(0), 0);
 
@@ -18410,6 +18458,10 @@ impl Compiler {
                 span,
             });
         }
+
+        // Unwind try scopes entered inside the loop (pop handlers, run finally)
+        let unwind_base = self.loop_stack.last().map(|c| c.try_depth_at_entry).unwrap_or(0);
+        self.emit_try_unwind(unwind_base)?;
 
         // Emit jump with placeholder offset - will be patched at end of loop
         let jump_idx = self.chunk.emit(Instruction::Jump(0), 0);
@@ -18436,6 +18488,10 @@ impl Compiler {
             self.chunk.emit(Instruction::LoadUnit(r), line);
             r
         };
+
+        // Unwind every enclosing try scope in this function (pop handlers,
+        // run finally blocks) - the return value is already computed.
+        self.emit_try_unwind(0)?;
 
         // Emit Return instruction
         self.chunk.emit(Instruction::Return(val_reg), line);
@@ -25389,6 +25445,7 @@ impl Compiler {
         // must see an empty loop stack (error) rather than record a jump
         // index that later patches an arbitrary instruction (panic).
         let saved_loop_stack = std::mem::take(&mut self.loop_stack);
+        let saved_try_scopes = std::mem::take(&mut self.try_scopes);
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_next_reg = self.next_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
@@ -25478,6 +25535,7 @@ impl Compiler {
                 // Restore state before propagating error
                 self.chunk = saved_chunk;
                 self.loop_stack = saved_loop_stack;
+                self.try_scopes = saved_try_scopes;
                 self.locals = saved_locals;
                 self.next_reg = saved_next_reg;
                 self.capture_indices = saved_capture_indices;
@@ -25497,6 +25555,7 @@ impl Compiler {
         // Step 5: Restore state
         self.chunk = saved_chunk;
         self.loop_stack = saved_loop_stack;
+        self.try_scopes = saved_try_scopes;
         self.locals = saved_locals;
         self.next_reg = saved_next_reg;
         self.capture_indices = saved_capture_indices;
@@ -28228,6 +28287,7 @@ scope_depth: self.block_depth,
         // must see an empty loop stack (error) rather than record a jump
         // index that later patches an arbitrary instruction (panic).
         let saved_loop_stack = std::mem::take(&mut self.loop_stack);
+        let saved_try_scopes = std::mem::take(&mut self.try_scopes);
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_next_reg = self.next_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
@@ -28310,6 +28370,7 @@ scope_depth: self.block_depth,
                 // Restore state before propagating error
                 self.chunk = saved_chunk;
                 self.loop_stack = saved_loop_stack;
+                self.try_scopes = saved_try_scopes;
                 self.locals = saved_locals;
                 self.next_reg = saved_next_reg;
                 self.capture_indices = saved_capture_indices;
@@ -28331,6 +28392,7 @@ scope_depth: self.block_depth,
         // Step 5: Restore state
         self.chunk = saved_chunk;
         self.loop_stack = saved_loop_stack;
+        self.try_scopes = saved_try_scopes;
         self.locals = saved_locals;
         self.next_reg = saved_next_reg;
         self.capture_indices = saved_capture_indices;

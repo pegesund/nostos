@@ -1,0 +1,28 @@
+# expect: "1;[body1, fin1, fin2]"
+# break out of a try must pop the exception handler and run the finally
+# block. The leaked handler used to make a later throw jump BACK into the
+# loop (resuming it), and finally was silently skipped.
+mvar log: List[String] = []
+
+run() -> Int = {
+    var i = 0
+    while i < 3 {
+        i = i + 1
+        r = try {
+            if i == 2 then break else ()
+            log = log ++ ["body" ++ show(i)]
+            1
+        } finally {
+            log = log ++ ["fin" ++ show(i)]
+        }
+        ()
+    }
+    i
+}
+
+main() = {
+    v = run()
+    # a throw here must stay uncaught by any leaked loop handler
+    w = try { throw("x") } catch { e -> e }
+    show(v - 1) ++ ";" ++ show(log)
+}

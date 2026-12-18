@@ -1,0 +1,17 @@
+# expect: "[fin1, fin2]"
+# continue out of a try runs the finally block each iteration.
+mvar log: List[String] = []
+
+main() = {
+    var i = 0
+    while i < 2 {
+        i = i + 1
+        try {
+            continue
+        } finally {
+            log = log ++ ["fin" ++ show(i)]
+        }
+        ()
+    }
+    show(log)
+}

@@ -681,12 +681,29 @@ impl Compiler {
         // 1. Push exception handler - offset will be patched later
         let handler_idx = self.chunk.emit(Instruction::PushHandler(0), 0);
 
+        // Track this try syntactically: break/continue/return compiled inside
+        // the body must pop the live handler and run the finally block.
+        self.try_scopes.push(crate::compile::TryScopeInfo {
+            handler_active: true,
+            finally: finally_expr.cloned(),
+        });
+
         // 2. Compile the try body
-        let try_result = self.compile_expr_tail(try_expr, false)?;
+        let try_result = match self.compile_expr_tail(try_expr, false) {
+            Ok(r) => r,
+            Err(e) => {
+                self.try_scopes.pop();
+                return Err(e);
+            }
+        };
         self.chunk.emit(Instruction::Move(dst, try_result), 0);
 
         // 3. Pop the handler (success path)
         self.chunk.emit(Instruction::PopHandler, 0);
+        // Catch arms and finally run with the handler already popped.
+        if let Some(scope) = self.try_scopes.last_mut() {
+            scope.handler_active = false;
+        }
 
         // 4. Jump past the catch block (success path)
         let skip_catch_jump = self.chunk.emit(Instruction::Jump(0), 0);
@@ -809,6 +826,8 @@ impl Compiler {
                 self.chunk.patch_jump(done_jump, done_target);
             }
         }
+
+        self.try_scopes.pop();
 
         Ok(dst)
     }
