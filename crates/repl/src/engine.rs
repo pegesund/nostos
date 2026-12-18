@@ -26995,4 +26995,31 @@ mod trait_default_mvar_lsp_tests {
         assert!(!status.iter().any(|(_, s)| s.contains("Error")),
             "recompile should stay clean, got: {:?}", status);
     }
+
+    /// A when-clause bounded impl of a builtin trait on a generic type
+    /// (the batch 283-285 seam) must compile cleanly through load_directory
+    /// and survive an edit of the impl module.
+    #[test]
+    fn test_when_impl_builtin_trait_cross_module_lsp() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("w.nos"),
+            "pub type Wrap[T] = { v: T }\n").unwrap();
+        std::fs::write(dir.path().join("i.nos"),
+            "use w.{Wrap}\n\nWrap: Show when T: Show\n    show(self) = \"W(\" ++ show(self.v) ++ \")\"\nend\n").unwrap();
+        std::fs::write(dir.path().join("main.nos"),
+            "use w.{Wrap}\nuse i.*\nmain() = show(Wrap(42)) ++ \";\" ++ Wrap(\"x\").show()\n").unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")),
+            "load_directory should compile cleanly, got: {:?}", status);
+
+        // Edit the impl module: change the method body.
+        let new_i = "use w.{Wrap}\n\nWrap: Show when T: Show\n    show(self) = \"V(\" ++ show(self.v) ++ \")\"\nend\n";
+        engine.recompile_module_with_content("i", new_i).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")),
+            "recompile should stay clean, got: {:?}", status);
+    }
 }
