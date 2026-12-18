@@ -20834,6 +20834,9 @@ impl Compiler {
                     builtin @ ("show" | "toString" | "copy" | "hash") if arg_regs.len() == 1 => {
                         // Try to dispatch to trait method if type is known
                         let arg_type = self.expr_type_info(Self::call_arg_expr(&args[0])).display_name();
+                        if std::env::var("NOSTOS_SHOWDBG").is_ok() {
+                            eprintln!("SHOWDBG builtin={} arg_type={:?} expr_type={:?}", builtin, arg_type, self.expr_type(Self::call_arg_expr(&args[0])));
+                        }
 
                         if let Some(ref concrete_type) = arg_type {
                             if let Some(qualified_method) = self.find_trait_method(concrete_type, &qualified_name) {

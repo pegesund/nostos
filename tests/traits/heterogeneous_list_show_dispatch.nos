@@ -1,0 +1,20 @@
+# expect: "cat:a;dog:b|dog:x"
+# A heterogeneous list ([Cat] ++ [Dog]) must dispatch show by each element's
+# RUNTIME type. The concat result's element type was statically linked to the
+# left operand, so Dog values were shown with Cat's impl.
+type Cat = { n: String }
+type Dog = { n: String, age: Int }
+
+Cat: Show
+    show(self) = "cat:" ++ self.n
+end
+Dog: Show
+    show(self) = "dog:" ++ self.n
+end
+
+main() = {
+    xs = [Cat("a")] ++ [Dog("b", 3)]
+    d = Dog("x", 1)
+    ys = [Cat("c")] ++ [d]
+    xs.map(x => show(x)).join(";") ++ "|" ++ show(ys.get(1))
+}

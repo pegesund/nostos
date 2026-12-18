@@ -367,6 +367,15 @@ pub struct InferCtx<'a> {
     /// Deferred concat (++) checks: (left_type, right_type, span).
     /// ++ only works on String ++ String or List[T] ++ List[T].
     deferred_concat_checks: Vec<(Type, Type, Span)>,
+
+    /// List-concat results whose element type could not be decided at
+    /// emission: (left elem, right elem, result elem). Post-solve, the result
+    /// element unifies with the operands' element type when they agree (or one
+    /// side absorbs the other's concrete type); when both sides resolved to
+    /// DIFFERENT concrete types the list is heterogeneous and the result
+    /// element stays a free variable, so trait calls on elements dispatch
+    /// dynamically instead of statically binding one side's impl.
+    deferred_concat_results: Vec<(Type, Type, Type)>,
     /// Two-phase seeding: (body param type, concrete enriched signature type)
     /// pairs, applied inside solve() once Equal constraints are processed.
     param_seeds: Vec<(Type, Type)>,
@@ -589,6 +598,7 @@ impl<'a> InferCtx<'a> {
             field_writes: Vec::new(),
             deferred_length_checks: Vec::new(),
             deferred_concat_checks: Vec::new(),
+            deferred_concat_results: Vec::new(),
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
@@ -4380,6 +4390,29 @@ impl<'a> InferCtx<'a> {
                 (Type::String, Type::String) => {}
                 _ => {
                     // At least one is still Var or they match - OK
+                }
+            }
+        }
+
+        // Post-solve: decide the element type of list concats that were
+        // deferred (both element types were still variables at emission).
+        for (left_el, right_el, result_el) in std::mem::take(&mut self.deferred_concat_results) {
+            let rl = self.env.apply_subst(&left_el);
+            let rr = self.env.apply_subst(&right_el);
+            match (&rl, &rr) {
+                _ if rl == rr => { self.unify(result_el, rl); }
+                (Type::Var(_), _) => {
+                    self.unify(left_el, rr.clone());
+                    self.unify(result_el, rr);
+                }
+                (_, Type::Var(_)) => {
+                    self.unify(right_el, rl.clone());
+                    self.unify(result_el, rl);
+                }
+                _ => {
+                    // Two different concrete element types: heterogeneous list.
+                    // The result element stays free, so element method calls
+                    // dispatch dynamically by runtime type.
                 }
             }
         }
@@ -10735,8 +10768,30 @@ impl<'a> InferCtx<'a> {
                         };
                         if should_unify {
                             let _ = self.unify_types(elem_left, elem_right);
+                            Ok(resolved_left.clone())
+                        } else if matches!((&resolved_el, &resolved_er), (Type::Var(_), Type::Var(_))) {
+                            // Cannot know yet whether the two element types will agree:
+                            // give the result a FRESH element and decide post-solve
+                            // (deferred_concat_results). Linking the result to the left
+                            // element here statically bound trait dispatch to whichever
+                            // type the left side resolved to - show on [Cat] ++ [Dog]
+                            // called Cat's impl on the Dog.
+                            let result_elem = self.fresh();
+                            self.deferred_concat_results.push((
+                                (**elem_left).clone(),
+                                (**elem_right).clone(),
+                                result_elem.clone(),
+                            ));
+                            Ok(Type::List(Box::new(result_elem)))
+                        } else {
+                            // Two DIFFERENT concrete element types: the result is a
+                            // heterogeneous list. Claiming the left element type would
+                            // be a lie that statically binds trait dispatch (show on a
+                            // [Cat] ++ [Dog] list called Cat's impl on the Dog): give
+                            // the result a fresh element type instead, so method calls
+                            // on the elements go through dynamic dispatch.
+                            Ok(Type::List(Box::new(self.fresh())))
                         }
-                        Ok(resolved_left.clone())
                     }
                     // Left is list, right is type variable - constrain right to be SOME list
                     (Type::List(_), Type::Var(id)) => {
