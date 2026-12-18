@@ -1,0 +1,12 @@
+# expect_error: break outside of loop
+# A lambda body is a new function: `break` inside a lambda defined in a
+# loop must be a compile error, not a compiler panic ("Cannot patch
+# non-jump instruction") from patching the outer chunk's break jumps.
+main() = {
+    var i = 0
+    while i < 3 {
+        f = () => break
+        i = i + 1
+    }
+    show(i)
+}

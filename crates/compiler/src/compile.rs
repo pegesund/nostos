@@ -25384,6 +25384,11 @@ impl Compiler {
 
         // Step 3: Save state
         let saved_chunk = std::mem::take(&mut self.chunk);
+        // A lambda body is a new function: an enclosing while/for loop's
+        // break targets live in the OUTER chunk, so `break` inside the lambda
+        // must see an empty loop stack (error) rather than record a jump
+        // index that later patches an arbitrary instruction (panic).
+        let saved_loop_stack = std::mem::take(&mut self.loop_stack);
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_next_reg = self.next_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
@@ -25472,6 +25477,7 @@ impl Compiler {
             Err(e) => {
                 // Restore state before propagating error
                 self.chunk = saved_chunk;
+                self.loop_stack = saved_loop_stack;
                 self.locals = saved_locals;
                 self.next_reg = saved_next_reg;
                 self.capture_indices = saved_capture_indices;
@@ -25490,6 +25496,7 @@ impl Compiler {
 
         // Step 5: Restore state
         self.chunk = saved_chunk;
+        self.loop_stack = saved_loop_stack;
         self.locals = saved_locals;
         self.next_reg = saved_next_reg;
         self.capture_indices = saved_capture_indices;
@@ -28216,6 +28223,11 @@ scope_depth: self.block_depth,
 
         // Step 3: Save state
         let saved_chunk = std::mem::take(&mut self.chunk);
+        // A lambda body is a new function: an enclosing while/for loop's
+        // break targets live in the OUTER chunk, so `break` inside the lambda
+        // must see an empty loop stack (error) rather than record a jump
+        // index that later patches an arbitrary instruction (panic).
+        let saved_loop_stack = std::mem::take(&mut self.loop_stack);
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_next_reg = self.next_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
@@ -28297,6 +28309,7 @@ scope_depth: self.block_depth,
             Err(e) => {
                 // Restore state before propagating error
                 self.chunk = saved_chunk;
+                self.loop_stack = saved_loop_stack;
                 self.locals = saved_locals;
                 self.next_reg = saved_next_reg;
                 self.capture_indices = saved_capture_indices;
@@ -28317,6 +28330,7 @@ scope_depth: self.block_depth,
 
         // Step 5: Restore state
         self.chunk = saved_chunk;
+        self.loop_stack = saved_loop_stack;
         self.locals = saved_locals;
         self.next_reg = saved_next_reg;
         self.capture_indices = saved_capture_indices;

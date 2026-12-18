@@ -1,0 +1,10 @@
+# expect_error: outside of loop
+# Same rule for continue: a lambda in a loop is a new function scope.
+main() = {
+    var i = 0
+    while i < 3 {
+        f = () => continue
+        i = i + 1
+    }
+    show(i)
+}
