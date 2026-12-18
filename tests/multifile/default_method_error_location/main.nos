@@ -1,0 +1,8 @@
+# expect_error: t.nos:3
+# A trait default-method body lives in the trait's module but compiles with
+# each impl. Its errors must be attributed to the trait's file, not rendered
+# against the impl's module (where the span is out of range and the location
+# box silently vanished, or worse, pointed at an innocent line).
+use a.{Cat}
+use t.{Greet}
+main() = Cat("x").hello()

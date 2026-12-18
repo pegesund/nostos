@@ -2717,6 +2717,9 @@ fn nostlet_installed() -> ExitCode {
 
 /// Report a single SourceError, either as pretty-printed output or JSON.
 fn report_error(error: &nostos_syntax::SourceError, filename: &str, source: &str, json: bool) {
+    if std::env::var("NOSTOS_SPANDBG").is_ok() {
+        eprintln!("SPANDBG report_error span={:?} filename={} source_len={}", error.span, filename, source.len());
+    }
     if json {
         println!("{}", error.to_json(filename, source));
     } else {
@@ -3610,8 +3613,20 @@ fn main() -> ExitCode {
 
             // Add to compiler with source tracking
             if let Err(e) = compiler.add_module(&module, module_path, std::sync::Arc::new(source.clone()), path.to_str().unwrap_or("unknown").to_string()) {
+                // The error's span may point into a DIFFERENT file than the
+                // module being added: a trait default-method body lives in the
+                // trait's defining module, but compiles with each impl.
+                // Rendering its span against this module's source drops or
+                // misplaces the location box, so attribute by the span's file.
+                let (err_filename, err_source) = {
+                    let fid = e.span().file_id;
+                    match compiler.file_id_sources.get(&fid) {
+                        Some((n, s)) if fid != 0 => (n.clone(), (**s).clone()),
+                        _ => (path.to_str().unwrap_or("unknown").to_string(), source.clone()),
+                    }
+                };
                 let source_error = e.to_source_error();
-                report_error(&source_error, path.to_str().unwrap_or("unknown"), &source, json_errors);
+                report_error(&source_error, &err_filename, &err_source, json_errors);
                 return ExitCode::FAILURE;
             }
         }
@@ -3620,6 +3635,9 @@ fn main() -> ExitCode {
     // Compile all bodies (includes mvar safety check) - skip if loaded from cache
     if !project_cache_used {
         if let Err((e, filename, source)) = compiler.compile_all() {
+            if std::env::var("NOSTOS_SPANDBG").is_ok() {
+                eprintln!("SPANDBG span={:?} filename={} source_len={}", e.span(), filename, source.len());
+            }
             let source_error = e.to_source_error();
             report_error(&source_error, &filename, &source, json_errors);
             // Further independent errors in the same function (issue #69, bug 11).

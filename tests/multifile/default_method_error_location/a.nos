@@ -1,0 +1,5 @@
+use t.{Greet}
+pub type Cat = { n: String }
+Cat: Greet
+    name(self) = self.n
+end

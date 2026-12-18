@@ -4262,6 +4262,22 @@ impl Compiler {
     pub fn pre_register_module_metadata(&mut self, module: &Module, module_path: Vec<String>, source: std::sync::Arc<String>, source_name: String) -> Result<(), CompileError> {
         use nostos_syntax::ast::Item;
 
+        // Register this module's file_id up front: this pass runs for ALL
+        // modules before any add_module compiles bodies, so an error whose
+        // span points into a module that add_module has not reached yet (a
+        // trait default-method body compiles with each impl, in the impl's
+        // module) can still be attributed to the right file.
+        let module_file_id = module.items.iter().find_map(|item| match item {
+            Item::FnDef(f) => Some(f.name.span.file_id),
+            Item::TypeDef(t) => Some(t.span.file_id),
+            Item::TraitDef(t) => Some(t.span.file_id),
+            Item::TraitImpl(t) => Some(t.span.file_id),
+            _ => None,
+        });
+        if let Some(fid) = module_file_id {
+            self.file_id_sources.insert(fid, (source_name.clone(), source.clone()));
+        }
+
         // Update line_starts for error reporting
         self.line_starts = vec![0];
         for (i, c) in source.char_indices() {

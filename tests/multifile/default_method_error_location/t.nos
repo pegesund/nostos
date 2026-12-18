@@ -1,0 +1,4 @@
+pub trait Greet
+    name(self) -> String
+    hello(self) -> String = "Hi " ++ self.name().bogusMethod()
+end
