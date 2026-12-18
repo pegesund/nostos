@@ -10239,6 +10239,8 @@ impl<'a> InferCtx<'a> {
             // At runtime, ? is exception propagation (catch+rethrow), not Result unwrapping.
             // The inner expression's value passes through if no exception is thrown.
             Expr::Try_(inner, _) => {
+                // expr? propagates EXCEPTIONS (re-throws), it does not unwrap
+                // Result: the expression's value and type are the inner ones.
                 let inner_ty = self.infer_expr(inner)?;
                 Ok(inner_ty)
             }

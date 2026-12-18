@@ -3001,6 +3001,17 @@ impl Compiler {
             },
 
             // Everything else - represent as a variable for now
+            Expr::Int8(n, _) => AstKind::Int8(*n),
+            Expr::Int16(n, _) => AstKind::Int16(*n),
+            Expr::Int32(n, _) => AstKind::Int32(*n),
+            Expr::UInt8(n, _) => AstKind::UInt8(*n),
+            Expr::UInt16(n, _) => AstKind::UInt16(*n),
+            Expr::UInt32(n, _) => AstKind::UInt32(*n),
+            Expr::UInt64(n, _) => AstKind::UInt64(*n),
+            Expr::BigInt(s, _) => AstKind::BigIntLit(s.clone()),
+            Expr::Float32(x, _) => AstKind::Float32(*x),
+            Expr::Decimal(s, _) => AstKind::DecimalLit(s.clone()),
+            Expr::Try_(inner, _) => AstKind::TryQ(Box::new(self.expr_to_ast_value(inner))),
             Expr::Set(items, _) => AstKind::Set(
                 items.iter().map(|i| self.expr_to_ast_value(i)).collect()
             ),
@@ -3715,6 +3726,9 @@ impl Compiler {
                 cond: Box::new(self.hygienize_ast(cond, def_module, locals)),
                 body: Box::new(self.hygienize_ast(body, def_module, locals)),
             },
+            AstKind::TryQ(inner) => AstKind::TryQ(
+                Box::new(self.hygienize_ast(inner, def_module, locals))
+            ),
             AstKind::Set(items) => AstKind::Set(
                 items.iter().map(|i| self.hygienize_ast(i, def_module, locals)).collect()
             ),
@@ -4708,6 +4722,12 @@ impl Compiler {
                 cond: Box::new(self.substitute_splices_in_ast(cond, substitutions)),
                 body: Box::new(self.substitute_splices_in_ast(body, substitutions)),
             },
+            AstKind::Int8(_) | AstKind::Int16(_) | AstKind::Int32(_)
+            | AstKind::UInt8(_) | AstKind::UInt16(_) | AstKind::UInt32(_) | AstKind::UInt64(_)
+            | AstKind::BigIntLit(_) | AstKind::Float32(_) | AstKind::DecimalLit(_) => ast.kind.clone(),
+            AstKind::TryQ(inner) => AstKind::TryQ(
+                Box::new(self.substitute_splices_in_ast(inner, substitutions))
+            ),
             AstKind::Set(items) => AstKind::Set(
                 items.iter().map(|i| self.substitute_splices_in_ast(i, substitutions)).collect()
             ),
@@ -5163,6 +5183,9 @@ impl Compiler {
                 cond: Box::new(Self::substitute_template_vars(cond, substitutions)),
                 body: Box::new(Self::substitute_template_vars(body, substitutions)),
             },
+            AstKind::TryQ(inner) => AstKind::TryQ(
+                Box::new(Self::substitute_template_vars(inner, substitutions))
+            ),
             AstKind::Set(items) => AstKind::Set(
                 items.iter().map(|i| Self::substitute_template_vars(i, substitutions)).collect()
             ),
@@ -6405,6 +6428,17 @@ impl Compiler {
                 Box::new(self.ast_value_to_expr(body)?),
                 span,
             ),
+            AstKind::Int8(n) => Expr::Int8(*n, span),
+            AstKind::Int16(n) => Expr::Int16(*n, span),
+            AstKind::Int32(n) => Expr::Int32(*n, span),
+            AstKind::UInt8(n) => Expr::UInt8(*n, span),
+            AstKind::UInt16(n) => Expr::UInt16(*n, span),
+            AstKind::UInt32(n) => Expr::UInt32(*n, span),
+            AstKind::UInt64(n) => Expr::UInt64(*n, span),
+            AstKind::BigIntLit(s) => Expr::BigInt(s.clone(), span),
+            AstKind::Float32(x) => Expr::Float32(*x, span),
+            AstKind::DecimalLit(s) => Expr::Decimal(s.clone(), span),
+            AstKind::TryQ(inner) => Expr::Try_(Box::new(self.ast_value_to_expr(inner)?), span),
             AstKind::Set(items) => {
                 let exprs: Result<Vec<_>, _> = items.iter().map(|i| self.ast_value_to_expr(i)).collect();
                 Expr::Set(exprs?, span)

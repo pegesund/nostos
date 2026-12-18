@@ -1,0 +1,16 @@
+# expect: "5;3.5;100;1"
+# Sized numeric literals (5i8, 3.5f32, 100u16) must survive the quote
+# AST roundtrip; each collapsed into an <unsupported> Var node before.
+template sized(fn) = quote {
+    {
+        a = 5i8
+        b = 3.5f32
+        c = 100u16
+        show(a) ++ ";" ++ show(b) ++ ";" ++ show(c) ++ ";" ++ show(~fn.body)
+    }
+}
+
+@sized
+v() -> String = 1
+
+main() = v()

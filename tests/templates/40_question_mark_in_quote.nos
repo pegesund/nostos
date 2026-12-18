@@ -1,0 +1,15 @@
+# expect: "10"
+# The ? operator (exception propagation) must survive the quote roundtrip.
+mayThrow(n: Int) -> Int = if n < 0 then throw("neg") else n * 2
+
+template guarded(fn) = quote {
+    try {
+        x = mayThrow(~fn.body)?
+        show(x)
+    } catch { _ -> "caught" }
+}
+
+@guarded
+good() -> String = 5
+
+main() = good()

@@ -349,6 +349,17 @@ pub enum AstKind {
     /// back to a pattern is an error (never a silent wildcard).
     PatternUnsupported(String),
 
+    /// Sized integer literals (5i8, 100u16, ...)
+    Int8(i8), Int16(i16), Int32(i32),
+    UInt8(u8), UInt16(u16), UInt32(u32), UInt64(u64),
+    /// Arbitrary-precision integer literal (digits)
+    BigIntLit(String),
+    /// 32-bit float literal (3.5f32)
+    Float32(f32),
+    /// Decimal literal (digits)
+    DecimalLit(String),
+    /// The ? operator: expr?
+    TryQ(Box<AstValue>),
     /// Set literal: #{a, b, c}
     Set(Vec<AstValue>),
     /// Spawn: spawn/spawn_link/spawn_monitor(closure, args...)
@@ -478,6 +489,17 @@ impl fmt::Display for AstValue {
             AstKind::Unit => write!(f, "()"),
             AstKind::Var(name) => write!(f, "{}", name),
             AstKind::BinOp { op, left, right } => write!(f, "({} {} {})", left, op, right),
+            AstKind::Int8(n) => write!(f, "{}i8", n),
+            AstKind::Int16(n) => write!(f, "{}i16", n),
+            AstKind::Int32(n) => write!(f, "{}i32", n),
+            AstKind::UInt8(n) => write!(f, "{}u8", n),
+            AstKind::UInt16(n) => write!(f, "{}u16", n),
+            AstKind::UInt32(n) => write!(f, "{}u32", n),
+            AstKind::UInt64(n) => write!(f, "{}u64", n),
+            AstKind::BigIntLit(s) => write!(f, "{}", s),
+            AstKind::Float32(x) => write!(f, "{}f32", x),
+            AstKind::DecimalLit(s) => write!(f, "{}", s),
+            AstKind::TryQ(e) => write!(f, "{}?", e),
             AstKind::Set(items) => {
                 write!(f, "#{{")?;
                 for (i, item) in items.iter().enumerate() {
