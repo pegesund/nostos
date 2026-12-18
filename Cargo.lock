@@ -2340,6 +2340,7 @@ version = "0.1.0"
 dependencies = [
  "dashmap 5.5.3",
  "env_logger",
+ "libc",
  "log",
  "nostos-compiler",
  "nostos-repl",
@@ -2349,6 +2350,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-lsp-server",
+ "tower-service",
 ]
 
 [[package]]
