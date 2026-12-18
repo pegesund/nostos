@@ -1513,6 +1513,12 @@ pub struct Compiler {
     /// Const definitions whose initializers referenced constants not yet
     /// registered (cross-module ordering); retried after later metadata passes.
     pub(crate) pending_const_defs: Vec<(ConstDef, Vec<String>, HashMap<String, String>)>,
+    /// Qualified names of every const DECLARED in any module ("mod.NAME"),
+    /// registered in pass 1.5b before any use-statement validation: a const
+    /// whose initializer cannot compile yet (cross-module dependency, or a
+    /// cycle that resolve_pending_const_defs will report) still EXISTS for
+    /// `use mod.{NAME}`.
+    pub(crate) declared_consts: std::collections::HashSet<String>,
     /// Module (dotted path) of the const reported by resolve_pending_const_defs,
     /// so drivers can render the error against the right source file.
     pub pending_const_module: Option<String>,
@@ -1925,6 +1931,7 @@ impl Compiler {
             template_modules: HashMap::new(),
             compile_time_users: HashMap::new(),
             pending_const_defs: Vec::new(),
+            declared_consts: std::collections::HashSet::new(),
             pending_const_module: None,
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
@@ -2697,6 +2704,7 @@ impl Compiler {
             template_modules: HashMap::new(),
             compile_time_users: HashMap::new(),
             pending_const_defs: Vec::new(),
+            declared_consts: std::collections::HashSet::new(),
             pending_const_module: None,
             current_decorator_context: None,
             decorated_functions: HashMap::new(),
@@ -34122,6 +34130,7 @@ impl Compiler {
                         let exists_as_constant = self.constants.contains_key(&qualified_name)
                             // A const awaiting cross-module resolution still exists;
                             // resolve_pending_const_defs reports it if truly broken.
+                            || self.declared_consts.contains(&qualified_name)
                             || self.pending_const_defs.iter().any(|(def, path, _)| {
                                 def.name.node == item.name.node && path.join(".") == module_path
                             });

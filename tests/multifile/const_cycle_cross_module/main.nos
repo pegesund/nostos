@@ -1,0 +1,7 @@
+# expect_error: const initializers form a cycle
+# Consts that depend on each other ACROSS modules must be reported as a
+# cycle, like the same-module case. The use-statement validation used to
+# fail first with a misleading "`B` is not defined in module `b`", because
+# const NAMES were only registered once their initializers compiled.
+use a.{A}
+main() = show(A)

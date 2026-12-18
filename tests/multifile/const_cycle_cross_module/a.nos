@@ -1,0 +1,2 @@
+use b.{B}
+pub const A: Int = B + 1

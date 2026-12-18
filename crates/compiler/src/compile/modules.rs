@@ -3971,6 +3971,21 @@ impl Compiler {
 
         let old_module_path = std::mem::replace(&mut self.module_path, module_path);
 
+        // Register const NAMES up front: their initializers may not compile
+        // until other modules' metadata passes have run (or may form a cycle
+        // that resolve_pending_const_defs reports later), but the names exist
+        // for use-statement validation either way.
+        for item in &module.items {
+            if let Item::ConstDef(const_def) = item {
+                let qualified = if self.module_path.is_empty() {
+                    const_def.name.node.clone()
+                } else {
+                    format!("{}.{}", self.module_path.join("."), const_def.name.node)
+                };
+                self.declared_consts.insert(qualified);
+            }
+        }
+
         for item in &module.items {
             if let Item::Binding(binding) = item {
                 if let Pattern::Var(ident) = &binding.pattern {
