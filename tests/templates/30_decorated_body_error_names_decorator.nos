@@ -1,0 +1,13 @@
+# expect_error: in expansion of @hyg decorator
+# A bytecode-compile error inside template-generated code (here: the
+# template's binding collides with the function's parameter name) must
+# name the decorator, since the error's span points at generated code.
+template hyg(fn) = quote {
+    x = 1000
+    ~fn.body + x
+}
+
+@hyg
+addX(x: Int) -> Int = x * 2
+
+main() = show(addX(5))

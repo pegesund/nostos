@@ -11438,14 +11438,40 @@ impl Compiler {
 
     /// Compile a function definition.
     fn compile_fn_def(&mut self, def: &FnDef) -> Result<(), CompileError> {
-        if std::env::var("NOSTOS_FNDBG").is_ok() {
+        let r = if std::env::var("NOSTOS_FNDBG").is_ok() {
             let r = self.compile_fn_def_dbg_inner(def);
             if let Err(ref e) = r {
                 eprintln!("FNDBG error in {}: {:?}", def.name.node, e);
             }
-            return r;
+            r
+        } else {
+            self.compile_fn_def_dbg_inner(def)
+        };
+        // Any compile error in a decorated function may really live in the
+        // template-generated code, whose spans don't point at anything the
+        // user wrote. Name the decorator(s) in the message (the inference
+        // path adds this note itself; don't add it twice).
+        if let Err(CompileError::TypeError { message, span }) = &r {
+            if !message.contains("template expansion") {
+                if let Some(decorators) = self.decorated_functions.get(&def.name.node) {
+                    let decorator_notes: Vec<String> = decorators.iter().map(|(name, _dec_span, tmpl_span)| {
+                        format!("in expansion of @{} decorator (template defined at line {})",
+                            name,
+                            self.span_line(*tmpl_span)
+                        )
+                    }).collect();
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "{}\n  Note: this error may be caused by template expansion:\n    {}",
+                            message,
+                            decorator_notes.join("\n    ")
+                        ),
+                        span: *span,
+                    });
+                }
+            }
         }
-        self.compile_fn_def_dbg_inner(def)
+        r
     }
 
     fn compile_fn_def_dbg_inner(&mut self, def: &FnDef) -> Result<(), CompileError> {
