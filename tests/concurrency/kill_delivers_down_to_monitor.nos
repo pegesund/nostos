@@ -1,0 +1,10 @@
+# expect: "killed"
+# Process.kill aborts the child's future, so the child's own exit path
+# never runs. The kill must still deliver DOWN (ref, pid, "killed") to
+# monitors, or a supervisor never learns its worker died.
+main() = {
+    (p, r) = spawn_monitor(() => receive { _ -> () })
+    sleep(50)
+    Process.kill(p)
+    receive { (ref, _, why) when ref == r -> why, after 3000 -> "no DOWN" }
+}

@@ -275,6 +275,13 @@ pub struct AsyncSharedState {
     /// entry can never silence a real crash).
     pub killed_pids: TokioRwLock<std::collections::HashSet<Pid>>,
 
+    /// Monitors watching each child: child pid -> [(monitor ref, watcher pid)].
+    /// SpawnMonitor registers here; the child's own exit path takes the entry
+    /// and delivers DOWN itself. Process.kill aborts the child's future, so
+    /// its exit path never runs - the kill path takes the entry instead and
+    /// delivers DOWN (ref, pid, "killed") to each watcher.
+    pub monitor_registry: TokioRwLock<std::collections::HashMap<Pid, Vec<(u64, Pid)>>>,
+
     /// Process server handles: Pid -> Vec<server_handle>.
     /// Used to close servers when a process is killed.
     pub process_servers: TokioRwLock<HashMap<Pid, Vec<u64>>>,
@@ -3563,8 +3570,26 @@ impl AsyncProcess {
                     }
 
                     // Then unregister the process (its mailbox will be dropped, messages will fail)
-                    let mut registry = self.shared.process_registry.write().await;
-                    registry.remove(&target_pid).is_some()
+                    let removed = {
+                        let mut registry = self.shared.process_registry.write().await;
+                        registry.remove(&target_pid).is_some()
+                    };
+
+                    // The abort cancelled the child's future, so its own exit
+                    // path never runs: deliver DOWN (ref, pid, "killed") to
+                    // every monitor here instead.
+                    let watchers = self.shared.monitor_registry.write().await.remove(&target_pid);
+                    if let Some(watchers) = watchers {
+                        for (monitor_ref, watcher) in watchers {
+                            let down_msg = ThreadSafeValue::Tuple(vec![
+                                ThreadSafeValue::Ref(monitor_ref),
+                                ThreadSafeValue::Pid(target_pid.0),
+                                ThreadSafeValue::String("killed".to_string()),
+                            ]);
+                            self.shared.send_message(watcher, down_msg).await;
+                        }
+                    }
+                    removed
                 };
                 set_reg!(dst, GcValue::Bool(killed));
             }
@@ -6664,6 +6689,8 @@ impl AsyncProcess {
 
                 let (mailbox_sender, mailbox_receiver) = tokio::sync::mpsc::unbounded_channel();
                 self.shared.register_process(child_pid, mailbox_sender.clone()).await;
+                self.shared.monitor_registry.write().await
+                    .entry(child_pid).or_default().push((monitor_ref, parent_pid));
 
                 let shared_for_cleanup = self.shared.clone();
                 let spawn_task = AssertSend(async move {
@@ -6698,16 +6725,21 @@ impl AsyncProcess {
                     shared_clone.process_abort_handles.write().await.remove(&child_pid);
 
                     // Deliver the DOWN message to the monitoring process.
-                    let reason = match &result {
-                        Ok(_) => "normal".to_string(),
-                        Err(e) => e.to_string(),
-                    };
-                    let down_msg = ThreadSafeValue::Tuple(vec![
-                        ThreadSafeValue::Ref(monitor_ref),
-                        ThreadSafeValue::Pid(child_pid.0),
-                        ThreadSafeValue::String(reason),
-                    ]);
-                    shared_clone.send_message(parent_pid, down_msg).await;
+                    // Take the registry entry so a concurrent Process.kill
+                    // cannot deliver a second DOWN for this child.
+                    let watchers = shared_clone.monitor_registry.write().await.remove(&child_pid);
+                    if watchers.is_some() {
+                        let reason = match &result {
+                            Ok(_) => "normal".to_string(),
+                            Err(e) => e.to_string(),
+                        };
+                        let down_msg = ThreadSafeValue::Tuple(vec![
+                            ThreadSafeValue::Ref(monitor_ref),
+                            ThreadSafeValue::Pid(child_pid.0),
+                            ThreadSafeValue::String(reason),
+                        ]);
+                        shared_clone.send_message(parent_pid, down_msg).await;
+                    }
                 });
 
                 let is_interactive = self.shared.interactive_mode.load(Ordering::SeqCst);
@@ -13616,6 +13648,7 @@ impl AsyncVM {
             process_registry: TokioRwLock::new(HashMap::new()),
             process_abort_handles: TokioRwLock::new(HashMap::new()),
             killed_pids: TokioRwLock::new(std::collections::HashSet::new()),
+            monitor_registry: TokioRwLock::new(std::collections::HashMap::new()),
             process_servers: TokioRwLock::new(HashMap::new()),
             spawned_count: AtomicU64::new(0),
             exited_count: AtomicU64::new(0),
