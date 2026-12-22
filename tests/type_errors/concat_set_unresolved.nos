@@ -1,0 +1,6 @@
+# expect_error: does not implement Concat
+# ++ does not work on sets, whatever the element type is.
+main() = {
+    s = #{}
+    "s " ++ s
+}

@@ -1,0 +1,9 @@
+# expect_error: concat_option_unresolved_none_span.nos:8:13
+# The error for an Option with an unknown inner type is reported at the ++
+# expression.
+
+main() = {
+    n = 1
+    pos = None
+    println("p " ++ pos)
+}

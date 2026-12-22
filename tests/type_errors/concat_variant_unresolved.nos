@@ -1,0 +1,5 @@
+# expect_error: Tree[a] does not implement Concat
+# A user-defined generic type does not support ++ either.
+type Tree[T] = Leaf | Node(T)
+
+main() = "t " ++ Leaf

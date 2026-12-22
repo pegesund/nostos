@@ -1,0 +1,6 @@
+# expect_error: does not implement Concat
+# ++ does not work on maps, whatever the key and value types are.
+main() = {
+    m = %{}
+    "m " ++ m
+}
