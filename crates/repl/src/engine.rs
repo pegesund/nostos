@@ -8579,8 +8579,9 @@ impl ReplEngine {
             })
         };
 
-        // Add the module to check
-        let source = std::sync::Arc::new(content.to_string());
+        // Add the module to check. The spans in `module` are offsets into
+        // `full_content`, so that is the source the compiler must have.
+        let source = std::sync::Arc::new(full_content.clone());
         let source_name = if module_name.is_empty() {
             "<editor>".to_string()
         } else {
@@ -17652,6 +17653,37 @@ main() = {
             diags.iter().any(|(text, msg)| text == "xxx" && msg.contains("unknown method")),
             "expected the range to cover exactly `xxx`, got {:?}", diags
         );
+    }
+
+    /// The check puts the module's `use` lines in front of the edited text.
+    /// The compiler must be given that same text, or every span it slices the
+    /// source with is off by the length of those lines, and can end in the
+    /// middle of a multi-byte character.
+    #[test]
+    fn test_check_with_imports_and_multibyte_text_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("util.nos"),
+            "pub add(a: Int, b: Int) = a + b\n\npub twice(x: Int) = add(x, x)\n").unwrap();
+        let main = "use util.{add}\n\nhelper(n: Int) = n + 1\n\nmain() = {\n    \
+                s = \"blåbær 😀\"; t = helper(1)\n    \
+                xs = [1, 2]\n    \
+                println(show(add(t, 2)))\n    \
+                println(show(undefinedThing(3)))\n}\n";
+        std::fs::write(dir.path().join("main.nos"), main).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+
+        // Every position of the emoji relative to the shifted spans.
+        for pad in 0..40 {
+            let code = main.replace("blåbær 😀", &format!("{}😀", "x".repeat(pad)));
+            let diags = engine.check_module_diagnostics("main", &code);
+            let start = code.find("undefinedThing").unwrap();
+            assert!(
+                diags.iter().any(|d| d.message.contains("undefinedThing")
+                    && d.range == Some((start, start + "undefinedThing".len()))),
+                "pad {}: {:?}", pad, diags
+            );
+        }
     }
 
     #[test]
