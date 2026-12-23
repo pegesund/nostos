@@ -6549,6 +6549,9 @@ impl ReplEngine {
 
             // Mark dependents as stale (recursively for transitive dependents)
             self.mark_dependents_stale(&qualified, &format!("{} was deleted", qualified));
+
+            // An error in the removed definition is gone with it
+            self.clear_compile_status(&qualified);
         }
 
         // CRITICAL: Save old signatures BEFORE removing functions
@@ -21041,6 +21044,25 @@ mod lsp_integration_tests {
         let mut f = std::fs::File::create(temp_dir.join("nostos.toml")).unwrap();
         writeln!(f, "[project]\nname = \"test\"").unwrap();
         temp_dir
+    }
+
+    #[test]
+    fn test_removed_function_does_not_leave_its_error() {
+        // A function that never compiled is deleted, and another one changed
+        let dir = create_temp_dir("removed_error");
+        std::fs::write(dir.join("util.nos"), "pub bad() = nosuchname + 1\npub good() = 1\n").unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        let _ = engine.load_directory(dir.to_str().unwrap());
+        let has_error = |engine: &ReplEngine| {
+            engine.get_all_compile_status_detailed().iter()
+                .any(|(name, status)| name.starts_with("util.") && matches!(status, CompileStatus::CompileError(_)))
+        };
+        assert!(has_error(&engine));
+
+        let result = engine.recompile_module_with_content("util", "pub good() = 2\n");
+        assert!(result.is_ok(), "{:?}", result);
+        assert!(!has_error(&engine), "{:?}", engine.get_all_compile_status_detailed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
