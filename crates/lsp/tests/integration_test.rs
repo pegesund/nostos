@@ -120,6 +120,20 @@ impl LspClient {
         }
     }
 
+    /// Kills the server after `limit` unless the returned guard is dropped
+    /// first. Reading waits for the next message, so this makes a test for a
+    /// message that never comes fail instead of waiting forever.
+    fn kill_server_after(&self, limit: Duration) -> std::sync::mpsc::Sender<()> {
+        let (guard, dropped) = std::sync::mpsc::channel();
+        let pid = self.process.id().to_string();
+        std::thread::spawn(move || {
+            if dropped.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+        });
+        guard
+    }
+
     fn send_request(&mut self, method: &str, params: Value) -> Value {
         self.request_id += 1;
         let expected_id = self.request_id;
@@ -4573,6 +4587,47 @@ fn test_lsp_autocomplete_result_map_lambda() {
 
     println!("Has Int method: {}", has_int_method);
     println!("Total completions: {}", completions.len());
+}
+
+/// Columns are counted in UTF-16 code units, so text outside ASCII earlier on
+/// the line must neither move the word that is looked up nor stop the server.
+#[test]
+fn test_lsp_positions_after_text_outside_ascii() {
+    let project_path = create_test_project("utf16_positions");
+    let main_content = "twice(n: Int) = n * 2\n\
+        main() = {\n    \
+            a = \"blåbær\"\n    \
+            println(\"blåbær 😀\"); println(show(twice(4) + a.length()))\n\
+        }\n";
+    fs::write(project_path.join("main.nos"), main_content).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let _guard = client.kill_server_after(Duration::from_secs(30));
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, main_content);
+
+    let line = main_content.lines().nth(3).unwrap();
+    let column = |text: &str| line[..line.find(text).unwrap()].encode_utf16().count() as u32;
+    let twice = column("twice");
+
+    // Every column of the line, so that any wrong slice shows itself
+    for character in 0..line.encode_utf16().count() as u32 {
+        client.completion(&main_uri, 3, character);
+        client.hover(&main_uri, 3, character);
+    }
+    for character in [twice + 1, twice + 4] {
+        let hover = client.hover(&main_uri, 3, character).expect("hover on `twice`");
+        assert!(hover.contains("twice: Int -> Int"), "got: {}", hover);
+        assert_eq!(client.prepare_rename(&main_uri, 3, character), Some((3, twice, twice + 5)));
+    }
+    let after_dot = client.completion(&main_uri, 3, column("a.length") + 2);
+    assert!(after_dot.contains(&"toUpper".to_string()), "got: {:?}", after_dot);
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
 }
 
 /// Test that hovering over `req.path` shows `String`, not `?`.

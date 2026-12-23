@@ -22,6 +22,8 @@ use tower_lsp_server::{LspService, Server};
 
 mod server;
 
+mod position;
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     env_logger::Builder::from_env(

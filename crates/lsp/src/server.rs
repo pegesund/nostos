@@ -9,6 +9,7 @@ use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{ReplEngine, ReplConfig};
 use nostos_repl::inference;
+use crate::position;
 use tower_lsp_server::ls_types::notification::Notification;
 use tower_lsp_server::ls_types::{notification, request};
 
@@ -1351,12 +1352,7 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         let line = lines[line_num];
-        let cursor_char = position.character as usize;
-        let prefix = if cursor_char <= line.len() {
-            &line[..cursor_char]
-        } else {
-            line
-        };
+        let prefix = &line[..position::byte_column(line, position.character as usize)];
 
         trace!("Line prefix: '{}'", prefix);
 
@@ -1418,7 +1414,7 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         let line = lines[line_num];
-        let cursor = position.character as usize;
+        let cursor = position::byte_column(line, position.character as usize);
 
         // Extract the word/expression at cursor
         let (word, word_start, word_end) = Self::extract_word_at_cursor(line, cursor);
@@ -1489,8 +1485,8 @@ impl LanguageServer for NostosLanguageServer {
                         value: info,
                     }),
                     range: Some(Range {
-                        start: Position { line: position.line, character: word_start as u32 },
-                        end: Position { line: position.line, character: word_end as u32 },
+                        start: Position { line: position.line, character: position::utf16_column(line, word_start) },
+                        end: Position { line: position.line, character: position::utf16_column(line, word_end) },
                     }),
                 }));
             }
@@ -1587,8 +1583,8 @@ impl LanguageServer for NostosLanguageServer {
 
         if let Some(info) = hover_info {
             let range = Range {
-                start: Position { line: position.line, character: word_start as u32 },
-                end: Position { line: position.line, character: word_end as u32 },
+                start: Position { line: position.line, character: position::utf16_column(line, word_start) },
+                end: Position { line: position.line, character: position::utf16_column(line, word_end) },
             };
 
             Ok(Some(Hover {
@@ -1723,7 +1719,7 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         let line = lines[line_num];
-        let cursor = position.character as usize;
+        let cursor = position::byte_column(line, position.character as usize);
 
         let (word, _, _) = Self::extract_word_at_cursor(line, cursor);
         if word.is_empty() {
@@ -1914,7 +1910,7 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         let line = lines[line_num];
-        let cursor = position.character as usize;
+        let cursor = position::byte_column(line, position.character as usize);
 
         let (word, _, _) = Self::extract_word_at_cursor(line, cursor);
         if word.is_empty() {
@@ -1981,7 +1977,7 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         let line = lines[line_num];
-        let cursor = position.character as usize;
+        let cursor = position::byte_column(line, position.character as usize);
 
         let (word, _, _) = Self::extract_word_at_cursor(line, cursor);
         if word.is_empty() {
@@ -2044,7 +2040,7 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         let line = lines[line_num];
-        let cursor = position.character as usize;
+        let cursor = position::byte_column(line, position.character as usize);
 
         // Extract word, but for rename we don't want qualified names (no dots)
         let (word, start, end) = Self::extract_simple_word_at_cursor(line, cursor);
@@ -2058,8 +2054,8 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         Ok(Some(PrepareRenameResponse::Range(Range {
-            start: Position { line: position.line, character: start as u32 },
-            end: Position { line: position.line, character: end as u32 },
+            start: Position { line: position.line, character: position::utf16_column(line, start) },
+            end: Position { line: position.line, character: position::utf16_column(line, end) },
         })))
     }
 
@@ -2084,7 +2080,7 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         let line = lines[line_num];
-        let cursor = position.character as usize;
+        let cursor = position::byte_column(line, position.character as usize);
 
         let (word, _, _) = Self::extract_simple_word_at_cursor(line, cursor);
         if word.is_empty() {
@@ -2424,8 +2420,10 @@ impl LanguageServer for NostosLanguageServer {
         }
         let line = lines[line_idx];
 
-        if let Some(func_name) = Self::find_function_name_at(line, pos.character as usize) {
-            let name_start = line.find(&func_name).unwrap_or(pos.character as usize);
+        let cursor = position::byte_column(line, pos.character as usize);
+        if let Some(func_name) = Self::find_function_name_at(line, line[..cursor].chars().count()) {
+            let name_start = line.find(&func_name).unwrap_or(cursor);
+            let name_end = (name_start + func_name.len()).min(line.len());
             let item = CallHierarchyItem {
                 name: func_name.clone(),
                 kind: SymbolKind::FUNCTION,
@@ -2434,11 +2432,11 @@ impl LanguageServer for NostosLanguageServer {
                 uri: uri.clone(),
                 range: Range {
                     start: Position { line: pos.line, character: 0 },
-                    end: Position { line: pos.line, character: line.len() as u32 },
+                    end: Position { line: pos.line, character: position::utf16_column(line, line.len()) },
                 },
                 selection_range: Range {
-                    start: Position { line: pos.line, character: name_start as u32 },
-                    end: Position { line: pos.line, character: name_start as u32 + func_name.len() as u32 },
+                    start: Position { line: pos.line, character: position::utf16_column(line, name_start) },
+                    end: Position { line: pos.line, character: position::utf16_column(line, name_end) },
                 },
                 data: Some(serde_json::json!({ "name": func_name })),
             };
@@ -4957,68 +4955,32 @@ impl NostosLanguageServer {
         cleaned.join(" -> ")
     }
 
-    /// Extract the word/identifier at the cursor position
-    /// Returns (word, start_index, end_index)
+    /// Extract the word at the cursor, with the dots before it for a qualified
+    /// name. The cursor and the returned start and end are byte offsets in the
+    /// line.
     fn extract_word_at_cursor(line: &str, cursor: usize) -> (String, usize, usize) {
-        let chars: Vec<char> = line.chars().collect();
-        let cursor = cursor.min(chars.len());
-
-        // Find start of word (including dots for qualified names)
-        let mut start = cursor;
-        while start > 0 {
-            let c = chars[start - 1];
-            if c.is_alphanumeric() || c == '_' || c == '.' {
-                start -= 1;
-            } else {
-                break;
-            }
-        }
-
-        // Find end of word
-        let mut end = cursor;
-        while end < chars.len() {
-            let c = chars[end];
-            if c.is_alphanumeric() || c == '_' {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-
-        let word: String = chars[start..end].iter().collect();
-        (word, start, end)
+        Self::word_around(line, cursor, |c| c.is_alphanumeric() || c == '_' || c == '.')
     }
 
-    /// Extract a simple word at cursor (no dots — for rename operations)
-    /// Returns (word, start_index, end_index)
+    /// Extract the word at the cursor without its qualifier, for rename. The
+    /// cursor and the returned start and end are byte offsets in the line.
     fn extract_simple_word_at_cursor(line: &str, cursor: usize) -> (String, usize, usize) {
-        let chars: Vec<char> = line.chars().collect();
-        let cursor = cursor.min(chars.len());
+        Self::word_around(line, cursor, |c| c.is_alphanumeric() || c == '_')
+    }
 
-        // Find start of word (alphanumeric + underscore only, no dots)
-        let mut start = cursor;
-        while start > 0 {
-            let c = chars[start - 1];
-            if c.is_alphanumeric() || c == '_' {
-                start -= 1;
-            } else {
-                break;
-            }
-        }
-
-        // Find end of word
-        let mut end = cursor;
-        while end < chars.len() {
-            let c = chars[end];
-            if c.is_alphanumeric() || c == '_' {
-                end += 1;
-            } else {
-                break;
-            }
-        }
-
-        let word: String = chars[start..end].iter().collect();
-        (word, start, end)
+    /// The word around `cursor`, where `before` tells which characters belong
+    /// to the word on the left side of the cursor.
+    fn word_around(line: &str, cursor: usize, before: impl Fn(char) -> bool) -> (String, usize, usize) {
+        let start = line[..cursor]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| before(*c))
+            .last()
+            .map_or(cursor, |(i, _)| i);
+        let end = line[cursor..]
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(line.len(), |i| cursor + i);
+        (line[start..end].to_string(), start, end)
     }
 
     /// Check if a word is a Nostos keyword (cannot be renamed)
