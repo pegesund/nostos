@@ -1,0 +1,11 @@
+# expect: (true, 1)
+# A local named `contains` does not stop `contains` from using the Eq
+# implementation of the element type.
+type M = { v: Int, tag: String }
+M: Eq
+    eq(self, other) = self.v == other.v
+end
+main() = {
+    contains = 1
+    ([M(1, "a")].contains(M(1, "b")), contains)
+}

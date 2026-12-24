@@ -1,0 +1,38 @@
+# expect: (100, 101, 101)
+# `5.twice()` calls the variable `twice` when its type is unknown.
+twice(x: Int) = x * 2
+
+# Arithmetic leaves the type of a parameter unknown. The type check does not
+# see that a received value is a function.
+used(twice, other, add) = {
+    if add then { sum = twice + other
+        () } else ()
+    5.twice()
+}
+received() = {
+    me = self()
+    me <- (y => 100)
+    receive { f -> used(f, f, false) }
+}
+
+# Inference stops at `throw`. What it found for another expansion of the
+# template does not count.
+template valueFirst(fn, v) = quote {
+    twice = ~v
+    5.twice() + ~fn.body
+}
+template valueLast(fn, v) = quote {
+    r = ~fn.body
+    twice = ~v
+    5.twice() + r
+}
+@valueFirst(3)
+number1() = 1
+@valueFirst(y => 100)
+function1() = if 1 > 2 then throw("no") else 1
+@valueLast(3)
+number2() = 1
+@valueLast(y => 100)
+function2() = if 1 > 2 then throw("no") else 1
+
+main() = (received(), function1(), function2())

@@ -314,6 +314,11 @@ pub struct InferCtx<'a> {
     /// context actually supplies. Codegen uses this to synthesize an adapter
     /// of the right arity when the function is used as a first-class value.
     pub trimmed_fn_arities: HashMap<Span, usize>,
+    /// Spans of method names that are also the name of a variable in scope,
+    /// with whether that variable is known to hold no function: `false` when
+    /// it holds one or its type is unknown. Set by `finalize_expr_types`.
+    /// Codegen uses this to skip such a variable when it looks for the method.
+    pub method_named_like_value: HashMap<Span, bool>,
     /// Span of the expression currently being inferred. Used as the fallback
     /// span for constraints emitted during function-type instantiation (e.g.
     /// HasTrait bounds re-emitted when a generic function is referenced at a
@@ -395,6 +400,9 @@ pub struct InferCtx<'a> {
     /// whatever the global functions named `f` take. Scopes are gone by the
     /// time pending calls are checked, so it is recorded here.
     method_calls_with_local_name: HashSet<Span>,
+    /// For each method name that is also the name of a variable in scope at
+    /// the call (local or module-level): the type of that variable.
+    method_variable_types: HashMap<Span, Type>,
     /// Type variables that were operands of arithmetic while still unknown,
     /// with the span of the first such operator. When a pending method call
     /// later resolves such a variable to a type without Num, the misuse is
@@ -584,6 +592,7 @@ impl<'a> InferCtx<'a> {
             erroring: false,
             current_constraint_span: None,
             trimmed_fn_arities: HashMap::new(),
+            method_named_like_value: HashMap::new(),
             instantiation_span: None,
             source: None,
             expr_types: HashMap::new(),
@@ -603,6 +612,7 @@ impl<'a> InferCtx<'a> {
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
             method_calls_with_local_name: HashSet::new(),
+            method_variable_types: HashMap::new(),
             arithmetic_operand_vars: HashMap::new(),
             annotated_value_vars: HashSet::new(),
             additional_errors: Vec::new(),
@@ -3703,9 +3713,11 @@ impl<'a> InferCtx<'a> {
                 }
                 let mut concrete: Option<Type> = None;
                 let mut conflict = false;
+                let mut has_open_use = false;
                 for f in &freshes {
                     let r = self.env.apply_subst(&Type::Var(*f));
                     if matches!(r, Type::Var(_)) || r.has_any_type_var() {
+                        has_open_use = true;
                         continue;
                     }
                     match &concrete {
@@ -3718,6 +3730,15 @@ impl<'a> InferCtx<'a> {
                     continue;
                 }
                 if let Some(c) = concrete {
+                    if has_open_use {
+                        // Another use can pass a function.
+                        let unknown = self.fresh();
+                        for ty in self.method_variable_types.values_mut() {
+                            if self.env.apply_subst(ty) == Type::Var(orig) {
+                                *ty = unknown.clone();
+                            }
+                        }
+                    }
                     let _ = self.unify_types(&Type::Var(orig), &c);
                 }
             }
@@ -4944,6 +4965,19 @@ impl<'a> InferCtx<'a> {
             }
 
             resolved_types.insert(*span, resolved_ty);
+        }
+
+        for (span, ty) in &self.method_variable_types {
+            let ty = self.deep_expand_aliases(&self.apply_full_subst(ty));
+            let holds_no_function = match &ty {
+                Type::Function(_) | Type::Var(_) | Type::TypeParam(_) | Type::IO(_) => false,
+                Type::Named { name, .. } => matches!(
+                    self.env.lookup_type(name),
+                    Some(TypeDef::Record { .. } | TypeDef::Variant { .. })
+                ),
+                _ => true,
+            };
+            self.method_named_like_value.insert(*span, holds_no_function);
         }
 
         self.expr_types = resolved_types;
@@ -9969,6 +10003,12 @@ impl<'a> InferCtx<'a> {
 
             // Method call
             Expr::MethodCall(receiver, method, args, call_span) => {
+                if let Some((variable_ty, _)) = self.env.lookup(&method.node).cloned() {
+                    // Expansions of one template share their spans.
+                    let differs = self.method_variable_types.get(&method.span).is_some_and(|ty| *ty != variable_ty);
+                    let variable_ty = if differs { self.fresh() } else { variable_ty };
+                    self.method_variable_types.insert(method.span, variable_ty);
+                }
                 // Check if this is a qualified function call like "Panel.show(id)"
                 // where receiver is Record("Panel", [], _) and method is "show"
                 if let Expr::Record(type_ident, fields, _) = receiver.as_ref() {

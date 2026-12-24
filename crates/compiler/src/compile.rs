@@ -1444,6 +1444,10 @@ pub struct Compiler {
     /// Spans of defaulted functions used as values where HM trimmed the arity
     /// against the context (see InferCtx::trimmed_fn_arities).
     inferred_trimmed_arities: HashMap<nostos_syntax::Span, usize>,
+    /// Spans of method names that are also the name of a variable, with
+    /// whether it is known to hold no function (see
+    /// InferCtx::method_named_like_value).
+    inferred_method_named_like_value: HashMap<nostos_syntax::Span, bool>,
     /// Implicit conversions detected by HM inference: maps expression Span to conversion function name.
     /// During codegen, when compiling an expression at a Span in this map, wrap the result in a
     /// call to the conversion function. E.g., Span -> "tensorFromList" means the expression should
@@ -1913,6 +1917,7 @@ impl Compiler {
             extension_types: HashMap::new(),
             inferred_expr_types: HashMap::new(),
             inferred_trimmed_arities: HashMap::new(),
+            inferred_method_named_like_value: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
             file_id_sources: HashMap::new(),
@@ -2686,6 +2691,7 @@ impl Compiler {
             extension_types: HashMap::new(),
             inferred_expr_types: HashMap::new(),
             inferred_trimmed_arities: HashMap::new(),
+            inferred_method_named_like_value: HashMap::new(),
             implicit_conversions: HashMap::new(),
             file_path_to_id: HashMap::new(),
             file_id_sources: HashMap::new(),
@@ -11970,7 +11976,8 @@ impl Compiler {
             // intermediate expressions (e.g., `transformed = p.mapFirst(f); transformed.display()`).
             if is_monomorphized {
                 let (hm_result, hm_err) = self.try_hm_inference(def);
-                if let Some((_, expr_types)) = hm_result {
+                if let Some((_, expr_types, method_named_like_value)) = hm_result {
+                    self.inferred_method_named_like_value.extend(method_named_like_value);
                     for (span, ty) in expr_types {
                         self.inferred_expr_types.insert(span, ty);
                     }
@@ -11994,9 +12001,20 @@ impl Compiler {
         // instead of two lambda definitions of `combine`, preventing false arity errors.
         let preprocessed_def = Self::preprocess_fn_def_for_arity_overloads(def);
         let def_for_inference = preprocessed_def.as_ref().unwrap_or(def);
-        match self.type_check_fn(def_for_inference, &def.name.node) {
-        Ok((resolved_types, trimmed_arities)) => {
+        let checked = self.type_check_fn(def_for_inference, &def.name.node);
+        if !matches!(checked, Ok((_, _, Some(_)))) {
+            // Without a result for this function, the entries for template
+            // code in it can come from another expansion of the template.
+            let in_def = |span: &Span| def.clauses.iter().any(|clause|
+                clause.span.file_id == span.file_id && clause.span.start <= span.start && span.end <= clause.span.end);
+            self.inferred_method_named_like_value.retain(|span, _| in_def(span));
+        }
+        match checked {
+        Ok((resolved_types, trimmed_arities, method_named_like_value)) => {
             self.inferred_trimmed_arities.extend(trimmed_arities);
+            // The latest inference wins: expansions of a template share spans,
+            // but not variables.
+            self.inferred_method_named_like_value.extend(method_named_like_value.into_iter().flatten());
             // Merge resolved types from per-function inference.
             // Overwrite entries that contain ANY unresolved type variables.
             for (span, ty) in resolved_types {
@@ -17981,8 +17999,14 @@ impl Compiler {
                 // If the method name shadows a local variable (e.g., parameter named
                 // "take" when calling xs.take(2)), resolve to the qualified function
                 // name so compile_call doesn't short-circuit to the local binding.
+                // A variable that holds no function is skipped altogether.
+                let function_name = self.function_name_past_value(method)
+                    .filter(|_| matches!(&func_expr, Expr::Var(ident) if !ident.node.contains('.')));
+                let skip_variable = function_name.is_some();
                 let func_expr = if let Expr::Var(ref ident) = func_expr {
-                    if !ident.node.contains('.') && self.locals.contains_key(&ident.node) {
+                    if let Some(node) = function_name {
+                        Expr::Var(Ident { node, span: ident.span })
+                    } else if !ident.node.contains('.') && self.locals.contains_key(&ident.node) {
                         let resolved = self.resolve_name(&ident.node);
                         if resolved != ident.node {
                             Expr::Var(Ident { node: resolved, span: ident.span })
@@ -17995,7 +18019,7 @@ impl Compiler {
                 } else {
                     func_expr
                 };
-                match self.compile_call(&func_expr, &[], &all_args, is_tail) {
+                match self.compile_call_skipping_variable(&func_expr, &[], &all_args, is_tail, skip_variable) {
                     Ok(r) => {
                         // For shared methods (map/flatMap) that exist on List, Option, and Result:
                         // UFCS resolved to stdlib.list.X, but if HM inference left the receiver
@@ -19584,6 +19608,12 @@ impl Compiler {
     /// Compile a function call, with tail call optimization.
     /// Supports named arguments which are reordered to match parameter positions.
     fn compile_call(&mut self, func: &Expr, type_args: &[TypeExpr], args: &[CallArg], is_tail: bool) -> Result<Reg, CompileError> {
+        self.compile_call_skipping_variable(func, type_args, args, is_tail, false)
+    }
+
+    /// As `compile_call`. With `skip_variable`, `func` is the name of a method
+    /// that names a function only, even when a variable has the same name.
+    fn compile_call_skipping_variable(&mut self, func: &Expr, type_args: &[TypeExpr], args: &[CallArg], is_tail: bool, skip_variable: bool) -> Result<Reg, CompileError> {
         // Get line number for this call expression
         let line = self.span_line(func.span());
 
@@ -19766,9 +19796,7 @@ impl Compiler {
         // captures) is not the global function of the same name: its
         // parameter types and argument checks are not that function's.
         let callee_is_local = maybe_qualified_name.as_ref().is_some_and(|qname| {
-            !qname.contains('.')
-                && (self.locals.contains_key(qname.as_str())
-                    || self.capture_indices.contains_key(qname.as_str()))
+            !skip_variable && self.is_local_name(qname)
         });
 
         // Get expected parameter types from the called function (if known)
@@ -22080,6 +22108,10 @@ impl Compiler {
                         });
                     }
                 }
+                if skip_variable {
+                    // The method call that asked for this reports the error.
+                    return Err(CompileError::UnknownFunction { name: qualified_name, suggestions: vec![], span: func.span() });
+                }
                 // Fall through to generic call path for simple identifiers
             }
             } // Close the block of the global name resolution
@@ -22096,6 +22128,33 @@ impl Compiler {
             self.chunk.emit(Instruction::Call(dst, func_reg, arg_regs.into()), line);
             Ok(dst)
         }
+    }
+
+    /// Whether a bare name is a local variable or one the lambda captures.
+    fn is_local_name(&self, name: &str) -> bool {
+        !name.contains('.')
+            && (self.locals.contains_key(name) || self.capture_indices.contains_key(name))
+    }
+
+    /// The function that `receiver.method(..)` names when `method` is also
+    /// the name of a variable or module-level value known to hold no function.
+    /// `None` when there is no such variable or it may hold a function.
+    fn function_name_past_value(&self, method: &Ident) -> Option<String> {
+        let resolved = self.resolve_name(&method.node);
+        let is_module_value = self.mvars.contains_key(&resolved)
+            || self.constants.contains_key(&resolved)
+            || self.top_level_bindings.contains_key(&resolved);
+        if !(is_module_value || self.is_local_name(&method.node))
+            || self.inferred_method_named_like_value.get(&method.span) != Some(&true)
+        {
+            return None;
+        }
+        if !is_module_value {
+            return Some(resolved);
+        }
+        // `resolve_name` finds the value before an imported function.
+        let imported = self.imports.get(&method.node).filter(|name| self.has_function_with_base(name));
+        Some(imported.unwrap_or(&method.node).clone())
     }
 
     /// Extract a qualified function name from an expression.
@@ -23409,6 +23468,7 @@ impl Compiler {
         // so stale entries from previous compilations would corrupt type lookups (e.g.,
         // causing match arms to be dropped during pattern compilation).
         let saved_inferred_expr_types = std::mem::take(&mut self.inferred_expr_types);
+        let saved_method_named_like_value = std::mem::take(&mut self.inferred_method_named_like_value);
 
         // Set param_types for this specialization (skip "_" unknown types)
         for (i, param_name) in param_names.iter().enumerate() {
@@ -23567,6 +23627,7 @@ impl Compiler {
             self.imports = saved_imports;
             self.current_type_bindings = saved_type_bindings;
             self.inferred_expr_types = saved_inferred_expr_types;
+            self.inferred_method_named_like_value = saved_method_named_like_value;
             return Err(e);
         }
 
@@ -23606,6 +23667,8 @@ impl Compiler {
         // over caller's (which may have stale types for the same spans from the generic version)
         let variant_expr_types = std::mem::replace(&mut self.inferred_expr_types, saved_inferred_expr_types);
         self.inferred_expr_types.extend(variant_expr_types);
+        let variant_method_named_like_value = std::mem::replace(&mut self.inferred_method_named_like_value, saved_method_named_like_value);
+        self.inferred_method_named_like_value.extend(variant_method_named_like_value);
         self.param_types = saved_param_types;
         self.module_path = saved_module_path;
         self.current_source = saved_source;
@@ -23733,6 +23796,7 @@ impl Compiler {
         }
         let saved_type_bindings = std::mem::take(&mut self.current_type_bindings);
         let saved_inferred_expr_types = std::mem::take(&mut self.inferred_expr_types);
+        let saved_method_named_like_value = std::mem::take(&mut self.inferred_method_named_like_value);
 
         // Build type parameter bindings from declared type params and explicit type args
         // This is the key difference from compile_monomorphized_variant
@@ -23810,6 +23874,7 @@ impl Compiler {
             self.imports = saved_imports;
             self.current_type_bindings = saved_type_bindings;
             self.inferred_expr_types = saved_inferred_expr_types;
+            self.inferred_method_named_like_value = saved_method_named_like_value;
             return Err(e);
         }
 
@@ -23843,6 +23908,8 @@ impl Compiler {
         // Restore context — merge inferred_expr_types: variant's fresh entries take priority
         let variant_expr_types = std::mem::replace(&mut self.inferred_expr_types, saved_inferred_expr_types);
         self.inferred_expr_types.extend(variant_expr_types);
+        let variant_method_named_like_value = std::mem::replace(&mut self.inferred_method_named_like_value, saved_method_named_like_value);
+        self.inferred_method_named_like_value.extend(variant_method_named_like_value);
         self.param_types = saved_param_types;
         self.module_path = saved_module_path;
         self.current_source = saved_source;
@@ -32088,7 +32155,10 @@ scope_depth: self.block_depth,
             }
             self.hm_inference_errors.push(err);
         }
-        if let Some((sig, expr_types)) = hm_result {
+        if let Some((sig, expr_types, method_named_like_value)) = hm_result {
+            for (span, holds_no_function) in method_named_like_value {
+                self.inferred_method_named_like_value.entry(span).or_insert(holds_no_function);
+            }
             // Store resolved expr types from per-function inference.
             // These may provide better type resolution than batch inference
             // (e.g., resolving overloaded function references via calling context).

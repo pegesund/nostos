@@ -1,0 +1,7 @@
+# expect_error: no method `twist` found for type `Int`
+# A local that holds no function is not called.
+type C = { v: Int }
+main() = {
+    twist = C(1)
+    5.twist()
+}
