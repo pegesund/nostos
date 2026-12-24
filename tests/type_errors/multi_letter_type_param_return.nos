@@ -1,0 +1,4 @@
+# expect_error: expected `Int`, found `String`
+idd[Elem](a: Elem) -> Elem = 3
+
+main() = idd("s")

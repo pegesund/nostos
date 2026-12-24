@@ -1,0 +1,33 @@
+# expect: pack int, pack e, (1, "s"), (2, E1)
+# A type with a one-letter name stays distinct from a type parameter with the
+# same initial, and so does a one-letter parameter of a method.
+type E = E1 | E2
+type Pack[Elem] = Pack(Elem)
+
+trait Desc
+  desc(self) -> String
+end
+
+trait With
+  with(self, other)
+end
+
+Int: Desc
+  desc(self) = "int"
+end
+
+E: Desc
+  desc(self) = "e"
+end
+
+Pack[Elem]: Desc when Elem: Desc
+  desc(self) = match self { Pack(x) -> "pack " ++ x.desc() }
+end
+
+Pack[Elem]: With
+  with[F](self, other: F) = match self { Pack(x) -> (x, other) }
+end
+
+keep[Elem](x: Elem, e: E) -> (Elem, E) = (x, e)
+
+main() = Pack(1).desc() ++ ", " ++ Pack(E1).desc() ++ ", " ++ show(Pack(1).with("s")) ++ ", " ++ show(keep(2, E1))

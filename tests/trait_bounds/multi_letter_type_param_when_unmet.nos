@@ -1,0 +1,16 @@
+# expect_error: Float does not implement Desc
+trait Desc
+  desc(self) -> String
+end
+
+Int: Desc
+  desc(self) = "int"
+end
+
+type Pack[Elem] = Pack(Elem)
+
+Pack[Elem]: Desc when Elem: Desc
+  desc(self) = match self { Pack(x) -> x.desc() }
+end
+
+main() = Pack(3.5).desc()

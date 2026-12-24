@@ -1,0 +1,39 @@
+# expect: pack str, pack of int, ok
+# A later impl for one type argument leaves annotations in the generic one
+# alone, and the z in the trait's signature is not the impl's Elem.
+trait Desc
+  desc(self) -> String
+end
+
+trait Keep
+  keep(self, k: z) -> z
+end
+
+String: Desc
+  desc(self) = "str"
+end
+
+Int: Desc
+  desc(self) = "int"
+end
+
+type Pack[Elem] = Pack(Elem)
+
+Pack[Elem]: Desc when Elem: Desc
+  desc(self) = match self {
+    Pack(x) -> {
+      y: Elem = x
+      "pack " ++ y.desc()
+    }
+  }
+end
+
+Pack[Int]: Desc
+  desc(self) = "pack of int"
+end
+
+Pack[Elem]: Keep when Elem: Desc
+  keep(self, k: z) -> z = k
+end
+
+main() = [Pack("s").desc(), Pack(1).desc(), Pack(1).keep("ok")].join(", ")

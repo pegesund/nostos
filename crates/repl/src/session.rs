@@ -875,6 +875,7 @@ mod tests {
             decorators: vec![],
             name: Spanned::new(name.to_string(), Span::default()),
             type_params: vec![],
+            outer_type_params: Default::default(),
             clauses: vec![FnClause {
                 params: vec![],
                 guard: None,
@@ -903,6 +904,7 @@ mod tests {
             decorators: vec![],
             name: Spanned::new(name.to_string(), Span::default()),
             type_params: vec![],
+            outer_type_params: Default::default(),
             clauses: vec![FnClause {
                 params,
                 guard: None,

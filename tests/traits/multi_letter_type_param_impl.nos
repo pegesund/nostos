@@ -1,0 +1,56 @@
+# expect: pack int; pack pack str; int/str; duo str; Bx(3)
+# Impls for generic types whose parameters have names of several letters,
+# also when two names share an initial or an impl uses other names.
+trait Desc
+  desc(self) -> String
+end
+
+trait Combine
+  combine(self, other: Self) -> Self
+end
+
+Int: Desc
+  desc(self) = "int"
+end
+
+String: Desc
+  desc(self) = "str"
+end
+
+Int: Combine
+  combine(self, other) = self + other
+end
+
+type Pack[Elem] = Pack(Elem)
+type Pair2[Left, Later] = Pair2(Left, Later)
+type Duo[Key, Value] = Duo(Key, Value)
+type Bx[Item] = Bx(Item)
+
+Pack[Elem]: Desc when Elem: Desc
+  desc(self: Pack[Elem]) -> String = match self {
+    Pack(x) -> {
+      y: Elem = x
+      "pack " ++ y.desc()
+    }
+  }
+end
+
+Pair2[Left, Later]: Desc when Left: Desc, Later: Desc
+  desc(self) = match self { Pair2(a, b) -> a.desc() ++ "/" ++ b.desc() }
+end
+
+Duo[Key, Held]: Desc when Held: Desc
+  desc(self) = match self { Duo(_, b) -> "duo " ++ b.desc() }
+end
+
+Bx[Item]: Combine when Item: Combine
+  combine(self, other) = match (self, other) { (Bx(a), Bx(b)) -> Bx(a.combine(b)) }
+end
+
+main() = [
+  Pack(3).desc(),
+  Pack(Pack("s")).desc(),
+  Pair2(1, "s").desc(),
+  Duo(2.5, "s").desc(),
+  show(Bx(1).combine(Bx(2)))
+].join("; ")

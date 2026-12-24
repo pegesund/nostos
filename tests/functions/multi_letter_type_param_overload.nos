@@ -1,0 +1,18 @@
+# expect: string loud int! loud pair bool
+# A type parameter's name can have any length: overloads are chosen as with a
+# one-letter name.
+trait Loud
+  loud(self) -> String
+end
+
+Int: Loud
+  loud(self) = "int!"
+end
+
+noise[Tz: Loud](x: Tz) -> String = "loud " ++ x.loud()
+noise(x: String) -> String = "string"
+
+pick[Elem: Loud, Other](x: Elem, y: Other) -> String = "loud pair"
+pick(x: Bool, y: Int) -> String = "bool"
+
+main() = noise("a") ++ " " ++ noise(3) ++ " " ++ pick(1, 2) ++ " " ++ pick(true, 1)

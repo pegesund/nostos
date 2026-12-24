@@ -1,0 +1,16 @@
+use shapes.*
+
+pub type E = E1 | E2
+
+E: Desc
+  desc(self) = "e"
+end
+
+# Named differently from the definition in shapes.nos.
+Pack[Content]: Desc when Content: Desc
+  desc(self) = match self { Pack(x) -> "pack " ++ x.desc() }
+end
+
+Duo[Left, Later]: Desc when Left: Desc, Later: Desc
+  desc(self) = self.l.desc() ++ "/" ++ self.r.desc()
+end

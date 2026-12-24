@@ -1,0 +1,11 @@
+# expect: 3 hi!
+# The one-letter names in the method come from the trait, not from the
+# definition of Box or from the impl.
+trait Each
+  mapTo(self, f: T -> U, x: T) -> U
+end
+type Box[Item] = Box(Item)
+Box[Item]: Each
+  mapTo(self, f: T -> U, x: T) -> U = f(x)
+end
+main() = show(Box(1).mapTo(n => n + 1, 2)) ++ " " ++ Box(1).mapTo(s => s ++ "!", "hi")
