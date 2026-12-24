@@ -121,10 +121,10 @@ countFile(path: String) -> Result[(Int, Int, Int), String] = {
 
 main() = {
     args = Env.args()
-    if args.length() < 2 then {
+    if args.length() < 3 then {
         println("Usage: wc <file1> [file2] ...")
     } else {
-        files = args.drop(1)
+        files = args.drop(2)  # The interpreter and the script come first
         files.each(path => {
             match countFile(path) {
                 Ok((lines, words, chars)) ->

@@ -2809,8 +2809,18 @@ fn main() -> ExitCode {
 
     let mut i = 1;
     let mut file_idx: Option<usize> = None;
+    let mut program_args: Vec<String> = Vec::new(); // Arguments for the program itself
     while i < args.len() {
         let arg = &args[i];
+        if arg == "--" {
+            // Everything after it is for the program, also what looks like an option
+            let mut rest = i + 1..args.len();
+            if file_idx.is_none() {
+                file_idx = rest.next();
+            }
+            program_args.extend_from_slice(&args[rest]);
+            break;
+        }
         if arg.starts_with("--") || arg.starts_with("-") {
             if arg == "--help" || arg == "-h" {
                 println!("Nostos - A functional programming language with native extensions");
@@ -2820,6 +2830,7 @@ fn main() -> ExitCode {
                 println!("    nostos <directory/>            Run a project (needs main.nos)");
                 println!("    nostos <dir/> --bin NAME       Run specific entry point from project");
                 println!("    nostos --use <ext> <file.nos>  Run with an extension");
+                println!("    nostos <file.nos> -- ARGS      Pass arguments that look like options");
                 println!("    nostos repl                    Start interactive TUI/REPL");
                 println!();
                 println!("EXAMPLES:");
@@ -2945,11 +2956,17 @@ fn main() -> ExitCode {
                 i += 1;
                 continue;
             }
+            // An unknown option after the file is for the program
+            if file_idx.is_some() {
+                program_args.push(arg.clone());
+            }
             i += 1;
         } else {
             // First non-flag argument is the file
             if file_idx.is_none() {
                 file_idx = Some(i);
+            } else {
+                program_args.push(arg.clone());
             }
             i += 1;
         }
@@ -2966,6 +2983,7 @@ fn main() -> ExitCode {
 
     let file_path_arg = &args[file_idx];
     let input_path = std::path::Path::new(file_path_arg);
+    nostos_vm::set_program_args([args[0].clone(), file_path_arg.clone()].into_iter().chain(program_args).collect());
 
     // Look for nostos.toml and auto-load extensions
     let search_dir = if input_path.is_dir() {
