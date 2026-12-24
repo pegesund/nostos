@@ -289,6 +289,12 @@ impl LspClient {
         self.send_notification("initialized", json!({}));
     }
 
+    fn eval(&mut self, expression: &str) -> Value {
+        self.send_request("workspace/executeCommand", json!({
+            "command": "nostos.eval", "arguments": [expression]
+        }))["result"].clone()
+    }
+
     fn did_open(&mut self, uri: &str, content: &str) {
         self.send_notification("textDocument/didOpen", json!({
             "textDocument": {
@@ -7580,6 +7586,59 @@ fn test_lsp_answers_requests_during_running_eval() {
     });
     cleanup_test_project(&project_path);
     assert!(answered, "shutdown was not answered while eval was running");
+}
+
+/// The server must have its engine again after an evaluation that is stopped.
+/// Until then, it must answer other requests, and refuse what needs the engine.
+/// Files that are edited in the meantime are checked afterwards.
+#[test]
+fn test_lsp_works_after_an_endless_eval() {
+    let project_path = create_spinner_project("work_after_eval");
+    fs::create_dir(project_path.join("sub")).unwrap();
+
+    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    start_endless_eval(&mut client);
+    let endless = client.request_id;
+
+    client.did_open(&format!("file://{}/sub/other.nos", project_path.display()), "other() = 1\n");
+    // Neither of these may wait for the evaluation, or for each other
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, "main() = 1\n");
+    let commit = client.send_request("workspace/executeCommand", json!({
+        "command": "nostos.commit", "arguments": [main_uri]
+    }))["result"].clone();
+    assert!(commit["error"].as_str().unwrap_or_default().starts_with("An evaluation is running"), "{}", commit);
+    for version in 2..8 {
+        client.did_change(&main_uri, "main() = nosuch\n", version);
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    let start = Instant::now();
+    let refused = client.eval("1 + 1");
+    assert!(start.elapsed() < Duration::from_secs(10), "answered after {:?}", start.elapsed());
+    assert_eq!(refused["error"], json!("Another evaluation is still running"), "{}", refused);
+
+    let is_checked = |message: &Value| message["method"] == "textDocument/publishDiagnostics"
+        && message["params"]["diagnostics"].to_string().contains("nosuch");
+    let mut checked = false;
+    let stopped = loop {
+        let message = client.next_message().expect("no answer to the endless evaluation");
+        checked |= is_checked(&message);
+        if message["id"].as_i64() == Some(endless) {
+            break message["result"].clone();
+        }
+    };
+    assert_eq!(stopped["error"], json!("Evaluation stopped after 30 seconds"), "{}", stopped);
+    while !checked {
+        checked = is_checked(&client.next_message().expect("the edit must be checked"));
+    }
+    let result = client.eval("main.main() + 1");
+    assert_eq!(result, json!({ "success": true, "result": "2" }));
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
 }
 
 /// The server must end after the exit notification even though stdin stays open.
