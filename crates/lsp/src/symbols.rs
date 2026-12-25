@@ -110,6 +110,27 @@ impl SourceFile {
         self.broken.iter().any(|broken| broken.range.contains(&offset))
     }
 
+    /// Where the names of the functions, types and traits that the file defines
+    /// start, in order.
+    pub fn definitions(&self) -> Vec<usize> {
+        fn find(items: &[Item], starts: &mut Vec<usize>) {
+            for item in items {
+                match item {
+                    Item::FnDef(def) => starts.push(def.name.span.start),
+                    Item::TypeDef(def) => starts.push(def.name.span.start),
+                    Item::TraitDef(def) => starts.push(def.name.span.start),
+                    Item::ModuleDef(def) => find(&def.items, starts),
+                    _ => {}
+                }
+            }
+        }
+        let mut starts = Vec::new();
+        find(&self.items, &mut starts);
+        starts.extend(self.broken.iter().filter_map(|broken| Some(broken.name.as_ref()?.0.span.start)));
+        starts.sort();
+        starts
+    }
+
     /// The range of the top-level definition around an offset.
     pub fn definition_around(&self, offset: usize) -> Range<usize> {
         fn find(items: &[Item], offset: usize) -> Option<Range<usize>> {

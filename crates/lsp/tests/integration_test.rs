@@ -4069,6 +4069,80 @@ main() = {
     );
 }
 
+/// Definition, references and code lens go by the module that a name comes from.
+#[test]
+fn test_lsp_definition_and_references_follow_the_imports() {
+    let project_path = create_test_project("definition_modules");
+    let files = [
+        ("a", "pub area(x: Int) = x\n"),
+        ("b", "# area, in a comment\npub area(x: Int) = x * x\n\ntext() = \"area\"\n"),
+        ("main", "use b.{area}\n\nmain() = println(show(area(2)))\n"),
+        ("alias", "use b.{area as f}\nuse a.*\n\nrun() = f(1) + a.area(2)\n"),
+        ("missing", "run() = area(1)\n"),
+        ("lib", "use stdlib.json.*\n\nrun() = [1].map(x => x)\n"),
+    ];
+    for (name, text) in files {
+        fs::write(project_path.join(format!("{}.nos", name)), text).unwrap();
+    }
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let uri = |name: &str| format!("file://{}/{}.nos", project_path.display(), name);
+    for (name, text) in files {
+        if name != "a" {
+            client.did_open(&uri(name), text);
+        }
+    }
+
+    // Each location as file, line and columns
+    let mut ask = |method: &str, name: &str, line: u32, character: u32, declaration: bool| -> Vec<(String, u64, u64, u64)> {
+        let response = client.send_request(&format!("textDocument/{}", method), json!({
+            "textDocument": { "uri": uri(name) },
+            "position": { "line": line, "character": character },
+            "context": { "includeDeclaration": declaration },
+        }));
+        let result = response["result"].clone();
+        let locations = match result {
+            Value::Array(locations) => locations,
+            Value::Null => vec![],
+            location => vec![location],
+        };
+        let mut places: Vec<_> = locations.iter().map(|location| {
+            let file = location["uri"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+            let range = &location["range"];
+            let number = |value: &Value| value.as_u64().unwrap();
+            (file, number(&range["start"]["line"]), number(&range["start"]["character"]), number(&range["end"]["character"]))
+        }).collect();
+        places.sort();
+        places
+    };
+    let place = |name: &str, line, start, end| (format!("{}.nos", name), line, start, end);
+
+    let in_b = [place("b", 1, 4, 8)];
+    assert_eq!(ask("definition", "main", 2, 24, true), in_b);
+    assert_eq!(ask("definition", "alias", 3, 8, true), in_b);
+    assert_eq!(ask("definition", "alias", 3, 17, true), [place("a", 0, 4, 8)]);
+    assert_eq!(ask("definition", "missing", 0, 9, true), []);
+    let library = ask("definition", "lib", 2, 12, true);
+    assert!(!library.is_empty() && library.iter().all(|(file, ..)| file == "list.nos"), "got: {:?}", library);
+
+    let uses = [place("alias", 0, 7, 11), place("alias", 3, 8, 9), place("main", 0, 7, 11), place("main", 2, 22, 26)];
+    assert_eq!(ask("references", "b", 1, 5, false), uses);
+    let mut all = [&in_b[..], &uses[..]].concat();
+    all.sort();
+    assert_eq!(ask("references", "main", 2, 23, true), all);
+
+    let response = client.send_request("textDocument/codeLens", json!({ "textDocument": { "uri": uri("b") } }));
+    let lenses: Vec<_> = response["result"].as_array().unwrap().iter()
+        .map(|lens| (lens["range"]["start"]["line"].as_u64().unwrap(), lens["command"]["title"].as_str().unwrap()))
+        .collect();
+    assert_eq!(lenses, [(1, "4 references"), (3, "0 references")]);
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
 /// Test autocomplete for supertrait methods
 /// When a type implements a trait that has a supertrait, autocomplete should show
 /// methods from both the trait AND all supertraits in the hierarchy.
@@ -7603,6 +7677,33 @@ fn test_code_action_no_suggestions() {
         let actions = result.as_array().expect("Expected array");
         assert!(actions.is_empty(), "Expected no code actions for type error, got {} actions", actions.len());
     }
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
+#[test]
+fn test_code_lens_on_every_definition() {
+    let project_path = create_test_project("code_lens_definitions");
+    let text = "id[T: Hash](x: T) = x\n\ntype Box[T] = { v: T }\n\nmodule Inner\n  pub one() = id(1)\nend\n\nbroken(n) = (id(n)\n\nmain() = id(Inner.one())\n";
+    fs::write(project_path.join("main.nos"), text).unwrap();
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&uri, text);
+    let response = client.send_request("textDocument/codeLens", json!({ "textDocument": { "uri": uri } }));
+    let lenses: Vec<_> = response["result"].as_array().unwrap().iter()
+        .map(|lens| (lens["range"]["start"]["line"].as_u64().unwrap(), lens["command"]["title"].as_str().unwrap()))
+        .collect();
+    assert_eq!(lenses, [
+        (0, "3 references"),
+        (2, "0 references"),
+        (5, "1 reference"),
+        (8, "0 references"),
+        (10, "0 references"),
+    ]);
 
     let _ = client.shutdown();
     client.exit();
