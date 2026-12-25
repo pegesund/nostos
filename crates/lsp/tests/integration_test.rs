@@ -1186,6 +1186,52 @@ fn test_lsp_stdlib_loaded() {
     );
 }
 
+/// The server loads one project. When the workspace has more folders the user
+/// must be told which ones are left out.
+#[test]
+fn test_lsp_warns_about_ignored_workspace_folders() {
+    let first = create_test_project("folders_first");
+    let second = create_test_project("folders_second");
+    let nested = first.join("sub");
+    let docs = create_test_project("folders_docs");
+    fs::create_dir_all(second.join("src")).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(second.join("src/main.nos"), "main() = 1\n").unwrap();
+    fs::write(nested.join("util.nos"), "pub one() = 1\n").unwrap();
+    fs::write(docs.join("readme.md"), "# Notes\n").unwrap();
+    let folder = |path: &PathBuf, name: &str| json!({
+        "uri": format!("file://{}", path.display()), "name": name
+    });
+
+    for (folders, expect_warning) in [
+        (vec![folder(&first, "first"), folder(&second, "second")], true),
+        (vec![folder(&first, "first")], false),
+        (vec![folder(&first, "first"), folder(&nested, "nested"), folder(&docs, "docs")], false),
+    ] {
+        let mut client = LspClient::new(&require_lsp_binary!());
+        client.send_request("initialize", json!({
+            "processId": null, "capabilities": {}, "workspaceFolders": folders
+        }));
+        client.initialized_and_wait();
+        let warnings: Vec<String> = client.buffered_messages.iter()
+            .filter(|m| m["method"] == "window/showMessage" && m["params"]["type"] == 2)
+            .map(|m| m["params"]["message"].as_str().unwrap().to_string())
+            .collect();
+        if expect_warning {
+            assert_eq!(warnings.len(), 1, "got: {:?}", warnings);
+            assert!(warnings[0].contains("second") && !warnings[0].contains("in first"), "got: {}", warnings[0]);
+        } else {
+            assert!(warnings.is_empty(), "got: {:?}", warnings);
+        }
+        let _ = client.shutdown();
+        client.exit();
+    }
+
+    cleanup_test_project(&first);
+    cleanup_test_project(&second);
+    cleanup_test_project(&docs);
+}
+
 /// Test autocomplete for explicit type annotations: x:String = ... then x.
 #[test]
 fn test_lsp_autocomplete_explicit_type_annotation() {

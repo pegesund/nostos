@@ -36,6 +36,9 @@ pub struct NostosLanguageServer {
     file_errors: DashMap<Uri, Vec<Diagnostic>>,
     /// Root path of the workspace
     root_path: Mutex<Option<PathBuf>>,
+    /// Workspace folders with Nostos files that are not loaded, because one
+    /// server has one project
+    ignored_folders: Mutex<Vec<String>>,
     /// Flag to prevent double initialization
     initializing: AtomicBool,
     /// Files that have been modified but not yet compiled (dirty)
@@ -59,6 +62,7 @@ impl NostosLanguageServer {
             documents: DashMap::new(),
             file_errors: DashMap::new(),
             root_path: Mutex::new(None),
+            ignored_folders: Mutex::new(Vec::new()),
             initializing: AtomicBool::new(false),
             dirty_files: DashMap::new(),
             check_generation: AtomicU64::new(0),
@@ -215,6 +219,23 @@ impl NostosLanguageServer {
 
         // Send custom notification (after all locks are released)
         self.client.send_notification::<FileStatusNotification>(params).await;
+    }
+
+    /// Whether a workspace folder has Nostos files that are not loaded. A folder
+    /// inside the project root is loaded with it.
+    fn is_ignored_project(&self, folder: &Uri) -> bool {
+        let Some(path) = folder.to_file_path() else { return false };
+        let root = self.root_path.lock().unwrap();
+        !root.as_ref().is_some_and(|root| path.starts_with(root)) && Self::has_nostos_files(&path)
+    }
+
+    fn has_nostos_files(directory: &std::path::Path) -> bool {
+        let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+        let (directories, files): (Vec<_>, Vec<_>) = entries
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .partition(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+        files.iter().any(|file| file.path().extension().is_some_and(|ext| ext == "nos"))
+            || directories.iter().any(|directory| Self::has_nostos_files(&directory.path()))
     }
 
     /// Check a file for errors without modifying the live compiler state.
@@ -721,6 +742,14 @@ impl LanguageServer for NostosLanguageServer {
             trace!("Workspace root: {:?}", path);
             *self.root_path.lock().unwrap() = Some(path);
         }
+        *self.ignored_folders.lock().unwrap() = params
+            .workspace_folders
+            .iter()
+            .flatten()
+            .skip(1)
+            .filter(|folder| self.is_ignored_project(&folder.uri))
+            .map(|folder| folder.name.clone())
+            .collect();
 
         info!("initialize() returning response (engine will init lazily)");
 
@@ -832,6 +861,16 @@ impl LanguageServer for NostosLanguageServer {
 
         // Get path before any await - must not hold MutexGuard across await
         let path_opt = self.root_path.lock().unwrap().clone();
+
+        let ignored_folders = std::mem::take(&mut *self.ignored_folders.lock().unwrap());
+        if !ignored_folders.is_empty() {
+            let msg = format!(
+                "Nostos uses only the first folder in the workspace. Files in {} are not checked as a project. Open each project in its own window.",
+                ignored_folders.join(", ")
+            );
+            warn!("{}", msg);
+            self.client.show_message(MessageType::WARNING, &msg).await;
+        }
 
         // Do the heavy engine initialization in a blocking thread pool
         // This prevents blocking the async message loop
