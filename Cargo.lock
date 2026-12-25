@@ -2293,6 +2293,7 @@ dependencies = [
  "reedline",
  "serde_json",
  "signal-hook",
+ "tempfile",
  "tokio",
  "ureq",
 ]

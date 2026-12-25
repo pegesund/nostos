@@ -1476,6 +1476,9 @@ pub struct Compiler {
     /// to improve "module not found" errors by pointing at sibling .nos
     /// files that would be picked up in project (directory) mode.
     pub single_file_dir: Option<std::path::PathBuf>,
+    /// The `--entry` argument that runs the single file in project mode, for
+    /// the same error. None when project mode runs the file by default.
+    pub single_file_entry: Option<String>,
 
     // === Performance indexes (O(1) lookups instead of O(n) iterations) ===
     /// Base function name -> all function keys with that base name
@@ -1923,6 +1926,7 @@ impl Compiler {
             file_id_sources: HashMap::new(),
             file_id_modules: HashMap::new(),
             single_file_dir: None,
+            single_file_entry: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
             function_prefixes: HashSet::new(),
@@ -2697,6 +2701,7 @@ impl Compiler {
             file_id_sources: HashMap::new(),
             file_id_modules: HashMap::new(),
             single_file_dir: None,
+            single_file_entry: None,
             functions_by_base: HashMap::new(),
             function_variants: HashMap::new(),
             function_prefixes: HashSet::new(),
@@ -33976,10 +33981,13 @@ impl Compiler {
                 if let Some(dir) = &self.single_file_dir {
                     let sibling = dir.join(format!("{}.nos", first_segment));
                     if sibling.is_file() {
+                        let entry = self.single_file_entry.as_ref()
+                            .map(|e| format!(" --entry {}", e))
+                            .unwrap_or_default();
                         return Err(CompileError::TypeError {
                             message: format!(
-                                "module `{}` not found: `{}.nos` exists in the same directory, but compiling a single file does not include sibling files. Run the directory instead: nostos {}",
-                                module_path, first_segment, dir.display()),
+                                "module `{}` not found: `{}.nos` exists in the same directory, but compiling a single file does not include sibling files. Run the directory instead: nostos {}{}",
+                                module_path, first_segment, dir.display(), entry),
                             span: use_stmt.span,
                         });
                     }
