@@ -1099,6 +1099,8 @@ printUsage() = {
 
 main() = {
     # Env.args() = [interpreter, script, ...user args]
+    # Arguments after `--` are never read as options of nostos:
+    # nostos wc.nos -- --help
     args = Env.args()
 
     if args.length() < 3 then {

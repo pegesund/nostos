@@ -1247,7 +1247,7 @@ Env.setCwd("/tmp")
 home = Env.home()  # Some("/home/user")
 
 # Get command-line arguments
-args = Env.args()  # ["arg1", "arg2", ...]
+args = Env.args()  # [interpreter, script, "arg1", "arg2", ...]
 
 # Get platform name
 platform = Env.platform()  # "linux", "macos", or "windows"

@@ -162,6 +162,15 @@ pub type MailboxSender = mpsc::UnboundedSender<ThreadSafeValue>;
 /// Type for process mailbox receiver.
 pub type MailboxReceiver = mpsc::UnboundedReceiver<ThreadSafeValue>;
 
+/// What `Env.args` returns, when it is not the arguments of the process.
+static PROGRAM_ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Set what `Env.args` returns: the interpreter, the script and the arguments
+/// of the program, without the options that are for the interpreter.
+pub fn set_program_args(args: Vec<String>) {
+    let _ = PROGRAM_ARGS.set(args);
+}
+
 /// Handle for a threaded evaluation, allowing independent cancellation.
 pub struct ThreadedEvalHandle {
     /// Channel receiver for the result.
@@ -16059,7 +16068,8 @@ impl AsyncVM {
             name: "Env.args".to_string(),
             arity: 0,
             func: Box::new(|_args, heap| {
-                let args: Vec<GcValue> = std::env::args()
+                let args = PROGRAM_ARGS.get().cloned().unwrap_or_else(|| std::env::args().collect());
+                let args: Vec<GcValue> = args.into_iter()
                     .map(|a| GcValue::String(heap.alloc_string(a)))
                     .collect();
                 Ok(GcValue::List(heap.make_list(args)))
