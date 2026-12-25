@@ -1357,6 +1357,10 @@ pub struct Compiler {
     /// Type parameter bindings for current monomorphization: T -> Sum
     /// Used to substitute type parameters with concrete types in expressions
     current_type_bindings: HashMap<String, nostos_types::Type>,
+    /// The `outer_type_params` of the function being compiled. In the methods
+    /// of `Pack[Elem]: Desc when Elem: Desc`, the type of `self` is written
+    /// `Pack[z]`, so an annotation `y: Elem` has to mean `Z`.
+    outer_type_params: HashMap<String, String>,
     /// Loop context stack for break/continue
     loop_stack: Vec<LoopContext>,
     /// Enclosing try scopes in the CURRENT function being compiled (see TryScopeInfo).
@@ -1886,6 +1890,7 @@ impl Compiler {
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
+            outer_type_params: HashMap::new(),
             loop_stack: Vec::new(),
             try_scopes: Vec::new(),
             block_depth: 0,
@@ -2661,6 +2666,7 @@ impl Compiler {
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
+            outer_type_params: HashMap::new(),
             loop_stack: Vec::new(),
             try_scopes: Vec::new(),
             block_depth: 0,
@@ -3550,6 +3556,7 @@ impl Compiler {
                     decorators: vec![],
                     name: Spanned::new(name.clone(), Span::default()),
                     type_params: vec![],
+                    outer_type_params: Default::default(),
                     clauses: vec![FnClause {
                         params: fn_params,
                         guard: None,
@@ -4387,6 +4394,7 @@ impl Compiler {
                     span: Span::default(),
                 },
                 type_params: vec![],
+                outer_type_params: Default::default(),
                 clauses: vec![FnClause {
                     params: fn_params,
                     guard: None,
@@ -8678,10 +8686,35 @@ impl Compiler {
         current
     }
 
+    /// The type that `name` stands for in the current module.
+    fn visible_type(&self, name: &str) -> Option<&TypeInfo> {
+        self.types.get(&self.qualify_name(name))
+            .or_else(|| self.imports.get(name).and_then(|n| self.types.get(n)))
+            .or_else(|| self.types.get(name))
+    }
+
+    /// Give each type parameter with a longer name a letter of its own, which
+    /// neither a one-letter name in `names` nor a type uses.
+    fn add_type_param_letters(&self, letters: &mut HashMap<String, String>, names: &[String]) {
+        for name in names.iter().filter(|n| n.len() > 1) {
+            let free = ('A'..='Z').rev().map(|c| c.to_string()).find(|c| {
+                !letters.values().any(|l| l == c)
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case(c))
+                    && self.visible_type(c).is_none()
+            });
+            if let (false, Some(letter)) = (letters.contains_key(name), free) {
+                letters.insert(name.clone(), letter);
+            }
+        }
+    }
+
     fn type_expr_name(&self, ty: &nostos_syntax::TypeExpr) -> String {
         match ty {
             nostos_syntax::TypeExpr::Name(ident) => {
                 let name = &ident.node;
+                if let Some(letter) = self.outer_type_params.get(name) {
+                    return letter.clone();
+                }
                 // Skip built-in types and type params.
                 // Type params include:
                 //   - Single-letter params (both lowercase 'a' and uppercase 'T')
@@ -8942,6 +8975,7 @@ impl Compiler {
             decorators: vec![],
             name: Spanned::new("__module_init__".to_string(), Span::default()),
             type_params: vec![],
+            outer_type_params: Default::default(),
             clauses: vec![FnClause {
                 params: vec![],
                 guard: None,
@@ -10067,13 +10101,17 @@ impl Compiler {
                 // A single uppercase letter is a type parameter ONLY if it's not
                 // a known concrete type (e.g., user-defined types A, B, C).
                 // Also check imports: "A" might be imported as "Types.A" via `use Types.*`
+                // A longer name is a type parameter if the candidate declares it.
                 let is_type_param = cand_type.len() == 1
                     && cand_type.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
                     && !self.types.contains_key(cand_type.as_str())
                     && !self.type_defs.contains_key(cand_type.as_str())
                     && !self.imports.get(cand_type.as_str())
                         .map(|q| self.types.contains_key(q))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    || self.fn_asts.get(candidate).is_some_and(|def| {
+                        def.type_params.iter().any(|p| p.name.node == *cand_type)
+                    });
 
                 if *cand_type == "_" || is_type_param {
                     // Wildcard or type parameter accepts anything
@@ -11889,6 +11927,13 @@ impl Compiler {
     }
 
     fn compile_fn_def_dbg_inner(&mut self, def: &FnDef) -> Result<(), CompileError> {
+        let saved = std::mem::replace(&mut self.outer_type_params, def.outer_type_params.clone());
+        let r = self.compile_fn_def_with_outer_type_params(def);
+        self.outer_type_params = saved;
+        r
+    }
+
+    fn compile_fn_def_with_outer_type_params(&mut self, def: &FnDef) -> Result<(), CompileError> {
         // Templates are compile-time functions - don't compile them to bytecode
         // They will be expanded during compilation when called
         if def.is_template {
@@ -23352,6 +23397,8 @@ impl Compiler {
             name_without_sig.to_string()
         };
         specialized_def.name = Spanned::new(local_name, fn_def.name.span);
+        let type_param_names: Vec<String> = fn_def.type_params.iter().map(|p| p.name.node.clone()).collect();
+        self.add_type_param_letters(&mut specialized_def.outer_type_params, &type_param_names);
         specialized_def.type_params.clear(); // No longer polymorphic
 
         // Build type param substitution map by recursively matching parameter annotations
@@ -23700,6 +23747,8 @@ impl Compiler {
             name_without_sig.to_string()
         };
         specialized_def.name = Spanned::new(local_name, fn_def.name.span);
+        let type_param_names: Vec<String> = fn_def.type_params.iter().map(|p| p.name.node.clone()).collect();
+        self.add_type_param_letters(&mut specialized_def.outer_type_params, &type_param_names);
         specialized_def.type_params.clear(); // No longer polymorphic
 
         // Build type param substitution map from declared type params and explicit type args
@@ -33824,6 +33873,7 @@ impl Compiler {
                 decorators: fn_decorators.get(name).cloned().unwrap_or_default(),
                 name: Spanned::new(local_name.to_string(), span),
                 type_params: fn_type_params_map.get(name).cloned().unwrap_or_default(),
+                outer_type_params: Default::default(),
                 clauses: clauses.clone(),
                 is_template: false,
                 span,

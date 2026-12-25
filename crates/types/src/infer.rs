@@ -340,6 +340,8 @@ pub struct InferCtx<'a> {
     /// Type parameters currently in scope (from function type parameters like [T: Hash]).
     /// Used by type_from_ast to distinguish type parameters from named types.
     current_type_params: HashSet<String>,
+    /// The `outer_type_params` of the functions being inferred.
+    outer_type_params: HashMap<String, String>,
     /// Trait constraints for type parameters in scope (e.g., "T" -> ["Sizeable", "Show"]).
     /// Used by unify_types to propagate trait bounds when creating fresh vars for TypeParams.
     current_type_param_constraints: HashMap<String, Vec<String>>,
@@ -591,6 +593,7 @@ impl<'a> InferCtx<'a> {
             unannotated_param_vars: HashMap::new(),
             unresolved_type_params: Vec::new(),
             current_type_params: HashSet::new(),
+            outer_type_params: HashMap::new(),
             current_type_param_constraints: HashMap::new(),
             solve_completed: false,
             deferred_has_trait: Vec::new(),
@@ -8153,6 +8156,8 @@ impl<'a> InferCtx<'a> {
                 if type_params.contains(name) {
                     return Type::TypeParam(name.clone());
                 }
+                let letter = self.outer_type_params.get(name).cloned();
+                let name = letter.as_ref().unwrap_or(name);
                 match name.as_str() {
                     // Integer types
                     "Int" | "PgConn" => Type::Int,
@@ -12349,6 +12354,8 @@ impl<'a> InferCtx<'a> {
 
         // Set type parameters in scope (e.g., [T: Hash] -> {"T"})
         // Also track their trait constraints for propagation into lambdas
+        let saved_outer_type_params = self.outer_type_params.clone();
+        self.outer_type_params.extend(func.outer_type_params.clone());
         let saved_type_params = std::mem::take(&mut self.current_type_params);
         let saved_type_param_constraints = std::mem::take(&mut self.current_type_param_constraints);
         for tp in &func.type_params {
@@ -12920,6 +12927,7 @@ impl<'a> InferCtx<'a> {
 
         // Restore previous current function and type parameters
         self.current_function = saved_current;
+        self.outer_type_params = saved_outer_type_params;
         self.current_type_params = saved_type_params;
         self.current_type_param_constraints = saved_type_param_constraints;
 

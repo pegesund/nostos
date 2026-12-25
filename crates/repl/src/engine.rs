@@ -21253,6 +21253,70 @@ mod lsp_integration_tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn test_multi_letter_type_params_in_repl_inputs() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        let eval = |engine: &mut ReplEngine, input: &str| {
+            engine.eval(input).unwrap_or_else(|e| panic!("{}: {}", input, e)).trim().to_string()
+        };
+        for input in [
+            "type Pack[Elem] = Pack(Elem)",
+            "trait Desc\n  desc(self) -> String\nend",
+            "Int: Desc\n  desc(self) = \"int\"\nend",
+            "Pack[Elem]: Desc when Elem: Desc\n  desc(self) = match self { Pack(x) -> \"pack \" ++ x.desc() }\nend",
+            "label[Elem](x: Elem) -> String = \"old\"",
+        ] {
+            eval(&mut engine, input);
+        }
+        assert_eq!(eval(&mut engine, "Pack(3).desc()"), "\"pack int\"");
+        assert_eq!(eval(&mut engine, "label(1)"), "\"old\"");
+
+        // A new type with the parameter's initial changes nothing, and a
+        // redefinition replaces the function.
+        eval(&mut engine, "type E = E1 | E2");
+        assert_eq!(eval(&mut engine, "Pack(4).desc()"), "\"pack int\"");
+        eval(&mut engine, "label[Elem](x: Elem) -> String = \"new\"");
+        assert_eq!(eval(&mut engine, "label(1)"), "\"new\"");
+        assert_eq!(eval(&mut engine, "label(E1)"), "\"new\"");
+
+        let info = engine.get_info("Pack");
+        assert!(info.contains("Pack[Elem]") && info.contains("Pack(Elem)"), "{}", info);
+    }
+
+    #[test]
+    fn test_multi_letter_type_param_annotation_in_impl_body() {
+        let shapes = "pub type Pack[Elem] = Pack(Elem)\n\n\
+            pub trait Desc\n  desc(self) -> String\nend\n\n\
+            pub type Leaf = Leaf(Int)\n\n\
+            Leaf: Desc\n  desc(self) = \"leaf\"\nend\n\n\
+            Pack[Elem]: Desc when Elem: Desc\n  \
+            desc(self) = match self { Pack(x) -> { y: Elem = x; y.desc() } }\nend\n";
+        let main = "use shapes.*\n\nmain() = Pack(Leaf(1)).desc()\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nostos.toml"), "[project]\nname = \"test\"\n").unwrap();
+        std::fs::write(dir.path().join("shapes.nos"), shapes).unwrap();
+        std::fs::write(dir.path().join("main.nos"), main).unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let errors = |engine: &ReplEngine| -> Vec<String> {
+            engine.get_all_compile_status().into_iter()
+                .filter(|(_, status)| status.starts_with("Error"))
+                .map(|(name, status)| format!("{}: {}", name, status))
+                .collect()
+        };
+        assert_eq!(errors(&engine), Vec::<String>::new());
+
+        let edited = shapes.replace("\"leaf\"", "\"green leaf\"");
+        engine.check_module_compiles("shapes", &edited).unwrap();
+        engine.recompile_module_with_content("shapes", &edited).unwrap();
+        assert_eq!(errors(&engine), Vec::<String>::new());
+        engine.check_module_compiles("main", &main.replace("Leaf(1)", "Leaf(2)")).unwrap();
+        assert!(engine.check_module_compiles("main", &main.replace("Leaf(1)", "2.5")).is_err());
+    }
+
     fn create_temp_dir(name: &str) -> std::path::PathBuf {
         let temp_dir = std::env::temp_dir().join(format!("nostos_lsp_test_{}_{}", name, std::process::id()));
         std::fs::create_dir_all(&temp_dir).unwrap();

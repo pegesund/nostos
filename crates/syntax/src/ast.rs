@@ -240,6 +240,10 @@ pub struct FnDef {
     pub name: Ident,
     /// Type parameters with optional trait bounds: `[T: Hash, U]`
     pub type_params: Vec<TypeParam>,
+    /// Type parameters that annotations can use although `type_params` does
+    /// not list them, with the letter that stands for each: those of the impl
+    /// around a method, and those that a specialised copy no longer declares.
+    pub outer_type_params: std::collections::HashMap<String, String>,
     pub clauses: Vec<FnClause>,
     /// Whether this is a template (compile-time) function
     pub is_template: bool,

@@ -3207,6 +3207,7 @@ impl Compiler {
                     decorators: vec![],
                     name: Ident { node: format!("__bindcheck_{}", local_name), span: binding.span },
                     type_params: vec![],
+                    outer_type_params: Default::default(),
                     clauses: vec![FnClause {
                         params: vec![],
                         guard: None,
@@ -3282,6 +3283,7 @@ impl Compiler {
                     decorators: vec![],
                     name: Ident { node: format!("__mvarcheck_{}", local_name), span: mvar_def.name.span },
                     type_params: vec![],
+                    outer_type_params: Default::default(),
                     clauses: vec![FnClause {
                         params: vec![],
                         guard: None,

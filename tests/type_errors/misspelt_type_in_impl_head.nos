@@ -1,0 +1,13 @@
+# expect_error: expected `Itn`, found `Int`
+# An unknown name in an impl head is not a type parameter.
+trait Desc
+  desc(self) -> String
+end
+
+type Pack[Elem] = Pack(Elem)
+
+Pack[Itn]: Desc
+  desc(self) = match self { Pack(x) -> show(x + 1) }
+end
+
+main() = Pack(1).desc()

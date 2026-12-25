@@ -335,7 +335,72 @@ impl Compiler {
         self.compile_trait_impl_inner(impl_def, false)
     }
 
+    /// The impl with letters for its longer type parameter names, and which
+    /// letter each name got: only single letters are type variables in the
+    /// signatures built from it. An impl with none is returned as it is.
+    fn with_type_param_letters(&self, impl_def: &TraitImpl) -> (TraitImpl, HashMap<String, String>) {
+        let mut lettered = impl_def.clone();
+        let mut letters = HashMap::new();
+        let (type_name, args): (_, &[TypeExpr]) = match &impl_def.ty {
+            TypeExpr::Name(name) => (&name.node, &[]),
+            TypeExpr::Generic(name, args) => (&name.node, args),
+            _ => return (lettered, letters),
+        };
+        // A type of that name takes precedence, as in `Pack[Item]: Desc`.
+        let mut names: Vec<String> = self.visible_type(type_name)
+            .map(|t| t.type_param_names.iter().filter(|n| self.visible_type(n).is_none()).cloned().collect())
+            .unwrap_or_default();
+        names.extend(impl_def.when_clause.iter().map(|(name, _)| name.node.clone()));
+        if names.iter().all(|n| n.len() == 1) {
+            return (lettered, letters);
+        }
+
+        // The letters that the signatures already use are taken.
+        let mut types: Vec<TypeExpr> = args.to_vec();
+        for clause in impl_def.methods.iter().flat_map(|m| &m.clauses) {
+            types.extend(clause.params.iter().filter_map(|p| p.ty.clone()).chain(clause.return_type.clone()));
+        }
+        for method in self.resolve_trait_info(&impl_def.trait_name.node).iter().flat_map(|t| &t.methods) {
+            let params = method.param_types.iter().map(|(_, ty)| ty);
+            types.extend(params.chain([&method.return_type]).map(|ty| Self::parse_type_string_to_type_expr(ty)));
+        }
+        names.extend(('a'..='z').chain('A'..='Z').map(|c| c.to_string()).filter(|c| {
+            let letter = HashMap::from([(c.clone(), nostos_types::Type::Unit)]);
+            types.iter().any(|ty| self.type_expr_contains_type_param(ty, &letter))
+        }));
+        self.add_type_param_letters(&mut letters, &names);
+
+        lettered.ty = self.substitute_type_params(&impl_def.ty, &letters);
+        for (name, _) in &mut lettered.when_clause {
+            if let Some(letter) = letters.get(&name.node) {
+                name.node = letter.clone();
+            }
+        }
+        for method in &mut lettered.methods {
+            for clause in &mut method.clauses {
+                let param_types = clause.params.iter_mut().filter_map(|p| p.ty.as_mut());
+                for ty in param_types.chain(&mut clause.return_type) {
+                    *ty = self.substitute_type_params(ty, &letters);
+                }
+            }
+            method.outer_type_params = letters.clone();
+        }
+        (lettered, letters)
+    }
+
+    /// The type variables that stand for a type definition's parameters.
+    fn type_var_names(&self, td: &TypeDef, letters: &HashMap<String, String>) -> Vec<String> {
+        let mut letters = letters.clone();
+        self.add_type_param_letters(&mut letters, &td.type_param_names());
+        td.type_params.iter()
+            .map(|p| letters.get(&p.name.node).unwrap_or(&p.name.node).to_lowercase())
+            .collect()
+    }
+
     pub(super) fn compile_trait_impl_inner(&mut self, impl_def: &TraitImpl, register_only: bool) -> Result<(), CompileError> {
+        let source_impl = impl_def;
+        let (lettered_impl, letters) = self.with_type_param_letters(source_impl);
+        let impl_def = &lettered_impl;
         // Get the type name from the type expression
         // Use unqualified name for method names (compile_fn_def will add module prefix)
         // Use qualified name for type_traits registration and param_types
@@ -429,9 +494,7 @@ impl Compiler {
                 Some(format!("{}[{}]", unqualified_type_name, params.join(", ")))
             } else {
                 type_def_for_impl.map(|td| {
-                    let vars: Vec<String> = td.type_params.iter()
-                        .map(|p| p.name.node.to_lowercase())
-                        .collect();
+                    let vars = self.type_var_names(td, &letters);
                     format!("{}[{}]", unqualified_type_name, vars.join(", "))
                 })
             }
@@ -443,7 +506,11 @@ impl Compiler {
         // method FnDefs below without holding a borrow of self.type_defs.
         let impl_type_param_names: Vec<nostos_syntax::ast::Ident> = if impl_type_is_generic {
             type_def_for_impl
-                .map(|td| td.type_params.iter().map(|p| p.name.clone()).collect())
+                .map(|td| {
+                    td.type_params.iter().zip(self.type_var_names(td, &letters))
+                        .map(|(p, var)| Spanned::new(var, p.name.span))
+                        .collect()
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -534,7 +601,7 @@ impl Compiler {
 
         // Check that impl method signatures match the trait definition
         if let Some(trait_info) = self.resolve_trait_info(&trait_name).cloned() {
-            for impl_method in &impl_def.methods {
+            for impl_method in &source_impl.methods {
                 let method_name = impl_method.name.node.as_str();
                 if let Some(trait_method) = trait_info.methods.iter().find(|m| m.name == method_name) {
                     if let Some(clause) = impl_method.clauses.first() {
@@ -907,9 +974,7 @@ impl Compiler {
                                     .or_else(|| self.type_defs.get(resolved_ret.as_str()));
                                 if let Some(td) = ret_td {
                                     if !td.type_params.is_empty() {
-                                        let vars: Vec<String> = td.type_params.iter()
-                                            .map(|p| p.name.node.to_lowercase())
-                                            .collect();
+                                        let vars = self.type_var_names(td, &letters);
                                         resolved_ret = format!("{}[{}]", resolved_ret, vars.join(", "));
                                     }
                                 }
@@ -1128,9 +1193,7 @@ impl Compiler {
                                 .or_else(|| self.type_defs.get(resolved_ret.as_str()));
                             if let Some(td) = td {
                                 if !td.type_params.is_empty() {
-                                    let vars: Vec<String> = td.type_params.iter()
-                                        .map(|p| p.name.node.to_lowercase())
-                                        .collect();
+                                    let vars = self.type_var_names(td, &letters);
                                     resolved_ret = format!("{}[{}]", resolved_ret, vars.join(", "));
                                 }
                             }
@@ -1433,6 +1496,7 @@ impl Compiler {
                             decorators: vec![],
                             name: Spanned::new(fn_def_name.clone(), trait_method.name.span),
                             type_params: vec![],
+                            outer_type_params: Default::default(),
                             clauses: vec![clause],
                             is_template: false,
                             span: trait_method.span,
@@ -1557,7 +1621,7 @@ impl Compiler {
                 type_name: qualified_type_name.clone(),
                 trait_name: trait_name.clone(),
                 method_names,
-                constraints: impl_def.when_clause.iter()
+                constraints: source_impl.when_clause.iter()
                     .map(|(n, cs)| (n.node.clone(), cs.iter().map(|c| c.node.clone()).collect()))
                     .collect(),
             };

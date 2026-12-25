@@ -1,0 +1,18 @@
+# expect: pack leaf1, pack e, leaf2/e, e/leaf2, bool, generic leaf3, 5
+# Generic types, functions and impls with type parameter names of several
+# letters, used across modules.
+use shapes.*
+use impls.*
+
+main() = {
+  d = Duo(l: Leaf(2), r: E1)
+  [
+    Pack(Leaf(1)).desc(),
+    Pack(E1).desc(),
+    d.desc(),
+    swapSides(d).desc(),
+    noise(true),
+    noise(Leaf(3)),
+    show(unpack(Pack(4)) + 1)
+  ].join(", ")
+}

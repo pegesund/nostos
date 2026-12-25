@@ -1,0 +1,17 @@
+pub type Pack[Elem] = Pack(Elem)
+pub type Duo[Left, Later] = { l: Left, r: Later }
+pub type Leaf = Leaf(Int)
+
+pub trait Desc
+  desc(self) -> String
+end
+
+Leaf: Desc
+  desc(self) = match self { Leaf(n) -> "leaf" ++ show(n) }
+end
+
+pub noise[Item: Desc](x: Item) -> String = "generic " ++ x.desc()
+pub noise(x: Bool) -> String = "bool"
+
+pub swapSides[Left, Later](d: Duo[Left, Later]) -> Duo[Later, Left] = Duo(l: d.r, r: d.l)
+pub unpack[Elem](p: Pack[Elem]) -> Elem = match p { Pack(x) -> x }

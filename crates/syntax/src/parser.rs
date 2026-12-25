@@ -1317,6 +1317,7 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
                                                             span: to_span(span.clone()),
                                                             name: fn_name,
                                                             type_params: vec![],
+                                                            outer_type_params: Default::default(),
                                                             clauses: vec![clause],
                                                             is_template: false,
                                                         };
@@ -2202,6 +2203,7 @@ fn fn_def() -> impl Parser<Token, FnDef, Error = Simple<Token>> + Clone {
                 span: to_span(span),
                 name,
                 type_params,
+                outer_type_params: Default::default(),
                 clauses: vec![clause],
                 is_template: false,
             }
@@ -2241,6 +2243,7 @@ fn template_def() -> impl Parser<Token, FnDef, Error = Simple<Token>> + Clone {
                 span: to_span(span),
                 name,
                 type_params,
+                outer_type_params: Default::default(),
                 clauses: vec![clause],
                 is_template: true,
             }
@@ -2658,6 +2661,7 @@ fn trait_impl() -> impl Parser<Token, TraitImpl, Error = Simple<Token>> + Clone 
                 span: to_span(span),
                 name,
                 type_params,
+                outer_type_params: Default::default(),
                 clauses: vec![clause],
                 is_template: false,
             }

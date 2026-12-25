@@ -1,0 +1,33 @@
+# expect: int, int, 1
+# Annotations in a body can use the declared type parameters.
+trait Desc
+  desc(self) -> String
+end
+
+Int: Desc
+  desc(self) = "int"
+end
+
+type Pack[Elem] = Pack(Elem)
+
+# Without a when clause.
+Pack[Elem]: Desc
+  desc(self) = match self {
+    Pack(x) -> {
+      y: Elem = x
+      show(y)
+    }
+  }
+end
+
+one[Elem: Desc](x: Elem) -> String = {
+  y: Elem = x
+  y.desc()
+}
+
+many[Elem: Desc](xs: List[Elem]) -> String = {
+  ys: List[Elem] = xs
+  ys.map((y: Elem) => y.desc()).join(",")
+}
+
+main() = [one(1), many([1]), Pack(1).desc()].join(", ")
