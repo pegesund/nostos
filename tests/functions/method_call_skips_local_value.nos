@@ -1,0 +1,77 @@
+# expect: [17, 13, 9, 8, 10, 12, 8, 7, 11, 8, 13, 6, 23, 6]
+# `x.f()` skips a parameter, a binding, a `var`, a pattern variable or a
+# captured variable named `f` that holds no function.
+type Box = { v: Int }
+type Size = Int
+
+double(x) = x * 2
+grow(b: Box, n: Int) = Box(b.v + n)
+minus(a, b = 2) = a - b
+mix(a, x: Int, y: Int) = a + x * y
+
+typedParam(head: Int, xs: List[Int]) = xs.head() + head
+listParam(xs: List[Int], sum: List[Int]) = xs.sum() + sum.sum()
+patternBound(p: (Int, List[Int])) = match p { (head, xs) -> xs.tail().head() + head }
+tailPosition(xs: List[Int], head: Int) = xs.head()
+aliasParam(double: Size) = 5.double() + double
+
+captured() = {
+    head = 1
+    [[10], [2]].map(x => x.head() + head).fold(-1, (a, b) => a + b)
+}
+
+capturedStdlib() = {
+    last = 1
+    [[5], [2]].map(x => x.last() + last).fold(0, (a, b) => a + b)
+}
+
+mutable() = {
+    var sum = 0
+    sum = sum + [1, 2, 3].sum()
+    sum = sum + 4
+    sum
+}
+
+moduleFunction() = {
+    double = 2
+    5.double() + double
+}
+
+chain() = {
+    grow = 3
+    Box(1).grow(grow).grow(grow).v
+}
+
+defaultArgument() = {
+    minus = 8
+    5.minus() + minus
+}
+
+namedArgument() = {
+    mix = 0
+    2.mix(y: 2, x: 3) + mix
+}
+
+insideClosure() = {
+    head = 1
+    xs = [1, 2, 3]
+    f = () => xs.head() + xs.tail().head() + head * 3
+    f()
+}
+
+recordLocal() = {
+    double = Box(3)
+    10.double() + double.v
+}
+
+optionLocal() = {
+    double = Some(3)
+    3.double()
+}
+
+main() = [
+    typedParam(7, [10]), captured(), capturedStdlib(), patternBound((6, [1, 2])),
+    mutable(), moduleFunction(), listParam([1, 2], [5]), chain(),
+    defaultArgument(), namedArgument(), tailPosition([aliasParam(3)], 9), insideClosure(),
+    recordLocal(), optionLocal()
+]

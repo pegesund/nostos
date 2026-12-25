@@ -1,0 +1,46 @@
+# expect: [100, 100, 101, 7, 50, 2, 100, 100, 101]
+# `x.f()` calls the local `f` when it holds a function or its type is
+# unknown, also where a global function is named `f`.
+type C = { v: Int }
+type Handler = (Int) -> Int
+
+half(c: C) = c.v
+third(xs: Option[Int]) = 100
+twice(x: Int) = x * 2
+
+unknownParam(x, half) = x.half()
+closureLocal(x) = {
+    half = y => 100
+    x.half()
+}
+patternReceiver(p, half) = match p { (a, b) -> a.half() + b }
+optionFunction(x, third) = x.third()
+aliasParam(half: Handler) = 5.half()
+otherReceiver() = {
+    twice = (x: Float) => x + 0.5
+    1.5.twice().toInt()
+}
+# Two uses of a polymorphic lambda or local function: one passes a function.
+lambdaUses() = {
+    g = (twice, call) => if call then 5.twice() else 0
+    g(3, false) + g(y => 100, true)
+}
+localFunctionUses() = {
+    g(twice, call) = if call then 5.twice() else 0
+    g(3, false) + g(y => 100, true)
+}
+# Two expansions of a template: one binds a function.
+template with(fn, v) = quote {
+    twice = ~v
+    5.twice() + ~fn.body
+}
+@with(3)
+numberExpansion() = 1
+@with(y => 100)
+functionExpansion() = 1
+
+main() = [
+    unknownParam(5, y => 100), closureLocal(5), patternReceiver((5, 1), y => 100),
+    optionFunction(5, y => 7), aliasParam(y => 50), otherReceiver(),
+    lambdaUses(), localFunctionUses(), functionExpansion()
+]

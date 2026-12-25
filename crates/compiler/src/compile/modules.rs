@@ -905,6 +905,7 @@ impl Compiler {
                 .map(|(span, ty)| (span, ctx.apply_full_subst(&ty)))
                 .collect();
             self.inferred_expr_types.extend(stdlib_expr_types);
+            self.inferred_method_named_like_value.extend(std::mem::take(&mut ctx.method_named_like_value));
 
             // Apply full substitution (including TypeParam resolution) only to stdlib signatures
             for (fn_name, fn_type) in self.pending_fn_signatures.iter_mut() {
@@ -1694,6 +1695,7 @@ impl Compiler {
                 })
                 .collect();
             self.inferred_expr_types.extend(user_expr_types);
+            self.inferred_method_named_like_value.extend(std::mem::take(&mut ctx.method_named_like_value));
 
             // Transfer implicit conversions from inference context.
             // These map expression Span -> conversion function name (e.g., "tensorFromList").
@@ -2982,7 +2984,7 @@ impl Compiler {
                         let inferred = self.fn_asts.get(fn_name).cloned()
                             .and_then(|fn_ast| self.try_hm_inference(&fn_ast).0);
 
-                        if let Some((inferred_sig, _expr_types)) = inferred {
+                        if let Some((inferred_sig, _expr_types, _)) = inferred {
                             // Keep the TYPED signature in step with the string on
                             // every successful re-inference (identity-preserving
                             // phase boundary).
@@ -3122,10 +3124,13 @@ impl Compiler {
 
             // Run type checking with full knowledge of all function signatures
             match self.type_check_fn(fn_ast_for_check, fn_name) {
-            Ok((resolved_types, trimmed_arities)) => {
+            Ok((resolved_types, trimmed_arities, method_named_like_value)) => {
                 // Collect resolved types from per-function inference
                 additional_expr_types.extend(resolved_types);
                 self.inferred_trimmed_arities.extend(trimmed_arities);
+                for (span, holds_no_function) in method_named_like_value.into_iter().flatten() {
+                    self.inferred_method_named_like_value.entry(span).or_insert(holds_no_function);
+                }
             }
             Err(e) => {
                 // Report type errors - only filter truly spurious ones from inference limitations

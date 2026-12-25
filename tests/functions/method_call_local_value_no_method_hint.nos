@@ -1,0 +1,4 @@
+# expect_error: did you mean: length?
+# The error for a skipped local suggests the methods with a similar name.
+f(lenght: Int) = "abc".lenght()
+main() = f(1)

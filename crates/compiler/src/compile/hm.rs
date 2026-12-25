@@ -476,7 +476,7 @@ impl Compiler {
     /// Also returns resolved expression types for the function body.
     /// The error, when one is returned, comes with the span inference marked
     /// for it, if any.
-    pub(super) fn try_hm_inference(&mut self, def: &FnDef) -> (Option<(String, Vec<(Span, nostos_types::Type)>)>, Option<(String, nostos_types::TypeError, Option<Span>)>) {
+    pub(super) fn try_hm_inference(&mut self, def: &FnDef) -> (Option<(String, Vec<(Span, nostos_types::Type)>, HashMap<Span, bool>)>, Option<(String, nostos_types::TypeError, Option<Span>)>) {
         // Typed phase boundary: cleared here, set when inference succeeds via
         // the main path below. Storage sites take() it right after they store
         // the display string, under the same function key.
@@ -1257,10 +1257,11 @@ impl Compiler {
                     .map(|(span, ty)| (span, ctx.apply_full_subst(&ty)))
                     .filter(|(_, ty)| !matches!(ty, nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_)))
                     .collect();
+                let method_named_like_value = std::mem::take(&mut ctx.method_named_like_value);
                 return if bounds.is_empty() {
-                    (Some((type_sig, resolved_expr_types)), None)
+                    (Some((type_sig, resolved_expr_types, method_named_like_value)), None)
                 } else {
-                    (Some((format!("{} => {}", bounds.join(", "), type_sig), resolved_expr_types)), None)
+                    (Some((format!("{} => {}", bounds.join(", "), type_sig), resolved_expr_types, method_named_like_value)), None)
                 };
             }
         }
@@ -2054,7 +2055,7 @@ impl Compiler {
             })
             .collect();
 
-        (Some((sig, resolved_expr_types)), None)
+        (Some((sig, resolved_expr_types, std::mem::take(&mut ctx.method_named_like_value))), None)
     }
 
     /// Whether a solve error from per-function inference is noise from
@@ -2113,7 +2114,7 @@ impl Compiler {
     /// (e.g., "moduleB.main") which is used to prioritize same-module functions when
     /// resolving local names (to avoid cross-module conflicts when functions in different
     /// modules have the same local name but different arities).
-    pub fn type_check_fn(&self, def: &FnDef, qualified_name: &str) -> Result<(Vec<(Span, nostos_types::Type)>, HashMap<Span, usize>), CompileError> {
+    pub fn type_check_fn(&self, def: &FnDef, qualified_name: &str) -> Result<(Vec<(Span, nostos_types::Type)>, HashMap<Span, usize>, Option<HashMap<Span, bool>>), CompileError> {
         // Further errors from an earlier check of this function (a probe, or
         // the other pass) are replaced by this check's.
         self.extra_type_errors.borrow_mut().retain(|(name, _, _)| name != qualified_name);
@@ -3426,7 +3427,7 @@ impl Compiler {
             }
             // Inference failed with a suppressed error — constraints are incomplete,
             // so skip solve() and return empty resolved types.
-            return Ok((vec![], HashMap::new()));
+            return Ok((vec![], HashMap::new(), None));
                 }
             }
         } // close retry block
@@ -3474,7 +3475,7 @@ impl Compiler {
                 let resolved_expr_types: Vec<(nostos_syntax::Span, nostos_types::Type)> = ctx.take_expr_types()
                     .into_iter()
                     .collect();
-                return Ok((resolved_expr_types, std::mem::take(&mut ctx.trimmed_fn_arities)));
+                return Ok((resolved_expr_types, std::mem::take(&mut ctx.trimmed_fn_arities), Some(std::mem::take(&mut ctx.method_named_like_value))));
             }
             let e = _e;
             // Before returning the solve error, check for more specific errors that
@@ -3639,7 +3640,7 @@ impl Compiler {
             })
             .collect();
 
-        Ok((resolved_types, std::mem::take(&mut ctx.trimmed_fn_arities)))
+        Ok((resolved_types, std::mem::take(&mut ctx.trimmed_fn_arities), Some(std::mem::take(&mut ctx.method_named_like_value))))
     }
 
     /// Check if a NoSuchField error should be suppressed by consulting the type registry.
