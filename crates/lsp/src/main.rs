@@ -24,6 +24,8 @@ mod server;
 
 mod calls;
 mod position;
+mod rename;
+mod symbols;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {

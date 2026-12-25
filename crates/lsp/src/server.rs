@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use dashmap::DashMap;
 use log::{info, warn, debug, trace};
@@ -9,7 +9,8 @@ use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{ReplEngine, ReplConfig};
 use nostos_repl::inference;
-use crate::{calls, position};
+use crate::symbols::{Library, Project, SourceFile};
+use crate::{calls, position, rename};
 use tower_lsp_server::ls_types::notification::Notification;
 use tower_lsp_server::ls_types::{notification, request};
 
@@ -33,6 +34,10 @@ pub struct NostosLanguageServer {
     engine: Mutex<Option<ReplEngine>>,
     /// Map from URI to document content (for unsaved changes)
     documents: DashMap<Uri, String>,
+    /// The files that names have been looked up in, by the text they had
+    parsed_files: DashMap<Uri, Arc<SourceFile>>,
+    /// The project from the last request, which is used until a file changes
+    last_project: std::sync::Mutex<Option<ProjectSources>>,
     /// Map from URI to error diagnostics from recompile_file (to preserve when adding stale warnings)
     file_errors: DashMap<Uri, Vec<Diagnostic>>,
     /// Root path of the workspace
@@ -52,12 +57,33 @@ pub struct NostosLanguageServer {
     inlay_types: DashMap<Uri, (u64, Vec<(usize, usize, String)>)>,
 }
 
+/// The source files of the project, to look up names in.
+#[derive(Clone)]
+struct ProjectSources {
+    project: Arc<Project>,
+    /// The URI of each file in `project`
+    uris: Vec<Uri>,
+}
+
+/// An error with a message that the editor shows to the user.
+fn request_failed(message: String) -> tower_lsp_server::jsonrpc::Error {
+    /// `RequestFailed` in the LSP specification
+    const REQUEST_FAILED: i64 = -32803;
+    tower_lsp_server::jsonrpc::Error {
+        code: tower_lsp_server::jsonrpc::ErrorCode::ServerError(REQUEST_FAILED),
+        message: message.into(),
+        data: None,
+    }
+}
+
 impl NostosLanguageServer {
     pub fn new(client: Client) -> Self {
         Self {
             client,
             engine: Mutex::new(None),
             documents: DashMap::new(),
+            parsed_files: DashMap::new(),
+            last_project: std::sync::Mutex::new(None),
             file_errors: DashMap::new(),
             root_path: Mutex::new(None),
             initializing: AtomicBool::new(false),
@@ -105,6 +131,125 @@ impl NostosLanguageServer {
         root.and_then(|root| nostos_repl::project::module_name(&root, file_path))
             .or_else(|| file_path.file_stem().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "main".to_string())
+    }
+
+    /// What the standard library and builtins give the project.
+    fn library(&self, project: &Project) -> Option<Library> {
+        const BUILTIN_TYPES: [&str; 4] = ["HttpResponse", "HttpRequest", "ProcessInfo", "ExecResult"];
+        let engine_guard = self.engine.lock().unwrap();
+        let engine = engine_guard.as_ref()?;
+        let mut fields: std::collections::HashMap<String, Vec<(String, String)>> = Default::default();
+        for name in engine.get_types().iter().map(String::as_str).chain(BUILTIN_TYPES) {
+            let (module, ty) = name.rsplit_once('.').unwrap_or(("", name));
+            if project.is_module(module) || (module.is_empty() && !BUILTIN_TYPES.contains(&ty)) {
+                continue;
+            }
+            for field in engine.get_type_fields(name) {
+                let field = field.split(':').next().unwrap_or("").to_string();
+                fields.entry(field).or_default().push((module.to_string(), ty.to_string()));
+            }
+        }
+        Some(Library {
+            prelude: engine.get_imported_names(),
+            builtin_types: BUILTIN_TYPES.map(str::to_string).into(),
+            fields,
+        })
+    }
+
+    /// The files of the project, or `uri` alone when it is not in it, and the
+    /// index of `uri`. Open documents have the text that is in the editor.
+    fn project_sources(&self, uri: &Uri) -> Option<(ProjectSources, usize)> {
+        let root = self.root_path.lock().unwrap().clone();
+        let in_project = |uri: &Uri| {
+            let path = uri.to_file_path()?;
+            let module = nostos_repl::project::module_name(root.as_ref()?, &path)?;
+            Some((path.canonicalize().unwrap_or_else(|_| path.into_owned()), module))
+        };
+        let mut texts = vec![(uri.clone(), self.documents.get(uri)?.clone())];
+        let mut unread = Vec::new();
+        if let (Some(root), Some((path, module))) = (&root, in_project(uri)) {
+            // The module and text of each open file
+            let mut open = std::collections::HashMap::from([(path, (module, texts[0].1.clone()))]);
+            for document in self.documents.iter() {
+                if let Some((path, module)) = in_project(document.key()) {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = open.entry(path) {
+                        entry.insert((module, document.value().clone()));
+                        texts.push((document.key().clone(), document.value().clone()));
+                    }
+                }
+            }
+            let (paths, errors) = nostos_repl::project::readable_source_files(root);
+            unread = errors;
+            for path in paths {
+                let Some(uri) = Uri::from_file_path(&path) else { continue };
+                match open.get(&path.canonicalize().unwrap_or_else(|_| path.clone())) {
+                    // A link to an open file is another module with the same text
+                    Some((module, text)) => {
+                        if nostos_repl::project::module_name(root, &path).as_ref() != Some(module) {
+                            texts.push((uri, text.clone()));
+                        }
+                    }
+                    None => match std::fs::read_to_string(&path) {
+                        Ok(text) => texts.push((uri, text)),
+                        Err(e) => unread.push(format!("{}: {}", path.display(), e)),
+                    },
+                }
+            }
+            self.parsed_files.retain(|uri, _| texts.iter().any(|(u, _)| u == uri));
+        }
+        texts.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+
+        let files = self.parse_files(&texts);
+        let uris: Vec<Uri> = texts.into_iter().map(|(uri, _)| uri).collect();
+        let index = uris.iter().position(|u| u == uri)?;
+        let mut last = self.last_project.lock().unwrap();
+        if let Some(sources) = last.as_ref() {
+            let is_same = sources.uris == uris && sources.project.unread == unread
+                && sources.project.files.iter().zip(&files).all(|(a, b)| Arc::ptr_eq(a, b));
+            if is_same {
+                return Some((sources.clone(), index));
+            }
+        }
+        let mut project = Project::new(files);
+        project.unread = unread;
+        let sources = ProjectSources { project: Arc::new(project), uris };
+        *last = Some(sources.clone());
+        Some((sources, index))
+    }
+
+    /// The syntax trees of files, from before when the text is the same.
+    fn parse_files(&self, texts: &[(Uri, String)]) -> Vec<Arc<SourceFile>> {
+        let mut files: Vec<Option<Arc<SourceFile>>> = Vec::new();
+        for (uri, text) in texts {
+            let module = self.module_name_for_uri(uri);
+            let parsed = self.parsed_files.get(uri).map(|file| file.clone());
+            files.push(parsed.filter(|file| file.text == *text && file.module == module));
+        }
+        let missing: Vec<usize> = (0..files.len()).filter(|&i| files[i].is_none()).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let parsed = std::sync::Mutex::new(Vec::new());
+        let work = || {
+            while let Some(&i) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let (uri, text) = &texts[i];
+                let file = SourceFile::new(self.module_name_for_uri(uri), text.clone());
+                parsed.lock().unwrap().push((i, Arc::new(file)));
+            }
+        };
+        if missing.len() > 1 {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(missing.len());
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(work);
+                }
+            });
+        } else {
+            work();
+        }
+        for (i, file) in parsed.into_inner().unwrap() {
+            self.parsed_files.insert(texts[i].0.clone(), file.clone());
+            files[i] = Some(file);
+        }
+        files.into_iter().flatten().collect()
     }
 
     fn module_name_for_uri(&self, uri: &Uri) -> String {
@@ -2008,38 +2153,15 @@ impl LanguageServer for NostosLanguageServer {
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
         let uri = &params.text_document.uri;
-        let position = params.position;
-
-        // Get document content
-        let content = match self.documents.get(uri) {
-            Some(c) => c.clone(),
-            None => return Ok(None),
+        let Some((sources, file)) = self.project_sources(uri) else {
+            return Ok(None);
         };
-
-        let lines: Vec<&str> = content.lines().collect();
-        let line_num = position.line as usize;
-        if line_num >= lines.len() {
+        let text = &sources.project.files[file].text;
+        let Some(offset) = position::byte_offset(text, params.position) else {
             return Ok(None);
-        }
-
-        let line = lines[line_num];
-        let cursor = position::byte_column(line, position.character as usize);
-
-        // Extract word, but for rename we don't want qualified names (no dots)
-        let (word, start, end) = Self::extract_simple_word_at_cursor(line, cursor);
-        if word.is_empty() {
-            return Ok(None);
-        }
-
-        // Don't allow renaming keywords
-        if Self::is_keyword(&word) {
-            return Ok(None);
-        }
-
-        Ok(Some(PrepareRenameResponse::Range(Range {
-            start: Position { line: position.line, character: position::utf16_column(line, start) },
-            end: Position { line: position.line, character: position::utf16_column(line, end) },
-        })))
+        };
+        let span = rename::renameable(&sources.project, file, offset).map_err(request_failed)?;
+        Ok(Some(PrepareRenameResponse::Range(position::range(text, &span))))
     }
 
     async fn rename(
@@ -2047,87 +2169,36 @@ impl LanguageServer for NostosLanguageServer {
         params: RenameParams,
     ) -> Result<Option<WorkspaceEdit>> {
         let uri = &params.text_document_position.text_document.uri;
-        let position = params.text_document_position.position;
-        let new_name = &params.new_name;
-
-        // Get document content
-        let content = match self.documents.get(uri) {
-            Some(c) => c.clone(),
-            None => return Ok(None),
+        let Some((sources, file)) = self.project_sources(uri) else {
+            return Ok(None);
         };
-
-        let lines: Vec<&str> = content.lines().collect();
-        let line_num = position.line as usize;
-        if line_num >= lines.len() {
+        let files = &sources.project.files;
+        let Some(offset) = position::byte_offset(&files[file].text, params.text_document_position.position) else {
+            return Ok(None);
+        };
+        let Some(library) = self.library(&sources.project) else {
+            return Err(request_failed("The names in the library are not known yet. Try again in a moment.".to_string()));
+        };
+        let edits = rename::rename(&sources.project, &library, file, offset, &params.new_name).map_err(request_failed)?;
+        if edits.is_empty() {
             return Ok(None);
         }
-
-        let line = lines[line_num];
-        let cursor = position::byte_column(line, position.character as usize);
-
-        let (word, _, _) = Self::extract_simple_word_at_cursor(line, cursor);
-        if word.is_empty() {
-            return Ok(None);
-        }
-
-        debug!("Rename '{}' -> '{}' in {}", word, new_name, uri.as_str());
-
-        // Determine the module name of the file where the symbol is defined.
-        // Used to find qualified references (module.symbol) in other files.
-        let source_module_name = uri.to_file_path().map(|p| self.module_name(&p));
-
-        // Check if the symbol is a top-level pub definition in the current file.
-        // If so, we need to rename across all project files.
-        let is_top_level_pub = Self::is_pub_symbol(&content, &word);
 
         let mut changes: std::collections::HashMap<Uri, Vec<TextEdit>> = std::collections::HashMap::new();
-
-        // Find edits in the current file (scope-aware)
-        let current_edits = Self::find_scope_aware_rename_edits(&content, &word, new_name, None);
-        if !current_edits.is_empty() {
-            changes.insert(uri.clone(), current_edits);
+        for edit in edits {
+            changes.entry(sources.uris[edit.file].clone()).or_default().push(TextEdit {
+                range: position::range(&files[edit.file].text, &edit.span),
+                new_text: edit.text,
+            });
         }
-
-        // For pub symbols, also search across all other files
-        if is_top_level_pub {
-            let module_name = source_module_name.as_deref();
-
-            // Search in all open documents
-            for entry in self.documents.iter() {
-                let doc_uri = entry.key();
-                if doc_uri == uri {
-                    continue; // Already handled above
-                }
-                let doc_content = entry.value();
-                let edits = Self::find_scope_aware_rename_edits(doc_content, &word, new_name, module_name);
-                if !edits.is_empty() {
-                    changes.insert(doc_uri.clone(), edits);
-                }
-            }
-
-            // Also search in project files from engine that are not open
-            let engine_guard = self.engine.lock().unwrap();
-            if let Some(engine) = engine_guard.as_ref() {
-                for file_path in engine.get_module_source_paths() {
-                    if let Some(file_uri) = Uri::from_file_path(&file_path) {
-                        if self.documents.contains_key(&file_uri) || &file_uri == uri {
-                            continue; // Already searched
-                        }
-                        if let Ok(file_content) = std::fs::read_to_string(&file_path) {
-                            let edits = Self::find_scope_aware_rename_edits(&file_content, &word, new_name, module_name);
-                            if !edits.is_empty() {
-                                changes.insert(file_uri, edits);
-                            }
-                        }
-                    }
-                }
+        // A link makes the same text two modules, and only one has the symbol
+        let path_of = |uri: &Uri| uri.to_file_path()?.canonicalize().ok();
+        for uri in changes.keys() {
+            let Some(path) = path_of(uri) else { continue };
+            if sources.uris.iter().any(|other| other != uri && path_of(other).as_ref() == Some(&path)) {
+                return Err(request_failed(format!("{} is in the project under two names", path.display())));
             }
         }
-
-        if changes.is_empty() {
-            return Ok(None);
-        }
-
         Ok(Some(WorkspaceEdit {
             changes: Some(changes),
             document_changes: None,
@@ -3461,131 +3532,6 @@ impl NostosLanguageServer {
             }
         }
         None
-    }
-
-    /// Check if a position in a line is inside a comment (after #) or string literal.
-    /// Nostos comments start with # and strings use double quotes.
-    fn is_in_comment_or_string(line: &str, byte_pos: usize) -> bool {
-        let mut in_string = false;
-        let mut escaped = false;
-        for (i, ch) in line.char_indices() {
-            if i >= byte_pos {
-                break;
-            }
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_string = false;
-                }
-            } else {
-                if ch == '#' {
-                    // Everything after # is a comment
-                    return true;
-                }
-                if ch == '"' {
-                    in_string = true;
-                }
-            }
-        }
-        in_string
-    }
-
-    /// Check if a symbol is a pub (public) top-level definition in the given file content.
-    fn is_pub_symbol(content: &str, symbol: &str) -> bool {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            // pub function: "pub foo(...)"
-            if trimmed.starts_with("pub ") {
-                let rest = trimmed[4..].trim();
-                // Check if rest starts with the symbol name followed by ( or space or =
-                if rest.starts_with(symbol) {
-                    let after = &rest[symbol.len()..];
-                    if after.starts_with('(') || after.starts_with(' ') || after.starts_with('=') || after.is_empty() {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Find all scope-aware rename edits in content for a given word.
-    /// Skips occurrences in comments and string literals.
-    /// If `source_module` is Some, also matches qualified references (module.symbol)
-    /// and use imports like `use module.{symbol}`.
-    fn find_scope_aware_rename_edits(
-        content: &str,
-        word: &str,
-        new_name: &str,
-        source_module: Option<&str>,
-    ) -> Vec<TextEdit> {
-        let mut edits = Vec::new();
-
-        for (ln, line_text) in content.lines().enumerate() {
-            // Search for bare identifier matches
-            let mut search_start = 0;
-            while let Some(pos) = line_text[search_start..].find(word) {
-                let actual_pos = search_start + pos;
-
-                // Skip if inside a comment or string literal
-                if Self::is_in_comment_or_string(line_text, actual_pos) {
-                    search_start = actual_pos + word.len();
-                    continue;
-                }
-
-                // Check word boundaries
-                let before_ok = actual_pos == 0
-                    || !line_text.as_bytes().get(actual_pos - 1).map(|&c| c.is_ascii_alphanumeric() || c == b'_').unwrap_or(false);
-                let after_ok = actual_pos + word.len() >= line_text.len()
-                    || !line_text.as_bytes().get(actual_pos + word.len()).map(|&c| c.is_ascii_alphanumeric() || c == b'_').unwrap_or(false);
-
-                if before_ok && after_ok {
-                    // For cross-file renames: check if preceded by a dot (qualified access).
-                    // If preceded by dot, only rename if the module matches source_module.
-                    let preceded_by_dot = actual_pos > 0 && line_text.as_bytes()[actual_pos - 1] == b'.';
-                    if preceded_by_dot {
-                        // This is a qualified reference like "module.symbol"
-                        // Only rename if we know the source module and it matches
-                        if let Some(mod_name) = source_module {
-                            let dot_pos = actual_pos - 1;
-                            // Check if the part before the dot matches the module name
-                            if dot_pos >= mod_name.len() {
-                                let mod_start = dot_pos - mod_name.len();
-                                let before_mod = &line_text[mod_start..dot_pos];
-                                let mod_boundary_ok = mod_start == 0
-                                    || !line_text.as_bytes().get(mod_start - 1).map(|&c| c.is_ascii_alphanumeric() || c == b'_').unwrap_or(false);
-                                if before_mod == mod_name && mod_boundary_ok {
-                                    edits.push(TextEdit {
-                                        range: Range {
-                                            start: Position { line: ln as u32, character: actual_pos as u32 },
-                                            end: Position { line: ln as u32, character: (actual_pos + word.len()) as u32 },
-                                        },
-                                        new_text: new_name.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        search_start = actual_pos + word.len();
-                        continue;
-                    }
-
-                    edits.push(TextEdit {
-                        range: Range {
-                            start: Position { line: ln as u32, character: actual_pos as u32 },
-                            end: Position { line: ln as u32, character: (actual_pos + word.len()) as u32 },
-                        },
-                        new_text: new_name.to_string(),
-                    });
-                }
-
-                search_start = actual_pos + word.len();
-            }
-        }
-
-        edits
     }
 
     /// Get completions after a dot (module functions or UFCS methods)
@@ -4944,12 +4890,6 @@ impl NostosLanguageServer {
         Self::word_around(line, cursor, |c| c.is_alphanumeric() || c == '_' || c == '.')
     }
 
-    /// Extract the word at the cursor without its qualifier, for rename. The
-    /// cursor and the returned start and end are byte offsets in the line.
-    fn extract_simple_word_at_cursor(line: &str, cursor: usize) -> (String, usize, usize) {
-        Self::word_around(line, cursor, |c| c.is_alphanumeric() || c == '_')
-    }
-
     /// The word around `cursor`, where `before` tells which characters belong
     /// to the word on the left side of the cursor.
     fn word_around(line: &str, cursor: usize, before: impl Fn(char) -> bool) -> (String, usize, usize) {
@@ -4963,17 +4903,6 @@ impl NostosLanguageServer {
             .find(|c: char| !(c.is_alphanumeric() || c == '_'))
             .map_or(line.len(), |i| cursor + i);
         (line[start..end].to_string(), start, end)
-    }
-
-    /// Check if a word is a Nostos keyword (cannot be renamed)
-    fn is_keyword(word: &str) -> bool {
-        matches!(word,
-            "if" | "then" | "else" | "match" | "with" | "let" | "in" | "do" |
-            "type" | "trait" | "impl" | "pub" | "use" | "import" | "module" |
-            "true" | "false" | "try" | "catch" | "throw" | "fn" | "main" |
-            "and" | "or" | "not" | "for" | "while" | "return" | "where" |
-            "of" | "as" | "from" | "to" | "by" | "deriving"
-        )
     }
 
     /// The signature and documentation of the function `name`, shown as `label`.

@@ -6457,6 +6457,101 @@ fn test_rename_qualified_reference() {
     cleanup_test_project(&project_path);
 }
 
+/// Rename follows the symbol under the cursor: into the definition when it
+/// starts at a use, and never to another symbol with the same name.
+#[cfg(unix)]
+#[test]
+fn test_lsp_rename_reaches_every_file_or_none() {
+    let project_path = create_test_project("rename_every_file");
+    let a = "pub area(x: Int) = x\n";
+    fs::write(project_path.join("a.nos"), a).unwrap();
+    fs::write(project_path.join("main.nos"), "main() = 1\n").unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let _guard = client.kill_server_after(Duration::from_secs(60));
+    let uri = format!("file://{}/a.nos", project_path.display());
+    client.did_open(&uri, a);
+    let rename = |client: &mut LspClient| client.send_request("textDocument/rename", json!({
+        "textDocument": { "uri": uri }, "position": { "line": 0, "character": 4 }, "newName": "surface"
+    }));
+
+    // Not UTF-8
+    fs::write(project_path.join("main.nos"), b"# bl\xe5\nuse a.{area}\nmain() = area(2)\n").unwrap();
+    let response = rename(&mut client);
+    assert!(response["error"]["message"].as_str().unwrap_or("").contains("main.nos"), "got: {}", response);
+
+    // The file is read again when it has changed
+    fs::write(project_path.join("main.nos"), "use a.{area}\nmain() = area(2)\n").unwrap();
+    let response = rename(&mut client);
+    assert_eq!(response["result"]["changes"].as_object().map(|changes| changes.len()), Some(2), "got: {}", response);
+
+    // The open file is also in the project as `link`
+    std::os::unix::fs::symlink(project_path.join("a.nos"), project_path.join("link.nos")).unwrap();
+    fs::write(project_path.join("main.nos"), "use link.{area}\nmain() = area(2)\n").unwrap();
+    let response = rename(&mut client);
+    assert!(response["error"]["message"].as_str().unwrap_or("").contains("two names"), "got: {}", response);
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
+#[test]
+fn test_lsp_rename_follows_the_symbol() {
+    let project_path = create_test_project("rename_symbol");
+    let util = "pub add(a: Int, b: Int) = a + b\n\npub twice(x: Int) = add(x, x)\n";
+    let main = "use util.{add}\n\nf(n: Int) = n + 1\ng(n: Int) = n * 2\n\nmain() = println(show(add(f(1), g(2))))\n";
+    let text = "helper(n: Int) = n + 1\n\nrun() = {\n    s = \"blåbær 😀\"; t = helper(1)\n    println(s ++ show(t))\n}\n";
+    fs::write(project_path.join("util.nos"), util).unwrap();
+    fs::write(project_path.join("main.nos"), main).unwrap();
+    fs::write(project_path.join("text.nos"), text).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let _guard = client.kill_server_after(Duration::from_secs(30));
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    let util_uri = format!("file://{}/util.nos", project_path.display());
+    let text_uri = format!("file://{}/text.nos", project_path.display());
+    client.did_open(&main_uri, main);
+    client.did_open(&text_uri, text);
+
+    let mut places = |uri: &str, line: u32, character: u32, new: &str| -> Vec<(String, u32, u32, u32)> {
+        let mut places: Vec<_> = client.rename(uri, line, character, new).into_iter()
+            .flat_map(|(uri, edits)| edits.into_iter().map(move |(l, start, end, _)| (uri.clone(), l, start, end)))
+            .collect();
+        places.sort();
+        places
+    };
+    let place = |uri: &String, line, start, end| (uri.clone(), line, start, end);
+
+    // The parameter of `f`, and not that of `g`
+    assert_eq!(places(&main_uri, 2, 2, "k"), [place(&main_uri, 2, 2, 3), place(&main_uri, 2, 12, 13)]);
+    // A call, to a function in a file that is not open
+    assert_eq!(places(&main_uri, 5, 22, "plus"), [
+        place(&main_uri, 0, 10, 13),
+        place(&main_uri, 5, 22, 25),
+        place(&util_uri, 0, 4, 7),
+        place(&util_uri, 2, 20, 23),
+    ]);
+    // A call after text outside ASCII. The emoji is two UTF-16 units.
+    assert_eq!(places(&text_uri, 3, 25, "help"), [place(&text_uri, 0, 0, 6), place(&text_uri, 3, 25, 31)]);
+    // `g` is taken, so nothing is changed
+    assert_eq!(places(&main_uri, 2, 0, "g"), []);
+
+    let response = client.send_request("textDocument/rename", json!({
+        "textDocument": { "uri": main_uri }, "position": { "line": 2, "character": 0 }, "newName": "g"
+    }));
+    assert!(response["error"]["message"].as_str().unwrap().contains("`g` is already defined"), "got: {}", response);
+    assert_eq!(client.prepare_rename(&main_uri, 5, 10), None, "`println` is not in the project");
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
 /// Test that work done progress notifications are emitted during project initialization.
 /// The LSP should send: window/workDoneProgress/create request, then $/progress
 /// with Begin, Report, and End values.
