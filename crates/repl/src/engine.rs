@@ -5239,11 +5239,18 @@ impl ReplEngine {
             file_path: PathBuf,
         }
         let mut parsed_modules: Vec<ParsedModule> = Vec::new();
+        let mut unparsed_files: Vec<&PathBuf> = Vec::new();
 
         // Pass 1: Parse all files and register forward declarations
         for file_path in &source_files {
-            let source = fs::read_to_string(file_path)
-                .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
+            let source = match fs::read_to_string(file_path) {
+                Ok(source) => source,
+                Err(e) => {
+                    let error = format!("Failed to read {}: {}", file_path.display(), e);
+                    self.record_file_error(&path_buf, file_path, &error);
+                    continue;
+                }
+            };
 
             let (module_opt, errors) = parse(&source);
             if !errors.is_empty() {
@@ -5255,6 +5262,7 @@ impl ReplEngine {
                     }
                     let _ = writeln!(f, "  source content:\n{}", source);
                 }
+                unparsed_files.push(file_path);
                 continue; // Skip files with parse errors
             }
 
@@ -5295,6 +5303,13 @@ impl ReplEngine {
             let _ = writeln!(f, "load_directory: Pass 1 complete - registered {} modules", parsed_modules.len());
         }
 
+        // Record the syntax errors, now that the other modules have their file ids
+        for file_path in unparsed_files {
+            if let Some(module_name) = crate::project::module_name(&path_buf, file_path) {
+                let _ = self.reload_module(&module_name, file_path);
+            }
+        }
+
         // Pass 1.5a: Pre-register type names and visibility from ALL modules.
         // This must happen before Pass 1.5b so that `use module.*` statements
         // can find types from any module regardless of alphabetical ordering.
@@ -5333,14 +5348,18 @@ impl ReplEngine {
                     use std::io::Write;
                     let _ = writeln!(f, "load_directory: pre_register_module_metadata error: {}", error_msg);
                 }
-                return Err(error_msg);
+                self.record_file_error(&path_buf, &parsed.file_path, &error_msg);
             }
         }
 
         // A const that referenced a module processed later has been retried;
         // anything still pending is genuinely unresolvable - report it.
         if let Err(e) = self.compiler.resolve_pending_const_defs() {
-            return Err(format!("{}", e));
+            let module_name = self.compiler.pending_const_module.take();
+            match parsed_modules.iter().find(|parsed| Some(parsed.components.join(".")) == module_name) {
+                Some(parsed) => self.record_file_error(&path_buf, &parsed.file_path, &e.to_string()),
+                None => return Err(e.to_string()),
+            }
         }
 
         // Pass 1.75: Forward declare ALL functions from ALL modules.
@@ -5354,7 +5373,7 @@ impl ReplEngine {
                 &parsed.module,
                 parsed.components.clone(),
             ) {
-                return Err(format!("{}", e));
+                self.record_file_error(&path_buf, &parsed.file_path, &e.to_string());
             }
         }
 
@@ -6591,7 +6610,7 @@ impl ReplEngine {
             module.set_file_id(file_id);
         }
 
-        self.compile_status.remove(&Self::file_status_name(module_name));
+        let had_file_error = self.compile_status.remove(&Self::file_status_name(module_name)).is_some();
         if let Some(ref mut sm) = self.source_manager {
             sm.set_module_content(module_name, Some(content));
         }
@@ -6764,8 +6783,9 @@ impl ReplEngine {
 
         // If nothing changed, still do type checking to catch errors from changed dependencies
         if to_add_or_update.is_empty() && to_delete.is_empty() {
-            // Check if any function is STALE - if so, force recompilation
-            let mut has_stale = false;
+            // Check if any function is STALE - if so, force recompilation. An
+            // error in the file as a whole can have kept all of it from being compiled.
+            let mut has_stale = had_file_error;
             for fn_name in new_sources.keys() {
                 let qualified = format!("{}{}", prefix, fn_name);
                 if matches!(self.compile_status.get(&qualified), Some(CompileStatus::Stale { .. })) {
@@ -8942,6 +8962,16 @@ impl ReplEngine {
     /// one of its definitions.
     fn file_status_name(module_name: &str) -> String {
         format!("{}.<file>", module_name)
+    }
+
+    /// Record an error that keeps a file from being loaded with the project.
+    fn record_file_error(&mut self, root: &std::path::Path, file_path: &std::path::Path, error: &str) {
+        let Some(module_name) = crate::project::module_name(root, file_path) else { return };
+        self.module_sources.insert(module_name.clone(), file_path.to_path_buf());
+        self.compile_status.insert(
+            Self::file_status_name(&module_name),
+            CompileStatus::CompileError(error.to_string()),
+        );
     }
 
     /// Load a module from its file, replacing what was loaded from it before.

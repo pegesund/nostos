@@ -3599,6 +3599,48 @@ impl WatchedProject {
     }
 }
 
+/// A file that cannot be parsed has its errors shown from the start, also when
+/// it is not open.
+#[test]
+fn test_lsp_reports_syntax_errors_at_startup() {
+    let mut project = WatchedProject::start(&require_lsp_binary!(), "startup_syntax", &[
+        ("a.nos", "pub f(n: Int) = n + 1\n"),
+        ("sub/broken.nos", "pub g(n: Int) = (n + 1\n"),
+        ("importer.nos", "use sub.broken.{g}\n\nh() = g(1)\n"),
+        ("constant.nos", "const D = sub.broken.C + 1\n\nd() = D\n"),
+        ("main.nos", "main() = a.f(1)\n"),
+        ("other.nos", "x() = nosuch\n"),
+    ]);
+    fs::write(project.path.join("binary.nos"), b"\xff\xfe").unwrap();
+    project.client.send_notification("initialized", json!({}));
+    project.wait_for_errors("sub/broken.nos", "nostos");
+    let statuses = loop {
+        let msg = project.client.read_message().expect("no file status");
+        if msg["method"] == "nostos/fileStatus" {
+            break msg["params"]["files"].clone();
+        }
+    };
+    let status = |file: &str| {
+        let path = json!(project.path.join(file));
+        statuses.as_array().unwrap().iter().find(|s| s["path"] == path).unwrap()["status"].clone()
+    };
+    assert_eq!(status("sub/broken.nos"), "error");
+    assert_eq!(status("importer.nos"), "error");
+    assert_eq!(status("constant.nos"), "error");
+    assert_eq!(status("binary.nos"), "error");
+    // The rest of the project is loaded all the same
+    assert_eq!(status("other.nos"), "error");
+    assert_eq!(status("main.nos"), "ok");
+    project.wait_for_value("main.main()", "2");
+
+    project.write("sub/broken.nos", "pub g(n: Int) = (n + 1)\n");
+    project.notify(&["sub/broken.nos"]);
+    project.wait_for_errors("sub/broken.nos", "");
+    project.wait_for_value("sub.broken.g(1)", "2");
+    project.wait_for_value("importer.h()", "2");
+    project.finish();
+}
+
 #[test]
 fn test_lsp_does_not_write_to_files_that_change() {
     let old = "pub f(n: Int) = n + 1\n";
