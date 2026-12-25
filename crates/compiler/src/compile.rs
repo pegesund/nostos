@@ -11894,6 +11894,62 @@ impl Compiler {
         Ok(())
     }
 
+    /// Compile a top-level function definition, turning a panic in the
+    /// compiler into an `InternalError` for this function. The per-function
+    /// compiler state is put back as it was, so the remaining functions of
+    /// the program still compile and get their own diagnostics.
+    pub(crate) fn compile_fn_def_guarded(&mut self, def: &FnDef) -> Result<(), CompileError> {
+        let chunk = self.chunk.clone();
+        let locals = self.locals.clone();
+        let next_reg = self.next_reg;
+        let local_types = self.local_types.clone();
+        let param_types = self.param_types.clone();
+        let current_function_name = self.current_function_name.clone();
+        let current_fn_type_params = self.current_fn_type_params.clone();
+        let current_fn_generic_hm = self.current_fn_generic_hm;
+        let current_fn_is_variant = self.current_fn_is_variant;
+        let current_fn_mvar_reads = self.current_fn_mvar_reads.clone();
+        let current_fn_mvar_writes = self.current_fn_mvar_writes.clone();
+        let current_fn_calls = self.current_fn_calls.clone();
+        let current_fn_has_blocking = self.current_fn_has_blocking;
+        let current_type_bindings = self.current_type_bindings.clone();
+        let loop_stack = self.loop_stack.clone();
+        let try_scopes = self.try_scopes.clone();
+        let block_depth = self.block_depth;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile_fn_def(def)));
+        match result {
+            Ok(r) => r,
+            Err(payload) => {
+                self.chunk = chunk;
+                self.locals = locals;
+                self.next_reg = next_reg;
+                self.local_types = local_types;
+                self.param_types = param_types;
+                self.current_function_name = current_function_name;
+                self.current_fn_type_params = current_fn_type_params;
+                self.current_fn_generic_hm = current_fn_generic_hm;
+                self.current_fn_is_variant = current_fn_is_variant;
+                self.current_fn_mvar_reads = current_fn_mvar_reads;
+                self.current_fn_mvar_writes = current_fn_mvar_writes;
+                self.current_fn_calls = current_fn_calls;
+                self.current_fn_has_blocking = current_fn_has_blocking;
+                self.current_type_bindings = current_type_bindings;
+                self.loop_stack = loop_stack;
+                self.try_scopes = try_scopes;
+                self.block_depth = block_depth;
+
+                let detail = payload.downcast_ref::<&str>().map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                Err(CompileError::InternalError {
+                    message: format!("internal compiler error while compiling '{}': {}", def.name.node, detail),
+                    span: def.span,
+                })
+            }
+        }
+    }
+
     /// Compile a function definition.
     fn compile_fn_def(&mut self, def: &FnDef) -> Result<(), CompileError> {
         // A function may be compiled on demand in the middle of compiling
