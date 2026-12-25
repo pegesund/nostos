@@ -207,6 +207,11 @@ impl SourceManager {
         // Bootstrap from .nos source files (source of truth)
         self.bootstrap_from_source_files()?;
 
+        // What was just read must not be written back over later changes
+        for module in self.modules.values_mut() {
+            module.dirty = false;
+        }
+
         Ok(())
     }
 
@@ -402,6 +407,21 @@ impl SourceManager {
     }
 
     // ===== Public API =====
+
+    /// Replace the definitions of a module with those in `content`, the text
+    /// of its file, or forget the module when there is none. No file is written.
+    pub fn set_module_content(&mut self, module_name: &str, content: Option<&str>) {
+        self.def_index.retain(|_, module| module != module_name);
+        self.modules.remove(module_name);
+        if let Some(content) = content {
+            // The caller reports errors in the text
+            let path: ModulePath = module_name.split('.').map(String::from).collect();
+            let _ = self.parse_and_add_definitions(&path, content);
+            if let Some(module) = self.modules.get_mut(module_name) {
+                module.dirty = false;
+            }
+        }
+    }
 
     /// Get the project root
     pub fn project_root(&self) -> &Path {

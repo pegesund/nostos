@@ -49,6 +49,16 @@ pub struct NostosLanguageServer {
     /// matches the current text, so stale offsets never show other
     /// expressions' types (issue #69, bug 12).
     inlay_types: DashMap<Uri, (u64, Vec<(usize, usize, String)>)>,
+    /// Files that have changed on disk since they were read
+    changed_files: Mutex<Vec<PathBuf>>,
+    /// Held while changed files are read, so that this is done in order
+    reloading: tokio::sync::Mutex<()>,
+    /// Whether a handler waits for `reloading`
+    reload_is_waiting: AtomicBool,
+    /// Open files that have changed on disk. They are read when they are closed.
+    changed_while_open: DashMap<PathBuf, ()>,
+    /// Whether the client can be asked to watch files
+    can_register_watcher: AtomicBool,
 }
 
 impl NostosLanguageServer {
@@ -64,6 +74,11 @@ impl NostosLanguageServer {
             check_generation: AtomicU64::new(0),
             engine_ready: tokio::sync::Notify::new(),
             inlay_types: DashMap::new(),
+            changed_files: Mutex::new(Vec::new()),
+            reloading: tokio::sync::Mutex::new(()),
+            reload_is_waiting: AtomicBool::new(false),
+            changed_while_open: DashMap::new(),
+            can_register_watcher: AtomicBool::new(false),
         }
     }
 
@@ -159,6 +174,15 @@ impl NostosLanguageServer {
             })),
         };
         self.client.send_notification::<notification::Progress>(params).await;
+    }
+
+    /// Whether a file is one of those that are loaded with the project.
+    fn is_project_module(&self, file_path: &std::path::Path) -> bool {
+        let root = self.root_path.lock().unwrap().clone();
+        root.is_some_and(|root| {
+            nostos_repl::project::module_path(&root, file_path)
+                .is_some_and(|path| !path.iter().any(|part| part == ".nostos"))
+        })
     }
 
     /// Send file status notification to VS Code for file decorations
@@ -286,6 +310,191 @@ impl NostosLanguageServer {
         self.client.publish_diagnostics(uri.clone(), error_diagnostics, None).await;
     }
 
+    /// Publish the errors in a file that is not open in an editor.
+    async fn publish_file_errors(&self, module_name: &str, file_path: &std::path::Path) {
+        let Some(uri) = Uri::from_file_path(file_path) else { return };
+        let Ok(content) = std::fs::read_to_string(file_path) else { return };
+        let diagnostics = {
+            let engine_guard = self.engine.lock().unwrap();
+            let Some(engine) = engine_guard.as_ref() else { return };
+            // The check pass gives every error in the file with a precise span
+            let mut diagnostics: Vec<Diagnostic> = engine.check_module_diagnostics(module_name, &content).iter()
+                .map(|d| Self::check_diagnostic_to_lsp(d, &content, &uri))
+                .collect();
+            if diagnostics.is_empty() {
+                // It found nothing: use what the engine has recorded
+                let mut errors: Vec<(String, String)> = engine.get_error_definitions().into_iter()
+                    .filter(|(name, _)| engine.module_of_definition(name) == module_name)
+                    .collect();
+                errors.sort();
+                if let Some((_, error)) = errors.first() {
+                    let (line, message) = Self::parse_error_location(error, Some(&content));
+                    diagnostics.push(Diagnostic {
+                        range: Self::whole_line_range(line, Some(&content)),
+                        severity: Some(DiagnosticSeverity::ERROR),
+                        message,
+                        source: Some("nostos".to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
+            Self::filter_cascading_import_errors(
+                diagnostics,
+                &engine.get_failed_modules(),
+                &engine.get_unanalyzed_modules(),
+            )
+        };
+        self.file_errors.insert(uri.clone(), diagnostics.clone());
+        self.client.publish_diagnostics(uri, diagnostics, None).await;
+    }
+
+    /// Let the modules follow the files that have changed on disk, except that
+    /// text in an open editor is left to the user to commit. The changes wait
+    /// until the engine is ready. It is released between the modules, so that
+    /// other requests are answered during a long reload.
+    async fn reload_changed_files(&self) {
+        if self.changed_files.lock().unwrap().is_empty() {
+            return;
+        }
+        // Few requests are handled at a time, so only one of them waits. It
+        // reads the files that the others have added.
+        let reloading = match self.reloading.try_lock() {
+            Ok(reloading) => reloading,
+            Err(_) => {
+                if self.reload_is_waiting.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let reloading = self.reloading.lock().await;
+                self.reload_is_waiting.store(false, Ordering::SeqCst);
+                reloading
+            }
+        };
+        if self.engine.lock().unwrap().is_none() {
+            return;
+        }
+        let changed = std::mem::take(&mut *self.changed_files.lock().unwrap());
+        if changed.is_empty() {
+            return;
+        }
+
+        // The last event can be older than the last change on disk, so the disk
+        // decides what has happened to a file. A directory can be reported
+        // without the files in it.
+        let mut removed: std::collections::BTreeSet<String> = Default::default();
+        let mut reloaded: std::collections::BTreeMap<String, PathBuf> = Default::default();
+        let mut fixed: std::collections::BTreeSet<Uri> = Default::default();
+        for path in changed {
+            if !path.exists() {
+                self.dirty_files.retain(|file, _| !std::path::Path::new(file).starts_with(&path));
+                fixed.extend(self.file_errors.iter()
+                    .map(|entry| entry.key().clone())
+                    .filter(|uri| uri.to_file_path().is_some_and(|p| p.starts_with(&path))));
+                if let Some(engine) = self.engine.lock().unwrap().as_ref() {
+                    removed.extend(engine.modules_in_directory(&path));
+                }
+                continue;
+            }
+            let files = if path.is_dir() {
+                nostos_repl::project::source_files(&path).unwrap_or_default()
+            } else {
+                vec![path]
+            };
+            for file in files.into_iter().filter(|file| self.is_project_module(file)) {
+                let module_name = self.module_name(&file);
+                let is_loaded = self.engine.lock().unwrap().as_ref()
+                    .is_some_and(|engine| engine.get_module_source_path(&module_name).is_some());
+                if is_loaded && self.is_open(&file) {
+                    self.changed_while_open.insert(file, ());
+                } else {
+                    self.dirty_files.remove(&file.to_string_lossy().to_string());
+                    reloaded.insert(module_name, file);
+                }
+            }
+        }
+        if removed.is_empty() && reloaded.is_empty() {
+            return;
+        }
+
+        for uri in fixed {
+            self.file_errors.remove(&uri);
+            self.client.publish_diagnostics(uri, Vec::new(), None).await;
+        }
+        for module_name in &removed {
+            info!("Removing module {}", module_name);
+            if let Some(engine) = self.engine.lock().unwrap().as_mut() {
+                engine.remove_module(module_name);
+            }
+            tokio::task::yield_now().await;
+        }
+        for (module_name, path) in &reloaded {
+            info!("Reloading module {} from {}", module_name, path.display());
+            if let Some(engine) = self.engine.lock().unwrap().as_mut() {
+                if let Err(e) = engine.reload_module(module_name, path) {
+                    debug!("Module {} has errors: {}", module_name, e);
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+
+        self.recompile_broken_modules(reloaded).await;
+        // An evaluation that waits for the reload must not also hold up the check
+        drop(reloading);
+        let open: Vec<Uri> = self.documents.iter().map(|entry| entry.key().clone()).collect();
+        for uri in open {
+            // The text can have changed while the other files were checked
+            let content = self.documents.get(&uri).map(|text| text.clone());
+            if let Some(content) = content {
+                self.check_file(&uri, &content).await;
+            }
+        }
+        self.send_file_status_notification().await;
+    }
+
+    /// Compile the modules with errors again, and publish the errors of those
+    /// and of the modules in `to_publish`, for files that are not open.
+    async fn recompile_broken_modules(&self, mut to_publish: std::collections::BTreeMap<String, PathBuf>) {
+        // A module can need another one that is also broken, so this goes on
+        // for as long as it helps.
+        let mut before = None;
+        for pass in 0.. {
+            let broken = self.engine.lock().unwrap().as_ref()
+                .map(|engine| engine.broken_modules())
+                .unwrap_or_default();
+            if pass > broken.len() || before.as_ref() == Some(&broken) {
+                break;
+            }
+            for (module_name, names) in &broken {
+                if let Some(engine) = self.engine.lock().unwrap().as_mut() {
+                    let Some(path) = engine.get_module_source_path(module_name).cloned() else { continue };
+                    let is_edited = self.dirty_files.contains_key(&path.to_string_lossy().to_string());
+                    if is_edited || self.changed_while_open.contains_key(&path) {
+                        continue;
+                    }
+                    engine.recompile_broken_module(module_name, names);
+                    to_publish.insert(module_name.clone(), path);
+                }
+                tokio::task::yield_now().await;
+            }
+            before = Some(broken);
+        }
+
+        // Files that had errors can be without them now
+        for uri in self.file_errors.iter().filter(|e| !e.value().is_empty()).map(|e| e.key().clone()) {
+            if let Some(path) = uri.to_file_path().map(|p| p.into_owned()).filter(|path| self.is_project_module(path)) {
+                to_publish.insert(self.module_name(&path), path);
+            }
+        }
+        for (module_name, path) in to_publish {
+            if !self.is_open(&path) {
+                self.publish_file_errors(&module_name, &path).await;
+            }
+        }
+    }
+
+    fn is_open(&self, path: &std::path::Path) -> bool {
+        Uri::from_file_path(path).is_some_and(|uri| self.documents.contains_key(&uri))
+    }
+
     /// Recompile a file and publish updated diagnostics.
     /// This modifies the live compiler state - use for commits.
     /// Returns Ok(()) if compilation succeeded, Err(message) if there were errors.
@@ -378,6 +587,7 @@ impl NostosLanguageServer {
         // (they might depend on the changed file and now compile successfully)
         if error_diagnostics.is_empty() {
             self.recompile_other_open_files(uri).await;
+            self.recompile_broken_modules(Default::default()).await;
             Ok(())
         } else {
             // Return the first error message for the commit command to display
@@ -713,6 +923,12 @@ impl LanguageServer for NostosLanguageServer {
             *self.root_path.lock().unwrap() = Some(path);
         }
 
+        let can_register_watcher = params.capabilities.workspace.as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .and_then(|watched| watched.dynamic_registration)
+            .unwrap_or(false);
+        self.can_register_watcher.store(can_register_watcher, Ordering::SeqCst);
+
         info!("initialize() returning response (engine will init lazily)");
 
         Ok(InitializeResult {
@@ -821,6 +1037,20 @@ impl LanguageServer for NostosLanguageServer {
     async fn initialized(&self, _: InitializedParams) {
         info!("initialized() notification received");
 
+        if self.can_register_watcher.load(Ordering::SeqCst) {
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                let registration = Registration {
+                    id: "nostos-files".to_string(),
+                    method: "workspace/didChangeWatchedFiles".to_string(),
+                    register_options: Some(serde_json::json!({ "watchers": [{ "globPattern": "**/*.nos" }] })),
+                };
+                if let Err(e) = client.register_capability(vec![registration]).await {
+                    warn!("The client does not watch files: {}", e);
+                }
+            });
+        }
+
         // Get path before any await - must not hold MutexGuard across await
         let path_opt = self.root_path.lock().unwrap().clone();
 
@@ -885,68 +1115,20 @@ impl LanguageServer for NostosLanguageServer {
                             (module_name, file_path, error)
                         })
                         .collect();
-                    let failed_modules = engine.get_failed_modules();
-                    let unanalyzed_modules = engine.get_unanalyzed_modules();
 
                     *self.engine.lock().unwrap() = Some(engine);
                     self.engine_ready.notify_waiters();
                     info!("Engine initialized in {:?}", start.elapsed());
 
-                    // Publish diagnostics for files with errors at startup.
-                    // publish_diagnostics REPLACES a file's diagnostics, so
-                    // they must be collected per FILE and published once each;
-                    // publishing per failing function kept only the last one
-                    // (issue #69, bug 3).
+                    // Publish diagnostics for files with errors at startup
                     if !error_defs.is_empty() {
                         info!("Publishing {} startup errors...", error_defs.len());
-                        let mut failed_files: Vec<(String, PathBuf)> = Vec::new();
-                        let mut first_error: std::collections::HashMap<String, String> =
-                            std::collections::HashMap::new();
-                        for (module_name, file_path, error_msg) in error_defs {
-                            let Some(file_path) = file_path else { continue };
-                            if !first_error.contains_key(&module_name) {
-                                failed_files.push((module_name.clone(), file_path));
-                                first_error.insert(module_name, error_msg);
-                            }
-                        }
-                        for (module_name, file_path) in failed_files {
-                            let Some(uri) = Uri::from_file_path(&file_path) else { continue };
-                            let Ok(content) = std::fs::read_to_string(&file_path) else { continue };
-                            // The check pass gives every error in the file
-                            // with a precise span.
-                            let check_diags = {
-                                let engine_guard = self.engine.lock().unwrap();
-                                match engine_guard.as_ref() {
-                                    Some(engine) => engine.check_module_diagnostics(&module_name, &content),
-                                    None => vec![],
-                                }
-                            };
-                            let mut diagnostics: Vec<Diagnostic> = check_diags.iter()
-                                .map(|d| Self::check_diagnostic_to_lsp(d, &content, &uri))
-                                .collect();
-                            if diagnostics.is_empty() {
-                                // The check pass found nothing: keep the
-                                // original load error for the file.
-                                let msg = &first_error[&module_name];
-                                let (line, message) = Self::parse_error_location(msg, Some(&content));
-                                diagnostics.push(Diagnostic {
-                                    range: Self::whole_line_range(line, Some(&content)),
-                                    severity: Some(DiagnosticSeverity::ERROR),
-                                    message,
-                                    source: Some("nostos".to_string()),
-                                    ..Default::default()
-                                });
-                            }
-                            // Filter cascading import errors
-                            let filtered = Self::filter_cascading_import_errors(diagnostics, &failed_modules, &unanalyzed_modules);
-
-                            // Store in file_errors for persistence
-                            self.file_errors.insert(uri.clone(), filtered.clone());
-
-                            // Publish to client
-                            self.client.publish_diagnostics(uri, filtered, None).await;
-                            info!("Published startup errors for {}", file_path.display());
-                        }
+                    }
+                    let failed: std::collections::BTreeMap<PathBuf, String> = error_defs.into_iter()
+                        .filter_map(|(module_name, file_path, _)| Some((file_path?, module_name)))
+                        .collect();
+                    for (file_path, module_name) in failed {
+                        self.publish_file_errors(&module_name, &file_path).await;
                     }
                 }
                 Err(e) => {
@@ -961,6 +1143,9 @@ impl LanguageServer for NostosLanguageServer {
 
             // Send initial file status notification
             self.send_file_status_notification().await;
+
+            // Files can have changed while the project was loaded
+            self.reload_changed_files().await;
         }
 
         info!("Nostos LSP fully initialized!");
@@ -1127,6 +1312,9 @@ impl LanguageServer for NostosLanguageServer {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let expr_owned = expr.to_string();
 
+                // Changed files are not read while the engine is taken out
+                let _reloading = self.reloading.lock().await;
+
                 // Take engine out of mutex, run eval in separate thread, put it back
                 let engine_opt = {
                     let mut engine_guard = self.engine.lock().unwrap();
@@ -1263,6 +1451,7 @@ impl LanguageServer for NostosLanguageServer {
 
         // Store document content
         self.documents.insert(uri.clone(), content.clone());
+        self.reload_changed_files().await;
 
         // Check for errors (analysis only)
         // The file was already loaded via load_directory, so we just need to show current state
@@ -1310,11 +1499,29 @@ impl LanguageServer for NostosLanguageServer {
         // This allows saving work-in-progress without affecting the running system
     }
 
+    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        let paths = params.changes.iter()
+            .filter_map(|change| change.uri.to_file_path().map(|p| p.into_owned()));
+        self.changed_files.lock().unwrap().extend(paths);
+        self.reload_changed_files().await;
+    }
+
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        info!("Closed: {}", params.text_document.uri.as_str());
+        let uri = params.text_document.uri;
+        info!("Closed: {}", uri.as_str());
 
         // Remove from our document cache
-        self.documents.remove(&params.text_document.uri);
+        self.documents.remove(&uri);
+
+        // Without an editor it is the file that counts
+        if let Some(path) = uri.to_file_path().map(|p| p.into_owned()) {
+            let was_edited = self.dirty_files.contains_key(&path.to_string_lossy().to_string());
+            let was_changed = self.changed_while_open.remove(&path).is_some();
+            if was_edited || was_changed {
+                self.changed_files.lock().unwrap().push(path);
+                self.reload_changed_files().await;
+            }
+        }
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {

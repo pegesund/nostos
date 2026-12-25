@@ -3398,6 +3398,326 @@ main() = {
     );
 }
 
+/// Modules follow their files when these are changed outside the editor.
+#[test]
+fn test_lsp_follows_files_changed_outside_the_editor() {
+    let project_path = create_test_project("watched_files");
+    let uri = |name: &str| format!("file://{}/{}", project_path.display(), name);
+    let main = |module: &str| format!("use {}.{{area}}\n\nmain() = area(2)\n", module);
+    fs::write(project_path.join("a.nos"), "pub area(n: Int) = n * n\n").unwrap();
+    fs::write(project_path.join("main.nos"), main("a")).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let _guard = client.kill_server_after(Duration::from_secs(60));
+    let main_uri = uri("main.nos");
+    client.did_open(&main_uri, &main("a"));
+    let timeout = Duration::from_secs(10);
+    assert!(client.read_diagnostics(&main_uri, timeout).is_empty());
+
+    let (created, changed, deleted) = (1, 2, 3);
+    let notify = |client: &mut LspClient, changes: &[(&str, i32)]| {
+        let changes: Vec<Value> = changes.iter()
+            .map(|(name, kind)| json!({ "uri": uri(name), "type": kind }))
+            .collect();
+        client.send_notification("workspace/didChangeWatchedFiles", json!({ "changes": changes }));
+    };
+
+    // a.nos is renamed to b.nos
+    fs::rename(project_path.join("a.nos"), project_path.join("b.nos")).unwrap();
+    notify(&mut client, &[("a.nos", deleted), ("b.nos", created)]);
+    let errors = client.read_diagnostics(&main_uri, timeout);
+    assert!(errors.iter().any(|d| d.message.contains("`a`")), "`use a` must fail, got: {:?}", errors);
+    client.did_change(&main_uri, &main("b"), 2);
+    let errors = client.read_diagnostics(&main_uri, timeout);
+    assert!(errors.is_empty(), "`use b` must work, got: {:?}", errors);
+
+    // b.nos is not open, and changes so that main.nos no longer fits
+    fs::write(project_path.join("b.nos"), "pub area(s: String) = s\n").unwrap();
+    notify(&mut client, &[("b.nos", changed)]);
+    let errors = client.read_diagnostics(&main_uri, timeout);
+    assert!(!errors.is_empty(), "the new type of `area` must give an error");
+
+    // A directory is deleted, and only the directory is reported
+    fs::create_dir(project_path.join("shapes")).unwrap();
+    fs::write(project_path.join("shapes/c.nos"), "pub area(n: Int) = n\n").unwrap();
+    notify(&mut client, &[("shapes/c.nos", created)]);
+    client.read_diagnostics(&main_uri, timeout);
+    client.did_change(&main_uri, &main("shapes.c"), 3);
+    let errors = client.read_diagnostics(&main_uri, timeout);
+    assert!(errors.is_empty(), "`use shapes.c` must work, got: {:?}", errors);
+    fs::remove_dir_all(project_path.join("shapes")).unwrap();
+    notify(&mut client, &[("shapes", deleted)]);
+    let errors = client.read_diagnostics(&main_uri, timeout);
+    assert!(!errors.is_empty(), "`use shapes.c` must fail");
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
+/// A project with a running server, for tests that change its files.
+struct WatchedProject {
+    client: LspClient,
+    path: PathBuf,
+    _guard: std::sync::mpsc::Sender<()>,
+}
+
+impl WatchedProject {
+    /// Starts the server, but does not wait until it has loaded the project.
+    fn start(name: &str, files: &[(&str, &str)]) -> Self {
+        let path = create_test_project(name);
+        for (file, text) in files {
+            fs::create_dir_all(path.join(file).parent().unwrap()).unwrap();
+            fs::write(path.join(file), text).unwrap();
+        }
+        let mut client = LspClient::new(&get_lsp_binary().expect("nostos-lsp is not built"));
+        let _ = client.initialize(path.to_str().unwrap());
+        let _guard = client.kill_server_after(Duration::from_secs(90));
+        Self { client, path, _guard }
+    }
+
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let mut project = Self::start(name, files);
+        project.client.initialized_and_wait();
+        project
+    }
+
+    fn uri(&self, file: &str) -> String {
+        format!("file://{}/{}", self.path.display(), file)
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        fs::write(self.path.join(file), text).unwrap();
+    }
+
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.path.join(file)).unwrap()
+    }
+
+    fn notify(&mut self, files: &[&str]) {
+        let changes: Vec<Value> = files.iter().map(|file| {
+            let kind = if self.path.join(file).exists() { 2 } else { 3 };
+            json!({ "uri": self.uri(file), "type": kind })
+        }).collect();
+        self.client.send_notification("workspace/didChangeWatchedFiles", json!({ "changes": changes }));
+    }
+
+    /// Waits until the errors in a file are as expected: one that contains
+    /// `error`, or none when it is empty.
+    fn wait_for_errors(&mut self, file: &str, error: &str) {
+        let uri = json!(self.uri(file));
+        let mut last = Value::Null;
+        loop {
+            let buffered = if self.client.buffered_messages.is_empty() {
+                None
+            } else {
+                Some(self.client.buffered_messages.remove(0))
+            };
+            let Some(msg) = buffered.or_else(|| self.client.read_message()) else {
+                panic!("expected '{}' in {}, last got {}", error, file, last);
+            };
+            if msg["method"] == "textDocument/publishDiagnostics" && msg["params"]["uri"] == uri {
+                last = msg["params"]["diagnostics"].clone();
+                let errors = last.as_array().unwrap();
+                if errors.is_empty() == error.is_empty() && last.to_string().contains(error) {
+                    return;
+                }
+            } else if msg.get("id").is_some() && msg.get("method").is_some() {
+                self.client.respond_to_server_request(&msg);
+            }
+        }
+    }
+
+    /// Waits until an expression has a value. Requests are answered while
+    /// files are read.
+    fn wait_for_value(&mut self, expression: &str, expected: &str) {
+        let mut result = Value::Null;
+        for _ in 0..300 {
+            result = self.client.send_request("workspace/executeCommand", json!({
+                "command": "nostos.eval", "arguments": [expression]
+            }))["result"].clone();
+            if result.to_string().contains(expected) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{} must be {}, got {}", expression, expected, result);
+    }
+
+    fn finish(mut self) {
+        let _ = self.client.shutdown();
+        self.client.exit();
+        cleanup_test_project(&self.path);
+    }
+}
+
+#[test]
+fn test_lsp_does_not_write_to_files_that_change() {
+    let old = "pub f(n: Int) = n + 1\n";
+    let mut project = WatchedProject::new("watched_disk", &[
+        ("a.nos", old), ("b.nos", old), ("gone.nos", old), ("main.nos", "main() = a.f(1) + b.f(1)\n"),
+    ]);
+
+    // An edit that is saved, but not committed
+    let main_uri = project.uri("main.nos");
+    project.client.did_open(&main_uri, "main() = a.f(1) + b.f(1)\n");
+    let saved = "main() = a.f(1) + b.f(1) + 777\n";
+    project.client.did_change(&main_uri, saved, 2);
+    project.write("main.nos", saved);
+
+    // Two files change at once, one starts with a binding, and one is deleted
+    let new_a = "# comment\nlimit = 100\n\npub f(n: Int) = n + limit\n";
+    let new_b = "pub f(n: Int) = n + 200\n";
+    project.write("a.nos", new_a);
+    project.write("b.nos", new_b);
+    fs::remove_file(project.path.join("gone.nos")).unwrap();
+    project.notify(&["a.nos", "b.nos", "gone.nos"]);
+
+    project.wait_for_value("a.f(1) + b.f(1)", "302");
+    let bound = "limit = 1000\n\npub f(n: Int) = n + limit\n";
+    project.write("a.nos", bound);
+    project.notify(&["a.nos"]);
+    project.wait_for_value("a.f(1)", "1001");
+    assert_eq!(project.read("a.nos"), bound);
+    assert_eq!(project.read("b.nos"), new_b);
+    assert_eq!(project.read("main.nos"), saved);
+    assert!(!project.path.join("gone.nos").exists());
+
+    // A commit is not a save either
+    let commit = project.client.send_request("workspace/executeCommand", json!({
+        "command": "nostos.commit", "arguments": [main_uri]
+    }));
+    assert_eq!(commit["result"]["success"], json!(true), "got: {}", commit);
+    assert_eq!(project.read("b.nos"), new_b);
+    assert_eq!(project.read("main.nos"), saved);
+    assert!(!project.path.join("gone.nos").exists());
+    project.finish();
+}
+
+#[test]
+fn test_lsp_errors_follow_files_that_are_not_open() {
+    let mut project = WatchedProject::new("watched_errors", &[
+        ("bad.nos", "pub f() = nosuchname + 1\n"),
+        ("lib.nos", "pub g(n: Int) = n\n"),
+        ("user.nos", "use lib.{g}\n\npub h() = g(1)\n"),
+        ("main.nos", "main() = 1\n"),
+    ]);
+    project.wait_for_errors("bad.nos", "nosuchname");
+
+    // Corrected, given a syntax error, and deleted
+    project.write("bad.nos", "pub f() = 1\n");
+    project.notify(&["bad.nos"]);
+    project.wait_for_errors("bad.nos", "");
+    project.write("bad.nos", "pub f() = (1\n");
+    project.notify(&["bad.nos"]);
+    project.wait_for_errors("bad.nos", "message");
+    fs::remove_file(project.path.join("bad.nos")).unwrap();
+    project.notify(&["bad.nos"]);
+    project.wait_for_errors("bad.nos", "");
+
+    // A file that did not change, but needs one that did
+    project.write("lib.nos", "pub g(s: String) = s\n");
+    project.notify(&["lib.nos"]);
+    project.wait_for_errors("user.nos", "String");
+    project.write("lib.nos", "pub g(n: Int) = n + 1\n");
+    project.notify(&["lib.nos"]);
+    project.wait_for_errors("user.nos", "");
+
+    // New files that need each other, in a directory of their own
+    fs::create_dir(project.path.join("new")).unwrap();
+    project.write("new/a.nos", "use new.b.{b}\n\npub a() = b()\n");
+    project.write("new/b.nos", "use new.c.{c}\n\npub b() = c()\n");
+    project.write("new/c.nos", "pub c() = 42\n");
+    project.notify(&["new"]);
+    project.wait_for_value("new.a.a()", "42");
+    project.finish();
+}
+
+#[test]
+fn test_lsp_reads_changed_file_when_it_is_closed() {
+    let mut project = WatchedProject::start("watched_closed", &[
+        ("lib.nos", "pub g() = 1\n"), ("main.nos", "main() = lib.g()\n"),
+    ]);
+    project.client.initialized();
+    // The project is being loaded
+    project.write("early.nos", "pub e() = 5\n");
+    project.notify(&["early.nos"]);
+    project.wait_for_value("early.e()", "5");
+
+    let lib = project.uri("lib.nos");
+    project.client.did_open(&lib, "pub g() = 1\n");
+    project.write("lib.nos", "pub g() = 2\n");
+    project.notify(&["lib.nos"]);
+    std::thread::sleep(Duration::from_millis(500));
+    project.wait_for_value("lib.g()", "1");
+    project.client.send_notification("textDocument/didClose", json!({ "textDocument": { "uri": lib } }));
+    project.wait_for_value("lib.g()", "2");
+    project.finish();
+}
+
+/// An evaluation that is started while files are read must end, and so must the
+/// check of the files that are open.
+#[test]
+fn test_lsp_evaluates_while_changed_files_are_read() {
+    let mut project = WatchedProject::new("watched_eval", &[
+        ("a.nos", "pub f() = 1\n"), ("b.nos", "pub f() = 1\n"), ("main.nos", "main() = a.f() + b.f()\n"),
+    ]);
+    let main_uri = project.uri("main.nos");
+    project.client.did_open(&main_uri, "main() = a.f() + b.f()\n");
+    for n in 2..6 {
+        project.write("a.nos", &format!("pub f() = {}\n", n));
+        project.write("b.nos", &format!("pub f() = {}\n", n));
+        project.notify(&["a.nos", "b.nos"]);
+        project.wait_for_value("a.f() + b.f()", &(2 * n).to_string());
+    }
+    // The open file is checked against the files as they are now
+    project.write("a.nos", "pub g() = 1\n");
+    project.notify(&["a.nos"]);
+    project.wait_for_errors("main.nos", "a.f");
+    project.finish();
+}
+
+/// A file outside the project can have the name of a file in it.
+#[test]
+fn test_lsp_errors_of_a_file_named_like_one_outside_the_project() {
+    let other = create_test_project("watched_outside");
+    fs::write(other.join("lib.nos"), "pub f() = nosuchname\n").unwrap();
+    let mut project = WatchedProject::new("watched_inside", &[("lib.nos", "pub f() = 1\n"), ("main.nos", "main() = lib.f()\n")]);
+    project.client.did_open(&format!("file://{}/lib.nos", other.display()), "pub f() = nosuchname\n");
+    std::thread::sleep(Duration::from_secs(1));
+    project.write("lib.nos", "pub f() = missing\n");
+    project.notify(&["lib.nos"]);
+    project.wait_for_errors("lib.nos", "missing");
+    project.finish();
+    cleanup_test_project(&other);
+}
+
+/// A closed file that needs text in an open one is compiled again when that
+/// text is committed.
+#[test]
+fn test_lsp_commit_corrects_files_that_are_not_open() {
+    let mut project = WatchedProject::new("watched_commit", &[
+        ("a.nos", "pub f() = 1\n"), ("b.nos", "use a.{f}\n\npub h() = f()\n"), ("main.nos", "main() = b.h()\n"),
+    ]);
+    let a = project.uri("a.nos");
+    project.client.did_open(&a, "pub f() = 1\n");
+    project.write("a.nos", "pub g() = 2\n");
+    project.write("b.nos", "use a.{g}\n\npub h() = g()\n");
+    project.notify(&["a.nos", "b.nos"]);
+    project.wait_for_errors("b.nos", "g");
+    project.client.did_change(&a, "pub g() = 2\n", 2);
+    // Sent without waiting for the answer, which would skip the diagnostics
+    project.client.send_message(&json!({
+        "jsonrpc": "2.0", "id": 1000, "method": "workspace/executeCommand",
+        "params": { "command": "nostos.commit", "arguments": [a] }
+    }));
+    project.wait_for_errors("b.nos", "");
+    project.wait_for_value("b.h()", "2");
+    project.finish();
+}
+
 /// Test that all example files compile without LSP errors.
 /// This catches cases where the LSP reports errors that the compiler doesn't.
 /// Ignored by default - takes >60s to run all 80+ examples.
