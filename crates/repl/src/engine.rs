@@ -3960,10 +3960,9 @@ impl ReplEngine {
     fn extract_first_list_element(&self, inner: &str) -> Option<String> {
         let mut depth = 0;
         let mut in_string = false;
-        let chars: Vec<char> = inner.chars().collect();
 
-        for (i, &c) in chars.iter().enumerate() {
-            if c == '"' && (i == 0 || chars[i-1] != '\\') {
+        for (i, c) in inner.char_indices() {
+            if c == '"' && !inner[..i].ends_with('\\') {
                 in_string = !in_string;
             }
             if in_string { continue; }

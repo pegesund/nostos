@@ -4687,6 +4687,102 @@ fn test_lsp_autocomplete_result_map_lambda() {
     println!("Total completions: {}", completions.len());
 }
 
+/// Columns are counted in UTF-16 code units, so text outside ASCII earlier on
+/// the line must neither move the word that is looked up nor stop the server.
+#[test]
+fn test_lsp_positions_after_text_outside_ascii() {
+    let project_path = create_test_project("utf16_positions");
+    let main_content = "twice(n: Int) = n * 2\n\
+        main() = {\n    \
+            a = \"blåbær\"\n    \
+            println(\"blåbær 😀\"); println(show(twice(4) + a.length()))\n\
+        }\n";
+    fs::write(project_path.join("main.nos"), main_content).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let _guard = client.kill_server_after(Duration::from_secs(30));
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, main_content);
+
+    let line = main_content.lines().nth(3).unwrap();
+    let column = |text: &str| line[..line.find(text).unwrap()].encode_utf16().count() as u32;
+    let twice = column("twice");
+
+    // Every column of the line, so that any wrong slice shows itself
+    for character in 0..line.encode_utf16().count() as u32 {
+        client.completion(&main_uri, 3, character);
+        client.hover(&main_uri, 3, character);
+    }
+    for character in [twice + 1, twice + 4] {
+        let hover = client.hover(&main_uri, 3, character).expect("hover on `twice`");
+        assert!(hover.contains("twice: Int -> Int"), "got: {}", hover);
+        assert_eq!(client.prepare_rename(&main_uri, 3, character), Some((3, twice, twice + 5)));
+    }
+    let after_dot = client.completion(&main_uri, 3, column("a.length") + 2);
+    assert!(after_dot.contains(&"toUpper".to_string()), "got: {:?}", after_dot);
+
+    // Places that the server finds itself
+    let calls = client.send_request("callHierarchy/incomingCalls", json!({ "item": {
+        "name": "twice", "kind": 12, "uri": main_uri,
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 5 } },
+        "selectionRange": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 5 } },
+    }}));
+    let place = &calls["result"][0]["fromRanges"][0];
+    assert_eq!(place["start"], json!({ "line": 3, "character": twice }), "got: {}", calls);
+    assert_eq!(place["end"], json!({ "line": 3, "character": twice + 5 }), "got: {}", calls);
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
+/// Signature help must describe the innermost call around the cursor, also
+/// when strings, tuples or line breaks stand between the two.
+#[test]
+fn test_lsp_signature_help_for_the_innermost_call() {
+    let project_path = create_test_project("signature_help_nested");
+    let functions = "f(a: Int, b: Int) = a + b\ng(a: Int, b: Int) = a * b\n";
+    fs::write(project_path.join("main.nos"), functions).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let _guard = client.kill_server_after(Duration::from_secs(30));
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, functions);
+
+    let cases = [
+        ("f(g(1, ", "g", 1),
+        ("f(g(1, 2), ", "f", 1),
+        ("f((1, ", "f", 0),
+        ("f(\")\", ", "f", 1),
+        ("f(\"a, b\", ", "f", 1),
+        ("f(1,\n  ", "f", 1),
+        ("f(\"blåbær 😀\", ", "f", 1),
+    ];
+    for (version, (before_cursor, name, parameter)) in cases.iter().enumerate() {
+        let text = format!("{}main() = {}", functions, before_cursor);
+        client.did_change(&main_uri, &text, version as i32 + 2);
+        let response = client.send_request("textDocument/signatureHelp", json!({
+            "textDocument": { "uri": main_uri },
+            "position": {
+                "line": text.matches('\n').count(),
+                "character": text.rsplit('\n').next().unwrap().encode_utf16().count(),
+            }
+        }));
+        let result = &response["result"];
+        let label = result["signatures"][0]["label"].as_str().unwrap_or("none").to_string();
+        assert!(label.starts_with(&format!("{}: ", name)), "`{}` gave {}", before_cursor, label);
+        assert_eq!(result["activeParameter"], json!(parameter), "`{}`", before_cursor);
+    }
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
 /// Test that hovering over `req.path` shows `String`, not `?`.
 /// Tests all variables and the specific field access expression.
 #[test]
