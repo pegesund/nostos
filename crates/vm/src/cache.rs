@@ -824,6 +824,8 @@ pub struct BytecodeCache {
     cache_dir: std::path::PathBuf,
     manifest: CacheManifest,
     compiler_version: String,
+    /// Whether the files in `cache_dir` are from another compiler
+    is_foreign: bool,
 }
 
 /// A stamp that changes whenever the running compiler binary changes.
@@ -849,11 +851,16 @@ impl BytecodeCache {
         } else {
             CacheManifest::new(compiler_version)
         };
+        // Modules from another compiler are of no use to this one
+        let is_foreign = manifest.compiler_version != *compiler_version
+            || manifest.format_version != CACHE_FORMAT_VERSION;
+        let manifest = if is_foreign { CacheManifest::new(compiler_version) } else { manifest };
 
         BytecodeCache {
             cache_dir,
             manifest,
             compiler_version: compiler_version.to_string(),
+            is_foreign,
         }
     }
 
@@ -881,6 +888,14 @@ impl BytecodeCache {
         source_path: &str,
         module: &CachedModule,
     ) -> Result<(), String> {
+        // The other compiler must not find the new module by its own manifest
+        if self.is_foreign {
+            let manifest_path = self.cache_dir.join("manifest.bin");
+            fs::remove_file(&manifest_path)
+                .map_err(|e| format!("Failed to remove {}: {}", manifest_path.display(), e))?;
+            self.is_foreign = false;
+        }
+
         let cache_path = self.get_cache_path(module_name);
         save_module_cache(&cache_path, module)?;
 
