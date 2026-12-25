@@ -1,0 +1,6 @@
+# expect_error: expected type implementing Concat, found Option[a]
+# The ++ is in a generic function, and the argument is an Option with an
+# unknown inner type.
+wrap(a) = "(" ++ a ++ ")"
+
+main() = wrap(None)

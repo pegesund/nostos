@@ -1,0 +1,5 @@
+# expect_error: expected type implementing Concat, found Option[a]
+# An explicit [T: Concat] bound rejects an Option with an unknown inner type.
+combine[T: Concat](a: T, b: T) -> T = a ++ b
+
+main() = show(combine(None, None))

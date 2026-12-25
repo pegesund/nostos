@@ -480,18 +480,19 @@ impl TypeError {
                         // regardless of its type args (e.g., Result never implements Ord),
                         // then this is a real error - don't suppress.
                         match rty {
-                            Type::Named { .. } => {
-                                // Named types (Result, Option, etc.) never implement Num/Ord.
-                                // These traits are not auto-derived for user-defined types,
-                                // so unresolved type args don't change the outcome.
-                                if matches!(trait_name.as_str(), "Num" | "Ord") {
+                            Type::Named { .. } | Type::Set(_) | Type::Map(_, _) | Type::Tuple(_) => {
+                                // Named types (Result, Option, etc.), sets, maps and tuples
+                                // never implement Num/Ord/Concat. These traits are not
+                                // auto-derived for user-defined types, so unresolved type
+                                // args don't change the outcome.
+                                if matches!(trait_name.as_str(), "Num" | "Ord" | "Concat") {
                                     return false;
                                 }
                                 return true;
                             }
-                            Type::List(_) | Type::Array(_) | Type::Set(_) |
-                            Type::Map(_, _) | Type::Tuple(_) => {
-                                // Container types never implement Num/Ord.
+                            Type::List(_) | Type::Array(_) => {
+                                // Lists and arrays never implement Num/Ord, but lists
+                                // support ++ whatever their element type is.
                                 if matches!(trait_name.as_str(), "Num" | "Ord") {
                                     return false;
                                 }

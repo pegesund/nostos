@@ -1,0 +1,20 @@
+# expect: "[1, 2];[];[];[[]];[[]]"
+# A generic alias for List supports ++ also when its type argument is unknown,
+# also through another alias and in a record field.
+type Items[T] = List[T]
+type Batch[T] = Items[T]
+type Holder[T] = { items: Items[T], batch: Batch[T] }
+
+joinItems(a: Items[T], b: Items[T]) = a ++ b
+
+joinBatches(a: Batch[T], b: Batch[T]) = a ++ b
+
+emptyBatch() -> Batch[T] = []
+
+main() = [
+    show(joinItems([1], [2])),
+    show(joinBatches([], [])),
+    show(emptyBatch() ++ emptyBatch()),
+    show([Holder([], [])].map(h => h.items ++ h.items)),
+    show([Holder([], [])].map(h => h.batch ++ h.batch))
+].join(";")

@@ -2954,8 +2954,10 @@ impl<'a> InferCtx<'a> {
             if let Type::TypeParam(_) = &resolved {
                 continue;
             }
-            // Skip types that still contain unresolved vars (partially resolved)
-            if resolved.has_any_type_var() {
+            // Skip types that still contain unresolved vars (partially resolved).
+            // Not for Concat: whether a type supports ++ depends only on its
+            // outer constructor.
+            if resolved.has_any_type_var() && trait_name != "Concat" {
                 continue;
             }
             // Skip Named types that look like unresolved type variables (e.g., "?429")
@@ -4369,8 +4371,8 @@ impl<'a> InferCtx<'a> {
         // When operands were type variables (e.g., from deferred field access),
         // we deferred the check. Now that types are resolved, verify they're valid.
         for (left_ty, right_ty, span) in std::mem::take(&mut self.deferred_concat_checks) {
-            let resolved_left = self.env.apply_subst(&left_ty);
-            let resolved_right = self.env.apply_subst(&right_ty);
+            let resolved_left = self.expand_alias_chain(self.env.apply_subst(&left_ty));
+            let resolved_right = self.expand_alias_chain(self.env.apply_subst(&right_ty));
             // Check each operand - must be String, List, or still-unresolved Var
             for resolved in [&resolved_left, &resolved_right] {
                 let is_valid = matches!(
@@ -7678,6 +7680,22 @@ impl<'a> InferCtx<'a> {
         None
     }
 
+    /// Expand an alias to the type it finally stands for, also when its target
+    /// is another alias. Type arguments are left as they are.
+    fn expand_alias_chain(&self, mut ty: Type) -> Type {
+        // Each alias is expanded once, so aliases that form a cycle terminate.
+        let mut expanded_names: Vec<String> = Vec::new();
+        while let Type::Named { name, .. } = &ty {
+            if expanded_names.contains(name) {
+                break;
+            }
+            let Some(target) = self.expand_type_alias(&ty) else { break };
+            expanded_names.push(name.clone());
+            ty = target;
+        }
+        ty
+    }
+
     /// Recursively expand all type aliases in a type, including inside containers.
     /// Returns the type with all aliases resolved, or the original type unchanged.
     fn deep_expand_aliases(&self, ty: &Type) -> Type {
@@ -10784,8 +10802,8 @@ impl<'a> InferCtx<'a> {
                 let resolved_left = self.env.apply_subst(&left_ty);
                 let resolved_right = self.env.apply_subst(&right_ty);
                 // Expand type aliases (e.g., `type Name = String`)
-                let resolved_left = self.expand_type_alias(&resolved_left).unwrap_or(resolved_left);
-                let resolved_right = self.expand_type_alias(&resolved_right).unwrap_or(resolved_right);
+                let resolved_left = self.expand_alias_chain(resolved_left);
+                let resolved_right = self.expand_alias_chain(resolved_right);
 
                 match (&resolved_left, &resolved_right) {
                     // Both are concrete list types.

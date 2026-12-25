@@ -1,0 +1,9 @@
+# expect_error: does not implement Concat
+# The inner type of the Option is the type of a generic parameter, so it is
+# never resolved inside the function.
+label(x) = {
+    wrapped = Some(x)
+    "p " ++ wrapped
+}
+
+main() = label(3)

@@ -1,0 +1,4 @@
+# expect_error: does not implement Concat
+# The operand is a type variable when the ++ is inferred, and becomes an Option
+# with an unknown inner type later.
+main() = [None].map(x => "a" ++ x).length()

@@ -1,0 +1,3 @@
+# expect_error: does not implement Concat
+# The error type of Ok(1) is unknown.
+main() = "r " ++ Ok(1)

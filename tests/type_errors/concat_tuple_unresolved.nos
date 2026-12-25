@@ -1,0 +1,6 @@
+# expect_error: does not implement Concat
+# ++ does not work on tuples, whatever the element types are.
+main() = {
+    t = (1, None)
+    "t " ++ t
+}

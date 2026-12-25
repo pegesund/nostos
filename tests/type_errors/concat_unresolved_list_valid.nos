@@ -1,0 +1,16 @@
+# expect: "[1];[1];[];[None, Some(1)];[1, 2];ab;[]"
+# Lists support ++ also when the element type is unknown, directly and through
+# generic functions.
+both(a, b) = a ++ b
+
+combine[T: Concat](a: T, b: T) -> T = a ++ b
+
+main() = [
+    show([] ++ [1]),
+    show([1] ++ []),
+    show([] ++ []),
+    show([None] ++ [Some(1)]),
+    show(both([1], [2])),
+    both("a", "b"),
+    show(combine([], []))
+].join(";")

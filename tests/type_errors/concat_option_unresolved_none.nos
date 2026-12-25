@@ -1,0 +1,7 @@
+# expect_error: Option[a] does not implement Concat
+# No Option supports ++, so the error does not depend on the inner type of
+# None being known.
+main() = {
+    pos = None
+    println("p " ++ pos)
+}
