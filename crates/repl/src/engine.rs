@@ -80,6 +80,13 @@ struct VarBinding {
     type_annotation: Option<String>,
 }
 
+/// What the engine knows about a variable, if it is defined.
+struct SavedVariable {
+    binding: Option<VarBinding>,
+    thunk_name: Option<String>,
+    var_type: Option<String>,
+}
+
 /// Status of a definition's compilation
 #[derive(Debug, Clone)]
 pub enum CompileStatus {
@@ -1731,6 +1738,8 @@ impl ReplEngine {
 
         self.sync_vm();
 
+        let previous = self.variable(name);
+
         // Update dynamic_var_bindings for eval injection
         {
             let mut var_bindings = self.dynamic_var_bindings.write().expect("dynamic_var_bindings lock poisoned");
@@ -1784,9 +1793,38 @@ impl ReplEngine {
                     Ok(result.display())
                 }
             }
-            Err(e) if e.contains("Interrupted") => Err("Interrupted".to_string()),
-            Err(e) => Err(format!("Runtime error: {}", e)),
+            Err(e) => {
+                self.restore_variable(name, previous);
+                if e.contains("Interrupted") {
+                    Err("Interrupted".to_string())
+                } else {
+                    Err(format!("Runtime error: {}", e))
+                }
+            }
         }
+    }
+
+    fn variable(&self, name: &str) -> SavedVariable {
+        SavedVariable {
+            binding: self.var_bindings.get(name).cloned(),
+            thunk_name: self.dynamic_var_bindings.read().expect("dynamic_var_bindings lock poisoned").get(name).cloned(),
+            var_type: self.dynamic_var_types.read().expect("dynamic_var_types lock poisoned").get(name).cloned(),
+        }
+    }
+
+    /// Give a variable back what it had before a definition that failed. The
+    /// value of every variable is computed again in each evaluation, so one
+    /// that fails or never ends would do the same to all later evaluations.
+    fn restore_variable(&mut self, name: &str, saved: SavedVariable) {
+        fn restore<T>(map: &mut HashMap<String, T>, name: &str, value: Option<T>) {
+            match value {
+                Some(value) => map.insert(name.to_string(), value),
+                None => map.remove(name),
+            };
+        }
+        restore(&mut self.var_bindings, name, saved.binding);
+        restore(&mut self.dynamic_var_bindings.write().expect("dynamic_var_bindings lock poisoned"), name, saved.thunk_name);
+        restore(&mut self.dynamic_var_types.write().expect("dynamic_var_types lock poisoned"), name, saved.var_type);
     }
 
     /// Define a tuple destructuring binding like `(a, b) = expr`
@@ -1821,6 +1859,13 @@ impl ReplEngine {
             if let Some(builtin_return_type) = Self::get_builtin_return_type(expr) {
                 element_types = Some(Self::extract_tuple_element_types(&builtin_return_type));
             }
+        }
+
+        // A value that fails or never ends must not be bound to the names
+        self.sync_vm();
+        self.vm.clear_interrupt();
+        if let Err(e) = self.vm.run(&format!("{}/", tuple_thunk)) {
+            return Err(if e.contains("Interrupted") { "Interrupted".to_string() } else { format!("Runtime error: {}", e) });
         }
 
         // Create accessor thunks for each element
@@ -12758,6 +12803,20 @@ main() = callWith(getValue)
         let result = engine.eval("((a, b) => a + b)(3, 4)");
         assert!(result.is_ok(), "Multi-param lambda should work: {:?}", result);
         assert_eq!(result.unwrap().trim(), "7");
+    }
+
+    #[test]
+    fn test_failed_definition_does_not_spoil_later_evaluations() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        engine.eval("x = 5").unwrap();
+        assert!(engine.eval("x = panic(\"no\")").is_err());
+        assert_eq!(engine.eval("x + 1").unwrap(), "6");
+        assert!(engine.eval("y = panic(\"no\")").is_err());
+        assert!(engine.eval("(a, b) = (1, panic(\"no\"))").is_err());
+        assert_eq!(engine.eval("1 + 1").unwrap(), "2");
+        engine.eval("(a, b) = (1, 2)").unwrap();
+        assert_eq!(engine.eval("a + b").unwrap(), "3");
     }
 
     #[test]

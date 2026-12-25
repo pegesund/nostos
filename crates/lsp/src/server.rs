@@ -30,9 +30,40 @@ struct BindingInfo {
     rhs_start: usize,  // Column where RHS expression starts
 }
 
+/// How long `nostos.eval` lets an expression run
+const EVALUATION_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Marks that an evaluation has the engine, until it is dropped.
+struct RunningEvaluation(Arc<AtomicBool>);
+
+impl RunningEvaluation {
+    /// `None` if another evaluation is running.
+    fn start(flag: &Arc<AtomicBool>) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Self(flag.clone()))
+    }
+}
+
+impl Drop for RunningEvaluation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Uses a value that was taken from a slot, and puts it back even if `work`
+/// panics.
+fn return_after<T, R>(
+    mut value: T,
+    slot: &Mutex<Option<T>>,
+    work: impl FnOnce(&mut T) -> std::result::Result<R, String>,
+) -> std::result::Result<R, String> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut value)));
+    *slot.lock().unwrap() = Some(value);
+    result.unwrap_or_else(|_| Err("The evaluation panicked".to_string()))
+}
+
 pub struct NostosLanguageServer {
     client: Client,
-    engine: Mutex<Option<ReplEngine>>,
+    engine: Arc<Mutex<Option<ReplEngine>>>,
     /// Map from URI to document content (for unsaved changes)
     documents: DashMap<Uri, String>,
     /// The files that names have been looked up in, by the text they had
@@ -55,7 +86,11 @@ pub struct NostosLanguageServer {
     /// Generation counter for debouncing check_file in didChange
     check_generation: AtomicU64,
     /// Notifies waiters when the engine has been initialized
-    engine_ready: tokio::sync::Notify,
+    engine_ready: Arc<tokio::sync::Notify>,
+    /// Set while an evaluation has the engine
+    evaluating: Arc<AtomicBool>,
+    /// Whether a check waits for the evaluation to end
+    check_is_waiting: AtomicBool,
     /// Inferred expression types per document, keyed by a hash of the content
     /// they were computed from. Inlay hints only use entries whose hash
     /// matches the current text, so stale offsets never show other
@@ -96,7 +131,7 @@ impl NostosLanguageServer {
     pub fn new(client: Client) -> Self {
         Self {
             client,
-            engine: Mutex::new(None),
+            engine: Arc::new(Mutex::new(None)),
             documents: DashMap::new(),
             parsed_files: DashMap::new(),
             library_modules: DashMap::new(),
@@ -107,7 +142,9 @@ impl NostosLanguageServer {
             initializing: AtomicBool::new(false),
             dirty_files: DashMap::new(),
             check_generation: AtomicU64::new(0),
-            engine_ready: tokio::sync::Notify::new(),
+            engine_ready: Arc::default(),
+            evaluating: Arc::default(),
+            check_is_waiting: AtomicBool::new(false),
             inlay_types: DashMap::new(),
             changed_files: Mutex::new(Vec::new()),
             reloading: tokio::sync::Mutex::new(()),
@@ -535,6 +572,33 @@ impl NostosLanguageServer {
     }
 
     async fn check_file(&self, uri: &Uri, content: &str) {
+        if !self.evaluating.load(Ordering::SeqCst) {
+            return self.check_file_now(uri, content).await;
+        }
+        // Few requests are handled at a time, so only one of them waits for the
+        // evaluation. It then checks the current text of all the open files.
+        if self.check_is_waiting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.evaluation_ended().await;
+        self.check_is_waiting.store(false, Ordering::SeqCst);
+        let open: Vec<Uri> = self.documents.iter().map(|entry| entry.key().clone()).collect();
+        for uri in open {
+            self.evaluation_ended().await;
+            let content = self.documents.get(&uri).map(|content| content.clone());
+            if let Some(content) = content {
+                self.check_file_now(&uri, &content).await;
+            }
+        }
+    }
+
+    async fn evaluation_ended(&self) {
+        while self.evaluating.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn check_file_now(&self, uri: &Uri, content: &str) {
         let file_path = match uri.to_file_path() {
             Some(p) => p.into_owned(),
             None => return,
@@ -785,6 +849,9 @@ impl NostosLanguageServer {
 
         let file_path_str = file_path.to_string_lossy().to_string();
         info!("Committing file to live system: {}", file_path_str);
+        if self.evaluating.load(Ordering::SeqCst) {
+            return Err("An evaluation is running. Try again when it has ended.".to_string());
+        }
 
         let module_name = self.module_name(&file_path);
 
@@ -1630,11 +1697,18 @@ impl LanguageServer for NostosLanguageServer {
                     })));
                 }
 
+                let Some(running) = RunningEvaluation::start(&self.evaluating) else {
+                    return Ok(Some(serde_json::json!({
+                        "success": false,
+                        "error": "Another evaluation is still running"
+                    })));
+                };
+
                 debug!("REPL eval: {}", expr);
 
                 // We need to run eval in a separate thread because the VM creates
                 // its own tokio runtime, and we can't nest runtimes.
-                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
                 let expr_owned = expr.to_string();
 
                 // Changed files are not read while the engine is taken out
@@ -1646,32 +1720,56 @@ impl LanguageServer for NostosLanguageServer {
                     engine_guard.take()
                 };
 
-                let Some(mut engine) = engine_opt else {
+                let Some(engine) = engine_opt else {
                     return Ok(Some(serde_json::json!({
                         "success": false,
                         "error": "Engine not initialized"
                     })));
                 };
 
+                let shared = engine.get_interrupt_handle();
+                let slot = self.engine.clone();
+                let engine_ready = self.engine_ready.clone();
                 std::thread::spawn(move || {
                     // Debug: log known modules
                     let known_mods = engine.get_known_modules();
                     trace!("REPL eval thread - known modules: {:?}", known_mods);
                     // Use eval_with_capture to capture println output
-                    let result = engine.eval_with_capture(&expr_owned);
-                    let _ = tx.send((engine, result));
+                    let result = return_after(engine, &slot, |engine| engine.eval_with_capture(&expr_owned));
+                    drop(running);
+                    engine_ready.notify_waiters();
+                    let _ = tx.send(result);
                 });
 
                 // Wait for result (with timeout)
-                match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
-                    Ok(Ok((engine, result))) => {
-                        // Put engine back
-                        {
-                            let mut engine_guard = self.engine.lock().unwrap();
-                            *engine_guard = Some(engine);
+                let mut result = tokio::time::timeout(EVALUATION_LIMIT, &mut rx).await;
+                if result.is_err() {
+                    let seconds = EVALUATION_LIMIT.as_secs();
+                    for _ in 0..50 {
+                        // Set again and again, since it is cleared when a
+                        // compiled expression starts to run
+                        shared.interrupt.store(true, Ordering::SeqCst);
+                        result = tokio::time::timeout(std::time::Duration::from_millis(100), &mut rx).await;
+                        if result.is_ok() {
+                            break;
                         }
-                        self.engine_ready.notify_waiters();
-
+                    }
+                    match &mut result {
+                        // It can also have ended by itself in the meantime
+                        Ok(Ok(Err(error))) if error.contains("Interrupted") => {
+                            *error = format!("Evaluation stopped after {} seconds", seconds);
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            result = Ok(Ok(Err(format!(
+                                "Evaluation still running after {} seconds. The project cannot be used until it ends.",
+                                seconds
+                            ))));
+                        }
+                    }
+                }
+                match result {
+                    Ok(Ok(result)) => {
                         match result {
                             Ok((output, captured)) => {
                                 trace!("REPL result: {}, captured: {}", output, captured);
@@ -1698,10 +1796,10 @@ impl LanguageServer for NostosLanguageServer {
                         }
                     }
                     _ => {
-                        trace!("REPL eval timeout or thread panic");
+                        trace!("REPL eval thread ended without a result");
                         Ok(Some(serde_json::json!({
                             "success": false,
-                            "error": "Evaluation timed out or failed"
+                            "error": "Evaluation failed"
                         })))
                     }
                 }
@@ -1750,7 +1848,7 @@ impl LanguageServer for NostosLanguageServer {
         // This handles the case where a single file is opened without opening a folder
         {
             let engine_guard = self.engine.lock().unwrap();
-            let needs_init = engine_guard.is_none();
+            let needs_init = engine_guard.is_none() && !self.evaluating.load(Ordering::SeqCst);
             drop(engine_guard);
 
             // Check if initialization is already in progress (from initialized() handler)
@@ -5431,6 +5529,17 @@ mod tests {
         let range = NostosLanguageServer::whole_line_range(5, Some("a = 1\n"));
         assert_eq!(range.start, Position { line: 5, character: 0 });
         assert_eq!(range.end, Position { line: 5, character: 1 });
+    }
+
+    #[test]
+    fn test_value_is_put_back_after_a_panic() {
+        let slot = std::sync::Mutex::new(None);
+        let result: std::result::Result<(), String> = return_after(1, &slot, |value| {
+            *value += 1;
+            panic!("on purpose")
+        });
+        assert_eq!(result, Err("The evaluation panicked".to_string()));
+        assert_eq!(*slot.lock().unwrap(), Some(2));
     }
 
     #[test]
