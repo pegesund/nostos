@@ -5980,6 +5980,30 @@ fn test_document_highlight_word_boundary() {
     cleanup_test_project(&project_path);
 }
 
+/// Only the same symbol is highlighted, wherever it is on the line.
+#[test]
+fn test_document_highlight_follows_the_symbol() {
+    let project_path = create_test_project("doc_highlight_symbol");
+    let content = "helper(n: Int) = n + 1\nother(n: Int) = n * 2\n# n in a comment, and helper\n\
+        main() = {\n    s = \"blåbær 😀 n\"; t = helper(1)\n    println(s ++ show(other(t)))\n}\n";
+    fs::write(project_path.join("main.nos"), content).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, content);
+
+    assert_eq!(client.document_highlight(&main_uri, 0, 7), [(0, 7, 8), (0, 17, 18)]);
+    assert_eq!(client.document_highlight(&main_uri, 0, 0), [(0, 0, 6), (4, 27, 33)]);
+    assert_eq!(client.document_highlight(&main_uri, 4, 30), [(0, 0, 6), (4, 27, 33)]);
+    assert_eq!(client.document_highlight(&main_uri, 2, 2), []);
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
 // ============================================================================
 // Inlay Hint Tests
 // ============================================================================

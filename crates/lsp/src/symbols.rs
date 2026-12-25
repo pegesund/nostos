@@ -89,17 +89,25 @@ pub struct SourceFile {
     pub module: String,
     pub text: String,
     items: Vec<Item>,
-    /// False when a part of the file has a syntax error and is left out
+    broken: Vec<Broken>,
+    /// False when a part of the file has a syntax error, so that the names in
+    /// it are not known for sure
     pub complete: bool,
 }
 
 impl SourceFile {
     pub fn new(module: String, text: String) -> Self {
+        let mut broken = Vec::new();
         let (items, complete) = match nostos_syntax::parse(&text) {
             (Some(module), errors) if errors.is_empty() => (module.items, true),
-            _ => (parse_definitions(&text), false),
+            _ => (parse_definitions(&text, 0..text.len(), &[], &mut broken), false),
         };
-        SourceFile { module, text, items, complete }
+        SourceFile { module, text, items, broken, complete }
+    }
+
+    /// Whether the offset is in a definition with a syntax error.
+    pub fn is_broken_at(&self, offset: usize) -> bool {
+        self.broken.iter().any(|broken| broken.range.contains(&offset))
     }
 
     /// The range of the top-level definition around an offset.
@@ -160,30 +168,123 @@ impl SourceFile {
     }
 }
 
-/// The definitions in a file with a syntax error that can be parsed one by one.
-/// Each starts at a line without indentation.
-fn parse_definitions(text: &str) -> Vec<Item> {
-    let mut starts = Vec::new();
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        let word_start = line.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '@');
-        if word_start && line.trim_end() != "end" {
-            starts.push(at);
-        }
-        at += line.len();
+/// A definition with a syntax error.
+#[derive(Debug)]
+struct Broken {
+    /// The `module` blocks it is in, from the outside
+    blocks: Vec<String>,
+    range: Range<usize>,
+    /// The function or type that it defines, when that can be seen
+    name: Option<(Ident, Visibility)>,
+}
+
+impl Broken {
+    /// The module it is in, given that of the file.
+    fn module(&self, file: &str) -> String {
+        self.blocks.iter().fold(file.to_string(), |outer, block| format!("{}.{}", outer, block))
     }
+}
+
+/// The definitions in a file with a syntax error, or in a `module` block in it.
+/// Those that can be parsed one by one are in `items`, and the rest in `broken`.
+fn parse_definitions(text: &str, range: Range<usize>, blocks: &[String], broken: &mut Vec<Broken>) -> Vec<Item> {
     let mut items = Vec::new();
-    for (i, &start) in starts.iter().enumerate() {
-        let end = starts.get(i + 1).copied().unwrap_or(text.len());
+    for part in split_definitions(text, range) {
         // Spaces in front give the spans their place in the file
-        let padded = format!("{}{}", " ".repeat(start), &text[start..end]);
+        let padded = format!("{}{}", " ".repeat(part.start), &text[part.clone()]);
         if let (Some(module), errors) = nostos_syntax::parse(&padded) {
             if errors.is_empty() {
                 items.extend(module.items);
+                continue;
             }
+        }
+        match module_block(text, &part) {
+            Some((name, visibility, body)) => {
+                let mut blocks = blocks.to_vec();
+                blocks.push(name.node.clone());
+                let inner = parse_definitions(text, body, &blocks, broken);
+                let span = Span::new(part.start, part.end);
+                items.push(Item::ModuleDef(ModuleDef { visibility, name, items: inner, span }));
+            }
+            None => broken.push(Broken {
+                blocks: blocks.to_vec(),
+                name: defined_name(text, &part),
+                range: part,
+            }),
         }
     }
     items
+}
+
+/// Splits a part of a file where a line has the indentation of the first one.
+fn split_definitions(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
+    let indentation = |line: &str| line.len() - line.trim_start().len();
+    let is_code = |line: &str| !line.trim().is_empty() && !line.trim_start().starts_with('#');
+    let mut lines = Vec::new();
+    let mut at = range.start;
+    for line in text[range.clone()].split_inclusive('\n') {
+        lines.push((at, line));
+        at += line.len();
+    }
+    let outer = lines.iter().find(|(_, line)| is_code(line)).map_or(0, |(_, line)| indentation(line));
+    let mut starts = Vec::new();
+    // The blocks that are open when the body of a `module` is not indented
+    let mut open = 0;
+    for (i, &(start, line)) in lines.iter().enumerate() {
+        let code = line.trim();
+        if !is_code(line) || indentation(line) != outer {
+            continue;
+        }
+        if code == "end" {
+            open = usize::max(open, 1) - 1;
+            continue;
+        }
+        if open == 0 && code.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '@') {
+            starts.push(start);
+        }
+        let is_module = code.starts_with("module ") || code.starts_with("pub module ");
+        let next = lines[i + 1..].iter().find(|(_, line)| is_code(line));
+        let is_flat = next.is_some_and(|(_, line)| indentation(line) == outer && line.trim() != "end");
+        let is_impl = code.starts_with("trait ") || (code.contains(": ") && !code.contains(['(', '=']));
+        if (is_module && is_flat) || (open > 0 && (is_module || is_impl)) {
+            open += 1;
+        }
+    }
+    let ends = starts.iter().skip(1).copied().chain([range.end]);
+    starts.iter().zip(ends).map(|(&start, end)| start..end).collect()
+}
+
+/// The name and the body of a `module` block.
+fn module_block(text: &str, range: &Range<usize>) -> Option<(Ident, Visibility, Range<usize>)> {
+    let mut tokens = nostos_syntax::lex(&text[range.clone()]);
+    let (mut token, _) = tokens.next()?;
+    let mut visibility = Visibility::Private;
+    if token == Token::Pub {
+        visibility = Visibility::Public;
+        token = tokens.next()?.0;
+    }
+    let (Token::Module, (Token::UpperIdent(name), span)) = (token, tokens.next()?) else { return None };
+    let start = range.start + span.start;
+    let body = range.start + span.end;
+    let end = body + text[body..range.end].trim_end().strip_suffix("end").map_or(range.end - body, str::len);
+    Some((Ident::new(name.clone(), Span::new(start, start + name.len())), visibility, body..end))
+}
+
+fn defined_name(text: &str, range: &Range<usize>) -> Option<(Ident, Visibility)> {
+    let mut tokens = nostos_syntax::lex(&text[range.clone()]).peekable();
+    let is_public = tokens.next_if(|(token, _)| *token == Token::Pub).is_some();
+    let is_type = tokens.next_if(|(token, _)| matches!(token, Token::Type | Token::Trait)).is_some();
+    let (name, span) = match tokens.next()? {
+        (Token::UpperIdent(name), span) if is_type => (name, span),
+        (Token::LowerIdent(name), span) => {
+            let (next, _) = tokens.next()?;
+            matches!(next, Token::LParen | Token::LBracket | Token::Eq).then_some((name, span))?
+        }
+        _ => return None,
+    };
+    let start = range.start + span.start;
+    let visibility = if is_public { Visibility::Public } else { Visibility::Private };
+    Some((Ident::new(name.clone(), Span::new(start, start + name.len())), visibility))
 }
 
 #[derive(Debug, Default)]
@@ -269,6 +370,11 @@ impl Project {
         };
         for file in &files {
             project.add_definitions(&file.module, &file.items);
+            for broken in &file.broken {
+                if let Some((name, visibility)) = &broken.name {
+                    project.add_name(&broken.module(&file.module), name, *visibility, false);
+                }
+            }
         }
         project.files = files;
         for (module, names) in &project.modules {
@@ -472,6 +578,7 @@ impl Project {
         let source = &self.files[file];
         let mut resolver = self.resolver(file);
         resolver.items(&source.items);
+        source.broken.iter().for_each(|broken| resolver.broken(broken));
 
         // Some expressions are in the tree twice, such as the target of `+=`
         let mut found = resolver.found;
@@ -900,6 +1007,69 @@ impl<'a> Resolver<'a> {
             self.type_scopes = vec![Vec::new()];
             self.scoped(|r| r.item(item));
         }
+    }
+
+    /// Finds the names in a definition without a syntax tree. A parameter or a
+    /// variable is taken to be the same in all of it.
+    fn broken(&mut self, broken: &Broken) {
+        self.module = broken.module(self.file_module);
+        self.scopes = vec![Vec::new()];
+        self.type_scopes = vec![Vec::new()];
+        let text = self.text;
+        let tokens: Vec<(Token, usize)> = nostos_syntax::lex(&text[broken.range.clone()])
+            .map(|(token, span)| (token, broken.range.start + span.start))
+            .collect();
+        let token = |i: usize| tokens.get(i).map(|(token, _)| token);
+        let name_at = |i: usize| match tokens.get(i) {
+            Some((Token::LowerIdent(name) | Token::UpperIdent(name), start)) => Some((name.clone(), *start)),
+            _ => None,
+        };
+        let defined = broken.name.as_ref().map(|(name, _)| name);
+        let parameters = parameter_list(&tokens, defined);
+        for i in 0..tokens.len() {
+            let Some((name, start)) = name_at(i) else { continue };
+            let is_first = defined.is_some_and(|defined| defined.span.start == start);
+            let follows_dot = i > 0 && token(i - 1) == Some(&Token::Dot);
+            if is_first || follows_dot || is_type_name(&name) || self.local(&name).is_some() {
+                continue;
+            }
+            let ident = Ident::new(name.clone(), Span::new(start, start + name.len()));
+            let is_bound = match token(i + 1) {
+                Some(Token::LParen) => false,
+                Some(Token::Eq) => !self.is_mvar(&ident),
+                Some(Token::FatArrow) => true,
+                // The first name in a path can be a module
+                Some(Token::Dot) => parameters.contains(&i),
+                _ => parameters.contains(&i) || self.lookup(&name).0.is_empty(),
+            };
+            if is_bound {
+                self.scopes[0].push((name, start));
+            }
+        }
+        let mut i = 0;
+        while i < tokens.len() {
+            let Some(first) = name_at(i) else {
+                i += 1;
+                continue;
+            };
+            let follows_dot = i > 0 && token(i - 1) == Some(&Token::Dot);
+            let mut names = vec![first];
+            i += 1;
+            while let (Some(Token::Dot), Some(name)) = (token(i), name_at(i + 1)) {
+                names.push(name);
+                i += 2;
+            }
+            let ident = |(name, start): &(String, usize)| Ident::new(name.clone(), Span::new(*start, start + name.len()));
+            if defined.is_some_and(|defined| defined.span.start == names[0].1) {
+                self.declare_global(&ident(&names[0]));
+            } else if follows_dot {
+                names.iter().for_each(|name| self.member_of_value(&ident(name)));
+            } else {
+                self.path(&names);
+            }
+        }
+        self.scopes.clear();
+        self.module = self.file_module.to_string();
     }
 
     fn item(&mut self, item: &Item) {
@@ -1558,6 +1728,30 @@ impl<'a> Resolver<'a> {
             _ => None,
         }
     }
+}
+
+/// The tokens between the parentheses after the name of a function.
+fn parameter_list(tokens: &[(Token, usize)], name: Option<&Ident>) -> Range<usize> {
+    let name = name.and_then(|name| tokens.iter().position(|(_, start)| *start == name.span.start));
+    let Some(name) = name else { return 0..0 };
+    // Type parameters can come first
+    let is_open = |(token, _): &(Token, usize)| matches!(token, Token::LParen | Token::Eq);
+    let Some(open) = tokens[name..].iter().position(is_open).map(|i| name + i) else { return 0..0 };
+    if tokens[open].0 == Token::Eq {
+        return 0..0;
+    }
+    let mut depth = 0;
+    for (i, (token, _)) in tokens.iter().enumerate().skip(open) {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return open..i;
+        }
+    }
+    open..tokens.len()
 }
 
 fn join_path(path: &[Ident]) -> String {
