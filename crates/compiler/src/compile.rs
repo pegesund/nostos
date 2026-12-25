@@ -29867,11 +29867,37 @@ scope_depth: self.block_depth,
 
     /// Get the ordered function list for direct indexed calls.
     /// Returns functions in the same order as their indices (for CallDirect).
-    /// Functions that have been removed will be skipped (their slots become None).
+    /// A function that has been removed has an empty function in its slot.
     pub fn get_function_list(&self) -> Vec<Arc<FunctionValue>> {
+        let removed = Arc::new(Self::removed_function());
         self.function_list.iter()
-            .filter_map(|name| self.functions.get(name).cloned())
+            .map(|name| self.functions.get(name).unwrap_or(&removed).clone())
             .collect()
+    }
+
+    /// Takes the place of a function that is removed. Calls hold the index of a
+    /// function in the list, so the functions after it must keep theirs.
+    fn removed_function() -> FunctionValue {
+        FunctionValue {
+            // Without the original name, by which the VM would find a removed
+            // implementation of `show` or `eq`
+            name: FunctionValue::REMOVED.to_string(),
+            arity: 0,
+            param_names: vec![],
+            code: Arc::new(Chunk::new()),
+            module: None,
+            source_span: None,
+            jit_code: None,
+            call_count: AtomicU32::new(0),
+            debug_symbols: vec![],
+            source_code: None,
+            source_file: None,
+            doc: None,
+            signature: None,
+            param_types: vec![],
+            return_type: None,
+            required_params: None,
+        }
     }
 
     /// Get the module-level mutable variables (mvars).

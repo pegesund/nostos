@@ -1252,6 +1252,9 @@ pub struct FunctionValue {
 }
 
 impl FunctionValue {
+    /// The name of the empty function that takes the place of a removed one.
+    pub const REMOVED: &'static str = "<removed>";
+
     /// Create a simple function value for testing.
     /// REPL introspection fields are set to defaults.
     pub fn new_simple(name: String, arity: usize, param_names: Vec<String>, code: Arc<Chunk>) -> Self {
