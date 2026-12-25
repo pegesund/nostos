@@ -2093,7 +2093,7 @@ fn run_cache_command(args: &[String]) -> ExitCode {
             let target = args.get(1).map(|s| s.as_str()).unwrap_or("all");
             cache_clear(target)
         }
-        "build" => cache_build(),
+        "build" => cache_build(&args[1..]),
         "info" => cache_info(),
         _ => {
             eprintln!("Unknown cache command: {}", args[0]);
@@ -2227,8 +2227,8 @@ fn cache_clear(target: &str) -> ExitCode {
     }
 }
 
-/// Build/warm cache for current project
-fn cache_build() -> ExitCode {
+/// Build/warm cache for current project. The options are those of `nostos --check`.
+fn cache_build(options: &[String]) -> ExitCode {
     // Check if we're in a project directory
     let current_dir = std::env::current_dir().unwrap_or_default();
 
@@ -2243,8 +2243,29 @@ fn cache_build() -> ExitCode {
     }
 
     println!("Building cache for project: {}", current_dir.display());
-    println!("Run 'nostos .' to build the cache");
-    println!("(the cache is built automatically on first run)");
+    // The old cache is removed, so that what is there afterwards is new
+    if let Err(e) = fs::remove_dir_all(".nostos-cache") {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("Error clearing project cache: {}", e);
+            return ExitCode::FAILURE;
+        }
+    }
+    // A check compiles the whole project and saves the result
+    let status = std::env::current_exe()
+        .and_then(|nostos| std::process::Command::new(nostos).arg("--check").args(options).arg(".").status());
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(_) => return ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("Error building project cache: {}", e);
+            return ExitCode::FAILURE;
+        }
+    }
+    if !current_dir.join(".nostos-cache/manifest.bin").exists() {
+        eprintln!("Error: the project cache could not be written");
+        return ExitCode::FAILURE;
+    }
+    println!("Built project cache");
     ExitCode::SUCCESS
 }
 
@@ -3800,6 +3821,10 @@ fn main() -> ExitCode {
                     }
                 }
             } else if cfg.has_bins() {
+                if check_only {
+                    // Everything is compiled, and nothing is to be run
+                    return ExitCode::SUCCESS;
+                }
                 // Has bins but none is default - require --bin
                 report_plain_error(
                     &format!("Project has [[bin]] entries but none is marked as default. Use --bin NAME to specify which to run. Available: {}", cfg.bin_names().join(", ")),

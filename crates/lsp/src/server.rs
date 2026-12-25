@@ -128,6 +128,65 @@ impl NostosLanguageServer {
         }
     }
 
+    /// Compile the project with `nostos`, which writes the cache that it reads
+    /// when it runs the project. The old cache is removed first, so that what is
+    /// there afterwards is new. Returns the number of modules in it.
+    fn build_project_cache(root: &std::path::Path) -> std::result::Result<usize, String> {
+        Self::clear_project_cache(root)?;
+        let name = format!("nostos{}", std::env::consts::EXE_SUFFIX);
+        // The one that was installed with the server, or else the one in PATH
+        let nostos = std::env::current_exe().ok()
+            .map(|server| server.with_file_name(&name))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from(&name));
+        let output = std::process::Command::new(&nostos)
+            .args(["cache", "build", "--json-errors"])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("cannot run {}: {}", nostos.display(), e))?;
+        if !output.status.success() {
+            let text = [output.stderr, output.stdout].map(|text| String::from_utf8_lossy(&text).into_owned()).concat();
+            return Err(Self::first_error(&text));
+        }
+        match Self::count_cached_modules(&root.join(".nostos-cache")) {
+            0 => Err("the cache could not be written".to_string()),
+            count => Ok(count),
+        }
+    }
+
+    /// The modules in subdirectories of the project have their cache in subdirectories too.
+    fn count_cached_modules(directory: &std::path::Path) -> usize {
+        std::fs::read_dir(directory).into_iter().flatten().flatten()
+            .map(|entry| entry.path())
+            .map(|path| if path.is_dir() {
+                Self::count_cached_modules(&path)
+            } else {
+                path.extension().is_some_and(|ext| ext == "cache") as usize
+            })
+            .sum()
+    }
+
+    /// The first error in the output of `nostos --json-errors`.
+    fn first_error(output: &str) -> String {
+        output.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|error| {
+                let message = error["message"].as_str()?;
+                Some(match (error["file"].as_str(), error["line"].as_u64()) {
+                    (Some(file), Some(line @ 1..)) => format!("{} ({}:{})", message, file, line),
+                    _ => message.to_string(),
+                })
+            })
+            .unwrap_or_else(|| output.lines().next().unwrap_or("nostos failed").to_string())
+    }
+
+    fn clear_project_cache(root: &std::path::Path) -> std::result::Result<(), String> {
+        match std::fs::remove_dir_all(root.join(".nostos-cache")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     /// Send a work done progress begin notification
     async fn progress_begin(&self, token: &str, title: &str, message: Option<&str>) {
         let params = ProgressParams {
@@ -1032,29 +1091,37 @@ impl LanguageServer for NostosLanguageServer {
 
         match params.command.as_str() {
             "nostos.buildCache" => {
-                let result = if let Some(ref mut engine) = *self.engine.lock().unwrap() {
-                    match engine.persist_module_cache() {
-                        Ok(n) => format!("Built cache: {} module(s) persisted", n),
-                        Err(e) => format!("Failed to build cache: {}", e),
+                let root = self.root_path.lock().unwrap().clone();
+                let (kind, result) = match root {
+                    Some(root) => {
+                        let built = tokio::task::spawn_blocking(move || Self::build_project_cache(&root)).await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        match built {
+                            Ok(n) => (MessageType::INFO, format!("Built cache: {} module(s) persisted", n)),
+                            Err(e) => (MessageType::ERROR, format!("Failed to build cache: {}", e)),
+                        }
                     }
-                } else {
-                    "No project loaded".to_string()
+                    None => (MessageType::INFO, "No project loaded".to_string()),
                 };
 
-                self.client.show_message(MessageType::INFO, &result).await;
+                self.client.show_message(kind, &result).await;
                 Ok(Some(serde_json::json!({ "message": result })))
             }
             "nostos.clearCache" => {
-                let result = if let Some(ref mut engine) = *self.engine.lock().unwrap() {
-                    match engine.clear_all_caches() {
-                        Ok(()) => "Cache cleared successfully".to_string(),
-                        Err(e) => format!("Failed to clear cache: {}", e),
+                let root = self.root_path.lock().unwrap().clone();
+                let cleared = root.map(|root| {
+                    if let Some(engine) = self.engine.lock().unwrap().as_mut() {
+                        engine.clear_all_caches()?;
                     }
-                } else {
-                    "No project loaded".to_string()
+                    Self::clear_project_cache(&root)
+                });
+                let (kind, result) = match cleared {
+                    Some(Ok(())) => (MessageType::INFO, "Cache cleared successfully".to_string()),
+                    Some(Err(e)) => (MessageType::ERROR, format!("Failed to clear cache: {}", e)),
+                    None => (MessageType::INFO, "No project loaded".to_string()),
                 };
 
-                self.client.show_message(MessageType::INFO, &result).await;
+                self.client.show_message(kind, &result).await;
                 Ok(Some(serde_json::json!({ "message": result })))
             }
             "nostos.commit" => {

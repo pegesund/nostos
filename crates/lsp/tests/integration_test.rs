@@ -7577,6 +7577,54 @@ fn test_formatting_multiple_issues() {
     cleanup_test_project(&project_path);
 }
 
+/// The server has `nostos` write the cache, since that is what reads it. The
+/// one next to the server is used.
+#[cfg(unix)]
+#[test]
+fn test_lsp_build_and_clear_cache() {
+    let project_path = create_test_project("build_cache");
+    let bin = project_path.join("bin");
+    let cache = project_path.join(".nostos-cache");
+    fs::create_dir(&bin).unwrap();
+    fs::write(project_path.join("main.nos"), "main() = 1\n").unwrap();
+    let server = bin.join("nostos-lsp");
+    assert!(Command::new("cp").arg(require_lsp_binary!()).arg(&server).status().unwrap().success());
+    let nostos = bin.join("nostos");
+    // Written by another process, since a program cannot be started while this
+    // one, or a child that another test is starting, has the file open.
+    let install = |script: &str| {
+        let written = Command::new("sh")
+            .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod +x \"$0\""])
+            .arg(&nostos).arg(script).status().unwrap();
+        assert!(written.success());
+    };
+
+    let mut client = LspClient::new(server.to_str().unwrap());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let mut run = |command: &str| {
+        let response = client.send_request("workspace/executeCommand", json!({ "command": command, "arguments": [] }));
+        response["result"]["message"].as_str().unwrap_or_default().to_string()
+    };
+
+    install("test \"$1 $2\" = 'cache build' && mkdir .nostos-cache && cd .nostos-cache && mkdir sub && touch manifest.bin main.cache sub/util.cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("removed.cache"), "").unwrap();
+    assert_eq!(run("nostos.buildCache"), "Built cache: 2 module(s) persisted");
+    assert!(cache.join("main.cache").exists());
+    assert_eq!(run("nostos.clearCache"), "Cache cleared successfully");
+    assert!(!cache.exists(), "the cache of the project must be removed");
+
+    install("exit 0");
+    assert_eq!(run("nostos.buildCache"), "Failed to build cache: the cache could not be written");
+    install(r#"echo '{"file":"main.nos","line":3,"column":1,"severity":"error","message":"unknown variable `x`"}'; exit 1"#);
+    assert_eq!(run("nostos.buildCache"), "Failed to build cache: unknown variable `x` (main.nos:3)");
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
 // ============================================================================
 // Folding Range Tests
 // ============================================================================
