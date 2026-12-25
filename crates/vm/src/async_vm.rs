@@ -1781,6 +1781,11 @@ impl AsyncProcess {
                 // Empty code (len=0) at ip=0 typically means the function had a
                 // compile error but was still referenced (e.g., passed to .map()).
                 // Give a more helpful error message in this case.
+                if frame.function.name == FunctionValue::REMOVED {
+                    return Err(RuntimeError::Panic(
+                        "The called function has been removed, and the code that calls it is not compiled again".to_string()
+                    ));
+                }
                 if frame.function.code.code.is_empty() {
                     let fn_name = frame.function.name.split('/').next().unwrap_or(&frame.function.name);
                     return Err(RuntimeError::Panic(format!(
