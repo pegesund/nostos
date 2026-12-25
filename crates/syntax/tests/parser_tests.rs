@@ -1096,12 +1096,15 @@ mod unclosed_delimiters {
     }
 
     #[test]
-    fn missing_closer_before_a_non_ascii_character_covers_the_whole_character() {
-        // A non-breaking space after `1`. A span of one byte would end
-        // inside it, and the CLI's renderer panicked on that.
+    fn unknown_character_error_covers_the_whole_character() {
+        // A non-breaking space after `1`: an unrecognised character. It used
+        // to be skipped silently, leaving a "missing `)`" error; now it is
+        // reported directly (issue #82, case 5). The span must cover the
+        // whole character - a span of one byte would end inside it, and the
+        // CLI's renderer panicked on that.
         let source = "main() = {\n    x = foo(1\u{a0}\n    x\n}\n";
         let err = single_error(source);
-        assert_eq!(err.message, "missing `)`");
+        assert!(err.message.contains("unrecognised character"), "got: {}", err.message);
         assert_eq!(err.span.start, end_of(source, "foo(1"));
         assert_eq!(err.span.end, end_of(source, "foo(1\u{a0}"));
     }

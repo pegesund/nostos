@@ -1,0 +1,7 @@
+# expect_error: unexpected `:`
+# issue #82 case 3: `m %{"a": 4}` was read as modulo with a block operand
+# and printed 3; a forgotten comma before a map literal was hidden.
+main() = {
+    m = 7
+    println(show(m %{"a": 4}))
+}

@@ -1165,6 +1165,21 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
                     )
                     .or_not()
             })
+            .validate(|((lhs, maybe_return_type), maybe_rhs_else), span, emit| {
+                // An `else` chain after `lhs = rhs` is only meaningful when
+                // lhs is an if-expression (`if c then x = 1 else x = 2`).
+                // Anywhere else it used to be silently dropped (issue #82,
+                // case 1): report it instead.
+                if let Some((_, Some(_))) = &maybe_rhs_else {
+                    if !matches!(lhs, Expr::If(..)) {
+                        emit(Simple::custom(
+                            span,
+                            "`else` cannot follow this assignment; only `if cond then x = a else x = b` uses it",
+                        ));
+                    }
+                }
+                ((lhs, maybe_return_type), maybe_rhs_else)
+            })
             .map_with_span(|((lhs, maybe_return_type), maybe_rhs_else), span| {
                 match maybe_rhs_else {
                     Some((rhs, maybe_else)) => {
@@ -1383,13 +1398,15 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
 
         let stmt = mutable_binding.or(typed_immutable_binding).or(expr_or_binding);
 
-        // Parse statements separated by newlines, commas, semicolons, or colons
-        // The separator can be any combination of these
+        // Parse statements separated by newlines, commas or semicolons.
+        // The separator can be any combination of these. A colon is NOT a
+        // separator: it made `s:` + newline + `String = ...` parse as two
+        // statements and hid a forgotten comma before a map literal
+        // (issue #82, cases 2 and 3).
         let separator = choice((
             just(Token::Newline),
             just(Token::Comma),
             just(Token::Semicolon),
-            just(Token::Colon),
         )).repeated().at_least(1);
 
         // Skip leading newlines inside block
@@ -1881,6 +1898,40 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
                 let outer_access = Expr::FieldAccess(Box::new(lhs), outer_ident, full_span);
                 Expr::FieldAccess(Box::new(outer_access), inner_ident, full_span)
             }
+        });
+
+        // `return`, `break` and `continue` are not values: calling one, as in
+        // `return(x: 42, y: 10)`, used to parse as Call(Return, args) and the
+        // arguments were lost (issue #82, case 4). Walk the postfix spine and
+        // report it. (`return(expr)` with a plain expression never gets here:
+        // the expression after `return` consumes the parentheses.)
+        let postfix = postfix.validate(|e, span, emit| {
+            let mut cur = &e;
+            loop {
+                match cur {
+                    Expr::Call(callee, _, _, _) => {
+                        let kw = match callee.as_ref() {
+                            Expr::Return(_, _) => Some("return"),
+                            Expr::Break(_, _) => Some("break"),
+                            Expr::Continue(_) => Some("continue"),
+                            _ => None,
+                        };
+                        if let Some(kw) = kw {
+                            emit(Simple::custom(
+                                span.clone(),
+                                format!("`{}` is not a function and cannot be called with named or multiple arguments", kw),
+                            ));
+                        }
+                        cur = callee;
+                    }
+                    Expr::MethodCall(recv, _, _, _) => cur = recv,
+                    Expr::FieldAccess(obj, _, _) => cur = obj,
+                    Expr::Index(coll, _, _) => cur = coll,
+                    Expr::Try_(inner, _) => cur = inner,
+                    _ => break,
+                }
+            }
+            e
         });
 
         // Splice: ~expr (only valid inside quote)
@@ -2942,6 +2993,19 @@ fn minus_is_prefix(tokens: &[(Token, std::ops::Range<usize>)], i: usize) -> bool
     i == 0 || !token_ends_expr(&tokens[i - 1].0)
 }
 
+/// Scan the token list for LexError tokens (characters the lexer does not
+/// recognise) and convert them to parse errors. They used to be silently
+/// dropped, so `\x + 1` compiled as `x + 1` (issue #82, case 5).
+fn extract_lex_errors(tokens: &[(Token, std::ops::Range<usize>)]) -> Vec<Simple<Token>> {
+    tokens.iter().filter_map(|(tok, span)| {
+        if let Token::LexError(s) = tok {
+            Some(Simple::custom(span.clone(), format!("unrecognised character `{}`", s)))
+        } else {
+            None
+        }
+    }).collect()
+}
+
 fn extract_out_of_range_int_errors(tokens: &[(Token, std::ops::Range<usize>)]) -> Vec<Simple<Token>> {
     tokens.iter().enumerate().filter_map(|(i, (tok, span))| {
         if let Token::OutOfRangeInt(s) = tok {
@@ -3017,7 +3081,13 @@ pub fn parse(source: &str) -> (Option<Module>, Vec<Simple<Token>>) {
         return (None, out_of_range_errors);
     }
 
-    let (result, mut errors) = module().parse_recovery(chumsky::Stream::from_iter(
+    // Pre-check for characters the lexer did not recognise
+    let lex_errors = extract_lex_errors(&tokens);
+    if !lex_errors.is_empty() {
+        return (None, lex_errors);
+    }
+
+    let (result, errors) = module().parse_recovery(chumsky::Stream::from_iter(
         len..len + 1,
         tokens.clone().into_iter(),
     ));
@@ -3057,6 +3127,24 @@ pub fn parse(source: &str) -> (Option<Module>, Vec<Simple<Token>>) {
             }
         }
     }
+
+    // An assignment in expression position (`setN(x) = n = x`) fails with a
+    // bare "unexpected `=`". Say what to do about it (issue #84): an
+    // assignment is a statement and must be inside a block.
+    let errors: Vec<Simple<Token>> = errors
+        .into_iter()
+        .map(|e| {
+            if matches!(e.found(), Some(Token::Eq)) {
+                Simple::custom(
+                    e.span(),
+                    "unexpected `=`: an assignment cannot be used as an expression here; wrap it in a block, e.g. `{ x = ... }`",
+                )
+            } else {
+                e
+            }
+        })
+        .collect();
+    let mut errors = errors;
 
     errors.append(&mut out_of_range_errors);
     (result, errors)
@@ -3252,6 +3340,12 @@ pub fn parse_expr(source: &str) -> (Option<Expr>, Vec<Simple<Token>>) {
     let out_of_range_errors = extract_out_of_range_int_errors(&tokens);
     if !out_of_range_errors.is_empty() {
         return (None, out_of_range_errors);
+    }
+
+    // Pre-check for characters the lexer did not recognise
+    let lex_errors = extract_lex_errors(&tokens);
+    if !lex_errors.is_empty() {
+        return (None, lex_errors);
     }
 
     let (result, errors) = expr()

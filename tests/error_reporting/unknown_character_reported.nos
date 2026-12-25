@@ -1,0 +1,5 @@
+# expect_error: unrecognised character
+# issue #82 case 5: characters the lexer does not know were silently
+# skipped, so `\x + 1` compiled as `x + 1`.
+f(x) = \x + 1
+main() = f(1)

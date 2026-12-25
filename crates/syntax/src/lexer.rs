@@ -204,6 +204,12 @@ pub enum Token {
     /// This variant has no regex - it is never produced by logos directly.
     OutOfRangeInt(String),
 
+    /// Synthesized by lex() for a character the lexer does not recognise
+    /// (e.g. `\` or a backtick). Carries the offending text so the parser
+    /// can report it; it used to be silently skipped, hiding typos.
+    /// This variant has no regex - it is never produced by logos directly.
+    LexError(String),
+
     // Decimal integer
     #[regex(r"[0-9][0-9_]*", |lex| lex.slice().replace('_', "").parse::<i64>().ok())]
     Int(i64),
@@ -597,6 +603,7 @@ impl fmt::Display for Token {
             Token::UInt64(n) => write!(f, "{}u64", n),
             Token::BigInt(s) => write!(f, "{}n", s),
             Token::OutOfRangeInt(s) => write!(f, "{}", s),
+            Token::LexError(s) => write!(f, "{}", s),
             Token::Int(n) => write!(f, "{}", n),
             Token::Float32(s) => write!(f, "{}f32", s),
             Token::Decimal(s) => write!(f, "{}d", s),
@@ -719,16 +726,18 @@ pub fn typed_int_overflow_error(text: &str) -> Option<String> {
 pub fn lex(source: &str) -> impl Iterator<Item = (Token, std::ops::Range<usize>)> + '_ {
     Token::lexer(source)
         .spanned()
-        .filter_map(move |(tok, span)| {
+        .map(move |(tok, span)| {
             match tok {
-                Ok(t) => Some((t, span)),
+                Ok(t) => (t, span),
                 Err(_) => {
                     // Check if this is an out-of-range typed integer literal
                     let text = &source[span.clone()];
                     if typed_int_overflow_error(text).is_some() {
-                        Some((Token::OutOfRangeInt(text.to_string()), span))
+                        (Token::OutOfRangeInt(text.to_string()), span)
                     } else {
-                        None
+                        // An unrecognised character: report it instead of
+                        // silently skipping it (issue #82, case 5).
+                        (Token::LexError(text.to_string()), span)
                     }
                 }
             }

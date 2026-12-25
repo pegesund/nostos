@@ -3043,6 +3043,9 @@ impl NostosLanguageServer {
                 Token::OutOfRangeInt(_) =>
                     (Self::TOKEN_TYPE_NUMBER, 0),
 
+                // Characters the lexer does not recognise: no highlighting
+                Token::LexError(_) => continue,
+
                 // Operators
                 Token::Plus | Token::Minus | Token::Star | Token::Slash |
                 Token::Percent | Token::StarStar |

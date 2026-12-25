@@ -37,7 +37,7 @@ Nostos is a modern functional programming language with a focus on expressivenes
 
 ## Key Characteristics
 
-**Expression-based**: Everything is an expression that returns a value. No statements.
+**Expression-based**: Everything is an expression that returns a value. No statements. One exception: an assignment (`x = v`, returning `()`) is only accepted inside a block or a match arm — write `f(x) = { n = x }`, not `f(x) = n = x`.
 ```nostos
 # if/else returns a value
 result = if x > 0 { "positive" } else { "non-positive" }

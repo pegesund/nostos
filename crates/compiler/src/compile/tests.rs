@@ -2389,7 +2389,7 @@
 
     #[test]
     fn test_hm_37_if_string_branches() {
-        let sig = get_signature(r#"greet(formal) = if formal then "Hello" else "Hi"\nmain() = 0"#, "greet").unwrap();
+        let sig = get_signature("greet(formal) = if formal then \"Hello\" else \"Hi\"\nmain() = 0", "greet").unwrap();
         assert!(sig_matches(&sig, &["Bool -> String", "Bool -> a"]),
             "greet: got: {}", sig);
     }
@@ -2467,7 +2467,7 @@
 
     #[test]
     fn test_hm_49_no_params_string() {
-        let sig = get_signature(r#"hello() = "hello"\nmain() = 0"#, "hello").unwrap();
+        let sig = get_signature("hello() = \"hello\"\nmain() = 0", "hello").unwrap();
         assert_eq!(sig, "String", "hello: got: {}", sig);
     }
 
@@ -3057,7 +3057,7 @@
 
     #[test]
     fn test_hm_132_empty_string() {
-        let sig = get_signature(r#"emptyStr() = ""\nmain() = 0"#, "emptyStr").unwrap();
+        let sig = get_signature("emptyStr() = \"\"\nmain() = 0", "emptyStr").unwrap();
         assert_eq!(sig, "String", "emptyStr: got: {}", sig);
     }
 

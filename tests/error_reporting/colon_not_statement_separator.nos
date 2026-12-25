@@ -1,0 +1,8 @@
+# expect_error: unexpected `:`
+# issue #82 case 2: `:` acted as a statement separator, so a typed binding
+# split over two lines was read as two statements.
+main() = {
+    s:
+    String = "hello"
+    s
+}

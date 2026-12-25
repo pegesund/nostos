@@ -1,0 +1,6 @@
+# expect_error: `return` is not a function
+# issue #82 case 4: `return(x: 42, y: 10)` parsed as a call to return.
+main() = {
+    p = return(x: 42, y: 10)
+    p
+}

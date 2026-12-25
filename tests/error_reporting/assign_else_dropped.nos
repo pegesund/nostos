@@ -1,0 +1,7 @@
+# expect_error: `else` cannot follow this assignment
+# issue #82 case 1: `total = 1 else println(..)` silently dropped the else.
+main() = {
+    var total = 5
+    total = 1 else println("never")
+    println(show(total))
+}

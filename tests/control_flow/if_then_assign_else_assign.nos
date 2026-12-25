@@ -1,0 +1,11 @@
+# expect: "1hello430"
+# The legal uses around issue #82 still work: if-then-else assignment
+# chains, a map literal, a one-line typed binding and return(expr).
+main() = {
+    var x = 0
+    if 1 > 0 then x = 1 else x = 2
+    m = %{"a": 4}
+    s: String = "hello"
+    g(v) = if v > 2 then return(v * 10) else 0
+    show(x) ++ s ++ show(m["a"]) ++ show(g(3))
+}

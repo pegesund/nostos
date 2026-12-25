@@ -1,0 +1,9 @@
+# expect_error: wrap it in a block
+# issue #84: an assignment in expression position fails; the error now says
+# an assignment must be inside a block.
+mvar n: Int = 0
+setN(x) = n = x
+main() = {
+    setN(5)
+    println(show(n))
+}
