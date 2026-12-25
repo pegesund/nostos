@@ -367,6 +367,16 @@ pub fn extract_local_bindings(
     up_to_line: usize,
     engine: Option<&ReplEngine>,
 ) -> HashMap<String, String> {
+    extract_local_bindings_in(None, content, up_to_line, engine)
+}
+
+/// Like `extract_local_bindings`, for the text of a file that is a known module.
+pub fn extract_local_bindings_in(
+    module: Option<&str>,
+    content: &str,
+    up_to_line: usize,
+    engine: Option<&ReplEngine>,
+) -> HashMap<String, String> {
     let mut bindings = HashMap::new();
 
     // Track trait implementation context for `self` type inference
@@ -513,6 +523,17 @@ pub fn extract_local_bindings(
                                         engine,
                                         &mut bindings,
                                     );
+                                    let params: Vec<String> = params_str.split(',')
+                                        .map(|p| p.split(':').next().unwrap_or(p).trim().to_string())
+                                        .filter(|p| !p.is_empty())
+                                        .collect();
+                                    for (_, name) in &still_unresolved {
+                                        if !bindings.contains_key(name) {
+                                            if let Some(ty) = engine.and_then(|e| e.infer_param_type_from_methods(module, fn_name, &params, name)) {
+                                                bindings.insert(name.clone(), ty.to_string());
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

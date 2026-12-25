@@ -1326,6 +1326,10 @@ pub struct Compiler {
     /// The typed signature produced by the most recent try_hm_inference call,
     /// for the signature-string storage sites to pick up (take()).
     last_inferred_fn_type: Option<nostos_types::FunctionType>,
+    /// The methods called on the parameters that are still generic after type
+    /// inference, by parameter name. The key is the qualified name of the
+    /// function and the names of all its parameters.
+    param_methods: HashMap<(String, Vec<String>), HashMap<String, Vec<String>>>,
     /// Whether the current function has a generic HM-inferred signature (unresolved type vars).
     /// Used to detect polymorphic functions that need monomorphization even without explicit
     /// type params. For example, process(xs) where xs: List[a] has type vars but no trait bounds.
@@ -1871,6 +1875,7 @@ impl Compiler {
             current_fn_type_params: Vec::new(),
             inferred_fn_types: HashMap::new(),
             last_inferred_fn_type: None,
+            param_methods: HashMap::new(),
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
@@ -2644,6 +2649,7 @@ impl Compiler {
             current_fn_type_params: Vec::new(),
             inferred_fn_types: HashMap::new(),
             last_inferred_fn_type: None,
+            param_methods: HashMap::new(),
             current_fn_generic_hm: false,
             current_fn_is_variant: false,
             compiling_stranded_fn: false,
@@ -30692,6 +30698,7 @@ scope_depth: self.block_depth,
         for key in ast_keys_to_remove {
             self.fn_asts.remove(&key);
         }
+        self.param_methods.retain(|(name, _), _| name != base_name);
     }
 
     /// Remove a type definition by name.
@@ -31297,6 +31304,96 @@ scope_depth: self.block_depth,
         }
 
         Some(params)
+    }
+
+    /// The type of the parameter `param` of the function `name`, when it is
+    /// generic and the methods called on it leave only one builtin type: `s` in
+    /// `f(s) = s.split(",")` can only be a String.
+    ///
+    /// The function is one in `module` or in a block inside it, or in any
+    /// module when that is None. `params` is what its parameters are called in
+    /// the text, which can be newer than the compiled code. Returns None when
+    /// several types have all the methods, or when functions that fit disagree.
+    pub fn infer_param_type_from_methods(
+        &self,
+        module: Option<&str>,
+        name: &str,
+        params: &[String],
+        param: &str,
+    ) -> Option<&'static str> {
+        let in_scope = |function: &str| {
+            let (owner, base) = function.rsplit_once('.').unwrap_or(("", function));
+            base == name && module.map_or(true, |module| {
+                owner.strip_prefix(module).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+        };
+        let named_so: Vec<_> = self.param_methods.iter()
+            .filter(|((function, names), _)| in_scope(function) && names.iter().any(|n| n == param))
+            .collect();
+        let same_params: Vec<_> = named_so.iter().copied()
+            .filter(|((_, names), _)| names == params)
+            .collect();
+        let functions = if same_params.is_empty() { named_so } else { same_params };
+
+        let mut types = functions.into_iter()
+            .map(|(_, methods)| methods.get(param).and_then(|methods| self.only_builtin_type_with(methods)));
+        let first = types.next()??;
+        types.all(|other| other == Some(first)).then_some(first)
+    }
+
+    /// The builtin type that has all of `methods`, when there is only one.
+    /// Methods that no builtin type is known to have are left out.
+    fn only_builtin_type_with(&self, methods: &[String]) -> Option<&'static str> {
+        let mut candidates: Option<Vec<&'static str>> = None;
+        for method in methods {
+            let types = self.builtin_types_with_method(method);
+            if types.is_empty() {
+                continue;
+            }
+            candidates = Some(match candidates {
+                None => types,
+                Some(earlier) => earlier.into_iter().filter(|t| types.contains(t)).collect(),
+            });
+        }
+        match candidates?.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The builtin types that `method` can be called on. Empty when the project
+    /// has a method or function of the same name, because the receiver can then
+    /// be of another type.
+    fn builtin_types_with_method(&self, method: &str) -> Vec<&'static str> {
+        let mut in_list_module = false;
+        for name in self.functions.keys() {
+            let base = name.split('/').next().unwrap_or(name);
+            if base.rsplit('.').next() != Some(method) {
+                continue;
+            }
+            match base.strip_prefix("stdlib.") {
+                None => return Vec::new(),
+                Some(rest) => in_list_module |= rest.strip_prefix("list.") == Some(method),
+            }
+        }
+
+        let mut types: Vec<&'static str> = BUILTIN_METHODS
+            .keys()
+            .filter(|(_, m)| *m == method)
+            .map(|(ty, _)| *ty)
+            .collect();
+        if in_list_module {
+            types.push("List");
+        }
+        if resolve_option_method(method).is_some() {
+            types.push("Option");
+        }
+        if resolve_result_method(method).is_some() {
+            types.push("Result");
+        }
+        types.sort_unstable();
+        types.dedup();
+        types
     }
 
     /// Infer the type of a literal expression for signature help.

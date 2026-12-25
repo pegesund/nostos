@@ -4434,6 +4434,23 @@ impl ReplEngine {
         None
     }
 
+    /// The type of a generic parameter, when the methods called on it leave
+    /// only one builtin type.
+    pub fn infer_param_type_from_methods(
+        &self,
+        module: Option<&str>,
+        name: &str,
+        params: &[String],
+        param: &str,
+    ) -> Option<&'static str> {
+        self.compiler.infer_param_type_from_methods(module, name, params, param)
+    }
+
+    /// The module that was loaded from a file.
+    pub fn module_loaded_from(&self, file: &std::path::Path) -> Option<&str> {
+        self.module_sources.iter().find(|(_, path)| *path == file).map(|(name, _)| name.as_str())
+    }
+
     /// Check if a function is public (exported)
     pub fn is_function_public(&self, name: &str) -> bool {
         // Try direct check
@@ -17630,6 +17647,58 @@ main() = {
         // A clean lambda stays clean (stdlib names are still forgiven).
         let ok = engine.check_module_diagnostics("", "g() = [1, 2].map(x => x * 2)\n\nmain() = g()\n");
         assert!(ok.is_empty(), "clean code must have no diagnostics, got {:?}", ok);
+    }
+
+    #[test]
+    fn test_untyped_parameter_gets_its_type_from_the_methods_called_on_it() {
+        let code = "\
+coordinates(s) = { c = s.split(\",\"); (String.toInt(c[0]).unwrap(), 1) }
+second(n, s) = (n + 1, s.split(\",\"))
+several(s) = (s.split(\",\"), s.length())
+generic(xs, y) = xs.contains(y)
+anything(x) = x
+callback(g, s, n) = (g(n), s.split(\",\"), n)
+fits(s) = s
+fits(t, n) = (n + 1, t.split(\",\"))
+moved(s) = s.split(\",\")
+groom(x) = x.sortWith(1)
+type Dog = { n: Int }
+sortWith(d: Dog, k: Int) = d.n + k
+main() = 0
+";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.nos"), code).unwrap();
+        // The same names, used in another way
+        let other = "pub anything(x) = x.split(\",\")\npub moved(s) = s\n";
+        std::fs::write(dir.path().join("other.nos"), other).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+
+        let type_in = |module: Option<&str>, code: &str, line: usize, name: &str| {
+            crate::inference::extract_local_bindings_in(module, code, line, Some(&engine)).get(name).cloned()
+        };
+        let type_of = |line: usize, name: &str| type_in(Some("main"), code, line, name);
+        assert_eq!(type_of(0, "s").as_deref(), Some("String"));
+        assert_eq!(type_of(1, "s").as_deref(), Some("String"));
+        assert_eq!(type_of(2, "s").as_deref(), Some("String"));
+        assert_eq!(type_of(3, "xs"), None, "strings, lists, maps and sets have `contains`");
+        assert_eq!(type_of(4, "x"), None);
+        assert_eq!(type_of(5, "s").as_deref(), Some("String"));
+        assert_eq!(type_of(5, "n"), None);
+        assert_eq!(type_of(6, "s"), None);
+        assert_eq!(type_of(7, "t").as_deref(), Some("String"));
+        assert_eq!(type_of(8, "s").as_deref(), Some("String"));
+        assert_eq!(type_of(9, "x"), None, "x can be a Dog, or a list");
+
+        assert_eq!(type_in(Some("other"), other, 0, "x").as_deref(), Some("String"));
+        assert_eq!(type_in(Some("other"), other, 1, "s"), None);
+        assert_eq!(type_in(None, other, 1, "s"), None, "the functions disagree");
+
+        // The text has a parameter that the compiled code does not have
+        let newer = "moved(n, s) = s.\n";
+        assert_eq!(type_in(Some("main"), newer, 0, "s").as_deref(), Some("String"));
+        assert_eq!(type_in(Some("main"), newer, 0, "n"), None);
     }
 
     #[test]

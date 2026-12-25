@@ -442,6 +442,35 @@ impl Compiler {
         env
     }
 
+    /// Remember the methods that are called on the generic parameters of `def`.
+    fn record_param_methods(
+        &mut self,
+        def: &FnDef,
+        param_types: &[nostos_types::Type],
+        method_calls: &[(nostos_types::Type, String, Vec<nostos_types::Type>, nostos_types::Type, Option<Span>)],
+        ctx: &InferCtx,
+    ) {
+        let Some(clause) = def.clauses.first() else { return };
+        let names: Vec<String> = clause.params.iter()
+            .map(|p| match &p.pattern {
+                Pattern::Var(ident) => ident.node.clone(),
+                _ => "_".to_string(),
+            })
+            .collect();
+        let mut methods: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, param_type) in names.iter().zip(param_types) {
+            if !matches!(param_type, nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_)) {
+                continue;
+            }
+            for (receiver, method, ..) in method_calls {
+                if &ctx.env.apply_subst(receiver) == param_type {
+                    methods.entry(name.clone()).or_default().push(method.clone());
+                }
+            }
+        }
+        self.param_methods.insert((self.qualify_name(&def.name.node), names), methods);
+    }
+
     /// Try full Hindley-Milner type inference for a function.
     /// Returns None if inference fails, allowing fallback to AST-based signature.
     /// Also returns resolved expression types for the function body.
@@ -1614,6 +1643,7 @@ impl Compiler {
         // e.g., getFirst(pairs) = { pair = pairs.head(); pair.0 ++ " items" }
         // → HasMethod(head,b) a, HasField(0,c) b, Concat c => a -> String
         let deferred_methods = ctx.get_deferred_method_on_var().to_vec();
+        self.record_param_methods(def, &resolved_params, &deferred_methods, &ctx);
         for (ty, method_name, arg_types, ret_ty, _span) in &deferred_methods {
             let resolved = ctx.env.apply_subst(ty);
             if let nostos_types::Type::Var(var_id) = &resolved {
