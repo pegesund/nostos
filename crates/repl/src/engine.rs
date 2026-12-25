@@ -6245,6 +6245,28 @@ impl ReplEngine {
         None
     }
 
+    /// The qualified name of a standard library function or type that can be
+    /// used without an import.
+    pub fn get_prelude_name(&self, name: &str) -> Option<&str> {
+        let qualified = self.compiler.get_prelude_imports().get(name)?;
+        qualified.starts_with("stdlib.").then_some(qualified)
+    }
+
+    /// The source file of a module in the standard library or an extension.
+    pub fn get_library_source_path(&self, module: &str) -> Option<PathBuf> {
+        if let Some(path) = module.strip_prefix("stdlib.") {
+            let file = self.stdlib_path.as_ref()?.join(path.replace('.', "/")).with_extension("nos");
+            return file.canonicalize().ok();
+        }
+        if self.module_sources.contains_key(module) || !self.imported_modules.contains(module) {
+            return None;
+        }
+        let prefix = format!("{}.", module);
+        self.compiler.get_function_names().into_iter()
+            .filter(|name| name.starts_with(&prefix))
+            .find_map(|name| self.compiler.get_function(name)?.source_file.as_ref().map(PathBuf::from))
+    }
+
     /// Get the source file and line number for a function definition.
     /// Returns (file_path, 1-based line number).
     pub fn get_function_definition_location(&self, qualified_name: &str) -> Option<(String, usize)> {

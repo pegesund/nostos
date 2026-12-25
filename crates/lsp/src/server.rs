@@ -10,8 +10,8 @@ use tower_lsp_server::{Client, LanguageServer};
 use nostos_repl::{ReplEngine, ReplConfig};
 use nostos_repl::inference;
 use crate::references::Target;
-use crate::symbols::{Library, Project, SourceFile};
-use crate::{calls, position, rename};
+use crate::symbols::{Library, Project, SourceFile, Symbol};
+use crate::{calls, position, references, rename};
 use tower_lsp_server::ls_types::notification::Notification;
 use tower_lsp_server::ls_types::{notification, request};
 
@@ -37,6 +37,8 @@ pub struct NostosLanguageServer {
     documents: DashMap<Uri, String>,
     /// The files that names have been looked up in, by the text they had
     parsed_files: DashMap<Uri, Arc<SourceFile>>,
+    /// The files of libraries that definitions have been looked up in
+    library_modules: DashMap<std::path::PathBuf, Arc<Project>>,
     /// The project from the last request, which is used until a file changes
     last_project: std::sync::Mutex<Option<ProjectSources>>,
     /// Map from URI to error diagnostics from recompile_file (to preserve when adding stale warnings)
@@ -84,6 +86,7 @@ impl NostosLanguageServer {
             engine: Mutex::new(None),
             documents: DashMap::new(),
             parsed_files: DashMap::new(),
+            library_modules: DashMap::new(),
             last_project: std::sync::Mutex::new(None),
             file_errors: DashMap::new(),
             root_path: Mutex::new(None),
@@ -251,6 +254,53 @@ impl NostosLanguageServer {
             files[i] = Some(file);
         }
         files.into_iter().flatten().collect()
+    }
+
+    /// Where the standard library or an extension defines a name that is used in
+    /// one of the files and not defined in the project.
+    fn library_definitions(&self, project: &Project, file: usize, name: &str) -> Vec<Location> {
+        let mut qualified = vec![name.to_string()];
+        qualified.extend(project.wildcards(file).iter().map(|module| format!("{}.{}", module, name)));
+        // The files are read after the engine is released
+        let candidates: Vec<(String, String, std::path::PathBuf)> = {
+            let engine_guard = self.engine.lock().unwrap();
+            let Some(engine) = engine_guard.as_ref() else {
+                return Vec::new();
+            };
+            // Imports hide what is always available
+            let short = name.rsplit('.').next().unwrap_or(name);
+            qualified.extend(engine.get_prelude_name(short).map(str::to_string));
+            qualified.iter().filter_map(|qualified| {
+                let (module, name) = qualified.rsplit_once('.')?;
+                Some((module.to_string(), name.to_string(), engine.get_library_source_path(module)?))
+            }).collect()
+        };
+
+        candidates.into_iter().find_map(|(module, name, path)| {
+            let library = self.library_module(&module, &path)?;
+            let uri = Uri::from_file_path(&path)?;
+            let symbol = Symbol::Global { module, name };
+            let locations: Vec<_> = library.symbols(0).occurrences.iter()
+                .filter(|occurrence| occurrence.declaration && occurrence.symbols.contains(&symbol))
+                .map(|occurrence| Location {
+                    uri: uri.clone(),
+                    range: position::range(&library.files[0].text, &occurrence.span),
+                })
+                .collect();
+            (!locations.is_empty()).then_some(locations)
+        }).unwrap_or_default()
+    }
+
+    /// The names in a file of a library, from before when the text is the same.
+    fn library_module(&self, module: &str, path: &std::path::Path) -> Option<Arc<Project>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let known = self.library_modules.get(path).map(|library| library.clone());
+        if let Some(library) = known.filter(|library| library.files[0].text == text) {
+            return Some(library);
+        }
+        let library = Arc::new(Project::new(vec![Arc::new(SourceFile::new(module.to_string(), text))]));
+        self.library_modules.insert(path.to_path_buf(), library.clone());
+        Some(library)
     }
 
     fn module_name_for_uri(&self, uri: &Uri) -> String {
@@ -1838,71 +1888,30 @@ impl LanguageServer for NostosLanguageServer {
 
     async fn goto_definition(&self, params: GotoDefinitionParams) -> Result<Option<GotoDefinitionResponse>> {
         let uri = &params.text_document_position_params.text_document.uri;
-        let position = params.text_document_position_params.position;
-
-        debug!("Goto definition at {:?}", position);
-
-        // Get document content
-        let content = match self.documents.get(uri) {
-            Some(c) => c.clone(),
-            None => return Ok(None),
+        let Some((sources, file)) = self.project_sources(uri) else {
+            return Ok(None);
         };
-
-        // Get the word at cursor position
-        let lines: Vec<&str> = content.lines().collect();
-        let line_num = position.line as usize;
-        if line_num >= lines.len() {
-            return Ok(None);
-        }
-
-        let line = lines[line_num];
-        let cursor = position::byte_column(line, position.character as usize);
-
-        let (word, _, _) = Self::extract_word_at_cursor(line, cursor);
-        if word.is_empty() {
-            return Ok(None);
-        }
-
-        debug!("Goto definition for: '{}'", word);
-
-        // Try to find the definition
-        let engine_guard = self.engine.lock().unwrap();
-        let Some(engine) = engine_guard.as_ref() else {
+        let project = &sources.project;
+        let target = position::byte_offset(&project.files[file].text, params.text_document_position_params.position)
+            .and_then(|offset| Target::at(project.symbols(file), file, offset));
+        let Some(target) = target else {
             return Ok(None);
         };
 
-        // Check if it's a function
-        if let Some(source_file) = engine.get_function_source_file(&word) {
-            // Try to find the line in the source file
-            if let Some(file_content) = std::fs::read_to_string(&source_file).ok() {
-                if let Some(line_num) = Self::find_definition_line(&file_content, &word) {
-                    if let Some(target_uri) = Uri::from_file_path(&source_file) {
-                        return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                            uri: target_uri,
-                            range: Range {
-                                start: Position { line: line_num, character: 0 },
-                                end: Position { line: line_num, character: 0 },
-                            },
-                        })));
-                    }
-                }
-            }
+        let mut locations: Vec<Location> = target.definitions(project).into_iter()
+            .map(|(file, span)| Location {
+                uri: sources.uris[file].clone(),
+                range: position::range(&project.files[file].text, &span),
+            })
+            .collect();
+        if locations.is_empty() {
+            locations.extend(target.unknown_names().flat_map(|name| self.library_definitions(project, file, name)));
         }
-
-        // Check if it's a type
-        if let Some(type_def_info) = engine.get_type_definition_location(&word) {
-            if let Some(target_uri) = Uri::from_file_path(&type_def_info.0) {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: target_uri,
-                    range: Range {
-                        start: Position { line: type_def_info.1, character: 0 },
-                        end: Position { line: type_def_info.1, character: 0 },
-                    },
-                })));
-            }
-        }
-
-        Ok(None)
+        Ok(match locations.len() {
+            0 => None,
+            1 => locations.pop().map(GotoDefinitionResponse::Scalar),
+            _ => Some(GotoDefinitionResponse::Array(locations)),
+        })
     }
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
@@ -2021,68 +2030,27 @@ impl LanguageServer for NostosLanguageServer {
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = &params.text_document_position.text_document.uri;
-        let position = params.text_document_position.position;
-
-        debug!("Find references at {:?}", position);
-
-        // Get document content
-        let content = match self.documents.get(uri) {
-            Some(c) => c.clone(),
-            None => return Ok(None),
+        let Some((sources, file)) = self.project_sources(uri) else {
+            return Ok(None);
+        };
+        let files = &sources.project.files;
+        let target = position::byte_offset(&files[file].text, params.text_document_position.position)
+            .and_then(|offset| Target::at(sources.project.symbols(file), file, offset));
+        let Some(target) = target else {
+            return Ok(None);
         };
 
-        // Get the word at cursor position
-        let lines: Vec<&str> = content.lines().collect();
-        let line_num = position.line as usize;
-        if line_num >= lines.len() {
-            return Ok(None);
-        }
-
-        let line = lines[line_num];
-        let cursor = position::byte_column(line, position.character as usize);
-
-        let (word, _, _) = Self::extract_word_at_cursor(line, cursor);
-        if word.is_empty() {
-            return Ok(None);
-        }
-
-        debug!("Find references for: '{}'", word);
-
-        // Get all documents and search for references
         let mut locations = Vec::new();
-
-        // Search in all open documents
-        for entry in self.documents.iter() {
-            let doc_uri = entry.key();
-            let doc_content = entry.value();
-
-            Self::find_references_in_content(&word, doc_uri, doc_content, &mut locations);
-        }
-
-        // Also search in project files from engine
-        let engine_guard = self.engine.lock().unwrap();
-        if let Some(engine) = engine_guard.as_ref() {
-            // Get all loaded module source paths
-            for file_path in engine.get_module_source_paths() {
-                // Skip if already searched (open document)
-                if let Some(file_uri) = Uri::from_file_path(&file_path) {
-                    if self.documents.contains_key(&file_uri) {
-                        continue;
-                    }
-
-                    // Read file content
-                    if let Ok(file_content) = std::fs::read_to_string(&file_path) {
-                        Self::find_references_in_content(&word, &file_uri, &file_content, &mut locations);
-                    }
-                }
+        for (i, source) in files.iter().enumerate() {
+            let names = sources.project.symbols(i);
+            for occurrence in target.references(i, names, params.context.include_declaration) {
+                locations.push(Location {
+                    uri: sources.uris[i].clone(),
+                    range: position::range(&source.text, &occurrence.span),
+                });
             }
         }
-
-        if locations.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(locations))
-        }
+        Ok((!locations.is_empty()).then_some(locations))
     }
 
     async fn document_highlight(
@@ -2094,10 +2062,11 @@ impl LanguageServer for NostosLanguageServer {
             return Ok(None);
         };
         let text = &sources.project.files[file].text;
+        let names = sources.project.symbols(file);
         let target = position::byte_offset(text, params.text_document_position_params.position)
-            .and_then(|offset| Target::at(&sources.project, file, offset));
+            .and_then(|offset| Target::at(names, file, offset));
         Ok(target.map(|target| {
-            target.occurrences(&sources.project, file).into_iter()
+            target.occurrences(file, names).into_iter()
                 .map(|occurrence| DocumentHighlight {
                     range: position::range(text, &occurrence.span),
                     kind: Some(DocumentHighlightKind::TEXT),
@@ -2270,72 +2239,26 @@ impl LanguageServer for NostosLanguageServer {
     }
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
-        let uri = &params.text_document.uri;
-
-        let content = match self.documents.get(uri) {
-            Some(c) => c.clone(),
-            None => return Ok(None),
-        };
-
-        let symbols = Self::extract_document_symbols(&content);
-        if symbols.is_empty() {
+        let Some((sources, file)) = self.project_sources(&params.text_document.uri) else {
             return Ok(None);
-        }
-
-        let mut lenses = Vec::new();
-
-        for sym in &symbols {
-            let name = &sym.name;
-
-            // Count references across all documents
-            let mut ref_count: usize = 0;
-
-            for entry in self.documents.iter() {
-                let doc_content = entry.value();
-                ref_count += Self::count_references_in_content(name, doc_content);
-            }
-
-            // Also count in project files not currently open
-            let engine_guard = self.engine.lock().unwrap();
-            if let Some(engine) = engine_guard.as_ref() {
-                for file_path in engine.get_module_source_paths() {
-                    if let Some(file_uri) = Uri::from_file_path(&file_path) {
-                        if self.documents.contains_key(&file_uri) {
-                            continue;
-                        }
-                        if let Ok(file_content) = std::fs::read_to_string(&file_path) {
-                            ref_count += Self::count_references_in_content(name, &file_content);
-                        }
-                    }
-                }
-            }
-            drop(engine_guard);
-
-            // Subtract 1 for the definition itself (if it was counted)
-            let display_count = if ref_count > 0 { ref_count - 1 } else { 0 };
-
-            let title = if display_count == 1 {
-                "1 reference".to_string()
-            } else {
-                format!("{} references", display_count)
-            };
-
-            lenses.push(CodeLens {
-                range: sym.range,
+        };
+        let source = &sources.project.files[file];
+        let counts = references::counts(&sources.project);
+        let names = sources.project.symbols(file);
+        let lenses: Vec<_> = source.definitions().into_iter().filter_map(|start| {
+            let occurrence = names.occurrences.iter().find(|o| o.declaration && o.span.start == start)?;
+            let count: usize = occurrence.symbols.iter().filter_map(|symbol| counts.get(symbol)).sum();
+            Some(CodeLens {
+                range: position::range(&source.text, &occurrence.span),
                 command: Some(Command {
-                    title,
+                    title: if count == 1 { "1 reference".to_string() } else { format!("{} references", count) },
                     command: "nostos.showReferences".to_string(),
                     arguments: None,
                 }),
                 data: None,
-            });
-        }
-
-        if lenses.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(lenses))
-        }
+            })
+        }).collect();
+        Ok((!lenses.is_empty()).then_some(lenses))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -3236,55 +3159,6 @@ impl NostosLanguageServer {
         }
 
         symbols
-    }
-
-    /// Find all references to a word in content and add to locations
-    fn find_references_in_content(word: &str, uri: &Uri, content: &str, locations: &mut Vec<Location>) {
-        for (line_num, line) in content.lines().enumerate() {
-            // Find all occurrences of word in line
-            let mut search_start = 0;
-            while let Some(pos) = line[search_start..].find(word) {
-                let actual_pos = search_start + pos;
-
-                // Check word boundaries - must not be part of a larger identifier
-                let before_ok = actual_pos == 0
-                    || !line.chars().nth(actual_pos - 1).map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
-                let after_ok = actual_pos + word.len() >= line.len()
-                    || !line.chars().nth(actual_pos + word.len()).map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
-
-                if before_ok && after_ok {
-                    locations.push(Location {
-                        uri: uri.clone(),
-                        range: Range {
-                            start: Position { line: line_num as u32, character: actual_pos as u32 },
-                            end: Position { line: line_num as u32, character: (actual_pos + word.len()) as u32 },
-                        },
-                    });
-                }
-
-                search_start = actual_pos + word.len();
-            }
-        }
-    }
-
-    /// Count how many times a word appears as a whole-word match in the content.
-    fn count_references_in_content(word: &str, content: &str) -> usize {
-        let mut count = 0;
-        for line in content.lines() {
-            let mut search_start = 0;
-            while let Some(pos) = line[search_start..].find(word) {
-                let actual_pos = search_start + pos;
-                let before_ok = actual_pos == 0
-                    || !line.chars().nth(actual_pos - 1).map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
-                let after_ok = actual_pos + word.len() >= line.len()
-                    || !line.chars().nth(actual_pos + word.len()).map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
-                if before_ok && after_ok {
-                    count += 1;
-                }
-                search_start = actual_pos + word.len();
-            }
-        }
-        count
     }
 
     /// Compute folding ranges for a document.
@@ -4958,24 +4832,6 @@ impl NostosLanguageServer {
             return Some(format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(&ty)));
         }
 
-        None
-    }
-
-    /// Find the line number where a function is defined
-    fn find_definition_line(content: &str, fn_name: &str) -> Option<u32> {
-        let simple_name = fn_name.rsplit('.').next().unwrap_or(fn_name);
-        let pattern = format!("{}(", simple_name);
-        let pattern2 = format!("{} (", simple_name);
-
-        for (line_num, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            // Look for function definition: name(...) = or name (...) =
-            if (trimmed.starts_with(&pattern) || trimmed.starts_with(&pattern2))
-                && trimmed.contains('=')
-            {
-                return Some(line_num as u32);
-            }
-        }
         None
     }
 
