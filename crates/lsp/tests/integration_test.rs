@@ -7596,7 +7596,7 @@ fn test_lsp_works_after_an_endless_eval() {
     let project_path = create_spinner_project("work_after_eval");
     fs::create_dir(project_path.join("sub")).unwrap();
 
-    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let mut client = LspClient::new(&require_lsp_binary!());
     let _ = client.initialize(project_path.to_str().unwrap());
     client.initialized_and_wait();
     start_endless_eval(&mut client);
