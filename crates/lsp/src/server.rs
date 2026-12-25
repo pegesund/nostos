@@ -781,6 +781,10 @@ impl LanguageServer for NostosLanguageServer {
         info!("Nostos LSP v{} (build: {})", LSP_VERSION, LSP_BUILD_ID);
         info!("initialize() called - fast path");
 
+        if let Some(pid) = params.process_id {
+            crate::lifecycle::watch_client_process(pid);
+        }
+
         // Store workspace root for lazy initialization - do NOT block here
         // Heavy init will happen on first file open or in initialized() notification
         // Prefer workspaceFolders. Fall back to the deprecated rootUri for older clients.
@@ -1236,7 +1240,7 @@ impl LanguageServer for NostosLanguageServer {
 
                 // We need to run eval in a separate thread because the VM creates
                 // its own tokio runtime, and we can't nest runtimes.
-                let (tx, rx) = std::sync::mpsc::channel();
+                let (tx, rx) = tokio::sync::oneshot::channel();
                 let expr_owned = expr.to_string();
 
                 // Take engine out of mutex, run eval in separate thread, put it back
@@ -1262,8 +1266,8 @@ impl LanguageServer for NostosLanguageServer {
                 });
 
                 // Wait for result (with timeout)
-                match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-                    Ok((engine, result)) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+                    Ok(Ok((engine, result))) => {
                         // Put engine back
                         {
                             let mut engine_guard = self.engine.lock().unwrap();
@@ -1296,7 +1300,7 @@ impl LanguageServer for NostosLanguageServer {
                             }
                         }
                     }
-                    Err(_) => {
+                    _ => {
                         trace!("REPL eval timeout or thread panic");
                         Ok(Some(serde_json::json!({
                             "success": false,

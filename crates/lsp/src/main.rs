@@ -20,6 +20,7 @@
 
 use tower_lsp_server::{LspService, Server};
 
+mod lifecycle;
 mod server;
 
 mod calls;
@@ -40,10 +41,28 @@ async fn main() {
 
     log::info!("Starting Nostos LSP server... PID={}", std::process::id());
 
-    let stdin = tokio::io::stdin();
+    let input_ended = lifecycle::InputEnded::default();
+    let stdin = lifecycle::EofSignalReader::new(tokio::io::stdin(), input_ended.clone());
     let stdout = tokio::io::stdout();
 
     let (service, socket) = LspService::new(server::NostosLanguageServer::new);
+    let service = lifecycle::ExitWatch::new(service, input_ended.clone());
 
-    Server::new(stdin, stdout, socket).serve(service).await;
+    // Run on its own task so a handler that blocks its thread cannot stall the exit timer.
+    let server = tokio::spawn(Server::new(stdin, stdout, socket).serve(service));
+
+    tokio::select! {
+        _ = server => {
+            log::info!("LSP server stopped");
+        }
+        _ = async {
+            input_ended.wait().await;
+            tokio::time::sleep(lifecycle::EXIT_GRACE).await;
+        } => {
+            log::info!("Requests still pending {:?} after input ended, exiting", lifecycle::EXIT_GRACE);
+        }
+    }
+
+    // Dropping the runtime would wait for blocking tasks that may never finish.
+    std::process::exit(0);
 }
