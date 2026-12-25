@@ -3557,7 +3557,7 @@ impl WatchedProject {
 /// it is not open.
 #[test]
 fn test_lsp_reports_syntax_errors_at_startup() {
-    let mut project = WatchedProject::start("startup_syntax", &[
+    let mut project = WatchedProject::start(&require_lsp_binary!(), "startup_syntax", &[
         ("a.nos", "pub f(n: Int) = n + 1\n"),
         ("sub/broken.nos", "pub g(n: Int) = (n + 1\n"),
         ("importer.nos", "use sub.broken.{g}\n\nh() = g(1)\n"),
