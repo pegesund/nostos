@@ -22,6 +22,7 @@ use tower_lsp_server::{LspService, Server};
 
 mod server;
 
+mod calls;
 mod position;
 
 #[tokio::main(flavor = "multi_thread")]

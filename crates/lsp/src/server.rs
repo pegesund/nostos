@@ -9,7 +9,7 @@ use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{ReplEngine, ReplConfig};
 use nostos_repl::inference;
-use crate::position;
+use crate::{calls, position};
 use tower_lsp_server::ls_types::notification::Notification;
 use tower_lsp_server::ls_types::{notification, request};
 
@@ -1673,7 +1673,7 @@ impl LanguageServer for NostosLanguageServer {
                     if !ty.contains('?') && Self::should_show_type_hint(&ty) {
                         let position = Position {
                             line: line_idx as u32,
-                            character: binding.name_end as u32,
+                            character: position::utf16_column(line, binding.name_end),
                         };
                         hints.push(InlayHint {
                             position,
@@ -1778,21 +1778,13 @@ impl LanguageServer for NostosLanguageServer {
             None => return Ok(None),
         };
 
-        let lines: Vec<&str> = content.lines().collect();
-        let line_num = position.line as usize;
-        if line_num >= lines.len() {
+        // Find the innermost call that is open at the cursor
+        let Some(cursor) = position::byte_offset(&content, position) else {
             return Ok(None);
-        }
-
-        let line = lines[line_num];
-        let cursor = position.character as usize;
-        let prefix = if cursor <= line.len() { &line[..cursor] } else { line };
-
-        // Find the function name before the opening paren
-        let (fn_name, active_param) = Self::extract_function_call_context(prefix);
-        if fn_name.is_empty() {
+        };
+        let Some((fn_name, active_param)) = calls::enclosing_call(&content[..cursor]) else {
             return Ok(None);
-        }
+        };
 
         debug!("Signature help for: '{}', param {}", fn_name, active_param);
 
@@ -1802,10 +1794,10 @@ impl LanguageServer for NostosLanguageServer {
         };
 
         // Get function signature
-        if let Some(sig) = engine.get_function_signature(&fn_name) {
+        if let Some(sig) = engine.get_function_signature(fn_name) {
             // Get parameter info
-            let params_info = engine.get_function_params(&fn_name);
-            let doc = engine.get_function_doc(&fn_name);
+            let params_info = engine.get_function_params(fn_name);
+            let doc = engine.get_function_doc(fn_name);
 
             let parameters: Vec<ParameterInformation> = if let Some(params) = params_info {
                 params.iter().map(|(name, ty, has_default, default_val)| {
@@ -1850,8 +1842,8 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         // Try builtin
-        if let Some(sig) = nostos_compiler::Compiler::get_builtin_signature(&fn_name) {
-            let doc = nostos_compiler::Compiler::get_builtin_doc(&fn_name);
+        if let Some(sig) = nostos_compiler::Compiler::get_builtin_signature(fn_name) {
+            let doc = nostos_compiler::Compiler::get_builtin_doc(fn_name);
 
             let signature = SignatureInformation {
                 label: format!("{}: {}", fn_name, sig),
@@ -2483,21 +2475,21 @@ impl LanguageServer for NostosLanguageServer {
                         uri: doc_uri.clone(),
                         range: Range {
                             start: Position { line: line_idx as u32, character: 0 },
-                            end: Position { line: line_idx as u32, character: line.len() as u32 },
+                            end: Position { line: line_idx as u32, character: position::utf16_column(line, line.len()) },
                         },
                         selection_range: Range {
                             start: Position { line: line_idx as u32, character: 0 },
-                            end: Position { line: line_idx as u32, character: line.len() as u32 },
+                            end: Position { line: line_idx as u32, character: position::utf16_column(line, line.len()) },
                         },
                         data: None,
                     };
 
-                    let col = line.find(&call_pattern).unwrap_or(0) as u32;
+                    let col = position::utf16_column(line, line.find(&call_pattern).unwrap_or(0));
                     calls.push(CallHierarchyIncomingCall {
                         from: from_item,
                         from_ranges: vec![Range {
                             start: Position { line: line_idx as u32, character: col },
-                            end: Position { line: line_idx as u32, character: col + target_name.len() as u32 },
+                            end: Position { line: line_idx as u32, character: col + target_name.encode_utf16().count() as u32 },
                         }],
                     });
                 }
@@ -3125,7 +3117,7 @@ impl NostosLanguageServer {
 
             let range = Range {
                 start: Position { line: line_num as u32, character: 0 },
-                end: Position { line: line_num as u32, character: line.len() as u32 },
+                end: Position { line: line_num as u32, character: position::utf16_column(line, line.len()) },
             };
 
             // Type definitions: "type Foo = ..." or "type Foo[T] = ..."
@@ -3136,7 +3128,7 @@ impl NostosLanguageServer {
                     .unwrap_or("");
                 if !name.is_empty() {
                     // selection_range covers just the type name
-                    let name_start = line.find(name).unwrap_or(0) as u32;
+                    let name_start = position::utf16_column(line, line.find(name).unwrap_or(0));
                     #[allow(deprecated)]
                     symbols.push(DocumentSymbol {
                         name: name.to_string(),
@@ -3147,7 +3139,7 @@ impl NostosLanguageServer {
                         range,
                         selection_range: Range {
                             start: Position { line: line_num as u32, character: name_start },
-                            end: Position { line: line_num as u32, character: name_start + name.len() as u32 },
+                            end: Position { line: line_num as u32, character: name_start + name.encode_utf16().count() as u32 },
                         },
                         children: None,
                     });
@@ -3160,7 +3152,7 @@ impl NostosLanguageServer {
                     .next()
                     .unwrap_or("");
                 if !name.is_empty() {
-                    let name_start = line.find(name).unwrap_or(0) as u32;
+                    let name_start = position::utf16_column(line, line.find(name).unwrap_or(0));
                     #[allow(deprecated)]
                     symbols.push(DocumentSymbol {
                         name: name.to_string(),
@@ -3171,7 +3163,7 @@ impl NostosLanguageServer {
                         range,
                         selection_range: Range {
                             start: Position { line: line_num as u32, character: name_start },
-                            end: Position { line: line_num as u32, character: name_start + name.len() as u32 },
+                            end: Position { line: line_num as u32, character: name_start + name.encode_utf16().count() as u32 },
                         },
                         children: None,
                     });
@@ -3204,7 +3196,7 @@ impl NostosLanguageServer {
                         && fn_name.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
                         && !["if", "else", "match", "let", "type", "trait", "end", "import"].contains(&fn_name)
                     {
-                        let name_start = line.find(fn_name).unwrap_or(0) as u32;
+                        let name_start = position::utf16_column(line, line.find(fn_name).unwrap_or(0));
                         #[allow(deprecated)]
                         symbols.push(DocumentSymbol {
                             name: fn_name.to_string(),
@@ -3215,7 +3207,7 @@ impl NostosLanguageServer {
                             range,
                             selection_range: Range {
                                 start: Position { line: line_num as u32, character: name_start },
-                                end: Position { line: line_num as u32, character: name_start + fn_name.len() as u32 },
+                                end: Position { line: line_num as u32, character: name_start + fn_name.encode_utf16().count() as u32 },
                             },
                             children: None,
                         });
@@ -5091,55 +5083,6 @@ impl NostosLanguageServer {
         None
     }
 
-    /// Extract function name and active parameter index from a partial call expression
-    /// e.g., "foo(1, 2," -> ("foo", 2)
-    fn extract_function_call_context(prefix: &str) -> (String, usize) {
-        // Find the last unmatched opening paren
-        let mut paren_depth = 0;
-        let mut last_open_paren = None;
-
-        for (i, c) in prefix.char_indices() {
-            match c {
-                '(' => {
-                    if paren_depth == 0 {
-                        last_open_paren = Some(i);
-                    }
-                    paren_depth += 1;
-                }
-                ')' => paren_depth = (paren_depth - 1).max(0),
-                _ => {}
-            }
-        }
-
-        let Some(paren_pos) = last_open_paren else {
-            return (String::new(), 0);
-        };
-
-        // Get function name before the paren
-        let before_paren = prefix[..paren_pos].trim();
-        let fn_name = before_paren
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
-            .last()
-            .unwrap_or("")
-            .to_string();
-
-        // Count commas to determine active parameter
-        let after_paren = &prefix[paren_pos + 1..];
-        let mut comma_count = 0;
-        let mut depth = 0;
-
-        for c in after_paren.chars() {
-            match c {
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth = (depth - 1).max(0),
-                ',' if depth == 0 => comma_count += 1,
-                _ => {}
-            }
-        }
-
-        (fn_name, comma_count)
-    }
-
     /// Extract an unknown variable/function name from an error message.
     /// Matches patterns like "Unknown function 'foo'" or "Undefined variable: foo"
     fn extract_unknown_name(msg: &str) -> Option<String> {
@@ -5307,7 +5250,7 @@ impl NostosLanguageServer {
                     // Skip keywords that look like function calls
                     let keywords = ["if", "else", "match", "while", "for", "type", "trait", "impl", "use", "pub"];
                     if !keywords.contains(&name.as_str()) {
-                        let col = start as u32;
+                        let col = chars[..start].iter().map(|c| c.len_utf16()).sum::<usize>() as u32;
                         calls.push(CallHierarchyOutgoingCall {
                             to: CallHierarchyItem {
                                 name: name.clone(),
