@@ -7317,10 +7317,16 @@ impl ReplEngine {
             "canvas", "svg", "path", "rect", "circle", "line", "polyline",
             "polygon", "g", "defs", "use", "symbol", "clipPath", "mask", "filter",
         ];
+        // The tags are common names for variables, so without one of the macros
+        // in the file they are not known without their module.
+        let has_html = nostos_syntax::lex(content).any(|(token, _)| {
+            matches!(token, nostos_syntax::Token::UpperIdent(name) if name == "Html" || name == "RHtml")
+        });
         for tag in &rhtml_tags {
             known_functions.insert(format!("stdlib.rhtml.{}", tag));
-            // Also add unqualified for direct use
-            known_functions.insert(tag.to_string());
+            if has_html {
+                known_functions.insert(tag.to_string());
+            }
         }
 
         // Add stdlib.rhtml utility functions
@@ -8575,7 +8581,24 @@ impl ReplEngine {
                     return false;
                 }
                 let owner = &f[..f.len() - suffix.len()];
-                owner == module_name || !self.module_sources.contains_key(owner)
+                if owner == module_name {
+                    return true;
+                }
+                // A method of a type or a trait (`String.words`) needs its
+                // receiver or its qualifier, so a bare `words` is not it.
+                let is_method = owner
+                    .rsplit('.')
+                    .next()
+                    .and_then(|last| last.chars().next())
+                    .is_some_and(char::is_uppercase);
+                if is_method {
+                    return false;
+                }
+                // Most modules in the standard library must be imported
+                if owner.starts_with("stdlib.") {
+                    return self.compiler.get_prelude_imports().get(name) == Some(f);
+                }
+                !self.module_sources.contains_key(owner)
             })
         };
 
@@ -17630,6 +17653,65 @@ main() = {
         // A clean lambda stays clean (stdlib names are still forgiven).
         let ok = engine.check_module_diagnostics("", "g() = [1, 2].map(x => x * 2)\n\nmain() = g()\n");
         assert!(ok.is_empty(), "clean code must have no diagnostics, got {:?}", ok);
+    }
+
+    /// A bare name is unknown even when some type has a method of that name:
+    /// `String.words` does not make `words` a variable.
+    #[test]
+    fn test_unknown_variable_named_like_a_method_is_reported() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        for name in ["words", "lines", "chars", "line", "path", "info"] {
+            let code = format!(
+                "mvar between: Map[String, List[(String, String)]] = %{{}}\n\
+                 addBetween(target, x, y) = {{\n    \
+                     between = between.insert({name}[0], ({name}[3], {name}[5]))\n\
+                 }}\n\
+                 main() = println(\"ok\")\n");
+            let diags = engine.check_module_diagnostics("main", &code);
+            assert!(
+                diags.iter().any(|d| d.message == format!("unknown variable `{}`", name)),
+                "expected `{}` to be unknown, got {:?}", name, diags
+            );
+        }
+    }
+
+    #[test]
+    fn test_html_tags_are_known_in_html() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        let code = "use stdlib.html.*\n\npage() = Html(div([p(\"a\"), span(\"b\")]))\n\nmain() = page()\n";
+        let diags = engine.check_module_diagnostics("main", code);
+        assert!(diags.is_empty(), "clean code must have no diagnostics, got {:?}", diags);
+    }
+
+    #[test]
+    fn test_unknown_name_like_a_method_in_lambda_is_reported() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        let code = "g() = [1, 2].map(x => words)\n\nmain() = g()\n";
+        let diags = engine.check_module_diagnostics("main", code);
+        assert!(
+            diags.iter().any(|d| d.message.contains("`words`")),
+            "expected `words` to be unknown, got {:?}", diags
+        );
+    }
+
+    /// Stdlib functions that need no qualification stay known, called or
+    /// passed as values, and so do methods called on a receiver.
+    #[test]
+    fn test_unqualified_stdlib_functions_are_not_unknown() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        let code = "main() = {\n    \
+                xs = map([1, 2, 3], x => x + 1)\n    \
+                ys = filter(xs, x => x > 1)\n    \
+                f = reverse\n    \
+                ws = \"a b\".words()\n    \
+                println(show(f(ys)) ++ show(length(ws)) ++ show(contains(xs, 2)))\n\
+            }\n";
+        let diags = engine.check_module_diagnostics("main", code);
+        assert!(diags.is_empty(), "clean code must have no diagnostics, got {:?}", diags);
     }
 
     #[test]
