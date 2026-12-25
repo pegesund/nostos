@@ -1101,9 +1101,9 @@ impl LanguageServer for NostosLanguageServer {
                             std::collections::HashMap::new();
                         for (module_name, file_path, error_msg) in error_defs {
                             let Some(file_path) = file_path else { continue };
-                            if !first_error.contains_key(&module_name) {
-                                failed_files.push((module_name.clone(), file_path));
-                                first_error.insert(module_name, error_msg);
+                            if let std::collections::hash_map::Entry::Vacant(entry) = first_error.entry(module_name) {
+                                failed_files.push((entry.key().clone(), file_path));
+                                entry.insert(error_msg);
                             }
                         }
                         for (module_name, file_path) in failed_files {

@@ -122,7 +122,7 @@ enum Callee<'a> {
 }
 
 /// What a parenthesis after `before` calls.
-fn callee(before: &str) -> Callee {
+fn callee(before: &str) -> Callee<'_> {
     if before.ends_with([')', ']']) {
         return Callee::Expression;
     }
