@@ -44,5 +44,10 @@ jobs:
           git config --global user.email "ci@heynostos.tech"
           git config --global user.name "CI"
 
+      # The integration tests of nostos-lsp start the release binaries, and are
+      # skipped when there are none.
+      - name: Build the binaries used by the tests
+        run: cargo build --release -p nostos-lsp -p nostos-cli
+
       - name: Run All Tests
         run: cargo test --all-targets --workspace -- --nocapture
