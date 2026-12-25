@@ -1220,7 +1220,7 @@ impl LanguageServer for NostosLanguageServer {
                     engine_guard.take()
                 };
 
-                let Some(mut engine) = engine_opt else {
+                let Some(engine) = engine_opt else {
                     return Ok(Some(serde_json::json!({
                         "success": false,
                         "error": "Engine not initialized"
