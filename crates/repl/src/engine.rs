@@ -218,6 +218,10 @@ impl CheckLocation {
     }
 }
 
+/// What the name of a `module` block starts with among the definitions of a
+/// file, which are otherwise called by their own name.
+const MODULE_BLOCK: &str = "module ";
+
 /// The REPL state
 pub struct ReplEngine {
     compiler: Compiler,
@@ -6421,6 +6425,7 @@ impl ReplEngine {
                     };
                     (Some(format!("{}:{}", ty_head, trait_impl.trait_name.node)), trait_impl.span)
                 }
+                Item::ModuleDef(def) => (Some(format!("{}{}", MODULE_BLOCK, def.name.node)), def.span),
                 _ => (None, nostos_syntax::ast::Span { file_id: 0, start: 0, end: 0 }),
             };
             if let Some(name) = name {
@@ -6488,6 +6493,19 @@ impl ReplEngine {
         (to_delete, to_add_or_update)
     }
 
+    /// Whether a qualified name belongs to the file of `module_name`, and not
+    /// to the file of a module below it.
+    fn is_defined_in_file_of(&self, name: &str, module_name: &str) -> bool {
+        let mut owner = name;
+        while let Some((outer, _)) = owner.rsplit_once('.') {
+            if outer == module_name || self.module_sources.contains_key(outer) {
+                return outer == module_name;
+            }
+            owner = outer;
+        }
+        module_name.is_empty()
+    }
+
     /// Recompile a module with new content, detecting function additions/deletions/changes
     /// Returns Ok with description or Err with error message
     pub fn recompile_module_with_content(&mut self, module_name: &str, content: &str) -> Result<String, String> {
@@ -6524,7 +6542,7 @@ impl ReplEngine {
         let old_hashes = self.module_function_hashes.get(module_name).cloned().unwrap_or_default();
 
         // Diff to find what changed
-        let (to_delete, to_add_or_update) = Self::diff_module_functions(&old_hashes, &new_sources);
+        let (to_delete, mut to_add_or_update) = Self::diff_module_functions(&old_hashes, &new_sources);
 
         let prefix = if module_name.is_empty() { String::new() } else { format!("{}.", module_name) };
 
@@ -6536,6 +6554,43 @@ impl ReplEngine {
 
             // Mark dependents as stale (recursively for transitive dependents)
             self.mark_dependents_stale(&qualified, &format!("{} was deleted", qualified));
+
+            // An error in the removed definition is gone with it
+            self.clear_compile_status(&qualified);
+        }
+
+        // An error that stops the whole module is recorded on every definition
+        // that was changed, so all of them are compiled again after a change.
+        if !to_delete.is_empty() || !to_add_or_update.is_empty() {
+            let failed: Vec<String> = self.compile_status.iter()
+                .filter(|(name, status)| {
+                    matches!(status, CompileStatus::CompileError(_)) && self.is_defined_in_file_of(name, module_name)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for qualified in failed {
+                self.compile_status.remove(&qualified);
+                // The definition itself, or the `module` block that has it
+                let name = qualified[prefix.len()..].split('.').next().unwrap_or_default();
+                for name in [name.to_string(), format!("{}{}", MODULE_BLOCK, name)] {
+                    if new_sources.contains_key(&name) && !to_add_or_update.contains(&name) {
+                        to_add_or_update.push(name);
+                    }
+                }
+            }
+        }
+
+        // The functions in a `module` block that is changed or deleted
+        for block in to_delete.iter().chain(&to_add_or_update).filter_map(|name| name.strip_prefix(MODULE_BLOCK)) {
+            let block = format!("{}{}.", prefix, block);
+            let functions: HashSet<String> = self.compiler.get_function_names().into_iter()
+                .filter(|name| name.starts_with(&block))
+                .map(|name| name.split('/').next().unwrap_or(name).to_string())
+                .collect();
+            for function in functions {
+                self.compiler.remove_function(&function);
+                self.clear_compile_status(&function);
+            }
         }
 
         // CRITICAL: Save old signatures BEFORE removing functions
@@ -6979,7 +7034,7 @@ impl ReplEngine {
         // This ensures that when the same function is checked again, it has the
         // CURRENT error with the correct line number (not the OLD cached error)
         if let Err(ref error_msg) = result {
-            for fn_name in &to_add_or_update {
+            for fn_name in to_add_or_update.iter().filter(|name| !name.starts_with(MODULE_BLOCK)) {
                 let qualified = format!("{}{}", prefix, fn_name);
                 self.compile_status.insert(qualified, CompileStatus::CompileError(error_msg.clone()));
             }
@@ -21054,6 +21109,111 @@ mod lsp_integration_tests {
         let mut f = std::fs::File::create(temp_dir.join("nostos.toml")).unwrap();
         writeln!(f, "[project]\nname = \"test\"").unwrap();
         temp_dir
+    }
+
+    #[test]
+    fn test_removed_function_does_not_leave_its_error() {
+        // A function that never compiled is deleted, and another one changed
+        let dir = create_temp_dir("removed_error");
+        std::fs::write(dir.join("util.nos"), "pub bad() = nosuchname + 1\npub good() = 1\n").unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        let _ = engine.load_directory(dir.to_str().unwrap());
+        let has_error = |engine: &ReplEngine| {
+            engine.get_all_compile_status_detailed().iter()
+                .any(|(name, status)| name.starts_with("util.") && matches!(status, CompileStatus::CompileError(_)))
+        };
+        assert!(has_error(&engine));
+
+        let result = engine.recompile_module_with_content("util", "pub good() = 2\n");
+        assert!(result.is_ok(), "{:?}", result);
+        assert!(!has_error(&engine), "{:?}", engine.get_all_compile_status_detailed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn commit(engine: &mut ReplEngine, content: &str) -> Result<(), String> {
+        engine.recompile_module_with_content("util", content)?;
+        for (name, status) in engine.get_all_compile_status_detailed() {
+            if let CompileStatus::CompileError(error) = status {
+                return Err(format!("{}: {}", name, error));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_error_is_forgotten_when_only_the_function_with_it_is_removed() {
+        let dir = create_temp_dir("removed_error_only");
+        std::fs::write(dir.join("util.nos"), "pub good() = 1\npub other() = 5\n").unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        let error = commit(&mut engine, "pub good() = 2\npub other() = 5\npub bad() = nosuchname + 1\n");
+        assert!(error.is_err_and(|e| e.contains("nosuchname")));
+        assert_eq!(commit(&mut engine, "pub good() = 2\npub other() = 5\n"), Ok(()));
+        assert_eq!(engine.eval("util.good()").as_deref(), Ok("2"));
+
+        // An error that is left is still reported
+        let two = "pub good() = 2\npub a() = nosucha + 1\npub b() = nosuchb + 1\n";
+        assert!(commit(&mut engine, two).is_err());
+        let error = commit(&mut engine, "pub good() = 2\npub a() = nosucha + 1\n");
+        assert!(error.as_ref().is_err_and(|e| e.contains("nosucha")), "{:?}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_module_block_is_compiled_and_removed_with_its_errors() {
+        let dir = create_temp_dir("removed_block");
+        let good = "pub good() = 1\n";
+        let block = |body: &str| format!("{}module In\n  pub f() = {}\nend\n", good, body);
+        std::fs::write(dir.join("util.nos"), block("1")).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        assert_eq!(engine.eval("util.In.f()").as_deref(), Ok("1"));
+
+        assert_eq!(commit(&mut engine, &block("2")), Ok(()));
+        assert_eq!(engine.eval("util.In.f()").as_deref(), Ok("2"));
+        let error = commit(&mut engine, &block("nosuchname + 1"));
+        assert!(error.as_ref().is_err_and(|e| e.contains("nosuchname")), "{:?}", error);
+        assert_eq!(commit(&mut engine, good), Ok(()));
+        assert!(engine.eval("util.In.f()").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_removed_show_is_not_called() {
+        let dir = create_temp_dir("removed_show");
+        let rest = "pub mk() = P(3)\n";
+        let ty = "pub type P = P(Int)\n";
+        let source = format!("{}P: Show\n  show(self) = \"custom\"\nend\n{}", ty, rest);
+        std::fs::write(dir.join("util.nos"), &source).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        assert_eq!(engine.eval("show(util.mk())").as_deref(), Ok("\"custom\""));
+        assert_eq!(commit(&mut engine, &format!("{}{}pub n() = 1\n", ty, rest)), Ok(()));
+        assert_eq!(engine.eval("show(util.mk())").as_deref(), Ok("\"P(3)\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_functions_after_a_removed_one_are_called() {
+        let dir = create_temp_dir("removed_index");
+        std::fs::write(
+            dir.join("util.nos"),
+            "pub first() = 7\npub second() = 1\npub third() = second() + 10\n",
+        ).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+        assert_eq!(engine.eval("util.third()").as_deref(), Ok("11"));
+
+        let result = engine.recompile_module_with_content(
+            "util",
+            "pub second() = 2\npub third() = second() + 10\n",
+        );
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(engine.eval("util.second()").as_deref(), Ok("2"));
+        assert_eq!(engine.eval("util.third()").as_deref(), Ok("12"));
+        assert!(engine.eval("util.first()").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
