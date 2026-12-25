@@ -8497,7 +8497,7 @@ fn create_spinner_project(name: &str) -> PathBuf {
 fn test_lsp_exits_when_stdin_closes_with_running_request() {
     let project_path = create_spinner_project("exit_on_stdin_eof");
 
-    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let mut client = LspClient::new(&require_lsp_binary!());
     let _ = client.initialize(project_path.to_str().unwrap());
     client.initialized_and_wait();
     start_endless_eval(&mut client);
@@ -8516,7 +8516,7 @@ fn test_lsp_exits_when_stdin_closes_with_running_request() {
 fn test_lsp_answers_requests_during_running_eval() {
     let project_path = create_spinner_project("answer_during_eval");
 
-    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let mut client = LspClient::new(&require_lsp_binary!());
     let _ = client.initialize(project_path.to_str().unwrap());
     client.initialized_and_wait();
     start_endless_eval(&mut client);
@@ -8597,7 +8597,7 @@ fn test_lsp_exits_on_exit_notification() {
     let project_path = create_test_project("exit_on_notification");
     fs::write(project_path.join("main.nos"), "main() = 1\n").unwrap();
 
-    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let mut client = LspClient::new(&require_lsp_binary!());
     let _ = client.initialize(project_path.to_str().unwrap());
     client.initialized_and_wait();
     let _ = client.shutdown();
@@ -8615,12 +8615,13 @@ fn test_lsp_exits_on_exit_notification() {
 #[cfg(unix)]
 #[test]
 fn test_lsp_exits_when_client_process_dies() {
+    let lsp_binary = require_lsp_binary!();
     let project_path = create_test_project("exit_on_client_death");
     fs::write(project_path.join("main.nos"), "main() = 1\n").unwrap();
 
     let mut fake_client = Command::new("sleep").arg("60").spawn().expect("Failed to start sleep");
 
-    let mut client = LspClient::new(env!("CARGO_BIN_EXE_nostos-lsp"));
+    let mut client = LspClient::new(&lsp_binary);
     let root_uri = format!("file://{}", project_path.display());
     let _ = client.send_request("initialize", json!({
         "processId": fake_client.id(),
