@@ -7,7 +7,7 @@
 
 use std::path::Path;
 use std::collections::HashMap;
-use nostos_vm::cache::{load_module_cache, save_module_cache, CachedModule, BytecodeCache, FunctionSignature, CACHE_FORMAT_VERSION};
+use nostos_vm::cache::{load_module_cache, save_module_cache, CachedModule, BytecodeCache, FunctionSignature, ModuleCache, CACHE_FORMAT_VERSION};
 
 /// Helper to compute source hash (same algorithm as compiler)
 fn compute_source_hash(content: &str) -> String {
@@ -584,4 +584,53 @@ fn test_concurrent_edits_different_modules() {
     println!("  Expected: Invalidate all caches");
     println!("  Expected: Recompile in dependency order");
     println!("  NOTE: Batch invalidation NOT YET OPTIMIZED");
+}
+
+/// A cache written by one compiler is invalid for the next one, which must be
+/// able to replace it with a cache of its own.
+#[test]
+fn test_cache_from_another_compiler_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let source = dir.path().join("a.nos");
+    std::fs::write(&source, "main() = 1").unwrap();
+    let module = CachedModule {
+        module_path: vec!["a".to_string()],
+        source_hash: compute_source_hash("main() = 1"),
+        functions: Vec::new(),
+        function_signatures: HashMap::new(),
+        exports: Vec::new(),
+        prelude_imports: Vec::new(),
+        types: Vec::new(),
+        mvars: Vec::new(),
+        dependency_signatures: HashMap::new(),
+    };
+    let save = |version: &str, name: &str| {
+        let mut cache = BytecodeCache::new(cache_dir.clone(), version);
+        cache.save_module(name, source.to_str().unwrap(), &module).unwrap();
+        cache.save_manifest().unwrap();
+    };
+    let is_valid = |version: &str, name: &str| {
+        BytecodeCache::new(cache_dir.clone(), version).is_module_valid(name, &source)
+    };
+
+    save("old", "a");
+    save("old", "b");
+    assert!(is_valid("old", "a") && is_valid("old", "b"));
+    assert!(!is_valid("new", "a"));
+
+    // Bytecode is not read either, also when the source is the same
+    let mut modules = ModuleCache::new_with_global_cache(cache_dir.clone(), "new");
+    assert!(modules.get("a", &module.source_hash).is_none());
+    let mut modules = ModuleCache::new_with_global_cache(cache_dir.clone(), "old");
+    assert!(modules.get("a", &module.source_hash).is_some());
+
+    // The old compiler does not find a new module when the save is interrupted
+    BytecodeCache::new(cache_dir.clone(), "new").save_module("a", source.to_str().unwrap(), &module).unwrap();
+    assert!(!is_valid("old", "a"));
+
+    save("new", "a");
+    assert!(is_valid("new", "a"), "the new compiler never gets a valid cache");
+    assert!(!is_valid("new", "b"), "a module from the old compiler was adopted");
+    assert!(!is_valid("old", "a"), "the old compiler would load bytecode from the new one");
 }
