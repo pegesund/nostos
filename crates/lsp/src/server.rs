@@ -2557,14 +2557,24 @@ impl LanguageServer for NostosLanguageServer {
         for (line_idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
 
+            // Without an open brace, the body ends at the next line in the first column
+            if in_function && brace_depth <= 0 && line.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                in_function = false;
+            }
+
             if !in_function {
-                if trimmed.starts_with(&source_name) && trimmed.contains('=') {
+                let head = trimmed.strip_prefix("pub ").map_or(trimmed, str::trim_start);
+                let is_definition = head.strip_prefix(&source_name)
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+                if is_definition && trimmed.contains('=') {
                     in_function = true;
                     brace_depth = line.chars().filter(|&c| c == '{').count() as i32
                         - line.chars().filter(|&c| c == '}').count() as i32;
-                    if let Some(eq_pos) = trimmed.find('=') {
-                        let rhs = &trimmed[eq_pos + 1..];
-                        Self::extract_calls_from_line(rhs, line_idx, uri, &mut calls);
+                    if let Some(eq_pos) = line.find('=') {
+                        // Blanks for the left-hand side keep the columns of the line
+                        let blanks = " ".repeat(line[..=eq_pos].encode_utf16().count());
+                        let rhs = blanks + &line[eq_pos + 1..];
+                        Self::extract_calls_from_line(&rhs, line_idx, uri, &mut calls);
                     }
                     continue;
                 }

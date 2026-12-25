@@ -7171,6 +7171,44 @@ fn test_call_hierarchy_outgoing_calls() {
     cleanup_test_project(&project_path);
 }
 
+/// The columns count from the start of the line, also for calls on the line
+/// where the function is defined.
+#[test]
+fn test_outgoing_call_columns_on_the_definition_line() {
+    let project_path = create_test_project("outgoing_call_columns");
+    let main_content = "double(x) = x * 2\n\nmain() = {\n  double(1)\n}\n\n  other() = double(2)\nwide() = show(\"😀\") ++ show(double(3))\nlast() = 1\n\npub shared() = double(4)\npub share() = {\n  double(5)\n}\n";
+    fs::write(project_path.join("main.nos"), main_content).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, main_content);
+
+    let mut call_starts = |name: &str| -> Vec<(u64, u64)> {
+        let range = json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } });
+        let response = client.send_request("callHierarchy/outgoingCalls", json!({
+            "item": { "name": name, "kind": 12, "uri": main_uri, "range": range, "selectionRange": range }
+        }));
+        response["result"].as_array().unwrap().iter().map(|call| {
+            let start = &call["fromRanges"][0]["start"];
+            (start["line"].as_u64().unwrap(), start["character"].as_u64().unwrap())
+        }).collect()
+    };
+    assert_eq!(call_starts("main"), [(3, 2)]);
+    // Only the calls of the function itself, and not those on the next line
+    assert_eq!(call_starts("other"), [(6, 12)]);
+    // 😀 is two columns
+    assert_eq!(call_starts("wide"), [(7, 9), (7, 23), (7, 28)]);
+    assert_eq!(call_starts("shared"), [(10, 15)]);
+    // Not the calls of `shared`, which starts with the same letters
+    assert_eq!(call_starts("share"), [(12, 2)]);
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
 // ============================================================================
 // Code Lens Tests
 // ============================================================================
