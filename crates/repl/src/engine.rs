@@ -925,7 +925,7 @@ impl ReplEngine {
 
         if let Some(path) = &stdlib_path {
             let mut stdlib_files = Vec::new();
-            visit_dirs(path, &mut stdlib_files)?;
+            crate::project::visit_dirs(path, &mut stdlib_files)?;
             // Sort files in dependency order based on `use stdlib.*` imports.
             // This matters because `use module.*` wildcard imports resolve at parse time,
             // so modules must be loaded after their dependencies (e.g., rhttp_server
@@ -1148,7 +1148,7 @@ impl ReplEngine {
         // Collect all nostlet files from all paths
         let mut nostlet_files = Vec::new();
         for path in &nostlet_paths {
-            visit_dirs(path, &mut nostlet_files)?;
+            crate::project::visit_dirs(path, &mut nostlet_files)?;
         }
 
         let mut count = 0;
@@ -4282,11 +4282,10 @@ impl ReplEngine {
         }
 
         // Extract module name from qualified name
-        let module_name = if let Some(dot_pos) = qualified_name.find('.') {
-            &qualified_name[..dot_pos]
-        } else {
+        if !qualified_name.contains('.') {
             return sig.to_string(); // No module → can't find source
-        };
+        }
+        let module_name = self.module_of_definition(qualified_name);
         let fn_name = if let Some(dot_pos) = qualified_name.rfind('.') {
             &qualified_name[dot_pos + 1..]
         } else {
@@ -5179,10 +5178,8 @@ impl ReplEngine {
             use std::io::Write;
             let _ = writeln!(f, "load_directory: calling visit_dirs");
         }
-        let mut source_files = Vec::new();
-        visit_dirs(&path_buf, &mut source_files)?;
-        // Sort files for deterministic compilation order across filesystems
-        source_files.sort();
+        // Sorted, for deterministic compilation order across filesystems
+        let source_files = crate::project::source_files(&path_buf)?;
 
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
             use std::io::Write;
@@ -5230,17 +5227,8 @@ impl ReplEngine {
                 let file_id = 10000 + parsed_modules.len() as u32;
                 module.set_file_id(file_id);
 
-                let relative = file_path.strip_prefix(&path_buf).unwrap();
-                let mut components: Vec<String> = relative
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().to_string())
-                    .collect();
-
-                if let Some(last) = components.last_mut() {
-                    if last.ends_with(".nos") {
-                        *last = last.trim_end_matches(".nos").to_string();
-                    }
-                }
+                let components = crate::project::module_path(&path_buf, file_path)
+                    .ok_or_else(|| format!("Not a module of the project: {}", file_path.display()))?;
 
                 // Register forward declarations before any compilation
                 // This ensures all exports are known when use statements are processed
@@ -8589,7 +8577,7 @@ impl ReplEngine {
         let module_path = if module_name.is_empty() {
             vec![]
         } else {
-            vec![module_name.to_string()]
+            module_name.split('.').map(str::to_string).collect()
         };
 
         // Try to add and compile the module
@@ -8808,18 +8796,35 @@ impl ReplEngine {
             .collect()
     }
 
+    /// The module that a qualified definition name belongs to: `utils.math`
+    /// for `utils.math.sq`. A module in a subdirectory and a type with methods
+    /// both add dots to the name, so the longest prefix that is a loaded module
+    /// decides. The first component is used when no prefix is one.
+    pub fn module_of_definition<'a>(&self, name: &'a str) -> &'a str {
+        let base = name.split('/').next().unwrap_or(name);
+        base.rmatch_indices('.')
+            .map(|(dot, _)| &base[..dot])
+            .find(|prefix| {
+                self.module_sources.contains_key(*prefix)
+                    || self.module_file_ids.contains_key(*prefix)
+                    // Compiled after it could not be parsed when the project was loaded
+                    || self.module_function_hashes.contains_key(*prefix)
+            })
+            .unwrap_or_else(|| base.split('.').next().unwrap_or(base))
+    }
+
+    /// The file that a module was loaded from.
+    pub fn get_module_source_path(&self, module_name: &str) -> Option<&PathBuf> {
+        self.module_sources.get(module_name)
+    }
+
     /// Get set of module names that have compile errors.
     /// A module is considered failed if any of its definitions have a CompileError status.
     pub fn get_failed_modules(&self) -> std::collections::HashSet<String> {
         let mut failed = std::collections::HashSet::new();
         for (name, status) in &self.compile_status {
             if matches!(status, CompileStatus::CompileError(_)) {
-                // Extract module name from "module.function" format
-                if let Some(dot_pos) = name.find('.') {
-                    failed.insert(name[..dot_pos].to_string());
-                } else {
-                    failed.insert(name.clone());
-                }
+                failed.insert(self.module_of_definition(name).to_string());
             }
         }
         failed
@@ -16292,29 +16297,6 @@ main() = runIteration(10)
 
 }
 
-
-fn visit_dirs(dir: &std::path::Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    if dir.is_dir() {
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if path.is_dir() {
-                // Skip .nostos directory - it's handled separately
-                if let Some(name) = path.file_name() {
-                    if name == ".nostos" {
-                        continue;
-                    }
-                }
-                visit_dirs(&path, files)?;
-            } else if let Some(ext) = path.extension() {
-                if ext == "nos" {
-                    files.push(path);
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Sort stdlib files in dependency order based on `use stdlib.*` imports.
 /// Files with no stdlib dependencies come first, then files that depend on them, etc.
