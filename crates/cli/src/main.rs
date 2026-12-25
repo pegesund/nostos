@@ -55,7 +55,7 @@ use nostos_vm::cache::{BytecodeCache, CachedModule, CachedMvar, CachedMvarValue,
 use nostos_vm::process::ThreadSafeValue;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Recursively visit directories and find .nos files
@@ -879,6 +879,20 @@ fn ensure_stdlib_extracted() -> Option<PathBuf> {
     Some(stdlib_dir)
 }
 
+/// Stdlib modules that are auto-imported, from the CORE_MODULES file.
+/// An empty set means every module is auto-imported.
+fn read_core_modules(stdlib_path: &Path) -> std::collections::HashSet<String> {
+    match fs::read_to_string(stdlib_path.join("CORE_MODULES")) {
+        Ok(content) => content
+            .lines()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|s| s.to_string())
+            .collect(),
+        Err(_) => std::collections::HashSet::new(),
+    }
+}
+
 /// Find the stdlib directory
 fn find_stdlib_path() -> Option<PathBuf> {
     // First, check local directories (for development)
@@ -1166,20 +1180,7 @@ fn build_stdlib_cache_internal(stdlib_path: &std::path::Path, verbose: bool) -> 
     let mut compiler = Compiler::new_empty();
 
     // Read CORE_MODULES to determine which modules should be auto-imported
-    let core_modules_path = stdlib_path.join("CORE_MODULES");
-    let core_modules: std::collections::HashSet<String> = if core_modules_path.exists() {
-        match fs::read_to_string(&core_modules_path) {
-            Ok(content) => content
-                .lines()
-                .map(|line| line.trim())
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(|s| s.to_string())
-                .collect(),
-            Err(_) => std::collections::HashSet::new(),
-        }
-    } else {
-        std::collections::HashSet::new()
-    };
+    let core_modules = read_core_modules(&stdlib_path);
 
     if verbose && !core_modules.is_empty() {
         eprintln!("Core modules (auto-imported): {}", core_modules.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -3250,6 +3251,7 @@ fn main() -> ExitCode {
     let stdlib_path_opt = find_stdlib_path();
 
     if let Some(stdlib_path) = stdlib_path_opt {
+        let core_modules = read_core_modules(&stdlib_path);
         let mut stdlib_files = Vec::new();
         visit_dirs(&stdlib_path, &mut stdlib_files).ok();
         // Sort files to ensure consistent compilation order across all platforms
@@ -3290,9 +3292,13 @@ fn main() -> ExitCode {
                         }
                     }
                     let module_prefix = components.join(".");
+                    let module_short_name = module_prefix.strip_prefix("stdlib.").unwrap_or(&module_prefix);
+                    let is_core_module = core_modules.is_empty() || core_modules.contains(module_short_name);
 
-                    // Collect function and type names for prelude imports
-                    for item in &module.items {
+                    // Collect function and type names for prelude imports.
+                    // Only core modules are auto-imported, as when the stdlib
+                    // comes from the cache; other modules need a `use`.
+                    for item in module.items.iter().filter(|_| is_core_module) {
                         match item {
                             nostos_syntax::ast::Item::FnDef(fn_def) => {
                                 let local_name = fn_def.name.node.clone();
