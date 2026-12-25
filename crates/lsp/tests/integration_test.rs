@@ -3466,20 +3466,20 @@ struct WatchedProject {
 
 impl WatchedProject {
     /// Starts the server, but does not wait until it has loaded the project.
-    fn start(name: &str, files: &[(&str, &str)]) -> Self {
+    fn start(lsp_binary: &str, name: &str, files: &[(&str, &str)]) -> Self {
         let path = create_test_project(name);
         for (file, text) in files {
             fs::create_dir_all(path.join(file).parent().unwrap()).unwrap();
             fs::write(path.join(file), text).unwrap();
         }
-        let mut client = LspClient::new(&get_lsp_binary().expect("nostos-lsp is not built"));
+        let mut client = LspClient::new(lsp_binary);
         let _ = client.initialize(path.to_str().unwrap());
         let _guard = client.kill_server_after(Duration::from_secs(90));
         Self { client, path, _guard }
     }
 
-    fn new(name: &str, files: &[(&str, &str)]) -> Self {
-        let mut project = Self::start(name, files);
+    fn new(lsp_binary: &str, name: &str, files: &[(&str, &str)]) -> Self {
+        let mut project = Self::start(lsp_binary, name, files);
         project.client.initialized_and_wait();
         project
     }
@@ -3598,7 +3598,7 @@ fn test_lsp_reports_syntax_errors_at_startup() {
 #[test]
 fn test_lsp_does_not_write_to_files_that_change() {
     let old = "pub f(n: Int) = n + 1\n";
-    let mut project = WatchedProject::new("watched_disk", &[
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "watched_disk", &[
         ("a.nos", old), ("b.nos", old), ("gone.nos", old), ("main.nos", "main() = a.f(1) + b.f(1)\n"),
     ]);
 
@@ -3640,7 +3640,7 @@ fn test_lsp_does_not_write_to_files_that_change() {
 
 #[test]
 fn test_lsp_errors_follow_files_that_are_not_open() {
-    let mut project = WatchedProject::new("watched_errors", &[
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "watched_errors", &[
         ("bad.nos", "pub f() = nosuchname + 1\n"),
         ("lib.nos", "pub g(n: Int) = n\n"),
         ("user.nos", "use lib.{g}\n\npub h() = g(1)\n"),
@@ -3679,7 +3679,7 @@ fn test_lsp_errors_follow_files_that_are_not_open() {
 
 #[test]
 fn test_lsp_reads_changed_file_when_it_is_closed() {
-    let mut project = WatchedProject::start("watched_closed", &[
+    let mut project = WatchedProject::start(&require_lsp_binary!(), "watched_closed", &[
         ("lib.nos", "pub g() = 1\n"), ("main.nos", "main() = lib.g()\n"),
     ]);
     project.client.initialized();
@@ -3703,7 +3703,7 @@ fn test_lsp_reads_changed_file_when_it_is_closed() {
 /// check of the files that are open.
 #[test]
 fn test_lsp_evaluates_while_changed_files_are_read() {
-    let mut project = WatchedProject::new("watched_eval", &[
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "watched_eval", &[
         ("a.nos", "pub f() = 1\n"), ("b.nos", "pub f() = 1\n"), ("main.nos", "main() = a.f() + b.f()\n"),
     ]);
     let main_uri = project.uri("main.nos");
@@ -3726,7 +3726,7 @@ fn test_lsp_evaluates_while_changed_files_are_read() {
 fn test_lsp_errors_of_a_file_named_like_one_outside_the_project() {
     let other = create_test_project("watched_outside");
     fs::write(other.join("lib.nos"), "pub f() = nosuchname\n").unwrap();
-    let mut project = WatchedProject::new("watched_inside", &[("lib.nos", "pub f() = 1\n"), ("main.nos", "main() = lib.f()\n")]);
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "watched_inside", &[("lib.nos", "pub f() = 1\n"), ("main.nos", "main() = lib.f()\n")]);
     project.client.did_open(&format!("file://{}/lib.nos", other.display()), "pub f() = nosuchname\n");
     std::thread::sleep(Duration::from_secs(1));
     project.write("lib.nos", "pub f() = missing\n");
@@ -3740,7 +3740,7 @@ fn test_lsp_errors_of_a_file_named_like_one_outside_the_project() {
 /// text is committed.
 #[test]
 fn test_lsp_commit_corrects_files_that_are_not_open() {
-    let mut project = WatchedProject::new("watched_commit", &[
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "watched_commit", &[
         ("a.nos", "pub f() = 1\n"), ("b.nos", "use a.{f}\n\npub h() = f()\n"), ("main.nos", "main() = b.h()\n"),
     ]);
     let a = project.uri("a.nos");
