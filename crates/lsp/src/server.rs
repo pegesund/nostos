@@ -97,6 +97,22 @@ impl NostosLanguageServer {
         }
     }
 
+    /// The dotted name of the module in a file, relative to the project root.
+    /// A file outside the project is a module of its own, named after the file.
+    fn module_name(&self, file_path: &std::path::Path) -> String {
+        let root = self.root_path.lock().unwrap().clone();
+        root.and_then(|root| nostos_repl::project::module_name(&root, file_path))
+            .or_else(|| file_path.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "main".to_string())
+    }
+
+    fn module_name_for_uri(&self, uri: &Uri) -> String {
+        match uri.to_file_path() {
+            Some(path) => self.module_name(&path),
+            None => "main".to_string(),
+        }
+    }
+
     /// Create a work done progress token with the client
     async fn create_progress(&self, token: &str) {
         let params = WorkDoneProgressCreateParams {
@@ -154,56 +170,45 @@ impl NostosLanguageServer {
             let Some(root) = root_path else { return };
 
             let mut file_statuses: Vec<serde_json::Value> = Vec::new();
+            let (files, errors) = nostos_repl::project::readable_source_files(&root);
+            for error in errors {
+                warn!("Failed to list the project files: {}", error);
+            }
 
             // Get compile status for all modules
             let engine_guard = self.engine.lock().unwrap();
             if let Some(engine) = engine_guard.as_ref() {
-                // Collect all .nos files in the project
-                if let Ok(entries) = std::fs::read_dir(&root) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().map(|e| e == "nos").unwrap_or(false) {
-                            let file_path = path.to_string_lossy().to_string();
-                            let module_name = path.file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("unknown");
-
-                            // Check if file is dirty (modified but not compiled)
-                            let is_dirty = self.dirty_files.contains_key(&file_path);
-
-                            // Get compile status
-                            let status = if is_dirty {
-                                "dirty"
-                            } else {
-                                // Check compile status from engine
-                                let mut has_error = false;
-                                let mut is_stale = false;
-
-                                for (fn_name, compile_status) in engine.get_all_compile_status_detailed() {
-                                    if fn_name.starts_with(&format!("{}.", module_name)) || fn_name == module_name {
-                                        match compile_status {
-                                            nostos_repl::CompileStatus::CompileError(_) => has_error = true,
-                                            nostos_repl::CompileStatus::Stale { .. } => is_stale = true,
-                                            _ => {}
-                                        }
-                                    }
-                                }
-
-                                if has_error {
-                                    "error"
-                                } else if is_stale {
-                                    "stale"
-                                } else {
-                                    "ok"
-                                }
-                            };
-
-                            file_statuses.push(serde_json::json!({
-                                "path": file_path,
-                                "status": status
-                            }));
+                let mut failed = std::collections::HashSet::new();
+                let mut stale = std::collections::HashSet::new();
+                for (name, status) in engine.get_all_compile_status_detailed() {
+                    match status {
+                        nostos_repl::CompileStatus::CompileError(_) => {
+                            failed.insert(engine.module_of_definition(&name).to_string());
                         }
+                        nostos_repl::CompileStatus::Stale { .. } => {
+                            stale.insert(engine.module_of_definition(&name).to_string());
+                        }
+                        _ => {}
                     }
+                }
+
+                for path in files {
+                    let file_path = path.to_string_lossy().to_string();
+                    let module_name = nostos_repl::project::module_name(&root, &path).unwrap_or_default();
+                    // Dirty means modified but not compiled
+                    let status = if self.dirty_files.contains_key(&file_path) {
+                        "dirty"
+                    } else if failed.contains(&module_name) {
+                        "error"
+                    } else if stale.contains(&module_name) {
+                        "stale"
+                    } else {
+                        "ok"
+                    };
+                    file_statuses.push(serde_json::json!({
+                        "path": file_path,
+                        "status": status
+                    }));
                 }
             }
             // engine_guard dropped here
@@ -247,12 +252,7 @@ impl NostosLanguageServer {
             }
         }
 
-        // Extract module name from file path
-        let module_name = file_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("main")
-            .to_string();
+        let module_name = self.module_name(&file_path);
 
         // Use check_module_compiles which does NOT modify the engine state
         // This is a read-only analysis for real-time feedback
@@ -298,12 +298,7 @@ impl NostosLanguageServer {
         let file_path_str = file_path.to_string_lossy().to_string();
         info!("Committing file to live system: {}", file_path_str);
 
-        // Extract module name from file path
-        let module_name = file_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("main")
-            .to_string();
+        let module_name = self.module_name(&file_path);
 
         // Use recompile_module_with_content which properly handles function additions/deletions/changes
         // using source hashing to detect what actually changed
@@ -342,7 +337,7 @@ impl NostosLanguageServer {
                 let engine_guard = self.engine.lock().unwrap();
                 if let Some(engine) = engine_guard.as_ref() {
                     for (fn_name, status) in engine.get_all_compile_status_detailed() {
-                        if fn_name.starts_with(&format!("{}.", module_name)) || fn_name == module_name {
+                        if engine.module_of_definition(&fn_name) == module_name {
                             if let nostos_repl::CompileStatus::CompileError(e) = status {
                                 let (line, message) = Self::parse_error_location(&e, Some(content));
                                 // Avoid duplicate errors
@@ -406,11 +401,7 @@ impl NostosLanguageServer {
                 None => continue,
             };
 
-            let module_name = file_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("main")
-                .to_string();
+            let module_name = self.module_name(&file_path);
 
             let result = {
                 let mut engine_guard = self.engine.lock().unwrap();
@@ -629,7 +620,7 @@ impl NostosLanguageServer {
                         let module_name = &after[..mod_end];
                         if failed_modules.contains(module_name) {
                             // Replace with a clearer message
-                            d.message = format!("module `{}` failed to compile — see errors in {}.nos", module_name, module_name);
+                            d.message = format!("module `{}` failed to compile — see errors in {}.nos", module_name, module_name.replace('.', "/"));
                             d.severity = Some(DiagnosticSeverity::WARNING);
                         } else if unanalyzed_modules.contains(module_name) {
                             d.message = format!(
@@ -885,10 +876,17 @@ impl LanguageServer for NostosLanguageServer {
             match init_result {
                 Ok(engine) => {
                     // Collect errors and failed modules before storing engine
-                    let error_defs = engine.get_error_definitions();
+                    let error_defs: Vec<(String, Option<PathBuf>, String)> = engine
+                        .get_error_definitions()
+                        .into_iter()
+                        .map(|(name, error)| {
+                            let module_name = engine.module_of_definition(&name).to_string();
+                            let file_path = engine.get_module_source_path(&module_name).cloned();
+                            (module_name, file_path, error)
+                        })
+                        .collect();
                     let failed_modules = engine.get_failed_modules();
                     let unanalyzed_modules = engine.get_unanalyzed_modules();
-                    let root = self.root_path.lock().unwrap().clone();
 
                     *self.engine.lock().unwrap() = Some(engine);
                     self.engine_ready.notify_waiters();
@@ -901,60 +899,53 @@ impl LanguageServer for NostosLanguageServer {
                     // (issue #69, bug 3).
                     if !error_defs.is_empty() {
                         info!("Publishing {} startup errors...", error_defs.len());
-                        let mut module_order: Vec<String> = Vec::new();
+                        let mut failed_files: Vec<(String, PathBuf)> = Vec::new();
                         let mut first_error: std::collections::HashMap<String, String> =
                             std::collections::HashMap::new();
-                        for (fn_name, error_msg) in error_defs {
-                            // Extract module name from function name (e.g., "main.main" -> "main")
-                            let module_name = fn_name.split('.').next().unwrap_or(&fn_name).to_string();
-                            if !module_order.contains(&module_name) {
-                                module_order.push(module_name.clone());
+                        for (module_name, file_path, error_msg) in error_defs {
+                            let Some(file_path) = file_path else { continue };
+                            if !first_error.contains_key(&module_name) {
+                                failed_files.push((module_name.clone(), file_path));
+                                first_error.insert(module_name, error_msg);
                             }
-                            first_error.entry(module_name).or_insert(error_msg);
                         }
-                        if let Some(ref root_path) = root {
-                            for module_name in module_order {
-                                let file_path = root_path.join(format!("{}.nos", module_name));
-                                if !file_path.exists() {
-                                    continue;
+                        for (module_name, file_path) in failed_files {
+                            let Some(uri) = Uri::from_file_path(&file_path) else { continue };
+                            let Ok(content) = std::fs::read_to_string(&file_path) else { continue };
+                            // The check pass gives every error in the file
+                            // with a precise span.
+                            let check_diags = {
+                                let engine_guard = self.engine.lock().unwrap();
+                                match engine_guard.as_ref() {
+                                    Some(engine) => engine.check_module_diagnostics(&module_name, &content),
+                                    None => vec![],
                                 }
-                                let Some(uri) = Uri::from_file_path(&file_path) else { continue };
-                                let Ok(content) = std::fs::read_to_string(&file_path) else { continue };
-                                // The check pass gives every error in the file
-                                // with a precise span.
-                                let check_diags = {
-                                    let engine_guard = self.engine.lock().unwrap();
-                                    match engine_guard.as_ref() {
-                                        Some(engine) => engine.check_module_diagnostics(&module_name, &content),
-                                        None => vec![],
-                                    }
-                                };
-                                let mut diagnostics: Vec<Diagnostic> = check_diags.iter()
-                                    .map(|d| Self::check_diagnostic_to_lsp(d, &content, &uri))
-                                    .collect();
-                                if diagnostics.is_empty() {
-                                    // The check pass found nothing: keep the
-                                    // original load error for the file.
-                                    let msg = &first_error[&module_name];
-                                    let (line, message) = Self::parse_error_location(msg, Some(&content));
-                                    diagnostics.push(Diagnostic {
-                                        range: Self::whole_line_range(line, Some(&content)),
-                                        severity: Some(DiagnosticSeverity::ERROR),
-                                        message,
-                                        source: Some("nostos".to_string()),
-                                        ..Default::default()
-                                    });
-                                }
-                                // Filter cascading import errors
-                                let filtered = Self::filter_cascading_import_errors(diagnostics, &failed_modules, &unanalyzed_modules);
-
-                                // Store in file_errors for persistence
-                                self.file_errors.insert(uri.clone(), filtered.clone());
-
-                                // Publish to client
-                                self.client.publish_diagnostics(uri, filtered, None).await;
-                                info!("Published startup errors for {}", file_path.display());
+                            };
+                            let mut diagnostics: Vec<Diagnostic> = check_diags.iter()
+                                .map(|d| Self::check_diagnostic_to_lsp(d, &content, &uri))
+                                .collect();
+                            if diagnostics.is_empty() {
+                                // The check pass found nothing: keep the
+                                // original load error for the file.
+                                let msg = &first_error[&module_name];
+                                let (line, message) = Self::parse_error_location(msg, Some(&content));
+                                diagnostics.push(Diagnostic {
+                                    range: Self::whole_line_range(line, Some(&content)),
+                                    severity: Some(DiagnosticSeverity::ERROR),
+                                    message,
+                                    source: Some("nostos".to_string()),
+                                    ..Default::default()
+                                });
                             }
+                            // Filter cascading import errors
+                            let filtered = Self::filter_cascading_import_errors(diagnostics, &failed_modules, &unanalyzed_modules);
+
+                            // Store in file_errors for persistence
+                            self.file_errors.insert(uri.clone(), filtered.clone());
+
+                            // Publish to client
+                            self.client.publish_diagnostics(uri, filtered, None).await;
+                            info!("Published startup errors for {}", file_path.display());
                         }
                     }
                 }
@@ -1445,13 +1436,8 @@ impl LanguageServer for NostosLanguageServer {
         let engine_ref = engine_guard.as_ref();
         let local_vars = inference::extract_local_bindings(&content, line_num + 1, engine_ref);
 
-        // Derive module name from URI for file_id lookup
-        let uri_path = uri.path().to_string();
-        let module_name = std::path::Path::new(&uri_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("main")
-            .to_string();
+        // The module name is the key for the file_id lookup
+        let module_name = self.module_name_for_uri(uri);
 
         // Check if we're hovering over a LHS binding name: "word = RHS"
         let is_lhs_binding = {
@@ -1547,10 +1533,20 @@ impl LanguageServer for NostosLanguageServer {
             after_word.trim_start().starts_with('(')
         };
 
+        // Another module can have a function with the same name, so the names
+        // that are in scope in this file come first.
+        let function_in_scope = |engine: &ReplEngine| {
+            if local_vars.contains_key(&*word) {
+                return None;
+            }
+            Self::names_in_scope(&content, &module_name, &word).into_iter()
+                .find_map(|name| Self::function_hover(engine, &name, &word))
+        };
+
         let hover_info = if is_function_name {
             // For function names, try signature first, then HM type as fallback
             if let Some(engine) = engine_ref {
-                self.get_hover_info(engine, &word, &local_vars, line)
+                function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, line))
                     .or_else(|| hm_type.as_ref().map(|ty| {
                         format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty))
                     }))
@@ -1565,13 +1561,13 @@ impl LanguageServer for NostosLanguageServer {
                 Some(format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty)))
             } else if let Some(engine) = engine_ref {
                 // Type has unresolved vars - try fallback
-                self.get_hover_info(engine, &word, &local_vars, line)
+                function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, line))
                     .or_else(|| Some(format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty))))
             } else {
                 Some(format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty)))
             }
         } else if let Some(engine) = engine_ref {
-            self.get_hover_info(engine, &word, &local_vars, line)
+            function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, line))
         } else {
             None
         };
@@ -1627,12 +1623,7 @@ impl LanguageServer for NostosLanguageServer {
                 let Some(engine) = engine_guard.as_ref() else {
                     return Ok(None);
                 };
-                let uri_path = uri.path().to_string();
-                let module_name = std::path::Path::new(&uri_path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("main")
-                    .to_string();
+                let module_name = self.module_name_for_uri(uri);
                 let (_, types) = engine.check_module_diagnostics_with_types(&module_name, &content);
                 drop(engine_guard);
                 self.inlay_types.insert(uri.clone(), (content_hash, types.clone()));
@@ -2095,8 +2086,7 @@ impl LanguageServer for NostosLanguageServer {
 
         // Determine the module name of the file where the symbol is defined.
         // Used to find qualified references (module.symbol) in other files.
-        let source_module_name = uri.to_file_path()
-            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()));
+        let source_module_name = uri.to_file_path().map(|p| self.module_name(&p));
 
         // Check if the symbol is a top-level pub definition in the current file.
         // If so, we need to rename across all project files.
@@ -5032,6 +5022,33 @@ impl NostosLanguageServer {
         )
     }
 
+    /// The signature and documentation of the function `name`, shown as `label`.
+    fn function_hover(engine: &ReplEngine, name: &str, label: &str) -> Option<String> {
+        let mut info = format!("```nostos\n{}: {}\n```", label, engine.get_function_signature(name)?);
+        if let Some(doc) = engine.get_function_doc(name) {
+            info.push_str(&format!("\n\n{}", doc));
+        }
+        Some(info)
+    }
+
+    /// The qualified names that `word` can have in a file: in the module
+    /// itself, and in those it imports from.
+    fn names_in_scope(content: &str, module_name: &str, word: &str) -> Vec<String> {
+        use nostos_syntax::ast::{Item, UseImports};
+        let mut names = vec![format!("{}.{}", module_name, word)];
+        for item in nostos_syntax::parse(content).0.iter().flat_map(|module| &module.items) {
+            let Item::Use(use_stmt) = item else { continue };
+            let path = use_stmt.path.iter().map(|part| part.node.as_str()).collect::<Vec<_>>().join(".");
+            match &use_stmt.imports {
+                UseImports::All => names.push(format!("{}.{}", path, word)),
+                UseImports::Named(items) => names.extend(items.iter()
+                    .filter(|item| item.alias.as_ref().unwrap_or(&item.name).node == word)
+                    .map(|item| format!("{}.{}", path, item.name.node))),
+            }
+        }
+        names
+    }
+
     /// Get hover information for a word
     fn get_hover_info(
         &self,
@@ -5046,22 +5063,14 @@ impl NostosLanguageServer {
         }
 
         // Check if it's a function
-        if let Some(sig) = engine.get_function_signature(word) {
-            let mut info = format!("```nostos\n{}: {}\n```", word, sig);
-            if let Some(doc) = engine.get_function_doc(word) {
-                info.push_str(&format!("\n\n{}", doc));
-            }
+        if let Some(info) = Self::function_hover(engine, word, word) {
             return Some(info);
         }
 
         // Try with module prefix stripped
         let simple_name = word.rsplit('.').next().unwrap_or(word);
         if simple_name != word {
-            if let Some(sig) = engine.get_function_signature(simple_name) {
-                let mut info = format!("```nostos\n{}: {}\n```", simple_name, sig);
-                if let Some(doc) = engine.get_function_doc(simple_name) {
-                    info.push_str(&format!("\n\n{}", doc));
-                }
+            if let Some(info) = Self::function_hover(engine, simple_name, simple_name) {
                 return Some(info);
             }
         }

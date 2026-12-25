@@ -28,6 +28,7 @@ pub mod callgraph;
 pub mod session;
 pub mod engine;
 pub mod inference;
+pub mod project;
 
 #[cfg(test)]
 mod repl_tests;

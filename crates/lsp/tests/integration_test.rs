@@ -120,6 +120,20 @@ impl LspClient {
         }
     }
 
+    /// Kills the server after `limit` unless the returned guard is dropped
+    /// first. Reading waits for the next message, so this makes a test for a
+    /// message that never comes fail instead of waiting forever.
+    fn kill_server_after(&self, limit: Duration) -> std::sync::mpsc::Sender<()> {
+        let (guard, dropped) = std::sync::mpsc::channel();
+        let pid = self.process.id().to_string();
+        std::thread::spawn(move || {
+            if dropped.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+        });
+        guard
+    }
+
     fn send_request(&mut self, method: &str, params: Value) -> Value {
         self.request_id += 1;
         let expected_id = self.request_id;
@@ -2665,6 +2679,104 @@ main() = {
         "Trait method p.describe() should compile without errors in multi-file project. Got: {:?}",
         diagnostics.iter().map(|d| format!("Line {}: {}", d.line + 1, &d.message)).collect::<Vec<_>>()
     );
+}
+
+/// Modules in subdirectories have dotted names. A file with the same name in
+/// the project root is another module and must not be mixed up with it.
+#[test]
+fn test_lsp_modules_in_subdirectories() {
+    let project_path = create_test_project("subdirectory_modules");
+    fs::create_dir_all(project_path.join("utils")).unwrap();
+    fs::write(project_path.join("math.nos"), "pub sq(s: String) = s ++ \"!\"\n").unwrap();
+    let main = "use utils.math.{sq}\nuse math.{sq as text}\n\nmain() = println(show(sq(3)) ++ text(\"a\"))\n";
+    fs::write(project_path.join("main.nos"), main).unwrap();
+    fs::write(project_path.join("lib.nos"), "pub h(n: Int) = n\n").unwrap();
+    let late_path = project_path.join("utils/late.nos");
+    let late_uri = format!("file://{}", late_path.display());
+    let unfinished = "pub twice(n: Int) = (n\n";
+    fs::write(&late_path, unfinished).unwrap();
+    let math_path = project_path.join("utils/math.nos");
+    let math_uri = format!("file://{}", math_path.display());
+    let broken = "pub sq(n: Int) = n * n\n\npub bad() = nosuchname + 1\n";
+    fs::write(&math_path, broken).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.send_notification("initialized", json!({}));
+
+    // Startup: the file has a status and its error is published
+    let mut published = false;
+    let status = loop {
+        let msg = client.read_message().expect("server stopped");
+        match msg["method"].as_str() {
+            Some("nostos/fileStatus") => break msg,
+            Some("textDocument/publishDiagnostics") if msg["params"]["uri"] == json!(math_uri) => {
+                published = !msg["params"]["diagnostics"].as_array().unwrap().is_empty();
+            }
+            Some(_) if msg.get("id").is_some() => client.respond_to_server_request(&msg),
+            _ => {}
+        }
+    };
+    let status_of = |status: &Value, path: PathBuf| -> String {
+        status["params"]["files"].as_array().unwrap().iter()
+            .find(|f| f["path"] == json!(path.to_string_lossy()))
+            .map_or("missing".to_string(), |f| f["status"].as_str().unwrap().to_string())
+    };
+    assert_eq!(status_of(&status, math_path.clone()), "error");
+    assert_eq!(status_of(&status, project_path.join("math.nos")), "ok");
+    assert!(published, "no startup diagnostics for utils/math.nos");
+
+    // Commit: the module that is called gets the new code
+    let fixed = "pub sq(n: Int) = n * n * n\n\npub bad() = 1\n";
+    client.did_open(&math_uri, broken);
+    client.did_change(&math_uri, fixed, 2);
+    let commit = client.send_request("workspace/executeCommand", json!({
+        "command": "nostos.commit", "arguments": [math_uri]
+    }));
+    assert_eq!(commit["result"]["success"], json!(true), "got: {}", commit);
+    for (expression, expected) in [("utils.math.sq(3)", "27"), ("math.sq(\"a\")", "a!")] {
+        let eval = client.send_request("workspace/executeCommand", json!({
+            "command": "nostos.eval", "arguments": [expression]
+        }));
+        assert!(eval["result"].to_string().contains(expected), "{} gave {}", expression, eval);
+    }
+
+    // Hover: the function of the module that the name comes from
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, main);
+    for (uri, line, character, expected) in [
+        (&math_uri, 0, 4, "sq: Int -> Int"),
+        (&main_uri, 3, 22, "sq: Int -> Int"),
+        (&main_uri, 3, 32, "text: String -> String"),
+    ] {
+        let hover = client.hover(uri, line, character).unwrap_or_default();
+        assert!(hover.contains(expected), "expected {}, got {}", expected, hover);
+    }
+
+    // A file that had a syntax error at startup gets its errors reported
+    let lib_uri = format!("file://{}/lib.nos", project_path.display());
+    client.did_open(&late_uri, unfinished);
+    client.did_open(&lib_uri, "pub h(n: Int) = n\n");
+    let commit = |client: &mut LspClient, uri: &str, text: &str, version| {
+        client.did_change(uri, text, version);
+        client.send_request("workspace/executeCommand", json!({ "command": "nostos.commit", "arguments": [uri] }))
+    };
+    let late = "use lib.{h}\n\npub twice(n: Int) = h(n) * 2\n";
+    let result = commit(&mut client, &late_uri, late, 2);
+    assert_eq!(result["result"]["success"], json!(true), "got: {}", result);
+    commit(&mut client, &lib_uri, "pub other() = 1\n", 2);
+    client.did_change(&lib_uri, "pub other() = 2\n", 3);
+    let _guard = client.kill_server_after(Duration::from_secs(30));
+    loop {
+        let status = client.read_message().expect("`utils/late.nos` never got the status `error`");
+        if status["method"] == "nostos/fileStatus" && status_of(&status, late_path.clone()) == "error" {
+            break;
+        }
+    }
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
 }
 
 /// Reproduce EXACT user project structure for trait method error
