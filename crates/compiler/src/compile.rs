@@ -11896,6 +11896,18 @@ impl Compiler {
 
     /// Compile a function definition.
     fn compile_fn_def(&mut self, def: &FnDef) -> Result<(), CompileError> {
+        // A function may be compiled on demand in the middle of compiling
+        // another one (e.g. from inside a loop body). Its loop and try
+        // contexts belong to the caller and must survive.
+        let saved_loop_stack = std::mem::take(&mut self.loop_stack);
+        let saved_try_scopes = std::mem::take(&mut self.try_scopes);
+        let r = self.compile_fn_def_with_note(def);
+        self.loop_stack = saved_loop_stack;
+        self.try_scopes = saved_try_scopes;
+        r
+    }
+
+    fn compile_fn_def_with_note(&mut self, def: &FnDef) -> Result<(), CompileError> {
         let r = if std::env::var("NOSTOS_FNDBG").is_ok() {
             let r = self.compile_fn_def_dbg_inner(def);
             if let Err(ref e) = r {

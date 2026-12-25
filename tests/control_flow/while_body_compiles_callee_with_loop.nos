@@ -1,0 +1,28 @@
+# expect: 1
+# Compiling the while body of build() compiles nextRow(), which has its own while loop.
+
+firstEdge(gr, a) = {
+    var c = a
+    while gr.get(c).length() == 3 {
+        c = c
+    }
+    [a, c]
+}
+nextRow(gr, currentRow, wrong) = {
+    var i = 0
+    var cur = Set.toList(gr.get(currentRow[0])).find(n => n != currentRow[i+1] && n != wrong).unwrap()
+    while i < currentRow.length()-1 {
+        i = i + 1
+    }
+    []
+}
+build(graph, corner) = {
+    var row = firstEdge(graph, corner)
+    var grid = [ row ]
+    while !row.empty() {
+        wrong = if grid.length() > 1 then grid[grid.length()-2][0] else "-1"
+        row = nextRow(graph, row, wrong)
+    }
+    grid.length()
+}
+main() = build(%{"a": #{"b"}, "b": #{"a"}}, "a")
