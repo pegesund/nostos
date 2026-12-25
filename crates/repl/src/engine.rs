@@ -2033,8 +2033,22 @@ impl ReplEngine {
         }
 
         let module = module_opt.ok_or("Failed to parse input")?;
+        self.compile_definitions(input, module, module_name, false)
+    }
 
-        if Self::has_definitions(&module) {
+    /// Compile the definitions in `input`, parsed as `module`.
+    ///
+    /// `whole_file` is set when `input` is the complete text of a file. The
+    /// file is then its own source for everything in it: nothing is taken from
+    /// earlier versions of the definitions, and nothing is written to disk.
+    fn compile_definitions(
+        &mut self,
+        input: &str,
+        module: nostos_syntax::Module,
+        module_name: Option<&str>,
+        whole_file: bool,
+    ) -> Result<String, String> {
+        if whole_file || Self::has_definitions(&module) {
             // Determine the module name for type prefixing
             let actual_module_name = match module_name {
                 Some(name) if !name.is_empty() && name != "repl" => {
@@ -2052,7 +2066,7 @@ impl ReplEngine {
             // Prepend type definitions from the module AND other project modules to the input
             // This ensures types like "Counter" (same module) and "Person" (other modules) are available
             // Track prefix line count for error line adjustment
-            let (input_with_types, prefix_line_count) = if !actual_module_name.is_empty() && actual_module_name != "repl" {
+            let (input_with_types, prefix_line_count) = if !whole_file && !actual_module_name.is_empty() && actual_module_name != "repl" {
                 let mut prefix = String::new();
                 let mut added_types: HashSet<String> = HashSet::new();
 
@@ -2099,7 +2113,10 @@ impl ReplEngine {
                 // Fall back to original input if re-parsing fails
                 // (shouldn't happen, but be safe)
             }
-            let module_to_compile = reparsed_module.unwrap_or_else(|| module.clone());
+            let module_to_compile = match reparsed_module {
+                Some(reparsed) if !whole_file => reparsed,
+                _ => module.clone(),
+            };
 
             let module_path = match module_name {
                 Some(name) if !name.is_empty() && name != "repl" => {
@@ -2354,7 +2371,7 @@ impl ReplEngine {
             // This fixes the issue where main() passes session as a value -
             // without recompilation, main still has a reference to the old session
             // Use base names (without arity) for call graph lookup
-            if !successful_base_names.is_empty() {
+            if !whole_file && !successful_base_names.is_empty() {
                 let mut dependents_to_recompile: HashSet<String> = HashSet::new();
                 for fn_name in &successful_base_names {
                     let deps = self.call_graph.direct_dependents(fn_name);
@@ -2473,7 +2490,7 @@ impl ReplEngine {
             }
 
             // Auto-save to SourceManager if available (directory mode)
-            if self.source_manager.is_some() {
+            if !whole_file && self.source_manager.is_some() {
                 // Collect all defined names from this input
                 let mut all_names: Vec<String> = Vec::new();
                 for fn_def in Self::get_fn_defs(&module) {
@@ -6574,6 +6591,11 @@ impl ReplEngine {
             module.set_file_id(file_id);
         }
 
+        self.compile_status.remove(&Self::file_status_name(module_name));
+        if let Some(ref mut sm) = self.source_manager {
+            sm.set_module_content(module_name, Some(content));
+        }
+
         // Extract function sources from new content
         let new_sources = Self::extract_function_sources(content, &module);
 
@@ -6895,7 +6917,10 @@ impl ReplEngine {
 
         // Compile changed/new functions
         let module_context = if module_name.is_empty() { None } else { Some(format!("{}._file", module_name)) };
-        let result = self.eval_in_module(content, module_context.as_deref());
+        self.sync_dynamic_functions();
+        self.sync_dynamic_types();
+        self.sync_dynamic_mvars();
+        let result = self.compile_definitions(content, module, module_context.as_deref(), true);
 
         // CRITICAL: After compilation, check for signature changes and mark dependents as stale
         // This is necessary because eval_in_module's try_clear_stale might have cleared our stale marks
@@ -8910,6 +8935,112 @@ impl ReplEngine {
                     None
                 }
             })
+            .collect()
+    }
+
+    /// The name that errors in the file itself are recorded under, and not in
+    /// one of its definitions.
+    fn file_status_name(module_name: &str) -> String {
+        format!("{}.<file>", module_name)
+    }
+
+    /// Load a module from its file, replacing what was loaded from it before.
+    /// The file may be new to the project.
+    pub fn reload_module(&mut self, module_name: &str, file_path: &std::path::Path) -> Result<(), String> {
+        let content = fs::read_to_string(file_path)
+            .map_err(|e| format!("Failed to read {}: {}", file_path.display(), e))?;
+        if !self.module_file_ids.contains_key(module_name) {
+            let next_id = self.module_file_ids.values().max().map_or(10000, |id| id + 1);
+            self.module_file_ids.insert(module_name.to_string(), next_id);
+        }
+        self.module_sources.insert(module_name.to_string(), file_path.to_path_buf());
+        self.compiler.register_known_module(module_name);
+        let result = self.recompile_module_with_content(module_name, &content).map(|_| ());
+        if let Err(error) = &result {
+            // The error can be one that no definition has, such as a syntax error
+            if !self.get_failed_modules().contains(module_name) {
+                self.compile_status.insert(
+                    Self::file_status_name(module_name),
+                    CompileStatus::CompileError(error.clone()),
+                );
+            }
+        }
+        result
+    }
+
+    /// Remove a module whose file is gone. Definitions that depend on it are
+    /// marked as stale.
+    pub fn remove_module(&mut self, module_name: &str) {
+        // Without content, every definition in the module is a deleted one
+        if let Err(e) = self.recompile_module_with_content(module_name, "") {
+            eprintln!("LSP: Failed to unload module {}: {}", module_name, e);
+        }
+        let in_module = |engine: &Self, name: &str| engine.module_of_definition(name) == module_name;
+        let removed: Vec<String> = self.compile_status.keys()
+            .chain(self.last_known_signatures.keys())
+            .filter(|name| in_module(self, name))
+            .cloned()
+            .collect();
+        for name in removed {
+            self.compile_status.remove(&name);
+            self.last_known_signatures.remove(&name);
+        }
+        self.module_sources.remove(module_name);
+        self.module_file_ids.remove(module_name);
+        self.module_function_hashes.remove(module_name);
+        if let Some(ref mut sm) = self.source_manager {
+            sm.set_module_content(module_name, None);
+        }
+        // `utils.nos` can be removed while `utils/math.nos` is still there
+        let prefix = format!("{}.", module_name);
+        let below: Vec<String> = self.module_sources.keys()
+            .filter(|name| name.starts_with(&prefix))
+            .cloned()
+            .collect();
+        self.compiler.remove_module(module_name, &below);
+    }
+
+    /// The modules that have errors or stale definitions, with the names of these.
+    pub fn broken_modules(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut broken = std::collections::BTreeMap::new();
+        for (name, status) in &self.compile_status {
+            if let CompileStatus::CompileError(_) | CompileStatus::Stale { .. } = status {
+                broken.entry(self.module_of_definition(name).to_string())
+                    .or_insert_with(Vec::new)
+                    .push(name.clone());
+            }
+        }
+        for names in broken.values_mut() {
+            names.sort();
+        }
+        broken
+    }
+
+    /// Compile a module in `broken_modules` again from its file. A module that
+    /// was loaded or removed can be what it lacked, or what it still needs.
+    pub fn recompile_broken_module(&mut self, module_name: &str, broken: &[String]) {
+        let Some(path) = self.module_sources.get(module_name).cloned() else { return };
+        // Unchanged code is only compiled again when something in it is stale
+        for name in broken {
+            self.compile_status.insert(name.clone(), CompileStatus::Stale {
+                reason: "another module was reloaded".to_string(),
+                depends_on: Vec::new(),
+            });
+        }
+        if let Err(e) = self.reload_module(module_name, &path) {
+            for name in broken {
+                if self.compile_status.get(name).is_some_and(|status| matches!(status, CompileStatus::Stale { .. })) {
+                    self.compile_status.insert(name.clone(), CompileStatus::CompileError(e.clone()));
+                }
+            }
+        }
+    }
+
+    /// The modules loaded from files under `directory`.
+    pub fn modules_in_directory(&self, directory: &std::path::Path) -> Vec<String> {
+        self.module_sources.iter()
+            .filter(|(_, path)| path.starts_with(directory))
+            .map(|(name, _)| name.clone())
             .collect()
     }
 

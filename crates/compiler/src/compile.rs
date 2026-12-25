@@ -30916,6 +30916,38 @@ scope_depth: self.block_depth,
         self.param_methods.retain(|(name, _), _| name != base_name);
     }
 
+    /// Forget a module whose definitions have been removed, so that a `use` of
+    /// it is an error again. The modules in `below` have names that start with
+    /// the name of this one, and are kept.
+    pub fn remove_module(&mut self, module: &str, below: &[String]) {
+        let is_in = |name: &str, module: &str| {
+            name.strip_prefix(module).is_some_and(|rest| rest.starts_with('.'))
+        };
+        let keep = |name: &String| !is_in(name, module) || below.iter().any(|m| is_in(name, m));
+        self.function_visibility.retain(|name, _| keep(name));
+        self.type_visibility.retain(|name, _| keep(name));
+        self.mvar_visibility.retain(|name, _| keep(name));
+        self.module_imports.remove(module);
+        self.module_import_prefixes.remove(module);
+        self.clear_module_imports(&module.split('.').map(str::to_string).collect::<Vec<_>>());
+
+        // A directory is known as a module for as long as it has modules
+        self.known_modules.retain(|m| !is_in(m, module) || below.iter().any(|b| m == b || is_in(m, b)));
+        if below.is_empty() {
+            self.known_modules.remove(module);
+        }
+        let mut parent = module;
+        while let Some((directory, _)) = parent.rsplit_once('.') {
+            let inside = format!("{}.", directory);
+            if self.known_modules.iter().any(|m| m.starts_with(&inside)) {
+                break;
+            }
+            self.known_modules.remove(directory);
+            parent = directory;
+        }
+        self.cached_hm_base_env = None;
+    }
+
     /// Remove a type definition by name.
     pub fn remove_type(&mut self, name: &str) {
         self.types.remove(name);
