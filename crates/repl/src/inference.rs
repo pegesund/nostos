@@ -842,7 +842,7 @@ pub fn detect_literal_type(expr: &str) -> Option<&'static str> {
         // Check if this is an indexed list literal
         let mut depth = 0;
         let mut list_end = None;
-        for (i, c) in trimmed.chars().enumerate() {
+        for (i, c) in trimmed.char_indices() {
             match c {
                 '[' => depth += 1,
                 ']' => {
@@ -932,7 +932,7 @@ pub fn extract_first_list_element(inner: &str) -> Option<String> {
     let mut depth = 0;
     let mut end_pos = inner.len();
 
-    for (i, c) in inner.chars().enumerate() {
+    for (i, c) in inner.char_indices() {
         match c {
             '[' | '(' | '{' => depth += 1,
             ']' | ')' | '}' => depth -= 1,
@@ -959,7 +959,7 @@ pub fn infer_indexed_list_literal_type(expr: &str) -> Option<String> {
     let mut depth = 0;
     let mut list_end = None;
 
-    for (i, c) in trimmed.chars().enumerate() {
+    for (i, c) in trimmed.char_indices() {
         match c {
             '[' => depth += 1,
             ']' => {
@@ -1088,15 +1088,12 @@ pub fn infer_method_chain_type(
     // Find the base expression (before first dot-access)
     let mut depth = 0;
     let mut base_end = 0;
-    let chars: Vec<char> = remaining.chars().collect();
-
-    for (i, &c) in chars.iter().enumerate() {
+    for (i, c) in remaining.char_indices() {
         match c {
             '[' | '(' | '{' => depth += 1,
             ']' | ')' | '}' => depth -= 1,
             '.' if depth == 0 => {
-                let after_dot: String = chars[i+1..].iter().collect();
-                if after_dot.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+                if remaining[i + 1..].chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
                     base_end = i;
                     break;
                 }
@@ -1156,7 +1153,7 @@ pub fn infer_method_chain_type(
             let paren_start = name_end;
             let mut depth = 0;
             let mut close_paren = None;
-            for (i, c) in remaining[paren_start..].chars().enumerate() {
+            for (i, c) in remaining[paren_start..].char_indices() {
                 match c {
                     '(' => depth += 1,
                     ')' => {
@@ -1557,12 +1554,12 @@ fn infer_lambda_param_type_recursive(
 
     let mut paren_depth: i32 = 0;
     let mut method_call_start = None;
-    for (i, c) in before_lambda.chars().rev().enumerate() {
+    for (i, c) in before_lambda.char_indices().rev() {
         match c {
             ')' | ']' | '}' => paren_depth += 1,
             '(' => {
                 if paren_depth == 0 {
-                    method_call_start = Some(before_lambda.len() - i - 1);
+                    method_call_start = Some(i);
                     break;
                 }
                 paren_depth -= 1;
@@ -1634,7 +1631,7 @@ pub fn infer_lambda_param_type_for_method(receiver_type: &str, method_name: &str
             let inner = &receiver_type[7..receiver_type.len()-1];
             let mut depth = 0;
             let mut comma_pos = None;
-            for (i, c) in inner.chars().enumerate() {
+            for (i, c) in inner.char_indices() {
                 match c {
                     '[' | '(' | '{' => depth += 1,
                     ']' | ')' | '}' => depth -= 1,
@@ -1703,7 +1700,7 @@ fn infer_first_arg_type(args_str: &str, bindings: &HashMap<String, String>) -> O
     let mut depth = 0;
     let mut end_pos = 0;
 
-    for (i, c) in inner.chars().enumerate() {
+    for (i, c) in inner.char_indices() {
         match c {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => {
@@ -1753,7 +1750,7 @@ fn infer_first_arg_type(args_str: &str, bindings: &HashMap<String, String>) -> O
 
 /// Extract the receiver expression before a dot, handling brackets and parens.
 pub fn extract_receiver_expression(text: &str) -> &str {
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut i = chars.len();
     let mut depth = 0;
     let mut in_string = false;
@@ -1761,13 +1758,13 @@ pub fn extract_receiver_expression(text: &str) -> &str {
 
     while i > 0 {
         i -= 1;
-        let c = chars[i];
+        let (at, c) = chars[i];
 
         if in_string {
             if c == string_char {
                 let mut escapes = 0;
                 let mut j = i;
-                while j > 0 && chars[j - 1] == '\\' {
+                while j > 0 && chars[j - 1].1 == '\\' {
                     escapes += 1;
                     j -= 1;
                 }
@@ -1788,12 +1785,12 @@ pub fn extract_receiver_expression(text: &str) -> &str {
                 if depth > 0 {
                     depth -= 1;
                 } else {
-                    return &text[i..];
+                    return &text[at..];
                 }
             }
             _ if depth == 0 => {
                 if !c.is_alphanumeric() && c != '_' && c != '.' {
-                    return &text[i + 1..];
+                    return &text[at + c.len_utf8()..];
                 }
             }
             _ => {}
@@ -1810,6 +1807,25 @@ pub fn extract_receiver_expression(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_receiver_expression_after_text_outside_ascii() {
+        assert_eq!(extract_receiver_expression("println(\"blåbær 😀\") + a"), "a");
+        assert_eq!(extract_receiver_expression("[\"å\", x.f(\"æ\")"), "x.f(\"æ\")");
+        assert_eq!(extract_receiver_expression("«a"), "a");
+    }
+
+    #[test]
+    fn test_list_and_chain_types_after_text_outside_ascii() {
+        let none = HashMap::new();
+        assert_eq!(extract_first_list_element("\"åå\", 2").as_deref(), Some("\"åå\""));
+        assert_eq!(infer_indexed_list_literal_type("[\"åå\"][0]").as_deref(), Some("String"));
+        assert_eq!(detect_literal_type("[\"åå\"][0]"), None);
+        assert_eq!(
+            infer_method_chain_type("[\"åå\"].map(x => f(\"æ\")).length()", &none, None).as_deref(),
+            Some("Int")
+        );
+    }
 
     #[test]
     fn test_detect_literal_type() {
