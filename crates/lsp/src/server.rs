@@ -463,6 +463,11 @@ impl NostosLanguageServer {
         }
     }
 
+    /// The module that was loaded from a file.
+    fn loaded_module<'a>(engine: Option<&'a ReplEngine>, uri: &Uri) -> Option<&'a str> {
+        engine?.module_loaded_from(&uri.to_file_path()?)
+    }
+
     /// LSP diagnostic for an error from the pre-compile check. Places that
     /// belong to the same error become related information.
     fn check_diagnostic_to_lsp(diag: &nostos_repl::CheckDiagnostic, content: &str, uri: &Uri) -> Diagnostic {
@@ -1389,7 +1394,9 @@ impl LanguageServer for NostosLanguageServer {
         // Extract local variable bindings from the document (lines before cursor)
         let engine_guard = self.engine.lock().unwrap();
         let engine_ref = engine_guard.as_ref();
-        let mut local_vars = inference::extract_local_bindings(&content, line_num, engine_ref);
+        let mut local_vars = inference::extract_local_bindings_in(
+            Self::loaded_module(engine_ref, uri), &content, line_num, engine_ref,
+        );
         drop(engine_guard);
         trace!("Local vars: {:?}", local_vars);
 
@@ -1469,7 +1476,9 @@ impl LanguageServer for NostosLanguageServer {
         // Get local bindings for type inference
         let engine_guard = self.engine.lock().unwrap();
         let engine_ref = engine_guard.as_ref();
-        let local_vars = inference::extract_local_bindings(&content, line_num + 1, engine_ref);
+        let local_vars = inference::extract_local_bindings_in(
+            Self::loaded_module(engine_ref, uri), &content, line_num + 1, engine_ref,
+        );
 
         // The module name is the key for the file_id lookup
         let module_name = self.module_name_for_uri(uri);

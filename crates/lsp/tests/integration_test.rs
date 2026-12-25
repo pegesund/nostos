@@ -5286,6 +5286,34 @@ main() = process(Point(1, 2))
         "Expected 'y' field for Point param. Got: {:?}", completions);
 }
 
+/// An untyped parameter that is only used as a String must be completed as
+/// one, also while the line being written makes the file invalid.
+#[test]
+fn test_lsp_autocomplete_untyped_parameter() {
+    let project_path = create_test_project("untyped_parameter");
+    let valid = "coordinates(s) = {\n    c = s.split(\",\")\n    (String.toInt(c[0]).unwrap(), String.toInt(c[1]).unwrap())\n}\n\nmain() = 0\n";
+    let being_written = valid.replace("\n    (", "\n    s.\n    (");
+    fs::write(project_path.join("main.nos"), valid).unwrap();
+
+    let mut client = LspClient::new(&require_lsp_binary!());
+    let _ = client.initialize(project_path.to_str().unwrap());
+    client.initialized_and_wait();
+    let main_uri = format!("file://{}/main.nos", project_path.display());
+    client.did_open(&main_uri, valid);
+    let on_split = client.completion(&main_uri, 1, 10);
+    client.did_change(&main_uri, &being_written, 2);
+    let on_new_line = client.completion(&main_uri, 2, 6);
+    for labels in [on_split, on_new_line] {
+        for method in ["split", "trim", "toInt"] {
+            assert!(labels.contains(&method.to_string()), "`{}` is missing: {:?}", method, labels);
+        }
+    }
+
+    let _ = client.shutdown();
+    client.exit();
+    cleanup_test_project(&project_path);
+}
+
 /// Test that dot completion works for constructor bindings.
 /// `p = Point(1, 2); p.` should show Point's fields.
 #[test]
