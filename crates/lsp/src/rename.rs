@@ -66,6 +66,9 @@ fn find<'a>(project: &Project, file: usize, symbols: &'a FileSymbols, offset: us
             false => "The file has a syntax error, so the name cannot be looked up".to_string(),
         });
     };
+    if source.is_broken_at(occurrence.span.start) {
+        return Err("The definition has a syntax error. Correct the error first".to_string());
+    }
     let name = &source.text[occurrence.span.clone()];
     if identifier(name).is_none() {
         return Err(format!("`{}` cannot be renamed", name));
@@ -715,6 +718,7 @@ mod tests {
         check_error(&[("main", two)], "y", "`x` is declared by main.P and main.Q");
         let files = [("util", "pub §add(a) = a\n"), ("main", "use util.{add}\nmain() = add(1\n")];
         check_error(&files, "plus", "Module `main` has a syntax error");
+        check_error(&[("main", "f(§a) = (a\n")], "b", "The definition has a syntax error");
         check_error(&[("main", "trait §Show\n  show(self) -> String\nend\n")], "Text", "builtin trait");
         check_error(&[("main", "trait T\n  §show(self) -> String\nend\n")], "text", "builtin");
         check_error(&[("util", "pub f() = 1\n"), ("main", "main() = §util.f()\n")], "other", "Rename that instead");

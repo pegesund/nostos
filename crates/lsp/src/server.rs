@@ -9,6 +9,7 @@ use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{ReplEngine, ReplConfig};
 use nostos_repl::inference;
+use crate::references::Target;
 use crate::symbols::{Library, Project, SourceFile};
 use crate::{calls, position, rename};
 use tower_lsp_server::ls_types::notification::Notification;
@@ -2226,63 +2227,20 @@ impl LanguageServer for NostosLanguageServer {
         params: DocumentHighlightParams,
     ) -> Result<Option<Vec<DocumentHighlight>>> {
         let uri = &params.text_document_position_params.text_document.uri;
-        let position = params.text_document_position_params.position;
-
-        // Get document content
-        let content = match self.documents.get(uri) {
-            Some(c) => c.clone(),
-            None => return Ok(None),
+        let Some((sources, file)) = self.project_sources(uri) else {
+            return Ok(None);
         };
-
-        // Get the word at cursor position
-        let lines: Vec<&str> = content.lines().collect();
-        let line_num = position.line as usize;
-        if line_num >= lines.len() {
-            return Ok(None);
-        }
-
-        let line = lines[line_num];
-        let cursor = position::byte_column(line, position.character as usize);
-
-        let (word, _, _) = Self::extract_word_at_cursor(line, cursor);
-        if word.is_empty() {
-            return Ok(None);
-        }
-
-        debug!("Document highlight for: '{}'", word);
-
-        // Find all occurrences in this document only
-        let mut highlights = Vec::new();
-        for (ln, line_text) in content.lines().enumerate() {
-            let mut search_start = 0;
-            while let Some(pos) = line_text[search_start..].find(&word) {
-                let actual_pos = search_start + pos;
-
-                // Check word boundaries
-                let before_ok = actual_pos == 0
-                    || !line_text.chars().nth(actual_pos - 1).map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
-                let after_ok = actual_pos + word.len() >= line_text.len()
-                    || !line_text.chars().nth(actual_pos + word.len()).map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
-
-                if before_ok && after_ok {
-                    highlights.push(DocumentHighlight {
-                        range: Range {
-                            start: Position { line: ln as u32, character: actual_pos as u32 },
-                            end: Position { line: ln as u32, character: (actual_pos + word.len()) as u32 },
-                        },
-                        kind: Some(DocumentHighlightKind::TEXT),
-                    });
-                }
-
-                search_start = actual_pos + word.len();
-            }
-        }
-
-        if highlights.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(highlights))
-        }
+        let text = &sources.project.files[file].text;
+        let target = position::byte_offset(text, params.text_document_position_params.position)
+            .and_then(|offset| Target::at(&sources.project, file, offset));
+        Ok(target.map(|target| {
+            target.occurrences(&sources.project, file).into_iter()
+                .map(|occurrence| DocumentHighlight {
+                    range: position::range(text, &occurrence.span),
+                    kind: Some(DocumentHighlightKind::TEXT),
+                })
+                .collect()
+        }))
     }
 
     async fn prepare_rename(

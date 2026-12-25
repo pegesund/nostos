@@ -25,6 +25,7 @@ mod server;
 
 mod calls;
 mod position;
+mod references;
 mod rename;
 mod symbols;
 
