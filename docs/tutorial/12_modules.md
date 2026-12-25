@@ -178,6 +178,17 @@ Each `[[bin]]` entry has these fields:
 
 When a project has `[[bin]]` entries, the `main.nos` file is not required - the runtime uses the specified entry points instead.
 
+### Running Any Function in a Project
+
+Use `--entry` to run a function that has no `[[bin]]` entry. The whole project is loaded, so the module can import its neighbours:
+
+```bash
+nostos myproject/ --entry day01.main
+nostos myproject/ --entry tools.gen.run   # run() in tools/gen.nos
+```
+
+The function must not take parameters. Neither `main.nos` nor `nostos.toml` is required.
+
 ### Best Practices
 
 - Import only what you need with selective imports: `use module.{a, b}`

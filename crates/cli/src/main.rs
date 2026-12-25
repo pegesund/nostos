@@ -2804,6 +2804,7 @@ fn main() -> ExitCode {
     let mut extension_paths: Vec<String> = Vec::new(); // Extension library paths
     let mut use_extensions: Vec<String> = Vec::new(); // Extensions to load by name from ~/.nostos/extensions/
     let mut bin_name: Option<String> = None; // Binary entry point name from [[bin]] in nostos.toml
+    let mut entry_arg: Option<String> = None; // Entry point as module.function (--entry)
     let mut check_only = false; // Compile without executing (--check)
     let mut json_errors = false; // Output errors as JSON for IDE integration (--json-errors)
 
@@ -2819,6 +2820,7 @@ fn main() -> ExitCode {
                 println!("    nostos <file.nos>              Run a single file");
                 println!("    nostos <directory/>            Run a project (needs main.nos)");
                 println!("    nostos <dir/> --bin NAME       Run specific entry point from project");
+                println!("    nostos <dir/> --entry MOD.FN   Run any function in a project");
                 println!("    nostos --use <ext> <file.nos>  Run with an extension");
                 println!("    nostos repl                    Start interactive TUI/REPL");
                 println!();
@@ -2826,6 +2828,7 @@ fn main() -> ExitCode {
                 println!("    nostos hello.nos                       # Run a program");
                 println!("    nostos myproject/                      # Run a project");
                 println!("    nostos myproject/ --bin server         # Run 'server' entry point");
+                println!("    nostos myproject/ --entry day01.main   # Run main() in day01.nos");
                 println!("    nostos --use nalgebra script.nos       # Use nalgebra extension");
                 println!("    nostos --profile slow_program.nos      # Profile for performance");
                 println!();
@@ -2841,6 +2844,9 @@ fn main() -> ExitCode {
                 println!("ENTRY POINTS:");
                 println!("    --bin NAME, -b    Run specific entry point from [[bin]] in nostos.toml");
                 println!("                      Example: --bin server, -b cli");
+                println!("    --entry MOD.FN    Run a function without parameters in any module of a");
+                println!("                      project. Needs neither main.nos nor a [[bin]] entry");
+                println!("                      Example: --entry day01.main, --entry tools.gen.run");
                 println!();
                 println!("    Define entry points in nostos.toml:");
                 println!("        [[bin]]");
@@ -2935,6 +2941,17 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            if arg == "--entry" {
+                // Run any function in the project, without a [[bin]] entry for it
+                if i + 1 < args.len() {
+                    entry_arg = Some(args[i + 1].clone());
+                    i += 2;
+                    continue;
+                } else {
+                    eprintln!("Error: --entry requires an entry point, such as day01.main");
+                    return ExitCode::FAILURE;
+                }
+            }
             if arg == "--check" {
                 check_only = true;
                 i += 1;
@@ -2966,6 +2983,17 @@ fn main() -> ExitCode {
 
     let file_path_arg = &args[file_idx];
     let input_path = std::path::Path::new(file_path_arg);
+
+    if entry_arg.is_some() {
+        if bin_name.is_some() {
+            eprintln!("Error: --entry and --bin cannot be combined");
+            return ExitCode::FAILURE;
+        }
+        if !input_path.is_dir() {
+            eprintln!("Error: --entry requires a project directory, not '{}'", file_path_arg);
+            return ExitCode::FAILURE;
+        }
+    }
 
     // Look for nostos.toml and auto-load extensions
     let search_dir = if input_path.is_dir() {
@@ -3094,13 +3122,15 @@ fn main() -> ExitCode {
     if input_path.is_dir() {
         project_root = input_path;
 
-        // Check for main.nos in the directory (unless project has [[bin]] entries)
+        // Check for main.nos in the directory (unless project has [[bin]] entries
+        // or the entry point is given)
         let main_file = input_path.join("main.nos");
         let has_bin_entries = project_config.as_ref().map(|c| c.has_bins()).unwrap_or(false);
-        if !main_file.exists() && !has_bin_entries {
+        if !main_file.exists() && !has_bin_entries && entry_arg.is_none() {
             eprintln!("Error: No 'main.nos' found in directory '{}'", file_path_arg);
             eprintln!("Projects must have a main.nos file with a main() function,");
             eprintln!("or define entry points with [[bin]] in nostos.toml.");
+            eprintln!("Use --entry module.function to run a function in another module.");
             return ExitCode::FAILURE;
         }
 
@@ -3133,6 +3163,13 @@ fn main() -> ExitCode {
             } else {
                 p.to_path_buf()
             });
+        // Project mode runs main.nos by default, unless the project has [[bin]]
+        // entries. Any other file takes --entry.
+        let has_bin_entries = project_config.as_ref().map(|c| c.has_bins()).unwrap_or(false);
+        compiler.single_file_entry = input_path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| *stem != "main" || has_bin_entries)
+            .map(|stem| format!("{}.main", stem));
     }
 
     // Load extensions once - used for both getting indices AND execution
@@ -3685,8 +3722,23 @@ fn main() -> ExitCode {
             }
         };
 
+        // Check if --entry was specified
+        if let Some(ref entry) = entry_arg {
+            match find_func(entry) {
+                // A key with an empty signature takes no parameters
+                Some(f) if f.ends_with('/') => f,
+                found => {
+                    let message = match found {
+                        Some(_) => format!("Entry point '{}' must not take parameters", entry),
+                        None => format!("Entry point '{}' not found", entry),
+                    };
+                    report_plain_error(&message, file_path_arg, json_errors);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         // Check if --bin was specified
-        if let Some(ref name) = bin_name {
+        else if let Some(ref name) = bin_name {
             if let Some(ref cfg) = project_config {
                 if let Some(bin_entry) = cfg.get_bin(name) {
                     // Convert "module.func" to "module.func/"
