@@ -1160,8 +1160,11 @@ impl LanguageServer for NostosLanguageServer {
                 };
 
                 // Get content from our document cache
-                if let Some(content) = self.documents.get(&uri) {
-                    match self.recompile_file(&uri, &content.clone()).await {
+                // Clone the text out of the map: holding the entry across the
+                // await would keep its shard locked while edits arrive.
+                let content = self.documents.get(&uri).map(|c| c.value().clone());
+                if let Some(content) = content {
+                    match self.recompile_file(&uri, &content).await {
                         Ok(()) => {
                             // Clear dirty flag on successful commit
                             if let Some(file_path) = uri.to_file_path().map(|p| p.into_owned()) {
@@ -1741,9 +1744,14 @@ impl LanguageServer for NostosLanguageServer {
         // hints rather than stale ones: byte offsets into other text describe
         // other expressions (issue #69, bug 12).
         let content_hash = Self::content_hash(&content);
-        let expr_types: Vec<(usize, usize, String)> = match self.inlay_types.get(uri) {
-            Some(entry) if entry.0 == content_hash => entry.1.clone(),
-            _ => {
+        // The map entry must be released before the insert below: it holds a
+        // read lock on the shard the insert needs to write to.
+        let cached = self.inlay_types.get(uri)
+            .filter(|entry| entry.0 == content_hash)
+            .map(|entry| entry.1.clone());
+        let expr_types: Vec<(usize, usize, String)> = match cached {
+            Some(types) => types,
+            None => {
                 let engine_guard = self.engine.lock().unwrap();
                 let Some(engine) = engine_guard.as_ref() else {
                     return Ok(None);
