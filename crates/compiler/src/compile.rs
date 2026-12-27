@@ -22254,6 +22254,22 @@ impl Compiler {
         }
     }
 
+    /// The names a lambda body may take from the scopes around it. The name of
+    /// a called method is one, unless that variable is known to hold a value
+    /// that is no function.
+    fn captured_names(&self, body: &Expr, params: &HashSet<String>) -> HashSet<String> {
+        free_vars(body, params).into_iter()
+            .filter_map(|name| match name.strip_prefix('.') {
+                Some(method) => {
+                    let holds_no_function = self.local_types.get(method)
+                        .is_some_and(|ty| ty.is_concrete() && !matches!(ty, nostos_types::Type::Function(_)));
+                    (!holds_no_function).then(|| method.to_string())
+                }
+                None => Some(name),
+            })
+            .collect()
+    }
+
     /// Whether a bare name is a local variable or one the lambda captures.
     fn is_local_name(&self, name: &str) -> bool {
         !name.contains('.')
@@ -26038,7 +26054,7 @@ impl Compiler {
                 param_names_set.insert(name);
             }
         }
-        let mut body_free_vars = free_vars(body, &param_names_set);
+        let mut body_free_vars = self.captured_names(body, &param_names_set);
 
         // Also force-capture any mutable cell variables that the lambda reassigns
         // (free_vars misses these because x = 10 is parsed as a let-binding, not an assignment)
@@ -28995,7 +29011,7 @@ scope_depth: self.block_depth,
                 param_names_set.insert(name);
             }
         }
-        let mut body_free_vars = free_vars(body, &param_names_set);
+        let mut body_free_vars = self.captured_names(body, &param_names_set);
 
         // Also force-capture any mutable cell variables that the lambda reassigns
         for var_name in &self.closure_mutated_vars {
@@ -32474,6 +32490,8 @@ scope_depth: self.block_depth,
 }
 
 /// Collect free variables in an expression (variables not bound locally).
+/// The name of a called method is included as `.name`: `x.f()` calls the
+/// variable `f` when that holds a function.
 fn free_vars(expr: &Expr, bound: &std::collections::HashSet<String>) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut free = HashSet::new();
@@ -32627,7 +32645,10 @@ fn free_vars(expr: &Expr, bound: &std::collections::HashSet<String>) -> std::col
                 free.extend(free_vars(arg, bound));
             }
         }
-        Expr::MethodCall(obj, _, args, _) => {
+        Expr::MethodCall(obj, method, args, _) => {
+            if !bound.contains(&method.node) {
+                free.insert(format!(".{}", method.node));
+            }
             free.extend(free_vars(obj, bound));
             for arg in args {
                 let expr = match arg {
@@ -32880,8 +32901,9 @@ fn find_lambda_captures_in_expr(
             }
             let fv = free_vars(body, &param_names);
             for name in &fv {
+                let name = name.strip_prefix('.').unwrap_or(name);
                 if mutable_vars.contains(name) {
-                    captured.insert(name.clone());
+                    captured.insert(name.to_string());
                 }
             }
             // Also recurse into body for nested lambdas
