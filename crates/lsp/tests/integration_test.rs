@@ -3773,6 +3773,40 @@ fn test_lsp_evaluates_while_changed_files_are_read() {
     project.finish();
 }
 
+/// An open file that is not in the project must not replace the module in the
+/// project that has the same name.
+#[test]
+fn test_lsp_commit_leaves_out_files_outside_the_project() {
+    let other = create_test_project("commit_outside");
+    fs::write(other.join("lib.nos"), "pub f() = 666\n").unwrap();
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "commit_inside", &[
+        ("lib.nos", "pub f() = 1\n"), ("main.nos", "main() = lib.f()\n"),
+    ]);
+    let outside = format!("file://{}/lib.nos", other.display());
+    project.client.did_open(&outside, "pub f() = 666\n");
+    let mut command = |name: &str, arguments: Value| {
+        project.client.send_request("workspace/executeCommand", json!({ "command": name, "arguments": arguments }))["result"].clone()
+    };
+    let commit = command("nostos.commit", json!([outside]));
+    assert_eq!(commit["success"], json!(false), "{}", commit);
+    assert!(commit["error"].as_str().unwrap().contains("is not part of the project"), "{}", commit);
+    let result = json!({ "success": true, "result": "1" });
+    assert_eq!(command("nostos.eval", json!(["lib.f()"])), result);
+
+    // Nor when the files of the project are committed
+    let main_uri = project.uri("main.nos");
+    project.client.did_open(&main_uri, "main() = lib.f()\n");
+    project.client.did_change(&main_uri, "main() = lib.f() + 10\n", 2);
+    let mut command = |name: &str, arguments: Value| {
+        project.client.send_request("workspace/executeCommand", json!({ "command": name, "arguments": arguments }))["result"].clone()
+    };
+    let commit = command("nostos.commitAll", json!([]));
+    assert_eq!((&commit["success"], &commit["count"]), (&json!(true), &json!(1)), "{}", commit);
+    assert_eq!(command("nostos.eval", json!(["main.main()"])), json!({ "success": true, "result": "11" }));
+    project.finish();
+    cleanup_test_project(&other);
+}
+
 /// A file outside the project can have the name of a file in it.
 #[test]
 fn test_lsp_errors_of_a_file_named_like_one_outside_the_project() {

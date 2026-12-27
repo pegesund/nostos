@@ -484,6 +484,10 @@ impl NostosLanguageServer {
         })
     }
 
+    fn is_in_project(&self, uri: &Uri) -> bool {
+        uri.to_file_path().is_some_and(|path| self.is_project_module(&path))
+    }
+
     /// Send file status notification to VS Code for file decorations
     /// Status: "ok" (green), "error" (red), "stale" (blue), "dirty" (yellow)
     async fn send_file_status_notification(&self) {
@@ -849,6 +853,10 @@ impl NostosLanguageServer {
 
         let file_path_str = file_path.to_string_lossy().to_string();
         info!("Committing file to live system: {}", file_path_str);
+        // Its module name could be that of a module in the project
+        if !self.is_project_module(&file_path) {
+            return Err(format!("{} is not part of the project, so it cannot be committed", file_path_str));
+        }
         if self.evaluating.load(Ordering::SeqCst) {
             return Err("An evaluation is running. Try again when it has ended.".to_string());
         }
@@ -945,7 +953,7 @@ impl NostosLanguageServer {
     /// Recompile all open files except the one that was just compiled
     async fn recompile_other_open_files(&self, exclude_uri: &Uri) {
         let open_docs: Vec<(Uri, String)> = self.documents.iter()
-            .filter(|entry| entry.key() != exclude_uri)
+            .filter(|entry| entry.key() != exclude_uri && self.is_in_project(entry.key()))
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect();
 
@@ -1642,6 +1650,7 @@ impl LanguageServer for NostosLanguageServer {
             "nostos.commitAll" => {
                 // Commit all open files to the live system
                 let open_docs: Vec<(Uri, String)> = self.documents.iter()
+                    .filter(|entry| self.is_in_project(entry.key()))
                     .map(|entry| (entry.key().clone(), entry.value().clone()))
                     .collect();
 
