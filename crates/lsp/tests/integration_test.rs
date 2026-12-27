@@ -3751,6 +3751,25 @@ fn test_lsp_reads_changed_file_when_it_is_closed() {
     project.finish();
 }
 
+/// Text that is committed and never saved is gone when the file is closed.
+#[test]
+fn test_lsp_reads_file_that_is_closed_without_being_saved() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "closed_unsaved", &[
+        ("lib.nos", "pub g() = 111\n"), ("main.nos", "main() = lib.g()\n"),
+    ]);
+    let lib = project.uri("lib.nos");
+    project.client.did_open(&lib, "pub g() = 111\n");
+    project.client.did_change(&lib, "pub g() = 222\n", 2);
+    let commit = project.client.send_request("workspace/executeCommand", json!({
+        "command": "nostos.commit", "arguments": [lib]
+    }));
+    assert_eq!(commit["result"]["success"], json!(true), "{}", commit);
+    project.wait_for_value("lib.g()", "222");
+    project.client.send_notification("textDocument/didClose", json!({ "textDocument": { "uri": lib } }));
+    project.wait_for_value("lib.g()", "111");
+    project.finish();
+}
+
 /// An evaluation that is started while files are read must end, and so must the
 /// check of the files that are open.
 #[test]
