@@ -1,0 +1,7 @@
+# expect_error: `Position` is an alias for the type `(Float, Float)`, and cannot be used as a constructor
+
+type Position = (Float, Float)
+
+f() = Position(1.0, 2.0)
+
+main() = println(show(f()))
