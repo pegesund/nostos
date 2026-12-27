@@ -282,6 +282,15 @@ pub struct PendingMethodCall {
     pub span: Option<Span>,
 }
 
+/// Arithmetic whose operand types are found while solving.
+struct DeferredArithmetic {
+    /// Type and span of the left and the right operand
+    operands: [(Type, Span); 2],
+    result: Type,
+    op_span: Span,
+    span: Span,
+}
+
 /// Error type for incomplete type resolution.
 #[derive(Debug, Clone)]
 pub enum UnresolvedTypeError {
@@ -396,6 +405,13 @@ pub struct InferCtx<'a> {
     /// Int-returning builtin (e.g. round), and mixed Int/Float arithmetic is
     /// legal via coercion with a Float result.
     method_ret_vars: HashSet<u32>,
+    /// Type variables that are the type of a call, an index access or
+    /// arithmetic on those. They stand for a type found while solving, so
+    /// arithmetic must not decide it.
+    result_vars: HashSet<u32>,
+    /// Arithmetic where the type of an operand in `result_vars` was unknown.
+    /// The result depends on both types, since Int and Float can be mixed.
+    deferred_arithmetic: Vec<DeferredArithmetic>,
     /// Spans of method calls whose method name was a local name in scope
     /// (a parameter, a let binding, a local function, a pattern binding)
     /// when the call was inferred. `receiver.f()` may then call that local,
@@ -614,6 +630,8 @@ impl<'a> InferCtx<'a> {
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
+            result_vars: HashSet::new(),
+            deferred_arithmetic: Vec::new(),
             method_calls_with_local_name: HashSet::new(),
             method_variable_types: HashMap::new(),
             arithmetic_operand_vars: HashMap::new(),
@@ -3676,6 +3694,10 @@ impl<'a> InferCtx<'a> {
             }
         }
 
+        for (e, span) in self.resolve_deferred_arithmetic(false) {
+            trait_impl_errors.push((e, Some(span), None));
+        }
+
         // Report collected trait-requirement failures before the post-solve
         // phases run (an early return used to skip them anyway). The one
         // earliest in the source is where the user's first mistake is.
@@ -3686,6 +3708,9 @@ impl<'a> InferCtx<'a> {
             // are kept by check_pending_method_calls.
             if let Err(e) = self.check_pending_method_calls() {
                 trait_impl_errors.push((e, self.last_error_span, None));
+            }
+            for (e, span) in self.resolve_deferred_arithmetic(false) {
+                trait_impl_errors.push((e, Some(span), None));
             }
             let (err, span) = self.earliest_trait_error(&mut trait_impl_errors);
             self.mark_error_span(span);
@@ -4233,11 +4258,21 @@ impl<'a> InferCtx<'a> {
                 .partition(|(container_ty, ..)| matches!(self.env.apply_subst(container_ty), Type::Var(_)));
             pending = waiting;
             if ready.is_empty() {
+                // What arithmetic decides can be the container of an access
+                let unresolved = self.deferred_arithmetic.len();
+                let errors = self.resolve_deferred_arithmetic(true);
+                self.report_arithmetic_errors(errors)?;
+                if unresolved > 0 {
+                    self.resolve_method_calls_unblocked_by_indexing()?;
+                    continue;
+                }
                 break;
             }
             for entry in ready {
                 self.process_deferred_index_check(entry)?;
             }
+            let errors = self.resolve_deferred_arithmetic(false);
+            self.report_arithmetic_errors(errors)?;
             self.resolve_method_calls_unblocked_by_indexing()?;
         }
         for entry in pending {
@@ -5404,6 +5439,9 @@ impl<'a> InferCtx<'a> {
                 // (issue #69, bug 11).
                 let call_span = call.span;
                 let call_ret_ty = call.ret_ty.clone();
+                for (e, span) in self.resolve_deferred_arithmetic(false) {
+                    self.record_pending_call_error(e, Some(span));
+                }
                 let span_before_call = self.last_error_span;
                 let call_result: Result<(), TypeError> = 'call: {
                 // Resolve the receiver type now that constraints are solved
@@ -5545,6 +5583,11 @@ impl<'a> InferCtx<'a> {
                     match call.method_name.as_str() {
                         "toString" if call.arg_types.len() == 1 => {
                             if let Some(s) = call.span { self.mark_error_span(Some(s)); }
+                            // Always a String, so arithmetic on it is reported
+                            // at the call, as for a function.
+                            if let Type::Var(id) = &call.ret_ty {
+                                self.method_ret_vars.remove(id);
+                            }
                             if let Err(e) = self.unify_types(&call.ret_ty, &Type::String) {
                                 break 'call Err(e);
                             }
@@ -7270,6 +7313,11 @@ impl<'a> InferCtx<'a> {
             }
         }
 
+        // Arithmetic on the calls resolved last
+        for (e, span) in self.resolve_deferred_arithmetic(false) {
+            self.record_pending_call_error(e, Some(span));
+        }
+
         // Report the failing call earliest in the source. The others are
         // independent mistakes and are kept for callers that report them all.
         let mut errors = std::mem::take(&mut self.pending_call_errors);
@@ -8349,6 +8397,9 @@ impl<'a> InferCtx<'a> {
                 return Err(e);
             }
         };
+        if let (Expr::Call(..) | Expr::MethodCall(..) | Expr::Index(..), Type::Var(id)) = (expr, &ty) {
+            self.result_vars.insert(*id);
+        }
         // Store the inferred type keyed by the expression's span
         // Uses store_expr_type for collision detection in debug builds
         self.store_expr_type(expr.span(), ty.clone());
@@ -10616,6 +10667,114 @@ impl<'a> InferCtx<'a> {
         ty
     }
 
+    /// Leave the type of an arithmetic expression to `resolve_deferred_arithmetic`.
+    fn defer_arithmetic(&mut self, left: (Type, Span), right: (Type, Span), op_span: Span, span: Span) -> Type {
+        let result = self.fresh();
+        if let Type::Var(id) = result {
+            self.result_vars.insert(id);
+        }
+        self.deferred_arithmetic.push(DeferredArithmetic {
+            operands: [left, right],
+            result: result.clone(),
+            op_span,
+            span,
+        });
+        result
+    }
+
+    /// Give deferred arithmetic its type where both operands are known by now,
+    /// and return the mistakes found. With `last`, an operand that is still
+    /// unknown gets the type of the other.
+    fn resolve_deferred_arithmetic(&mut self, last: bool) -> Vec<(TypeError, Span)> {
+        let mut errors = Vec::new();
+        // The result of one entry can be an operand of an earlier one
+        loop {
+            let mut progress = false;
+            for entry in std::mem::take(&mut self.deferred_arithmetic) {
+                let [left, right] = [0, 1].map(|i| {
+                    let ty = self.env.apply_subst(&entry.operands[i].0);
+                    self.expand_type_alias(&ty).unwrap_or(ty)
+                });
+                if matches!(left, Type::Var(_)) || matches!(right, Type::Var(_)) {
+                    self.deferred_arithmetic.push(entry);
+                    continue;
+                }
+                progress = true;
+                if let Some(error) = self.arithmetic_operand_error(&entry, &left, &right) {
+                    errors.push(error);
+                    let ty = self.error_type();
+                    let _ = self.unify_types(&entry.result, &ty);
+                    continue;
+                }
+                let result_ty = match (&left, &right) {
+                    (Type::Int | Type::Int64, Type::Float | Type::Float64)
+                    | (Type::Float | Type::Float64, Type::Int | Type::Int64) => Type::Float,
+                    (Type::Int | Type::Int64, Type::BigInt) | (Type::BigInt, Type::Int | Type::Int64) => Type::BigInt,
+                    (Type::Named { .. } | Type::Record(_), Type::Float | Type::Float64 | Type::Int | Type::Int64) => left,
+                    _ => {
+                        if let Err(e) = self.unify_types(&left, &right) {
+                            errors.push((e, entry.span));
+                        }
+                        left
+                    }
+                };
+                if let Err(e) = self.unify_types(&entry.result, &result_ty) {
+                    errors.push((e, entry.span));
+                }
+            }
+            if progress {
+                continue;
+            }
+            if !last || self.deferred_arithmetic.is_empty() {
+                return errors;
+            }
+            let entry = self.deferred_arithmetic.remove(0);
+            let left = &entry.operands[0].0;
+            if let Err(e) = self.unify_types(left, &entry.operands[1].0) {
+                errors.push((e, entry.span));
+            } else if let Type::Var(id) = self.env.apply_subst(left) {
+                self.add_trait_bound(id, "Num".to_string());
+                if let Err(e) = self.unify_types(&entry.result, left) {
+                    errors.push((e, entry.span));
+                }
+            } else {
+                self.deferred_arithmetic.push(entry);
+            }
+        }
+    }
+
+    /// The error for an operand that cannot do arithmetic. The result of a
+    /// method is reported at the operator, that of a function at the call.
+    fn arithmetic_operand_error(&self, entry: &DeferredArithmetic, left: &Type, right: &Type) -> Option<(TypeError, Span)> {
+        let ((found, (operand, span)), other) = if self.env.definitely_not_implements(left, "Num") {
+            ((left, &entry.operands[0]), right)
+        } else if self.env.definitely_not_implements(right, "Num") {
+            ((right, &entry.operands[1]), left)
+        } else {
+            return None;
+        };
+        let from_method = matches!(operand, Type::Var(id) if self.method_ret_vars.contains(id));
+        if (from_method && !found.has_any_type_var()) || self.env.definitely_not_implements(other, "Num") {
+            return Some((TypeError::MissingTraitImpl {
+                ty: found.display(),
+                trait_name: "Num".to_string(),
+                resolved_type: Some(found.clone()),
+            }, entry.op_span));
+        }
+        Some((TypeError::UnificationFailed(other.clone(), found.clone()), *span))
+    }
+
+    /// Return the first of `errors`, and keep the others.
+    fn report_arithmetic_errors(&mut self, errors: Vec<(TypeError, Span)>) -> Result<(), TypeError> {
+        let mut errors: Vec<_> = errors.into_iter().map(|(e, span)| (e, Some(span), None)).collect();
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let (first, span) = self.earliest_trait_error(&mut errors);
+        self.mark_error_span(span);
+        Err(first)
+    }
+
     /// Infer types for a binary operation.
     fn infer_binop(&mut self, left: &Expr, op: BinOp, right: &Expr, span: Span) -> Result<Type, TypeError> {
         // For Pipe operator, handle RHS Call specially: a |> f(b) => f(a, b)
@@ -10712,6 +10871,25 @@ impl<'a> InferCtx<'a> {
                         // The compiler will dispatch to {typeLower}{Op}Scalar function
                         self.require_trait_at(left_ty.clone(), "Num", op_span);
                         Ok(left_ty)
+                    }
+                    // The type of a call or an element is found while solving.
+                    // Int and Float can be mixed, so neither that type nor the
+                    // result can be decided by the other operand.
+                    (Type::Var(id), Type::Int | Type::Int64) if self.result_vars.contains(id) => {
+                        Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
+                    }
+                    (Type::Int | Type::Int64, Type::Var(id)) if self.result_vars.contains(id) => {
+                        Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
+                    }
+                    (Type::Var(l), Type::Var(r))
+                        if l != r && self.result_vars.contains(l) && self.result_vars.contains(r) =>
+                    {
+                        Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
+                    }
+                    (Type::Var(id), Type::Float | Type::Float64) | (Type::Float | Type::Float64, Type::Var(id))
+                        if self.result_vars.contains(id) && !self.method_ret_vars.contains(id) =>
+                    {
+                        Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
                     }
                     // Method-call result variable + Float operand: the call may
                     // resolve to an Int-returning builtin (round, floor, length...),

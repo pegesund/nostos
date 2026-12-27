@@ -1,0 +1,4 @@
+# expect_error: String
+# A call result that can never be a number is still an error.
+f(s: String) = s.trim() / 2
+main() = f("4")
