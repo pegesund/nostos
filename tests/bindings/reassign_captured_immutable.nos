@@ -1,0 +1,7 @@
+# expect_error: cannot reassign immutable variable 'x'; use 'var' to declare a mutable variable
+
+main() = {
+    x = 1
+    [1, 2].each(k => { x = x + k })
+    x
+}

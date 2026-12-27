@@ -1218,6 +1218,8 @@ pub struct Compiler {
     capture_cells: HashSet<String>,
     /// Var bindings in current scope that need cell boxing (captured+mutated by lambdas)
     closure_mutated_vars: HashSet<String>,
+    /// Immutable variables of the functions around the lambda being compiled.
+    outer_immutable_locals: HashSet<String>,
     /// Compiled functions
     functions: HashMap<String, Arc<FunctionValue>>,
     /// Function name -> index mapping for direct calls (no HashMap lookup at runtime!)
@@ -1849,6 +1851,7 @@ impl Compiler {
             capture_indices: HashMap::new(),
             capture_cells: HashSet::new(),
             closure_mutated_vars: HashSet::new(),
+            outer_immutable_locals: HashSet::new(),
             functions: HashMap::new(),
             function_indices: HashMap::new(),
             function_list: Vec::new(),
@@ -2626,6 +2629,7 @@ impl Compiler {
             capture_indices: HashMap::new(),
             capture_cells: HashSet::new(),
             closure_mutated_vars: HashSet::new(),
+            outer_immutable_locals: HashSet::new(),
             functions: HashMap::new(),
             function_indices: HashMap::new(),
             function_list: Vec::new(),
@@ -11901,6 +11905,7 @@ impl Compiler {
     pub(crate) fn compile_fn_def_guarded(&mut self, def: &FnDef) -> Result<(), CompileError> {
         let chunk = self.chunk.clone();
         let locals = self.locals.clone();
+        let outer_immutable_locals = self.outer_immutable_locals.clone();
         let next_reg = self.next_reg;
         let local_types = self.local_types.clone();
         let param_types = self.param_types.clone();
@@ -11923,6 +11928,7 @@ impl Compiler {
             Err(payload) => {
                 self.chunk = chunk;
                 self.locals = locals;
+                self.outer_immutable_locals = outer_immutable_locals;
                 self.next_reg = next_reg;
                 self.local_types = local_types;
                 self.param_types = param_types;
@@ -11957,7 +11963,9 @@ impl Compiler {
         // contexts belong to the caller and must survive.
         let saved_loop_stack = std::mem::take(&mut self.loop_stack);
         let saved_try_scopes = std::mem::take(&mut self.try_scopes);
+        let saved_outer_immutable = std::mem::take(&mut self.outer_immutable_locals);
         let r = self.compile_fn_def_with_note(def);
+        self.outer_immutable_locals = saved_outer_immutable;
         self.loop_stack = saved_loop_stack;
         self.try_scopes = saved_try_scopes;
         r
@@ -26092,6 +26100,14 @@ impl Compiler {
         let saved_loop_stack = std::mem::take(&mut self.loop_stack);
         let saved_try_scopes = std::mem::take(&mut self.try_scopes);
         let saved_locals = std::mem::take(&mut self.locals);
+        let saved_outer_immutable = self.outer_immutable_locals.clone();
+        for (name, info) in &saved_locals {
+            if info.mutable {
+                self.outer_immutable_locals.remove(name);
+            } else {
+                self.outer_immutable_locals.insert(name.clone());
+            }
+        }
         let saved_next_reg = self.next_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
         let saved_capture_cells = std::mem::take(&mut self.capture_cells);
@@ -26185,6 +26201,7 @@ impl Compiler {
                 self.next_reg = saved_next_reg;
                 self.capture_indices = saved_capture_indices;
                 self.capture_cells = saved_capture_cells;
+                self.outer_immutable_locals = saved_outer_immutable;
                 self.local_types = saved_local_types;
                 self.current_function_name = saved_current_function_name;
                 return Err(e);
@@ -26205,6 +26222,7 @@ impl Compiler {
         self.next_reg = saved_next_reg;
         self.capture_indices = saved_capture_indices;
         self.capture_cells = saved_capture_cells;
+        self.outer_immutable_locals = saved_outer_immutable;
         self.local_types = saved_local_types;
         self.current_function_name = saved_current_function_name;
 
@@ -28373,6 +28391,13 @@ scope_depth: self.block_depth,
                         self.chunk.emit(Instruction::GetCapture(cell_reg, capture_idx), 0);
                         self.chunk.emit(Instruction::CellSet(cell_reg, value_reg), 0);
                     }
+                } else if !binding.mutable && self.outer_immutable_locals.contains(&ident.node) {
+                    // Inside a lambda: the same mistake as reassigning an
+                    // immutable variable of an outer block, see above.
+                    return Err(CompileError::TypeError {
+                        message: format!("cannot reassign immutable variable '{}'; use 'var' to declare a mutable variable", ident.node),
+                        span: binding.span,
+                    });
                 } else {
                     // New binding - determine if float from explicit type or value expression
                     let is_float = self.is_float_type(&value_type) || self.is_float_expr(&binding.value);
@@ -29047,6 +29072,14 @@ scope_depth: self.block_depth,
         let saved_loop_stack = std::mem::take(&mut self.loop_stack);
         let saved_try_scopes = std::mem::take(&mut self.try_scopes);
         let saved_locals = std::mem::take(&mut self.locals);
+        let saved_outer_immutable = self.outer_immutable_locals.clone();
+        for (name, info) in &saved_locals {
+            if info.mutable {
+                self.outer_immutable_locals.remove(name);
+            } else {
+                self.outer_immutable_locals.insert(name.clone());
+            }
+        }
         let saved_next_reg = self.next_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
         let saved_capture_cells = std::mem::take(&mut self.capture_cells);
@@ -29133,6 +29166,7 @@ scope_depth: self.block_depth,
                 self.next_reg = saved_next_reg;
                 self.capture_indices = saved_capture_indices;
                 self.capture_cells = saved_capture_cells;
+                self.outer_immutable_locals = saved_outer_immutable;
                 self.local_types = saved_local_types;
                 self.current_function_name = saved_current_function_name;
                 return Err(e);
@@ -29155,6 +29189,7 @@ scope_depth: self.block_depth,
         self.next_reg = saved_next_reg;
         self.capture_indices = saved_capture_indices;
         self.capture_cells = saved_capture_cells;
+        self.outer_immutable_locals = saved_outer_immutable;
         self.local_types = saved_local_types;
         self.current_function_name = saved_current_function_name;
 
