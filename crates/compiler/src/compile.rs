@@ -11916,6 +11916,7 @@ impl Compiler {
         let loop_stack = self.loop_stack.clone();
         let try_scopes = self.try_scopes.clone();
         let block_depth = self.block_depth;
+        let outer_type_params = self.outer_type_params.clone();
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile_fn_def(def)));
         match result {
@@ -11938,6 +11939,7 @@ impl Compiler {
                 self.loop_stack = loop_stack;
                 self.try_scopes = try_scopes;
                 self.block_depth = block_depth;
+                self.outer_type_params = outer_type_params;
 
                 let detail = payload.downcast_ref::<&str>().map(|s| s.to_string())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
