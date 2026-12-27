@@ -8538,6 +8538,47 @@ fn test_lsp_answers_requests_during_running_eval() {
     assert!(answered, "shutdown was not answered while eval was running");
 }
 
+/// What happens to the files while an evaluation has the engine must not be
+/// lost, even when the evaluation cannot be stopped.
+#[test]
+fn test_lsp_files_that_change_during_an_eval() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "change_during_eval", &[
+        ("a.nos", "pub f() = 1\n"), ("main.nos", "main() = a.f()\n"),
+    ]);
+    let main_uri = project.uri("main.nos");
+    project.client.did_open(&main_uri, "main() = a.f()\n");
+    project.wait_for_errors("main.nos", "");
+    // Longer than the 35 seconds that the server waits for an evaluation
+    project.client.send_message(&json!({
+        "jsonrpc": "2.0", "id": 1000, "method": "workspace/executeCommand",
+        "params": { "command": "nostos.eval", "arguments": ["Exec.run(\"sleep\", [\"37\"])"] }
+    }));
+    std::thread::sleep(Duration::from_millis(500));
+    project.write("a.nos", "pub f() = 222\n");
+    project.notify(&["a.nos"]);
+    project.client.did_change(&main_uri, "main() = a.f() + 1\n", 2);
+
+    let mut answered = false;
+    loop {
+        let message = project.client.read_message().expect("no file status after the evaluation");
+        if message["id"] == json!(1000) {
+            let error = message["result"]["error"].as_str().unwrap_or_default();
+            assert!(error.starts_with("Evaluation still running"), "{}", message);
+            answered = true;
+        }
+        if message["method"] == "nostos/fileStatus" {
+            let files = message["params"]["files"].as_array().unwrap().clone();
+            assert_eq!(files.len(), 2, "every file must have a status: {:?}", files);
+            let main = files.iter().find(|file| file["path"].as_str().unwrap().ends_with("main.nos")).unwrap();
+            if answered && main["status"] == "dirty" {
+                break;
+            }
+        }
+    }
+    project.wait_for_value("a.f()", "222");
+    project.finish();
+}
+
 /// The server must have its engine again after an evaluation that is stopped.
 /// Until then, it must answer other requests, and refuse what needs the engine.
 /// Files that are edited in the meantime are checked afterwards.
