@@ -582,6 +582,11 @@ impl NostosLanguageServer {
         }
         self.evaluation_ended().await;
         self.check_is_waiting.store(false, Ordering::SeqCst);
+        self.check_open_files().await;
+    }
+
+    /// Check the current text of all the open files.
+    async fn check_open_files(&self) {
         let open: Vec<Uri> = self.documents.iter().map(|entry| entry.key().clone()).collect();
         for uri in open {
             self.evaluation_ended().await;
@@ -610,6 +615,10 @@ impl NostosLanguageServer {
         // Wait for engine to be initialized
         let engine_is_ready = self.engine.lock().unwrap().is_some();
         if !engine_is_ready {
+            // The open files are checked when the project is loaded
+            if self.initializing.load(Ordering::SeqCst) {
+                return;
+            }
             tokio::select! {
                 _ = self.engine_ready.notified() => {}
                 _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
@@ -1509,8 +1518,12 @@ impl LanguageServer for NostosLanguageServer {
                         .filter_map(|(module_name, file_path, _)| Some((file_path?, module_name)))
                         .collect();
                     for (file_path, module_name) in failed {
-                        self.publish_file_errors(&module_name, &file_path).await;
+                        // The text in the editor can be another than on disk
+                        if !self.is_open(&file_path) {
+                            self.publish_file_errors(&module_name, &file_path).await;
+                        }
                     }
+                    self.check_open_files().await;
                 }
                 Err(e) => {
                     warn!("Engine initialization failed: {}", e);
@@ -1844,6 +1857,7 @@ impl LanguageServer for NostosLanguageServer {
         let uri = params.text_document.uri;
         let content = params.text_document.text;
 
+        let mut loaded_project = false;
         // If engine is not initialized and no init is in progress, try lazy init
         // This handles the case where a single file is opened without opening a folder
         {
@@ -1862,6 +1876,7 @@ impl LanguageServer for NostosLanguageServer {
                             info!("Lazy init: using file's parent as root: {:?}", parent);
                             self.init_engine(&parent.to_path_buf());
                             self.initializing.store(false, Ordering::SeqCst);
+                            loaded_project = true;
                         } else {
                             info!("Skipping lazy init - initialization already in progress");
                         }
@@ -1878,7 +1893,12 @@ impl LanguageServer for NostosLanguageServer {
 
         // Check for errors (analysis only)
         // The file was already loaded via load_directory, so we just need to show current state
-        self.check_file(&uri, &content).await;
+        if loaded_project {
+            // Others can have been opened in the meantime
+            self.check_open_files().await;
+        } else {
+            self.check_file(&uri, &content).await;
+        }
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
