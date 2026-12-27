@@ -1,0 +1,7 @@
+# expect_error: type `E` cannot be indexed
+
+type E = { n: Int, pos: (Float, Float) }
+
+f(e: E) = e[1]
+
+main() = f(E(1, (1.0, 2.0)))

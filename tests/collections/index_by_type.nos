@@ -1,0 +1,22 @@
+# expect: (2, 2, "b", 1, true, 20, 5, 3)
+# Lists, tuples, strings, maps, sets, typed arrays, aliases of these and types
+# with a `{type}Get` function can be indexed.
+
+type Pair = (Int, Int)
+type Grid = { cells: List[Int], width: Int }
+
+gridGet(g: Grid, i: Int) = g.cells[i] * g.width
+
+aliased(p: Pair) = p[1]
+generic(t) = t[1]
+
+main() = (
+    [1, 2][1],
+    (1, 2)[1],
+    "abc"[1],
+    %{"a": 1}["a"],
+    #{1, 2}[2],
+    Grid([1, 2], 10)[1],
+    aliased((4, 5)),
+    generic([1, 3])
+)

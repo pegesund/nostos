@@ -1,0 +1,8 @@
+# expect_error: type `E` cannot be indexed
+
+type E = { n: Int, pos: (Float, Float) }
+
+main() = {
+    m = %{"a": E(1, (1.0, 2.0))}
+    m.get("a")[1]
+}

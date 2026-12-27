@@ -3021,12 +3021,32 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// Whether `x[i]` works for the named type: a typed array, or a type with
+    /// a `{type}Get` function. A type that is not declared may be either.
+    fn has_index_function(&self, name: &str) -> bool {
+        let name = self.env.resolve_type_name(name);
+        let short = name.rsplit('.').next().unwrap_or(&name);
+        if matches!(short, "Int64Array" | "Float64Array" | "Float32Array" | "List" | "Array")
+            || self.env.lookup_type(&name).is_none()
+        {
+            return true;
+        }
+        let mut chars = short.chars();
+        let getter = match chars.next() {
+            Some(first) => format!("{}{}Get", first.to_lowercase(), chars.as_str()),
+            None => return true,
+        };
+        let qualified = format!("{}{}", &name[..name.len() - short.len()], getter);
+        self.env.functions_by_base.contains_key(&qualified) || self.env.functions_by_base.contains_key(&getter)
+    }
+
     /// See `deferred_index_checks` for the tuple layout.
     fn process_deferred_index_check(
         &mut self,
         (container_ty, index_ty, elem_ty, span, literal_index): (Type, Type, Type, Span, Option<i64>),
     ) -> Result<(), TypeError> {
         let resolved = self.env.apply_subst(&container_ty);
+        let resolved = self.expand_type_alias(&resolved).unwrap_or(resolved);
         // Report mismatches at the index expression. Without this, a use like
         // `f(xs[0])` where `xs = ["a"].filter(...)` and `f` takes Int would
         // compile, because the element type was only linked to the list here.
@@ -3070,7 +3090,10 @@ impl<'a> InferCtx<'a> {
                 self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
                 self.unify_types(&self.env.apply_subst(&elem_ty), arr_elem_ty)?;
             }
-            Type::Named { .. } => {
+            Type::Named { name, .. } => {
+                if !self.has_index_function(name) {
+                    return Err(TypeError::NotIndexable(resolved.display()));
+                }
                 // Custom type indexing: index must be Int
                 self.unify_types(&self.env.apply_subst(&index_ty), &Type::Int)?;
             }
@@ -3101,6 +3124,12 @@ impl<'a> InferCtx<'a> {
                 if let Some(n) = literal_index {
                     self.deferred_literal_index_on_var.push((container_ty.clone(), n, elem_ty.clone()));
                 }
+            }
+            Type::Int | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+            | Type::Float | Type::Float32 | Type::Float64 | Type::BigInt | Type::Decimal
+            | Type::Bool | Type::Char | Type::Unit | Type::Pid | Type::Ref | Type::Function(_) => {
+                return Err(TypeError::NotIndexable(resolved.display()));
             }
             _ => {
                 // Default: assume List-like (String, Array, etc.)
@@ -9773,10 +9802,16 @@ impl<'a> InferCtx<'a> {
 
                 // Apply substitutions to get resolved container type
                 let resolved_container = self.env.apply_subst(&container_ty);
+                let resolved_container = self.expand_type_alias(&resolved_container).unwrap_or(resolved_container);
 
                 // Check if container is a custom Named type - allow indexing without List unification
                 // The compiler will dispatch to {typeLower}Get function
                 match &resolved_container {
+                    Type::Named { name, .. } if !self.has_index_function(name) => {
+                        // An error, reported by the check after solve()
+                        self.deferred_index_checks.push((container_ty.clone(), index_ty, elem_ty.clone(), *span, literal_index));
+                        Ok(elem_ty)
+                    }
                     Type::Var(_) => {
                         // Unresolved type variable - defer the index check until after solve()
                         // This correctly handles cases like m["key"] where m is a Map returned

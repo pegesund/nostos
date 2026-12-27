@@ -1,0 +1,5 @@
+# expect_error: type `Option[Int]` cannot be indexed
+
+f(o: Option[Int]) = o[0]
+
+main() = f(Some(1))
