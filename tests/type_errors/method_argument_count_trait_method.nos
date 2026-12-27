@@ -1,0 +1,7 @@
+# expect_error: Wrong number of arguments for `grow`: expected 1, found 2
+
+type Box = { w: Int }
+trait Grow grow(self, by: Int) -> Int end
+Box: Grow grow(self, by: Int) = self.w + by end
+
+main() = Box(1).grow(2, 3)

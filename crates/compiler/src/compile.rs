@@ -963,6 +963,11 @@ impl CompileError {
             return SourceError::compile(message.to_string(), span)
                 .with_hint("check the function definition for the correct number of parameters");
         }
+        // The same for a method call, which may be of a built-in method
+        if message.starts_with("Wrong number of arguments for `") {
+            return SourceError::compile(message.to_string(), span)
+                .with_hint("the value before the dot is not counted as an argument");
+        }
 
         // Fallback: return the original message with improved formatting
         SourceError::compile(message.to_string(), span)
@@ -28103,7 +28108,7 @@ scope_depth: self.block_depth,
             }
         }
         match e {
-            nostos_types::TypeError::ArityMismatch { .. } => true,
+            nostos_types::TypeError::ArityMismatch { .. } | nostos_types::TypeError::MethodArityMismatch { .. } => true,
             nostos_types::TypeError::MissingTraitImpl { resolved_type: Some(ty), .. } => builtin(ty),
             _ => false,
         }

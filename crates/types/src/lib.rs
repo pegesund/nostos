@@ -296,6 +296,10 @@ pub enum TypeError {
     #[error("Wrong number of arguments: expected {expected}, found {found}")]
     ArityMismatch { expected: usize, found: usize },
 
+    /// The same for `x.method(..)`. The receiver `x` is not counted.
+    #[error("Wrong number of arguments for `{method}`: expected {expected}, found {found}")]
+    MethodArityMismatch { method: String, expected: usize, found: usize },
+
     #[error("Wrong number of type arguments: expected {expected}, found {found}")]
     TypeArityMismatch { expected: usize, found: usize },
 

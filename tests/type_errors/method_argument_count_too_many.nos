@@ -1,0 +1,3 @@
+# expect_error: Wrong number of arguments for `length`: expected 0, found 1
+
+main() = [1, 2].length(3)

@@ -1,0 +1,5 @@
+# expect_error: Wrong number of arguments for `add3`: expected 2, found 1
+
+add3(a: Int, b: Int, c: Int) = a + b + c
+
+main() = 1.add3(2)

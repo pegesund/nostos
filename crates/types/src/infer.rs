@@ -5246,6 +5246,16 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// The error for a method call with a wrong number of arguments. Both
+    /// numbers are given with the receiver, which is not an argument there.
+    fn method_arity_mismatch(method: &str, expected: usize, found: usize) -> TypeError {
+        TypeError::MethodArityMismatch {
+            method: method.to_string(),
+            expected: expected.saturating_sub(1),
+            found: found.saturating_sub(1),
+        }
+    }
+
     /// Whether the unqualified overloads of `name` cannot be told apart for
     /// these argument types yet (issue #69, bug 5b).
     /// Hash constraints arise only from Map-key / Set-element contexts. The
@@ -5889,10 +5899,11 @@ impl<'a> InferCtx<'a> {
                         if provided < min_args || provided > max_args {
                             // Set error span for precise error location
                             self.mark_error_span(call.span);
-                            break 'call Err(TypeError::ArityMismatch {
-                                expected: if min_args == max_args { max_args } else { min_args },
-                                found: provided,
-                            });
+                            break 'call Err(Self::method_arity_mismatch(
+                                &call.method_name,
+                                if min_args == max_args { max_args } else { min_args },
+                                provided,
+                            ));
                         }
 
                         // Pre-check: methods that require numeric element types
@@ -6950,10 +6961,7 @@ impl<'a> InferCtx<'a> {
                         self.mark_error_span(call.span);
                         // Funnel into record_pending_call_error so the other
                         // pending calls are still checked (issue #69, bug 11).
-                        break 'call Err(TypeError::ArityMismatch {
-                            expected,
-                            found: call.arg_types.len(),
-                        });
+                        break 'call Err(Self::method_arity_mismatch(&call.method_name, expected, call.arg_types.len()));
                     }
                 }
 
@@ -7212,13 +7220,13 @@ impl<'a> InferCtx<'a> {
                         return None;
                     }
                     self.method_arity_impossible(&call.method_name, call.arg_types.len(), call_span)
-                        .map(|expected| (call.span, expected, call.arg_types.len()))
+                        .map(|expected| (call.span, Self::method_arity_mismatch(&call.method_name, expected, call.arg_types.len())))
                 });
-                if let Some((span, expected, found)) = impossible {
+                if let Some((span, error)) = impossible {
                     // Recorded, not returned: errors already collected from
                     // the other calls must still be reported (issue #69,
                     // bug 11); they are all drained after the iteration loop.
-                    self.record_pending_call_error(TypeError::ArityMismatch { expected, found }, span);
+                    self.record_pending_call_error(error, span);
                 }
 
                 // Before breaking, record any still-deferred method calls on unresolved
@@ -10293,10 +10301,11 @@ impl<'a> InferCtx<'a> {
                             let max_args = ft.params.len();
                             if arg_types.len() < min_args || arg_types.len() > max_args {
                                 self.mark_error_span(Some(*call_span));
-                                return Err(TypeError::ArityMismatch {
-                                    expected: if min_args == max_args { max_args } else { min_args },
-                                    found: arg_types.len(),
-                                });
+                                return Err(Self::method_arity_mismatch(
+                                    &method.node,
+                                    if min_args == max_args { max_args } else { min_args },
+                                    arg_types.len(),
+                                ));
                             }
                             // Unify argument types with parameter types (with call span)
                             // NOTE: param_ty FIRST, arg_ty SECOND so errors say "expected param, found arg"
