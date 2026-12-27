@@ -685,15 +685,16 @@ fn extract_dependencies_from_expr(expr: &Expr, deps: &mut HashSet<String>, local
             extract_dependencies_from_expr(index, deps, local_vars);
         }
         Expr::MethodCall(receiver, method, args, _) => {
-            // For method calls like `good.multiply()` or `c.getval()`, if receiver is a simple Var,
-            // capture as dependency ONLY if receiver is NOT a known local variable.
-            if let Expr::Var(receiver_name) = receiver.as_ref() {
-                if !local_vars.contains(&receiver_name.node) {
-                    let qualified = format!("{}.{}", receiver_name.node, method.node);
-                    deps.insert(qualified);
+            // For method calls like `good.multiply()`, `lib.good.multiply()` or `c.getval()`,
+            // if receiver is a name, capture as dependency ONLY if it does not start with
+            // a known local variable.
+            match try_extract_qualified_name_inner(receiver, false) {
+                Some(name) => {
+                    if !local_vars.contains(name.split('.').next().unwrap_or_default()) {
+                        deps.insert(format!("{}.{}", name, method.node));
+                    }
                 }
-            } else {
-                extract_dependencies_from_expr(receiver, deps, local_vars);
+                None => extract_dependencies_from_expr(receiver, deps, local_vars),
             }
             for arg in args {
                 let expr = match arg {
