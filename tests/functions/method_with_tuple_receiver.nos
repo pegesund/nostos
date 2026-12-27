@@ -1,0 +1,25 @@
+# expect: ((2.0, 4.0), 3, "a1", 7, 3, 2, "none", 10)
+# A function can be called as a method of a tuple, a user type and a number.
+
+type Pack[T] = { items: List[T] }
+
+multiply(t: (Float, Float), x: Float) = (t[0] * x, t[1] * x)
+added(t: (Int, Int)) = t[0] + t[1]
+label(t: (String, Int)) = t[0] ++ show(t[1])
+pick[A, B](t: (A, B)) -> B = t[1]
+size(p: Pack[a]) = p.items.length()
+overloaded(t: (Int, Int)) = 1
+overloaded(t: (String, Int)) = 2
+word(o: Option[Int]) = match o { None -> "none", Some(n) -> show(n) }
+tenfold(n: Int) = n * 10
+
+main() = (
+    (1.0, 2.0).multiply(2.0),
+    (1, 2).added(),
+    ("a", 1).label(),
+    ("b", 7).pick(),
+    Pack([1, 2, 3]).size(),
+    ("a", 1).overloaded(),
+    None.word(),
+    1.tenfold()
+)

@@ -1,0 +1,5 @@
+# expect_error: expected Int, found Float
+
+double(n: Int) = n * 2
+
+main() = 1.5.double()

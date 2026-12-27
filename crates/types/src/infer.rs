@@ -5246,6 +5246,23 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// Whether a function whose first parameter is `first` is what a call of
+    /// `method` on `receiver` means, so that the types can be compared.
+    fn is_receiver_of(&self, first: &Type, receiver: &Type, method: &str) -> bool {
+        match (first, receiver) {
+            (Type::Tuple(_), Type::Tuple(_)) => true,
+            (Type::Named { name: n1, .. }, Type::Named { name: n2, .. }) => {
+                self.env.resolve_type_name(n1) == self.env.resolve_type_name(n2)
+            }
+            (Type::Int | Type::Float, Type::Int | Type::Float) => {
+                // Only functions with a body have parameter names. A builtin
+                // like `floor` takes any number as its receiver.
+                self.env.function_param_names.contains_key(method)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the unqualified overloads of `name` cannot be told apart for
     /// these argument types yet (issue #69, bug 5b).
     /// Hash constraints arise only from Map-key / Set-element contexts. The
@@ -5742,6 +5759,18 @@ impl<'a> InferCtx<'a> {
                     cross_found
                 };
 
+                // A function called as a method of a tuple, a user type or a
+                // number: `t.scale(2.0)` is checked like `scale(t, 2.0)`. A local
+                // variable `scale` may hold the function that is called.
+                let fn_type_opt = fn_type_opt.or_else(|| {
+                    if call.span.is_some_and(|span| self.method_calls_with_local_name.contains(&span)) {
+                        return None;
+                    }
+                    let receiver = self.env.apply_subst(&call.receiver_ty);
+                    self.choose_unqualified_overload(&call.method_name, &call.arg_types)
+                        .filter(|ft| ft.params.first().is_some_and(|first| self.is_receiver_of(first, &receiver, &call.method_name)))
+                });
+
                 // Named-argument-aware overload selection: the arity-based
                 // lookup above picks ONE overload and can lock onto one that
                 // does not have the named parameters of this call at all
@@ -5893,6 +5922,20 @@ impl<'a> InferCtx<'a> {
                                 expected: if min_args == max_args { max_args } else { min_args },
                                 found: provided,
                             });
+                        }
+
+                        // Unification would report the number of elements of two
+                        // tuples as the number of arguments of the call.
+                        if let (Some(Type::Tuple(expected)), Type::Tuple(found)) =
+                            (ft.params.first(), self.env.apply_subst(&call.receiver_ty))
+                        {
+                            if expected.len() != found.len() {
+                                self.mark_error_span(call.span);
+                                break 'call Err(TypeError::Mismatch {
+                                    expected: Type::Tuple(expected.clone()).display(),
+                                    found: self.apply_full_subst(&call.receiver_ty).display(),
+                                });
+                            }
                         }
 
                         // Pre-check: methods that require numeric element types

@@ -1,0 +1,5 @@
+# expect_error: expected Option[Int], found Option[String]
+
+orZero(o: Option[Int]) = match o { None -> 0, Some(n) -> n }
+
+main() = Some("a").orZero() + 1
