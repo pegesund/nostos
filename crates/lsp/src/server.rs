@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use dashmap::DashMap;
 use log::{info, warn, debug, trace};
 use tower_lsp_server::jsonrpc::Result;
@@ -83,8 +83,8 @@ pub struct NostosLanguageServer {
     initializing: AtomicBool,
     /// Files that have been modified but not yet compiled (dirty)
     dirty_files: DashMap<String, bool>,
-    /// Generation counter for debouncing check_file in didChange
-    check_generation: AtomicU64,
+    /// The number of changes to each file, for debouncing check_file in didChange
+    change_counts: DashMap<Uri, u64>,
     /// Notifies waiters when the engine has been initialized
     engine_ready: Arc<tokio::sync::Notify>,
     /// Set while an evaluation has the engine
@@ -141,7 +141,7 @@ impl NostosLanguageServer {
             ignored_folders: Mutex::new(Vec::new()),
             initializing: AtomicBool::new(false),
             dirty_files: DashMap::new(),
-            check_generation: AtomicU64::new(0),
+            change_counts: DashMap::new(),
             engine_ready: Arc::default(),
             evaluating: Arc::default(),
             check_is_waiting: AtomicBool::new(false),
@@ -1896,13 +1896,18 @@ impl LanguageServer for NostosLanguageServer {
                 self.dirty_files.insert(file_path.to_string_lossy().to_string(), true);
             }
 
-            // Bump generation to cancel any pending check
-            let gen = self.check_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            // Cancel any pending check of this file. The others are still
+            // checked, since an edit can change several files at once.
+            let count = {
+                let mut count = self.change_counts.entry(uri.clone()).or_default();
+                *count += 1;
+                *count
+            };
 
             // Wait 300ms, then check if we're still the latest keystroke
             tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
-            if self.check_generation.load(Ordering::SeqCst) != gen {
+            if self.change_counts.get(&uri).map(|current| *current) != Some(count) {
                 return; // A newer keystroke arrived, skip this check
             }
 
