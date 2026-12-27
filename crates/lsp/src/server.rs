@@ -1645,25 +1645,37 @@ impl LanguageServer for NostosLanguageServer {
                     .map(|entry| (entry.key().clone(), entry.value().clone()))
                     .collect();
 
-                let mut success_count = 0;
-                let mut error_count = 0;
                 let mut errors: Vec<String> = vec![];
 
-                for (uri, content) in &open_docs {
-                    match self.recompile_file(uri, content).await {
-                        Ok(()) => {
-                            success_count += 1;
-                            // Clear dirty flag on successful commit
-                            if let Some(file_path) = uri.to_file_path().map(|p| p.into_owned()) {
-                                self.dirty_files.remove(&file_path.to_string_lossy().to_string());
+                // A file can need another one that is committed after it, so
+                // those that fail are tried again for as long as it helps
+                let mut remaining: Vec<&(Uri, String)> = open_docs.iter().collect();
+                loop {
+                    let count = remaining.len();
+                    let mut failed = vec![];
+                    errors.clear();
+                    for document in remaining {
+                        let (uri, content) = document;
+                        match self.recompile_file(uri, content).await {
+                            Ok(()) => {
+                                // Clear dirty flag on successful commit
+                                if let Some(file_path) = uri.to_file_path().map(|p| p.into_owned()) {
+                                    self.dirty_files.remove(&file_path.to_string_lossy().to_string());
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(format!("{}: {}", uri.path(), e));
+                                failed.push(document);
                             }
                         }
-                        Err(e) => {
-                            error_count += 1;
-                            errors.push(format!("{}: {}", uri.path(), e));
-                        }
                     }
+                    if failed.is_empty() || failed.len() == count {
+                        break;
+                    }
+                    remaining = failed;
                 }
+                let error_count = errors.len();
+                let success_count = open_docs.len() - error_count;
 
                 // Send updated file status notification
                 self.send_file_status_notification().await;
