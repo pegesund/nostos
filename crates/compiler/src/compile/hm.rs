@@ -2107,6 +2107,17 @@ impl Compiler {
         }
     }
 
+    /// Whether `name(..)` calls a user's function and not the trait method of
+    /// that name. A function that is in scope always goes before the method.
+    fn function_hides_trait_method(&self, name: &str) -> bool {
+        let in_module = (!self.module_path.is_empty())
+            .then(|| format!("{}.{}", self.module_path.join("."), name));
+        self.has_function_with_base(name)
+            || in_module.is_some_and(|name| self.has_function_with_base(&name))
+            || self.imports.get(name)
+                .is_some_and(|name| !name.starts_with("stdlib.") && self.has_function_with_base(name))
+    }
+
     /// Type check a function definition using Hindley-Milner type inference.
     /// Returns Ok(()) if type checking passes, or a CompileError with details.
     ///
@@ -2979,6 +2990,9 @@ impl Compiler {
             for trait_info in self.trait_defs.values() {
                 for method in &trait_info.methods {
                     let method_name = &method.name;
+                    if self.function_hides_trait_method(method_name) {
+                        continue;
+                    }
                     let mut params = Vec::new();
                     trait_var_base += 1;
                     params.push(nostos_types::Type::Var(trait_var_base));

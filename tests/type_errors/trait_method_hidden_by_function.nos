@@ -1,0 +1,12 @@
+# expect_error: type mismatch: expected `Int`, found `Box`
+# `scale(x, k)` always calls the function, `x.scale(k)` calls the method.
+
+trait Scalable
+    scale(self, k: Int) -> Self
+end
+type Box = { w: Int }
+Box: Scalable
+    scale(self, k: Int) -> Box = Box(self.w * k)
+end
+scale(x: Int, k: Int) = x * k
+main() = scale(Box(2), 3).w

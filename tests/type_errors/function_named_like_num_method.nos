@@ -1,0 +1,8 @@
+# expect_error: type mismatch: expected `Int`, found `String`
+# A function may have the name of a method of `Num`.
+
+mul(x: Int, y: Int) = x * y
+
+word() -> String = "a"
+
+main() = mul(word(), 3)
