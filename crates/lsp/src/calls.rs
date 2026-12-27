@@ -1,8 +1,8 @@
 //! Finds the call that surrounds the cursor.
 //!
-//! The text ends at the cursor, so it is almost never a complete program, and
-//! an open string or bracket is the normal case. That is why this scans the
-//! text itself instead of using the lexer, which gives up on an open string.
+//! A program is almost never complete while it is written, and an open string
+//! or bracket is the normal case. That is why this scans the text itself
+//! instead of using the lexer, which gives up on an open string.
 
 /// Keywords that can stand before a parenthesis without being called.
 const NOT_CALLABLE: &[&str] = &[
@@ -28,13 +28,49 @@ struct Frame {
     commas: usize,
 }
 
-/// The name of the innermost call that is open at the end of `text`, and the
-/// index of the argument that the end is in.
+/// The name of the innermost call that is open at `cursor`, and the index of
+/// the argument that the cursor is in.
 ///
 /// A parenthesis without a function name in front is a tuple or a grouping, so
 /// `f((1, ` is in the first argument of `f`. A call of something that is not a
 /// name, such as `f(1).g(2, `, has no name to give, and the result is None.
-pub fn enclosing_call(text: &str) -> Option<(&str, usize)> {
+///
+/// A string can go on over several lines. When a definition has one that is
+/// never closed, it is more likely that the quote at the end of the line is
+/// missing, so all the strings of that definition end with their line.
+pub fn enclosing_call(content: &str, cursor: usize) -> Option<(&str, usize)> {
+    let mut start = 0;
+    let mut is_never_closed = None;
+    let rest = scan(content, false, |at, stack| {
+        if at <= cursor {
+            start = at;
+        } else if is_never_closed.is_none() {
+            is_never_closed = Some(has_open_string(stack));
+        }
+    });
+    let is_never_closed = is_never_closed.unwrap_or_else(|| has_open_string(&rest));
+    let text = &content[start..cursor];
+    let stack = scan(text, is_never_closed, |_, _| {});
+
+    let parentheses = stack.iter().rev().filter(|frame| frame.open == Open::Bracket('('));
+    for frame in parentheses {
+        match callee(&text[..frame.at]) {
+            Callee::Name(name) => return Some((name, frame.commas)),
+            Callee::Expression => return None,
+            Callee::Nothing => {}
+        }
+    }
+    None
+}
+
+fn has_open_string(stack: &[Frame]) -> bool {
+    stack.iter().any(|frame| frame.open == Open::Text('"'))
+}
+
+/// The brackets and strings that are open at the end of `text`. Those that are
+/// open where a definition starts are given to `at_definition`, with the offset,
+/// and end there.
+fn scan(text: &str, strings_end_with_line: bool, mut at_definition: impl FnMut(usize, &[Frame])) -> Vec<Frame> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut chars = text.char_indices().peekable();
     let mut at_line_start = true;
@@ -46,14 +82,21 @@ pub fn enclosing_call(text: &str) -> Option<(&str, usize)> {
         // A bracket or string that is never closed ends with its definition
         let in_text = matches!(stack.last(), Some(Frame { open: Open::Text(_), .. }));
         if line_start && starts_definition(&text[at..], in_text) {
+            at_definition(at, &stack);
             stack.clear();
+        }
+        if ch == '\n' && strings_end_with_line {
+            if let Some(first) = stack.iter().position(|frame| frame.open == Open::Text('"')) {
+                stack.truncate(first);
+            }
         }
 
         if let Some(Frame { open: Open::Text(quote), .. }) = stack.last() {
             if ch == *quote {
                 stack.pop();
             } else if ch == '\\' {
-                chars.next();
+                // The end of the line is not skipped where it ends the string
+                chars.next_if(|(_, c)| !(strings_end_with_line && *c == '\n'));
             } else if ch == '$' && *quote == '"' && rest.starts_with('{') {
                 chars.next();
                 stack.push(Frame { open: Open::Interpolation, at, commas: 0 });
@@ -86,16 +129,7 @@ pub fn enclosing_call(text: &str) -> Option<(&str, usize)> {
             _ => {}
         }
     }
-
-    let parentheses = stack.iter().rev().filter(|frame| frame.open == Open::Bracket('('));
-    for frame in parentheses {
-        match callee(&text[..frame.at]) {
-            Callee::Name(name) => return Some((name, frame.commas)),
-            Callee::Expression => return None,
-            Callee::Nothing => {}
-        }
-    }
-    None
+    stack
 }
 
 /// Closes the innermost `bracket`, and with it brackets inside it that were
@@ -181,7 +215,30 @@ fn starts_definition(text: &str, in_text: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::enclosing_call;
+    /// The call around the end of `text`.
+    fn enclosing_call(text: &str) -> Option<(&str, usize)> {
+        super::enclosing_call(text, text.len())
+    }
+
+    #[test]
+    fn test_open_string_ends_with_its_line() {
+        for (text, expected) in [
+            ("main() = {\n  s = \"abc\n  add(1, §\n}\n", Some(("add", 1))),
+            ("main() = {\n  s = \"abc\n  add(1, §\n}\n\nother() = \"x\"\n", Some(("add", 1))),
+            ("main() = {\n  add(1, §\n  s = \"abc\n}\n", Some(("add", 1))),
+            ("main() = {\n  s = f(\"abc ${g(1\n  add(1, §\n}\n", Some(("add", 1))),
+            ("main() = {\n  s = f(1, \"abc§\n}\n", Some(("f", 1))),
+            ("main() = {\n  s = \"abc\n  add(\"x\", §\n}\n", Some(("add", 1))),
+            // Closed on another line, before and after the cursor
+            ("main() = {\n  s = \"abc\n  add(1, \"\n  f(1, 2, §\n}\n", Some(("f", 2))),
+            ("main() = {\n  s = f(1, \"abc\n  add(1, §\n  \")\n}\n", Some(("f", 1))),
+            // In another definition
+            ("a() = \"abc\n\nmain() = f(\"b\n  g(1, §\")\n", Some(("f", 0))),
+        ] {
+            let cursor = text.find('§').unwrap();
+            assert_eq!(super::enclosing_call(&text.replace('§', ""), cursor), expected, "{text}");
+        }
+    }
 
     #[test]
     fn test_innermost_open_call() {
