@@ -1,0 +1,17 @@
+# expect: ([None, Some(1)], None, None, 0, "none", true, Empty)
+# `None` and other constructors without fields get their type from the context.
+
+type Box[T] = Empty | Full(T)
+type MaybeInt = Option[Int]
+
+half(x: Int) -> Option[Int] = if x % 2 == 0 then Some(x / 2) else None
+aliased(x: Int) -> MaybeInt = if x > 1 then Some(x) else None
+early(x: Int) -> Option[String] = {
+    if x > 1 then { return None } else ()
+    Some("a")
+}
+orZero(o: Option[Int]) = match o { None -> 0, Some(n) -> n }
+name(o) = match o { None -> "none", Some(_) -> "some" }
+box(x: Int) -> Box[Int] = if x > 1 then Full(x) else Empty
+
+main() = ([half(1), half(2)], aliased(1), early(2), orZero(None), name(None), half(1) == None, box(1))

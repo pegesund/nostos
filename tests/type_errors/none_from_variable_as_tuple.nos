@@ -1,0 +1,8 @@
+# expect_error: type mismatch: expected (Int, Int), found Option[
+
+f(x: Int) -> (Int, Int) = {
+    n = None
+    n
+}
+
+main() = f(1)

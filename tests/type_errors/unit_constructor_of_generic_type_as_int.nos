@@ -1,0 +1,7 @@
+# expect_error: type mismatch: expected Int, found Box[
+
+type Box[T] = Empty | Full(T)
+
+f(x: Int) -> Int = Empty
+
+main() = f(1)

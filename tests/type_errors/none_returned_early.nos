@@ -1,0 +1,8 @@
+# expect_error: type mismatch: expected Map[String, Int], found Option[
+
+f(x: Int) -> Map[String, Int] = {
+    if x > 1 then { return None } else ()
+    %{"a": x}
+}
+
+main() = f(1)["a"]
