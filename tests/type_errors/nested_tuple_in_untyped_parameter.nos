@@ -1,0 +1,5 @@
+# expect_error: expected `Float`, found `Int`
+
+second(t) -> (Float, Float) = t[1]
+
+main() = second((1, (1, 2)))
