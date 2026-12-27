@@ -18238,14 +18238,18 @@ impl Compiler {
 
                         Ok(r)
                     }
-                    Err(CompileError::UnknownVariable { name, span, .. }) |
-                    Err(CompileError::UnknownFunction { name, span, .. }) => {
+                    Err(nested @ (CompileError::UnknownVariable { .. } | CompileError::UnknownFunction { .. })) => {
+                        let (name, span) = match &nested {
+                            CompileError::UnknownVariable { name, span, .. }
+                            | CompileError::UnknownFunction { name, span, .. } => (name.clone(), *span),
+                            _ => return Err(nested),
+                        };
                         // Only re-interpret as UFCS error if the failed name matches the method
                         // being called. If the name doesn't match, the error is a nested error
                         // from inside a lambda body (e.g., describe(c) inside sorted.map(c => describe(c)))
                         // and should be propagated as-is to avoid confusing error messages.
                         if name != method.node {
-                            return Err(CompileError::UnknownFunction { name, suggestions: vec![], span });
+                            return Err(nested);
                         }
                         // Improve error message: this was a method call, not a plain variable
                         let receiver_type = self.expr_type_info(obj).display_name()
