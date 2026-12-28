@@ -2233,13 +2233,14 @@ fn cache_build(options: &[String]) -> ExitCode {
     // Check if we're in a project directory
     let current_dir = std::env::current_dir().unwrap_or_default();
 
-    // Look for nostos.toml or main.nos
+    // A project that is only run with --entry needs no main.nos
     let has_toml = current_dir.join("nostos.toml").exists();
-    let has_main = current_dir.join("main.nos").exists();
+    let has_source = fs::read_dir(&current_dir).into_iter().flatten().flatten()
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "nos"));
 
-    if !has_toml && !has_main {
+    if !has_toml && !has_source {
         eprintln!("Not in a Nostos project directory");
-        eprintln!("(no nostos.toml or main.nos found)");
+        eprintln!("(no nostos.toml or .nos files found)");
         return ExitCode::FAILURE;
     }
 
@@ -3162,11 +3163,11 @@ fn main() -> ExitCode {
     if input_path.is_dir() {
         project_root = input_path;
 
-        // Check for main.nos in the directory (unless project has [[bin]] entries
-        // or the entry point is given)
+        // Check for main.nos in the directory (unless project has [[bin]] entries,
+        // the entry point is given, or nothing is to be run)
         let main_file = input_path.join("main.nos");
         let has_bin_entries = project_config.as_ref().map(|c| c.has_bins()).unwrap_or(false);
-        if !main_file.exists() && !has_bin_entries && entry_arg.is_none() {
+        if !main_file.exists() && !has_bin_entries && entry_arg.is_none() && !check_only {
             eprintln!("Error: No 'main.nos' found in directory '{}'", file_path_arg);
             eprintln!("Projects must have a main.nos file with a main() function,");
             eprintln!("or define entry points with [[bin]] in nostos.toml.");
@@ -3842,6 +3843,7 @@ fn main() -> ExitCode {
                 // No bins defined, fall back to main.main or main
                 match find_func("main.main").or_else(|| find_func("main")) {
                     Some(f) => f,
+                    None if check_only => return ExitCode::SUCCESS,
                     None => {
                         report_plain_error("No 'main.main' or 'main' function found in project", file_path_arg, json_errors);
                         return ExitCode::FAILURE;
@@ -3853,6 +3855,7 @@ fn main() -> ExitCode {
         else {
             match find_func("main.main").or_else(|| find_func("main")) {
                 Some(f) => f,
+                None if check_only => return ExitCode::SUCCESS,
                 None => {
                     report_plain_error("No 'main.main' or 'main' function found in project", file_path_arg, json_errors);
                     return ExitCode::FAILURE;

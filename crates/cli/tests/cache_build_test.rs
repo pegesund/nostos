@@ -37,3 +37,16 @@ fn cache_build_writes_the_cache_of_the_project() {
     std::fs::write(dir.join("util.nos"), "pub v() = nosuchname\n").unwrap();
     assert!(!nostos(&dir, &["cache", "build"]).status.success());
 }
+
+#[test]
+fn cache_build_does_not_need_main_nos() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache_build_no_main");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!nostos(&dir, &["cache", "build"]).status.success(), "this is not a project");
+
+    std::fs::write(dir.join("day01.nos"), "main() = 42\n").unwrap();
+    let built = nostos(&dir, &["cache", "build"]);
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(dir.join(".nostos-cache/day01.cache").exists());
+}

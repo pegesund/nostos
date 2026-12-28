@@ -64,6 +64,22 @@ fn overrides_main_nos_and_the_default_bin() {
 }
 
 #[test]
+fn checks_a_project_that_needs_an_entry_point() {
+    let toml = ("nostos.toml", "[project]\nname = \"p\"\n");
+    for files in [vec![UTIL, DAY01], vec![UTIL, DAY01, toml]] {
+        let dir = project(&files);
+        let check = nostos(dir.path(), &["--check"]);
+        assert!(check.status.success(), "{}", stderr(&check));
+        assert!(!nostos(dir.path(), &[]).status.success(), "there is nothing to run");
+
+        std::fs::write(dir.path().join("util.nos"), "pub v() = nosuchname\n").unwrap();
+        let check = nostos(dir.path(), &["--check"]);
+        assert!(!check.status.success());
+        assert!(stderr(&check).contains("nosuchname"), "{}", stderr(&check));
+    }
+}
+
+#[test]
 fn reports_an_entry_point_that_does_not_exist() {
     let dir = project(&[UTIL, DAY01]);
     let out = nostos(dir.path(), &["--entry", "day01.nope"]);
