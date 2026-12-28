@@ -1904,10 +1904,20 @@ impl LanguageServer for NostosLanguageServer {
                 *count
             };
 
-            // Wait 300ms, then check if we're still the latest keystroke
-            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            let is_latest = || self.change_counts.get(&uri).map(|current| *current) == Some(count);
 
-            if self.change_counts.get(&uri).map(|current| *current) != Some(count) {
+            // The editor asks for highlighting a moment after the last
+            // keystroke, and then the file is parsed already
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            if !is_latest() {
+                return;
+            }
+            self.project_sources(&uri);
+
+            // Wait 300ms in all, then check if we're still the latest keystroke
+            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+
+            if !is_latest() {
                 return; // A newer keystroke arrived, skip this check
             }
 
