@@ -3690,6 +3690,48 @@ fn test_lsp_does_not_write_to_files_that_change() {
     project.finish();
 }
 
+/// Files that are opened while the project is loaded are checked afterwards,
+/// with the text in the editor, however long the loading takes.
+#[cfg(unix)]
+#[test]
+fn test_lsp_checks_files_opened_during_a_slow_startup() {
+    let mut project = WatchedProject::start(&require_lsp_binary!(), "slow_startup", &[
+        ("corrected.nos", "f() = nosuch\n"), ("broken.nos", "g() = 1\n"), ("main.nos", "main() = 1\n"),
+    ]);
+    // Reading a named pipe waits for the writer
+    let slow = project.path.join("slow.nos");
+    assert!(Command::new("mkfifo").arg(&slow).status().unwrap().success());
+    project.client.initialized();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(12));
+        let mut pipe = fs::OpenOptions::new().write(true).open(&slow).unwrap();
+        fs::remove_file(&slow).unwrap();
+        fs::write(&slow, "s() = 1\n").unwrap();
+        pipe.write_all(b"s() = 1\n").unwrap();
+    });
+    let (corrected, broken) = (project.uri("corrected.nos"), project.uri("broken.nos"));
+    project.client.did_open(&corrected, "f() = 1\n");
+    project.client.did_open(&broken, "g() = missing\n");
+
+    let (mut corrected_is_checked, mut broken_is_checked) = (false, false);
+    while !(corrected_is_checked && broken_is_checked) {
+        let message = project.client.read_message().expect("the open files are not checked");
+        if message.get("id").is_some() && message.get("method").is_some() {
+            project.client.respond_to_server_request(&message);
+        } else if message["method"] == "textDocument/publishDiagnostics" {
+            let (uri, errors) = (&message["params"]["uri"], message["params"]["diagnostics"].to_string());
+            if *uri == json!(corrected) {
+                assert_eq!(errors, "[]");
+                corrected_is_checked = true;
+            } else if *uri == json!(broken) {
+                broken_is_checked |= errors.contains("missing");
+            }
+        }
+    }
+    writer.join().unwrap();
+    project.finish();
+}
+
 #[test]
 fn test_lsp_errors_follow_files_that_are_not_open() {
     let mut project = WatchedProject::new(&require_lsp_binary!(), "watched_errors", &[
