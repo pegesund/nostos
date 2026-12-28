@@ -10688,6 +10688,14 @@ impl AsyncProcess {
                 set_reg!(dst, GcValue::String(str_ptr));
             }
 
+            IsFunction(dst, src) => {
+                let is_function = matches!(
+                    reg!(src),
+                    GcValue::Closure(_, _) | GcValue::Function(_) | GcValue::NativeFunction(_)
+                );
+                set_reg!(dst, GcValue::Bool(is_function));
+            }
+
             TagOf(dst, val_reg) => {
                 let tag = match reg!(val_reg) {
                     GcValue::Variant(ptr) => {

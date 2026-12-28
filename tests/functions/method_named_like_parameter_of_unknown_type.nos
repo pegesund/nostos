@@ -1,0 +1,39 @@
+# expect: ((3, 4.0), (2, 1, "b"), (3, 9, 8), (3, 30), 1, 2, [5], 0)
+
+plusFirst(head, xs) = xs.head() + head
+firstOf(head, xs) = xs.head()
+secondOf(head, tail, xs) = xs.tail().head()
+
+noise(x: Int) = x + 1
+loud(noise, x: Int) = x.noise()
+
+# The type of a received value is unknown
+received() = {
+    me = self()
+    spawn { me <- 5 }
+    receive { head -> [1, 2].head() }
+}
+receivedFunction() = {
+    me = self()
+    spawn { me <- (xs => xs.length()) }
+    receive { head -> firstOf(head, [5, 6]) }
+}
+receivedTuple() = {
+    me = self()
+    spawn { me <- (1, [4, 5]) }
+    receive { (tail, xs) -> xs.tail() }
+}
+
+countDown(step, n) = if n == 0 then 0 else n.step()
+descend(n: Int) = countDown(descend, n - 1)
+
+main() = (
+    (plusFirst(1, [2, 3]), plusFirst(1.5, [2.5])),
+    (firstOf(1, [2, 3]), firstOf(xs => xs.length(), [2.5]), firstOf("a", ["b"])),
+    (secondOf(1, 2, [2, 3]), secondOf(xs => 9, 1, [1, 2]), secondOf(1, xs => [8], [1])),
+    (loud(1, 2), loud(x => x * 10, 3)),
+    received(),
+    receivedFunction(),
+    receivedTuple(),
+    descend(1000000)
+)

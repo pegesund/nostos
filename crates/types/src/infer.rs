@@ -315,9 +315,9 @@ pub struct InferCtx<'a> {
     /// of the right arity when the function is used as a first-class value.
     pub trimmed_fn_arities: HashMap<Span, usize>,
     /// Spans of method names that are also the name of a variable in scope,
-    /// with whether that variable is known to hold no function: `false` when
-    /// it holds one or its type is unknown. Set by `finalize_expr_types`.
-    /// Codegen uses this to skip such a variable when it looks for the method.
+    /// with whether that variable holds something else than a function. Absent
+    /// when its type is unknown. Set by `finalize_expr_types`. Codegen uses
+    /// this to skip such a variable when it looks for the method.
     pub method_named_like_value: HashMap<Span, bool>,
     /// Span of the expression currently being inferred. Used as the fallback
     /// span for constraints emitted during function-type instantiation (e.g.
@@ -4975,11 +4975,12 @@ impl<'a> InferCtx<'a> {
         for (span, ty) in &self.method_variable_types {
             let ty = self.deep_expand_aliases(&self.apply_full_subst(ty));
             let holds_no_function = match &ty {
-                Type::Function(_) | Type::Var(_) | Type::TypeParam(_) | Type::IO(_) => false,
-                Type::Named { name, .. } => matches!(
-                    self.env.lookup_type(name),
-                    Some(TypeDef::Record { .. } | TypeDef::Variant { .. })
-                ),
+                Type::Function(_) => false,
+                Type::Var(_) | Type::TypeParam(_) | Type::IO(_) => continue,
+                Type::Named { name, .. } => match self.env.lookup_type(name) {
+                    Some(TypeDef::Record { .. } | TypeDef::Variant { .. }) => true,
+                    _ => continue,
+                },
                 _ => true,
             };
             self.method_named_like_value.insert(*span, holds_no_function);

@@ -1537,6 +1537,11 @@ impl VM {
                 set_reg!(dst, Value::String(Rc::new(type_name)));
             }
 
+            Instruction::IsFunction(dst, src) => {
+                let is_function = matches!(reg!(src), Value::Closure(_) | Value::Function(_) | Value::NativeFunction(_));
+                set_reg!(dst, Value::Bool(is_function));
+            }
+
             // Concurrency (stubs)
             Instruction::SelfPid(dst) => {
                 set_reg!(dst, Value::Pid(Pid(0)));

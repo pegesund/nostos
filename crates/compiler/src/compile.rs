@@ -1453,8 +1453,8 @@ pub struct Compiler {
     /// against the context (see InferCtx::trimmed_fn_arities).
     inferred_trimmed_arities: HashMap<nostos_syntax::Span, usize>,
     /// Spans of method names that are also the name of a variable, with
-    /// whether it is known to hold no function (see
-    /// InferCtx::method_named_like_value).
+    /// whether it holds something else than a function (see
+    /// InferCtx::method_named_like_value). Absent when that is not known.
     inferred_method_named_like_value: HashMap<nostos_syntax::Span, bool>,
     /// Implicit conversions detected by HM inference: maps expression Span to conversion function name.
     /// During codegen, when compiling an expression at a Span in this map, wrap the result in a
@@ -18124,8 +18124,15 @@ impl Compiler {
                 // "take" when calling xs.take(2)), resolve to the qualified function
                 // name so compile_call doesn't short-circuit to the local binding.
                 // A variable that holds no function is skipped altogether.
-                let function_name = self.function_name_past_value(method)
+                let past_value = self.function_name_past_value(method)
                     .filter(|_| matches!(&func_expr, Expr::Var(ident) if !ident.node.contains('.')));
+                let holds_no_function = self.inferred_method_named_like_value.get(&method.span).copied();
+                if let (Some(name), None) = (&past_value, holds_no_function) {
+                    if let Some(result) = self.compile_call_of_value_or_function(method, name, &all_args, is_tail)? {
+                        return Ok(result);
+                    }
+                }
+                let function_name = past_value.filter(|_| holds_no_function == Some(true));
                 let skip_variable = function_name.is_some();
                 let func_expr = if let Expr::Var(ref ident) = func_expr {
                     if let Some(node) = function_name {
@@ -22261,16 +22268,14 @@ impl Compiler {
     }
 
     /// The function that `receiver.method(..)` names when `method` is also
-    /// the name of a variable or module-level value known to hold no function.
-    /// `None` when there is no such variable or it may hold a function.
+    /// the name of a variable or module-level value and that holds no
+    /// function. `None` when there is no such variable.
     fn function_name_past_value(&self, method: &Ident) -> Option<String> {
         let resolved = self.resolve_name(&method.node);
         let is_module_value = self.mvars.contains_key(&resolved)
             || self.constants.contains_key(&resolved)
             || self.top_level_bindings.contains_key(&resolved);
-        if !(is_module_value || self.is_local_name(&method.node))
-            || self.inferred_method_named_like_value.get(&method.span) != Some(&true)
-        {
+        if !(is_module_value || self.is_local_name(&method.node)) {
             return None;
         }
         if !is_module_value {
@@ -22279,6 +22284,42 @@ impl Compiler {
         // `resolve_name` finds the value before an imported function.
         let imported = self.imports.get(&method.node).filter(|name| self.has_function_with_base(name));
         Some(imported.unwrap_or(&method.node).clone())
+    }
+
+    /// Compile `receiver.method(..)` when `method` is also a variable whose
+    /// type is unknown. The variable is called if it holds a function when
+    /// the program runs, and `function` otherwise. `None` when only the
+    /// variable can be meant, since the function cannot be called like this.
+    fn compile_call_of_value_or_function(
+        &mut self,
+        method: &Ident,
+        function: &str,
+        args: &[CallArg],
+        is_tail: bool,
+    ) -> Result<Option<Reg>, CompileError> {
+        let line = self.span_line(method.span);
+        let start = self.chunk.code.len();
+        let value = self.compile_expr_tail(&Expr::Var(method.clone()), false)?;
+        let is_function = self.alloc_reg();
+        let dst = self.alloc_reg();
+        self.chunk.emit(Instruction::IsFunction(is_function, value), line);
+        let to_value = self.chunk.emit(Instruction::JumpIfTrue(is_function, 0), line);
+        let callee = Expr::Var(Ident { node: function.to_string(), span: method.span });
+        match self.compile_call_skipping_variable(&callee, &[], args, is_tail, true) {
+            Ok(result) => self.chunk.emit(Instruction::Move(dst, result), line),
+            Err(error @ CompileError::UnresolvedTraitMethod { .. }) => return Err(error),
+            Err(_) => {
+                self.chunk.code.truncate(start);
+                self.chunk.lines.truncate(start);
+                return Ok(None);
+            }
+        };
+        let to_end = self.chunk.emit(Instruction::Jump(0), line);
+        self.chunk.patch_jump(to_value, self.chunk.code.len());
+        let result = self.compile_call_skipping_variable(&Expr::Var(method.clone()), &[], args, is_tail, false)?;
+        self.chunk.emit(Instruction::Move(dst, result), line);
+        self.chunk.patch_jump(to_end, self.chunk.code.len());
+        Ok(Some(dst))
     }
 
     /// Extract a qualified function name from an expression.
