@@ -135,9 +135,11 @@ static EXCLUSIVE_LIST_METHODS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
 
 /// Map methods that uniquely identify the receiver as a Map type.
 /// Note: "insert" is Map-exclusive only when called with 3 args (receiver + key + value);
-/// with 2 args it's a Set method.
+/// with 2 args it's a Set method. "toList" is NOT exclusive: Set and the
+/// typed arrays have it too, and pinning a Set receiver to Map dispatched
+/// Map.toList on a Set at runtime.
 static EXCLUSIVE_MAP_METHODS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    HashSet::from(["lookup", "keys", "values", "getOrThrow", "toList"])
+    HashSet::from(["lookup", "keys", "values", "getOrThrow"])
 });
 
 /// String methods that uniquely identify the receiver as a String type.

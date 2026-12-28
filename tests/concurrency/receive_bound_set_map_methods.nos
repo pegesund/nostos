@@ -1,0 +1,17 @@
+# expect: "3;[2];truetruetruetrue;fanget"
+# Set/Map methods on receive-bound receivers: union/intersection/toList on
+# a Set must hit the SET natives (toList was wrongly in HM's
+# EXCLUSIVE_MAP_METHODS, pinning Set receivers to Map and dispatching
+# Map.toList on a Set), contains dispatches per family, and a method the
+# runtime family lacks raises a catchable error.
+main() = {
+    send(self(), (Set.fromList([1, 2]), Set.fromList([2, 3])))
+    a = receive { (x, y) -> show(x.union(y).size()) ++ ";" ++ show(x.intersection(y).toList()) }
+    send(self(), ("abc", [1, 2], Map.fromList([("k", 9)]), Set.fromList([5])))
+    b = receive { (s, xs, mp, st) ->
+        show(s.contains("b")) ++ show(xs.contains(2)) ++ show(mp.contains("k")) ++ show(st.contains(5))
+    }
+    send(self(), "hei")
+    c = try { receive { s -> show(s.remove(1)) } } catch { _ -> "fanget" }
+    a ++ ";" ++ b ++ ";" ++ c
+}
