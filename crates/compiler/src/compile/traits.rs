@@ -93,6 +93,12 @@ fn subst_self_in_expr(e: &Expr, repl: &str) -> Expr {
 impl Compiler {
     /// Compile a trait definition.
     pub(super) fn compile_trait_def(&mut self, def: &TraitDef) -> Result<(), CompileError> {
+        for m in &def.methods {
+            Self::check_duplicate_type_params(
+                m.type_params.iter().map(|tp| (tp.node.clone(), tp.span)),
+                &format!("trait method `{}.{}`", def.name.node, m.name.node),
+            )?;
+        }
         // Skip if already registered (idempotent - avoids double registration
         // when pre_register_module_metadata runs before compile_items).
         // Supertrait validation still runs below: forward declaration (Pass 1)

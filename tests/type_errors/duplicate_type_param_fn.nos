@@ -1,0 +1,3 @@
+# expect_error: duplicate type parameter `B` in function `f`
+f[B, B](x: B) -> B = x
+main() = show(f(5))

@@ -9627,6 +9627,10 @@ impl Compiler {
     #[allow(dead_code)]
     /// Compile a type definition.
     fn compile_type_def(&mut self, def: &TypeDef) -> Result<(), CompileError> {
+        Self::check_duplicate_type_params(
+            def.type_params.iter().map(|tp| (tp.name.node.clone(), tp.name.span)),
+            &format!("type `{}`", def.name.node),
+        )?;
         // Skip if already registered (idempotent - avoids double registration
         // when pre_register_module_metadata runs before compile_items)
         let check_name = self.qualify_name(&def.name.node);
@@ -12149,7 +12153,33 @@ impl Compiler {
     }
 
     /// Compile a function definition.
+    /// Error when a type-parameter list declares the same name twice:
+    /// f[A, A] silently unifies two parameters the author meant to keep
+    /// distinct (a mistyped f[A, B]).
+    fn check_duplicate_type_params(
+        names: impl Iterator<Item = (String, Span)>,
+        context: &str,
+    ) -> Result<(), CompileError> {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (name, span) in names {
+            if !seen.insert(name.clone()) {
+                return Err(CompileError::TypeError {
+                    message: format!(
+                        "duplicate type parameter `{}` in {}: each type parameter name may be declared only once",
+                        name, context
+                    ),
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn compile_fn_def(&mut self, def: &FnDef) -> Result<(), CompileError> {
+        Self::check_duplicate_type_params(
+            def.type_params.iter().map(|tp| (tp.name.node.clone(), tp.name.span)),
+            &format!("function `{}`", def.name.node),
+        )?;
         // A function may be compiled on demand in the middle of compiling
         // another one (e.g. from inside a loop body). Its loop and try
         // contexts belong to the caller and must survive.

@@ -1,0 +1,3 @@
+# expect_error: duplicate type parameter `A` in type `T`
+type T[A, A] = { x: A }
+main() = show(T(5).x)

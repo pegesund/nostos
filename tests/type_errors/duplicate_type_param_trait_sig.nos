@@ -1,0 +1,9 @@
+# expect_error: duplicate type parameter `B` in trait method `Z.zz`
+trait Z
+    zz[B, B](self, x: B) -> B
+end
+type A = { n: Int }
+A: Z
+    zz(self, x) = x
+end
+main() = show(A(1).zz(5))
