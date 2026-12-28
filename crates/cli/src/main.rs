@@ -49,6 +49,7 @@ include!(concat!(env!("OUT_DIR"), "/embedded_stdlib.rs"));
 
 use nostos_compiler::compile::{Compiler, MvarInitValue};
 use nostos_jit::{JitCompiler, JitConfig};
+use nostos_repl::project::visit_dirs;
 use nostos_syntax::{parse, parse_errors_to_source_errors_with_source};
 use nostos_vm::async_vm::{AsyncVM, AsyncConfig};
 use nostos_vm::cache::{BytecodeCache, CachedModule, CachedMvar, CachedMvarValue, function_to_cached_with_fn_list, compute_file_hash};
@@ -57,32 +58,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-/// Recursively visit directories and find .nos files
-fn visit_dirs(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
-    if dir.is_dir() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                // Skip .nostos directory - it contains per-definition files for REPL/TUI
-                if let Some(name) = path.file_name() {
-                    if name == ".nostos" {
-                        continue;
-                    }
-                }
-                visit_dirs(&path, files)?;
-            } else {
-                if let Some(ext) = path.extension() {
-                    if ext == "nos" {
-                        files.push(path);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Get the path to the bytecode cache directory
 fn get_cache_dir() -> PathBuf {

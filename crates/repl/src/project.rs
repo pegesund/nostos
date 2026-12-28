@@ -32,8 +32,8 @@ pub fn module_name(root: &Path, file: &Path) -> Option<String> {
     Some(module_path(root, file)?.join("."))
 }
 
-/// All `.nos` files under `root`, sorted. The `.nostos` directory holds
-/// packages and caches, and is left out.
+/// All `.nos` files under `root`, sorted, without those in directories that
+/// belong to other tools.
 pub fn source_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     let (files, errors) = readable_source_files(root);
     match errors.into_iter().next() {
@@ -52,10 +52,19 @@ pub fn readable_source_files(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
 }
 
 /// Adds all `.nos` files under `dir` to `files`, in the order of the file system.
-pub(crate) fn visit_dirs(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+pub fn visit_dirs(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut errors = Vec::new();
     visit(dir, files, &mut errors);
     errors.into_iter().next().map_or(Ok(()), Err)
+}
+
+/// Whether a directory holds something else than the source files of a project:
+/// `.nostos` has packages and caches, `.git` the history, and `node_modules`
+/// packages for JavaScript. Tools such as Cargo mark a directory with files
+/// that they have built with a `CACHEDIR.TAG`.
+fn is_left_out(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name == "node_modules" || name.to_string_lossy().starts_with('.'))
+        || dir.join("CACHEDIR.TAG").is_file()
 }
 
 fn visit(dir: &Path, files: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
@@ -76,7 +85,7 @@ fn visit(dir: &Path, files: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
             }
         };
         if path.is_dir() {
-            if path.file_name().is_some_and(|name| name != ".nostos") {
+            if !is_left_out(&path) {
                 visit(&path, files, errors);
             }
         } else if path.extension().is_some_and(|ext| ext == "nos") {
@@ -107,6 +116,22 @@ mod tests {
             std::fs::write(path, "").unwrap();
         }
         let expected = vec![dir.path().join("math.nos"), dir.path().join("utils/math.nos")];
+        assert_eq!(source_files(dir.path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_directories_of_other_tools_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            ".git/a.nos", ".idea/a.nos", "node_modules/b/b.nos", "ext/target/debug/c.nos", "ext/target/CACHEDIR.TAG",
+            "target/d.nos", "ext/e.nos",
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        // Any other `target` is a directory like all others
+        let expected = vec![dir.path().join("ext/e.nos"), dir.path().join("target/d.nos")];
         assert_eq!(source_files(dir.path()).unwrap(), expected);
     }
 
