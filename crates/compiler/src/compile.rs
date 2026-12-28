@@ -1297,6 +1297,15 @@ pub struct Compiler {
     /// Self in such a body substitutes to this (qualified) type, which must
     /// stay accessible even though the body compiles in the TRAIT's module.
     allowed_self_type: Option<String>,
+    /// While compiling a dynamic (__dyn) variant of a generic trait impl:
+    /// trait-method calls on bound type params compile to runtime dispatch
+    /// instead of deferring to monomorphization.
+    pub(super) force_runtime_trait_dispatch: bool,
+    /// Keys inserted into `functions` only as RUNTIME dispatch targets
+    /// ("size/R" for CallByName overload resolution). Static overload
+    /// resolution must ignore them: they are per-impl aliases, and letting
+    /// them resolve statically binds one impl for every receiver.
+    pub(super) runtime_dispatch_alias_keys: std::collections::HashSet<String>,
     /// Span of the Call expression currently entering compile_call, so the
     /// callee's type params can be bound from the call's own HM-inferred type
     /// when the arguments bind nothing (return-position generics). Consumed
@@ -1895,6 +1904,8 @@ impl Compiler {
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
+            force_runtime_trait_dispatch: false,
+            runtime_dispatch_alias_keys: std::collections::HashSet::new(),
             pending_call_expr_span: None,
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             extra_type_errors: std::cell::RefCell::new(Vec::new()),
@@ -2674,6 +2685,8 @@ impl Compiler {
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
+            force_runtime_trait_dispatch: false,
+            runtime_dispatch_alias_keys: std::collections::HashSet::new(),
             pending_call_expr_span: None,
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             extra_type_errors: std::cell::RefCell::new(Vec::new()),
@@ -7285,7 +7298,10 @@ impl Compiler {
         // receive-bound message, say) can only be dispatched by runtime
         // type. A generic enclosing function instead defers, and is
         // recompiled with concrete types.
-        if self.current_function_name.is_some() && self.enclosing_can_defer_trait_method() {
+        if self.current_function_name.is_some()
+            && !self.force_runtime_trait_dispatch
+            && self.enclosing_can_defer_trait_method()
+        {
             return None;
         }
         if self.register_trait_dispatch_aliases(name) {
@@ -7312,14 +7328,23 @@ impl Compiler {
     /// suffix ("P1.Greet.hello/_"). Returns true when the method is a trait
     /// method with at least one impl (aliases registered or already present).
     fn register_trait_dispatch_aliases(&mut self, method_name: &str) -> bool {
-        let impls: Vec<(String, String)> = self.trait_impls.keys()
-            .filter(|(_, tr)| {
-                self.trait_defs.get(tr)
-                    .map(|td| td.methods.iter().any(|m| m.name == method_name))
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
+        // type_traits is populated at the START of an impl's compile (and by
+        // pre-registration), while trait_impls fills in at the END: an impl
+        // whose own body needs dispatch aliases must see itself and every
+        // impl compiled so far, so collect pairs from both.
+        let mut impls: Vec<(String, String)> = self.trait_impls.keys().cloned().collect();
+        for (ty, trs) in &self.type_traits {
+            for tr in trs {
+                if !impls.iter().any(|(t, r)| t == ty && r == tr) {
+                    impls.push((ty.clone(), tr.clone()));
+                }
+            }
+        }
+        impls.retain(|(_, tr)| {
+            self.trait_defs.get(tr)
+                .map(|td| td.methods.iter().any(|m| m.name == method_name))
+                .unwrap_or(false)
+        });
         let any = !impls.is_empty();
         for (type_name, trait_name) in impls {
             let impl_prefix = format!("{}.{}.{}/", type_name, trait_name, method_name);
@@ -7327,8 +7352,19 @@ impl Compiler {
             // impl ("...fmt__dflt1/A"): alias them too, so a dynamic call
             // that omits defaulted parameters still finds this impl.
             let shim_prefix = format!("{}.{}.{}__dflt", type_name, trait_name, method_name);
+            // Dynamic variants of generic (when-) impls, compiled next to the
+            // stub: THEY are the runtime-dispatch target, never the stub
+            // itself (a polymorphic stub has empty bytecode).
+            let dyn_prefix = format!("{}.{}.{}__dyn", type_name, trait_name, method_name);
             let found: Vec<(String, String)> = self.functions.keys()
-                .filter(|k| k.starts_with(&impl_prefix) || k.starts_with(&shim_prefix))
+                .filter(|k| (k.starts_with(&impl_prefix) || k.starts_with(&shim_prefix)
+                    || k.starts_with(&dyn_prefix))
+                    && !self.polymorphic_fns.contains(k.as_str())
+                    // A forward declaration or polymorphic stub has empty
+                    // bytecode: calling it panics. A later registration (after
+                    // the __dyn variant compiles) fills the alias instead.
+                    && self.functions.get(k.as_str())
+                        .is_some_and(|fv| !fv.code.code.is_empty()))
                 .filter_map(|k| {
                     let suffix = k.split_once('/').map(|(_, s)| s)?;
                     let mut parts = Self::split_type_args(suffix);
@@ -7343,6 +7379,7 @@ impl Compiler {
             for (impl_key, alias_key) in found {
                 if !self.functions.contains_key(&alias_key) {
                     if let Some(fv) = self.functions.get(&impl_key).cloned() {
+                        self.runtime_dispatch_alias_keys.insert(alias_key.clone());
                         self.functions.insert(alias_key.clone(), fv);
                         if !self.function_indices.contains_key(&alias_key) {
                             let idx = self.function_list.len() as u16;
@@ -9929,6 +9966,9 @@ impl Compiler {
 
         // Check compiled functions via prefix scan
         for (key, fn_info) in &self.functions {
+            if self.runtime_dispatch_alias_keys.contains(key.as_str()) {
+                continue;
+            }
             if let Some(suffix) = key.strip_prefix(&prefix) {
                 let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
                 if param_count == arity {
@@ -10628,6 +10668,7 @@ impl Compiler {
         // call flipped between the String and List overloads).
         if let Some(keys) = self.functions_by_base.get(base_name) {
             let mut matches: Vec<&String> = keys.iter()
+                .filter(|key| !self.runtime_dispatch_alias_keys.contains(key.as_str()))
                 .filter(|key| {
                     key.strip_prefix(&prefix).is_some_and(|suffix| {
                         let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
@@ -11155,7 +11196,8 @@ impl Compiler {
         // to different impl functions mean the method is ambiguous.
         let mut found: Option<(String, String)> = None;
         for type_name in self.type_traits.keys() {
-            if let Some(qualified) = self.find_trait_method(type_name, method_name) {
+            let q = self.find_trait_method(type_name, method_name);
+            if let Some(qualified) = q {
                 match &found {
                     Some((_, prev)) if prev == &qualified => {}
                     Some(_) => return None,
@@ -18189,6 +18231,34 @@ impl Compiler {
                         self.chunk.emit(Instruction::Call(dst, fn_reg, arg_regs.into()), line);
                         return Ok(dst);
                     }
+                }
+
+                // Receiver type COMPLETELY unknown to HM (no span entry at
+                // all, e.g. a receive-bound message in a plain function) and
+                // the method is a user trait method: the UFCS fallback below
+                // would statically pick SOME function named like the method
+                // (overload tiebreak), silently binding one impl for every
+                // runtime type. Mirror the type-variable ("?N") receiver arm:
+                // runtime dispatch when no monomorphization can ever help,
+                // defer to monomorphization otherwise.
+                if self.expr_type_info(obj).display_name().is_none()
+                    && self.is_known_trait_method(&method.node)
+                    && !self.is_ambiguous_builtin_method(&method.node)
+                    && !Self::is_generic_builtin_method(&method.node)
+                {
+                    if let Some(dispatch) = self.lambda_runtime_dispatch_name(&method.node) {
+                        let obj_reg = self.compile_expr_tail(obj, false)?;
+                        let mut arg_regs = vec![obj_reg];
+                        for arg in args {
+                            let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
+                            arg_regs.push(reg);
+                        }
+                        return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
+                    }
+                    return Err(CompileError::UnresolvedTraitMethod {
+                        method: method.node.clone(),
+                        span: method.span,
+                    });
                 }
 
                 // Regular UFCS method call: obj.method(args) -> method(obj, args)

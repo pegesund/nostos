@@ -1,0 +1,26 @@
+# expect: "4;3"
+# Runtime trait dispatch on a receive-bound value where ONE impl is a
+# when-impl on builtin List (a polymorphic stub): the dynamic call must
+# reach the __dyn variant compiled next to the stub, and the alias table
+# must never statically bind another impl or point at empty stub bytecode.
+trait Size
+    size(self) -> Int
+end
+type R = { n: Int }
+R: Size
+    size(self) = self.n
+end
+List: Size when a: Size
+    size(self) = self.fold(0, (acc, x) => acc + x.size())
+end
+meter(parent) = receive { m -> send(parent, m.size()) }
+main() = {
+    me = self()
+    w1 = spawn(() => meter(me))
+    send(w1, R(4))
+    a = receive { x -> x }
+    w2 = spawn(() => meter(me))
+    send(w2, [R(1), R(2)])
+    b = receive { x -> x }
+    show(a) ++ ";" ++ show(b)
+}

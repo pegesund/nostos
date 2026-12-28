@@ -1516,6 +1516,43 @@ impl Compiler {
                 }
             }
 
+            // Dynamic variant of a GENERIC (when-) impl method, for runtime
+            // trait dispatch: the generic form compiles to a polymorphic stub
+            // that only monomorphization can call, so a dynamically dispatched
+            // call ("size/List" from a receive-bound list) had no target. The
+            // __dyn variant compiles the same body with no declared type
+            // params and force_runtime_trait_dispatch on, so trait-method
+            // calls on the (now unknown) element types bind by runtime type.
+            // If the body genuinely needs concrete types the variant fails to
+            // compile and is skipped: dynamic dispatch then misses this impl,
+            // which is the pre-existing behavior.
+            if !modified_def.type_params.is_empty() && modified_def.clauses.len() == 1 {
+                let mut dyn_def = modified_def.clone();
+                dyn_def.name = nostos_syntax::Spanned::new(
+                    format!("{}__dyn", qualified_method_name),
+                    modified_def.name.span);
+                for tp in &modified_def.type_params {
+                    dyn_def.outer_type_params.insert(tp.name.node.clone(), tp.name.node.clone());
+                }
+                dyn_def.type_params = vec![];
+                let saved_force = self.force_runtime_trait_dispatch;
+                self.force_runtime_trait_dispatch = true;
+                self.fn_name_already_qualified = true;
+                let dyn_result = self.compile_fn_def(&dyn_def);
+                self.fn_name_already_qualified = false;
+                self.force_runtime_trait_dispatch = saved_force;
+                if let Err(_e) = dyn_result {
+                    // Clean up any partial registration under the __dyn name.
+                    let dyn_prefix = format!("{}__dyn", qualified_method_name);
+                    let partial: Vec<String> = self.functions.keys()
+                        .filter(|k| k.starts_with(&dyn_prefix))
+                        .cloned().collect();
+                    for k in partial {
+                        self.functions.remove(&k);
+                    }
+                }
+            }
+
             // Register {Type}.{Method} alias so HM inference can find trait methods
             // E.g., "Builder.Config.Builder.Configurable.withPort" → "Builder.Config.withPort"
             let type_method_alias = format!("{}.{}", qualified_type_name, method_name);
