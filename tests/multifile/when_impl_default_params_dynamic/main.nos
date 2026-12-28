@@ -1,0 +1,16 @@
+# expect: "3;15"
+# A cross-module when-impl on builtin List with a DEFAULT parameter:
+# the __dyn variant and its reduced-arity wrapper must compile (the
+# visibility check must recognize "t.List.t.Size" as a type.trait path
+# under either qualification), and the VM's trait-path dispatch must
+# find the __dyn/__dflt companions even when compile-time aliases are
+# absent (project-cache load).
+use t.{Size, R}
+meter(parent) = receive { m -> send(parent, m.size()) }
+main() = {
+    me = self()
+    w = spawn(() => meter(me))
+    send(w, [R(1), R(2)])
+    a = receive { x -> x }
+    show(a) ++ ";" ++ show(R(5).size(3))
+}

@@ -844,18 +844,35 @@ impl AsyncProcess {
         // match on the ".<method>/" form, requiring the receiver's base type to
         // appear as a segment of the key's type-and-trait path.
         if matches.is_empty() && !func_name.contains('.') && !type_parts.is_empty() {
-            let dotted = format!(".{}/", func_name);
             let recv_base = type_parts[0].split('[').next().unwrap_or("").trim();
             let recv_last = recv_base.rsplit('.').next().unwrap_or(recv_base);
             matches = funcs.keys()
                 .filter(|key| {
                     let Some(slash) = key.find('/') else { return false };
                     let (name_part, sig) = key.split_at(slash);
-                    if !name_part.ends_with(&dotted[..dotted.len() - 1]) {
+                    // Accept the plain method name and its compiler-generated
+                    // companions: "__dyn" (dynamic variant of a generic impl)
+                    // and "__dflt<N>" (reduced-arity default-filling wrapper),
+                    // possibly combined ("...size__dyn__dflt1"). A polymorphic
+                    // stub has empty bytecode and is filtered out below, so
+                    // the __dyn variant is what a generic impl resolves to.
+                    let mut method_end = name_part;
+                    if let Some(pos) = method_end.find("__dflt") {
+                        if method_end[pos + 6..].chars().all(|c| c.is_ascii_digit()) {
+                            method_end = &method_end[..pos];
+                        }
+                    }
+                    if let Some(stripped) = method_end.strip_suffix("__dyn") {
+                        method_end = stripped;
+                    }
+                    if !method_end.ends_with(&format!(".{}", func_name)) {
+                        return false;
+                    }
+                    if funcs.get(key.as_str()).is_some_and(|f| f.code.code.is_empty()) {
                         return false;
                     }
                     // The implementing type must occur on the path.
-                    let impl_path = &name_part[..name_part.len() - func_name.len() - 1];
+                    let impl_path = &method_end[..method_end.len() - func_name.len() - 1];
                     if !impl_path.split('.').any(|seg| {
                         let seg_base = seg.split('[').next().unwrap_or(seg);
                         seg_base == recv_last

@@ -482,6 +482,72 @@ impl Compiler {
             .collect()
     }
 
+    /// Reduced-arity wrappers for runtime trait dispatch. Dynamic dispatch
+    /// (CallByName "fmt" resolved as "fmt/A" from runtime arg types) matches
+    /// impls by exact arity, so a method with default parameters is invisible
+    /// to a dynamic call that omits them. For each arity that leaves out only
+    /// defaulted parameters, compile a wrapper that calls `callee` normally;
+    /// ordinary call compilation inside it fills the impl's own defaults.
+    /// register_trait_dispatch_aliases finds the wrappers by the "__dflt"
+    /// marker in their name.
+    fn compile_reduced_arity_wrappers(&mut self, def: &FnDef, callee: &str) -> Result<(), CompileError> {
+        if def.clauses.len() != 1 {
+            return Ok(());
+        }
+        let params = def.clauses[0].params.clone();
+        let full = params.len();
+        let required = params.iter().take_while(|p| p.default.is_none()).count();
+        let simple = params.iter()
+            .all(|p| matches!(p.pattern, nostos_syntax::ast::Pattern::Var(_)));
+        if !simple || required >= full {
+            return Ok(());
+        }
+        for arity in required..full {
+            if params[arity..].iter().any(|p| p.default.is_none()) {
+                continue;
+            }
+            let span = def.span;
+            let args: Vec<nostos_syntax::ast::CallArg> = params[..arity].iter().map(|p| {
+                let ident = match &p.pattern {
+                    nostos_syntax::ast::Pattern::Var(id) => id.clone(),
+                    _ => unreachable!(),
+                };
+                nostos_syntax::ast::CallArg::Positional(Expr::Var(ident))
+            }).collect();
+            let callee_ident = nostos_syntax::Spanned::new(callee.to_string(), def.name.span);
+            let body = Expr::Call(Box::new(Expr::Var(callee_ident)), vec![], args, span);
+            let shim_params: Vec<nostos_syntax::ast::FnParam> = params[..arity].iter().map(|p| {
+                let mut p = p.clone();
+                p.default = None;
+                p
+            }).collect();
+            let shim_def = FnDef {
+                visibility: Visibility::Public,
+                doc: None,
+                decorators: vec![],
+                name: nostos_syntax::Spanned::new(
+                    format!("{}__dflt{}", callee, arity),
+                    def.name.span),
+                type_params: vec![],
+                outer_type_params: def.outer_type_params.clone(),
+                clauses: vec![nostos_syntax::ast::FnClause {
+                    params: shim_params,
+                    guard: None,
+                    return_type: def.clauses[0].return_type.clone(),
+                    body,
+                    span,
+                }],
+                is_template: false,
+                span,
+            };
+            self.fn_name_already_qualified = true;
+            let shim_result = self.compile_fn_def(&shim_def);
+            self.fn_name_already_qualified = false;
+            shim_result?;
+        }
+        Ok(())
+    }
+
     pub(super) fn compile_trait_impl_inner(&mut self, impl_def: &TraitImpl, register_only: bool) -> Result<(), CompileError> {
         let source_impl = impl_def;
         let (lettered_impl, letters) = self.with_type_param_letters(source_impl);
@@ -1462,58 +1528,8 @@ impl Compiler {
             // call compilation inside it fills this impl's own defaults.
             // register_trait_dispatch_aliases finds the wrappers by the
             // "__dflt" marker. Generic impls compile to stubs and are skipped.
-            if modified_def.type_params.is_empty() && modified_def.clauses.len() == 1 {
-                let params = modified_def.clauses[0].params.clone();
-                let full = params.len();
-                let required = params.iter().take_while(|p| p.default.is_none()).count();
-                let simple = params.iter()
-                    .all(|p| matches!(p.pattern, nostos_syntax::ast::Pattern::Var(_)));
-                if simple && required < full {
-                    for arity in required..full {
-                        if params[arity..].iter().any(|p| p.default.is_none()) {
-                            continue;
-                        }
-                        let span = modified_def.span;
-                        let args: Vec<nostos_syntax::ast::CallArg> = params[..arity].iter().map(|p| {
-                            let ident = match &p.pattern {
-                                nostos_syntax::ast::Pattern::Var(id) => id.clone(),
-                                _ => unreachable!(),
-                            };
-                            nostos_syntax::ast::CallArg::Positional(Expr::Var(ident))
-                        }).collect();
-                        let callee = nostos_syntax::Spanned::new(
-                            qualified_method_name.clone(), modified_def.name.span);
-                        let body = Expr::Call(Box::new(Expr::Var(callee)), vec![], args, span);
-                        let shim_params: Vec<nostos_syntax::ast::FnParam> = params[..arity].iter().map(|p| {
-                            let mut p = p.clone();
-                            p.default = None;
-                            p
-                        }).collect();
-                        let shim_def = FnDef {
-                            visibility: Visibility::Public,
-                            doc: None,
-                            decorators: vec![],
-                            name: nostos_syntax::Spanned::new(
-                                format!("{}__dflt{}", qualified_method_name, arity),
-                                modified_def.name.span),
-                            type_params: vec![],
-                            outer_type_params: Default::default(),
-                            clauses: vec![nostos_syntax::ast::FnClause {
-                                params: shim_params,
-                                guard: None,
-                                return_type: modified_def.clauses[0].return_type.clone(),
-                                body,
-                                span,
-                            }],
-                            is_template: false,
-                            span,
-                        };
-                        self.fn_name_already_qualified = true;
-                        let shim_result = self.compile_fn_def(&shim_def);
-                        self.fn_name_already_qualified = false;
-                        shim_result?;
-                    }
-                }
+            if modified_def.type_params.is_empty() && impl_type_param_names.is_empty() {
+                self.compile_reduced_arity_wrappers(&modified_def, &qualified_method_name)?;
             }
 
             // Dynamic variant of a GENERIC (when-) impl method, for runtime
@@ -1541,14 +1557,22 @@ impl Compiler {
                 let dyn_result = self.compile_fn_def(&dyn_def);
                 self.fn_name_already_qualified = false;
                 self.force_runtime_trait_dispatch = saved_force;
-                if let Err(_e) = dyn_result {
-                    // Clean up any partial registration under the __dyn name.
-                    let dyn_prefix = format!("{}__dyn", qualified_method_name);
-                    let partial: Vec<String> = self.functions.keys()
-                        .filter(|k| k.starts_with(&dyn_prefix))
-                        .cloned().collect();
-                    for k in partial {
-                        self.functions.remove(&k);
+                match dyn_result {
+                    Err(_e) => {
+                        // Clean up any partial registration under the __dyn name.
+                        let dyn_prefix = format!("{}__dyn", qualified_method_name);
+                        let partial: Vec<String> = self.functions.keys()
+                            .filter(|k| k.starts_with(&dyn_prefix))
+                            .cloned().collect();
+                        for k in partial {
+                            self.functions.remove(&k);
+                        }
+                    }
+                    Ok(()) => {
+                        // Default parameters need reduced-arity wrappers for
+                        // the dynamic variant too (a dynamic call omits them).
+                        let dyn_name = format!("{}__dyn", qualified_method_name);
+                        let _ = self.compile_reduced_arity_wrappers(&dyn_def, &dyn_name);
                     }
                 }
             }

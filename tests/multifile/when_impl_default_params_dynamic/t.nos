@@ -1,0 +1,10 @@
+pub trait Size
+    size(self, scale: Int = 1) -> Int
+end
+pub type R = { n: Int }
+R: Size
+    size(self, scale = 1) = self.n * scale
+end
+List: Size when a: Size
+    size(self, scale = 1) = self.fold(0, (acc, x) => acc + x.size()) * scale
+end

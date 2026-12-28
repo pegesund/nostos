@@ -7347,18 +7347,27 @@ impl Compiler {
         });
         let any = !impls.is_empty();
         for (type_name, trait_name) in impls {
-            let impl_prefix = format!("{}.{}.{}/", type_name, trait_name, method_name);
-            // Reduced-arity default-filling wrappers, compiled next to the
-            // impl ("...fmt__dflt1/A"): alias them too, so a dynamic call
-            // that omits defaulted parameters still finds this impl.
-            let shim_prefix = format!("{}.{}.{}__dflt", type_name, trait_name, method_name);
-            // Dynamic variants of generic (when-) impls, compiled next to the
-            // stub: THEY are the runtime-dispatch target, never the stub
-            // itself (a polymorphic stub has empty bytecode).
-            let dyn_prefix = format!("{}.{}.{}__dyn", type_name, trait_name, method_name);
+            // The function key's qualification can differ from the
+            // type_traits/trait_impls key (a when-impl on builtin List
+            // registers the pair under "List" while the functions are keyed
+            // "t.List.t.Size.size/..."), so resolve the actual base through
+            // find_trait_method, which handles qualification both ways.
+            let mut bases = vec![format!("{}.{}.{}", type_name, trait_name, method_name)];
+            if let Some(resolved) = self.find_trait_method(&type_name, method_name) {
+                if !bases.contains(&resolved) {
+                    bases.push(resolved);
+                }
+            }
+            // Three key shapes per base: the impl itself, reduced-arity
+            // default-filling wrappers ("...fmt__dflt1/A"), and dynamic
+            // variants of generic (when-) impls ("...size__dyn/..."), which
+            // are the runtime-dispatch target in place of the impl's
+            // polymorphic stub (a stub has empty bytecode).
+            let prefixes: Vec<String> = bases.iter().flat_map(|b| {
+                [format!("{}/", b), format!("{}__dflt", b), format!("{}__dyn", b)]
+            }).collect();
             let found: Vec<(String, String)> = self.functions.keys()
-                .filter(|k| (k.starts_with(&impl_prefix) || k.starts_with(&shim_prefix)
-                    || k.starts_with(&dyn_prefix))
+                .filter(|k| prefixes.iter().any(|p| k.starts_with(p.as_str()))
                     && !self.polymorphic_fns.contains(k.as_str())
                     // A forward declaration or polymorphic stub has empty
                     // bytecode: calling it panics. A later registration (after
@@ -27501,8 +27510,15 @@ impl Compiler {
                 // type_traits is registered BEFORE an impl's methods compile,
                 // so default-method bodies (Self.mk inside the same impl) see
                 // the pair even while trait_impls is not yet populated.
+                // type_traits/trait_impls may key the type under either its
+                // qualified or unqualified spelling (a when-impl on builtin
+                // List registers "List" while the function key carries
+                // "t.List"), so also try the last segment.
+                let type_last = type_name.rsplit('.').next().unwrap_or(&type_name).to_string();
                 if self.trait_impls.contains_key(&(type_name.clone(), trait_name.clone()))
                     || self.type_traits.get(&type_name).is_some_and(|ts| ts.contains(&trait_name))
+                    || self.trait_impls.contains_key(&(type_last.clone(), trait_name.clone()))
+                    || self.type_traits.get(&type_last).is_some_and(|ts| ts.contains(&trait_name))
                 {
                     // This is a trait method call, allow it
                     return Ok(());
