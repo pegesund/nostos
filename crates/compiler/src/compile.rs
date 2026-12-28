@@ -7189,7 +7189,10 @@ impl Compiler {
     /// produced a hard "cannot resolve trait method" error: ANY builtin-table
     /// method is worth dispatching at runtime there.
     fn runtime_method_dispatch_name_broad(&self, method: &str) -> Option<String> {
-        if BUILTIN_METHODS.keys().any(|(_, m)| *m == method) {
+        if BUILTIN_METHODS.keys().any(|(_, m)| *m == method)
+            || OPTION_METHODS.contains_key(method)
+            || RESULT_METHODS.contains_key(method)
+        {
             Some(format!("__dispatch_method:{}", method))
         } else {
             self.runtime_method_dispatch_name(method)
@@ -11352,6 +11355,13 @@ impl Compiler {
         }
         if self.find_all_function_arities(&format!("stdlib.string.{}", method)).is_some() {
             kinds.insert("String");
+        }
+        // Option/Result "methods" are stdlib-function aliases: distinct kinds.
+        if OPTION_METHODS.contains_key(method) {
+            kinds.insert("Option");
+        }
+        if RESULT_METHODS.contains_key(method) {
+            kinds.insert("Result");
         }
         kinds.len() >= 2
     }

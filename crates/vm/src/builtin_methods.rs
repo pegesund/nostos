@@ -119,3 +119,33 @@ pub static BUILTIN_METHODS: LazyLock<HashMap<(&'static str, &'static str), &'sta
     ];
     entries.iter().map(|&(ty, meth, func)| ((ty, meth), func)).collect()
 });
+
+/// Variant-backed families whose "methods" are stdlib functions: Option and
+/// Result. Keyed on the SHORT type name; the targets are fully qualified
+/// stdlib functions the VM frame-pushes.
+pub static VARIANT_FAMILY_METHODS: LazyLock<HashMap<(&'static str, &'static str), &'static str>> = LazyLock::new(|| {
+    let entries: &[(&str, &str, &str)] = &[
+        ("Option", "map", "stdlib.list.optMap"),
+        ("Option", "flatMap", "stdlib.list.optFlatMap"),
+        ("Option", "unwrap", "stdlib.list.optUnwrap"),
+        ("Option", "unwrapOr", "stdlib.list.optUnwrapOr"),
+        ("Option", "isSome", "stdlib.list.optIsSome"),
+        ("Option", "isNone", "stdlib.list.optIsNone"),
+        ("Option", "getOrElse", "stdlib.list.optGetOrElse"),
+        ("Option", "filter", "stdlib.list.optFilter"),
+        ("Option", "toList", "stdlib.list.optToList"),
+        ("Option", "okOr", "stdlib.list.optOkOr"),
+        ("Result", "map", "stdlib.list.resMap"),
+        ("Result", "mapErr", "stdlib.list.resMapErr"),
+        ("Result", "flatMap", "stdlib.list.resFlatMap"),
+        ("Result", "unwrap", "stdlib.list.resUnwrap"),
+        ("Result", "unwrapOr", "stdlib.list.resUnwrapOr"),
+        ("Result", "isOk", "stdlib.list.resIsOk"),
+        ("Result", "isErr", "stdlib.list.resIsErr"),
+        ("Result", "unwrapErr", "stdlib.list.resUnwrapErr"),
+        ("Result", "toOption", "stdlib.list.resToOption"),
+        ("Result", "ok", "stdlib.list.resOk"),
+        ("Result", "err", "stdlib.list.resErr"),
+    ];
+    entries.iter().map(|&(ty, meth, func)| ((ty, meth), func)).collect()
+});

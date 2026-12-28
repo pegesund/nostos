@@ -119,7 +119,9 @@ use std::sync::LazyLock;
 /// methods shared with Option/Result (map, flatMap).
 static EXCLUSIVE_LIST_METHODS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     HashSet::from([
-        "filter", "fold", "any", "all", "find",
+        // "filter" is NOT here: Option has filter (optFilter), so it does not
+        // uniquely identify a List receiver (same disease as Map's toList).
+        "fold", "any", "all", "find",
         "sort", "sortBy", "head", "tail", "init", "last",
         "sum", "product", "zip", "unzip",
         "unique", "flatten", "position",

@@ -1,0 +1,21 @@
+# expect: "Some(5);Some(10);5;Ok(10);Err(9);[4, 6]"
+# Option/Result methods on receive-bound (runtime-typed) receivers must
+# dispatch to the opt*/res* stdlib functions, not the List versions
+# (filter/map used to run stdlib.list.filterAcc on a variant and panic;
+# unwrapOr was a hard compile error). Lists through the same dispatcher
+# still get the list functions.
+main() = {
+    send(self(), Some(5))
+    a = receive { o -> show(o.filter(x => x > 3)) }
+    send(self(), Some(5))
+    b = receive { o -> show(o.map(x => x * 2)) }
+    send(self(), Some(5))
+    c = receive { o -> show(o.unwrapOr(0)) }
+    send(self(), Ok(5))
+    d = receive { r -> show(r.map(x => x * 2)) }
+    send(self(), Err(9))
+    e = receive { r -> show(r.mapErr(x => x)) }
+    send(self(), [1, 2, 3])
+    f = receive { xs -> show(xs.map(x => x * 2).filter(x => x > 2)) }
+    a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e ++ ";" ++ f
+}

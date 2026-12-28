@@ -4396,7 +4396,8 @@ impl AsyncProcess {
                             .map(|v| v.type_name.to_string()).unwrap_or_else(|| "Variant".into()),
                         other => other.type_name(&self.heap).to_string(),
                     };
-                    let family: &str = match family_full.as_str() {
+                    let family_short = family_full.rsplit('.').next().unwrap_or(&family_full).to_string();
+                    let family: &str = match family_short.as_str() {
                         "Int64List" => "List",
                         other => other,
                     };
@@ -4420,6 +4421,21 @@ impl AsyncProcess {
                     }
                     // Shared builtin table: "Int64" also answers for "Int",
                     // "Float64" for "Float" (nostos-level names).
+                    // Option/Result "methods" are stdlib functions.
+                    if routed.is_none() {
+                        if let Some(target) = crate::builtin_methods::VARIANT_FAMILY_METHODS
+                            .get(&(family, m.as_str())).copied()
+                        {
+                            let funcs = self.shared.functions.read().unwrap();
+                            let prefix = format!("{}/", target);
+                            routed = funcs.get(target).cloned().filter(|f| !f.code.code.is_empty())
+                                .or_else(|| funcs.iter()
+                                    .find(|(k, f)| k.starts_with(&prefix)
+                                        && !f.code.code.is_empty()
+                                        && f.arity == args.len())
+                                    .map(|(_, f)| f.clone()));
+                        }
+                    }
                     if routed.is_none() {
                         let table = &crate::builtin_methods::BUILTIN_METHODS;
                         let target = table.get(&(family, m.as_str())).copied()
