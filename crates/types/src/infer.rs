@@ -5658,6 +5658,44 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// The arity error for a fully qualified call whose function exists only
+    /// at other arities. `None` when the name is unknown here (some other
+    /// resolution may still apply) or when an overload accepts the call.
+    fn qualified_arity_error(&mut self, qualified_name: &str, found: usize, call_span: Option<Span>) -> Option<TypeError> {
+        // A base that names a TYPE is a method call on a constructor
+        // (P1.name() with implicit self), not a module-qualified call:
+        // its arity bookkeeping is handled by trait dispatch.
+        let base = qualified_name.rsplit_once('.').map(|(b, _)| b)?;
+        let base_type = base.rsplit('.').next().unwrap_or(base);
+        if self.env.types.contains_key(base) || self.env.types.contains_key(base_type) {
+            return None;
+        }
+        let keys = self.env.functions_by_base.get(qualified_name)?.clone();
+        let mut best: Option<usize> = None;
+        let mut any = false;
+        for key in &keys {
+            if let Some(ft) = self.env.functions.get(key) {
+                any = true;
+                let max = ft.params.len();
+                let min = ft.required_params.unwrap_or(max);
+                if found >= min && found <= max {
+                    return None;
+                }
+                let cand = if found < min { min } else { max };
+                best = Some(match best {
+                    Some(b) if b.abs_diff(found) <= cand.abs_diff(found) => b,
+                    _ => cand,
+                });
+            }
+        }
+        if !any {
+            return None;
+        }
+        let expected = best?;
+        self.mark_error_span(call_span);
+        Some(TypeError::ArityMismatch { expected, found })
+    }
+
     fn method_arity_impossible(&self, method: &str, provided: usize, call_span: Span) -> Option<usize> {
         if self.method_calls_with_local_name.contains(&call_span) || self.env.lookup(method).is_some() {
             return None;
@@ -9264,6 +9302,11 @@ impl<'a> InferCtx<'a> {
                         // Clone to avoid borrow issues
                         let overloads: Vec<FunctionType> = self.env.lookup_all_functions_with_arity(&qualified_name, args.len())
                             .into_iter().cloned().collect();
+                        if overloads.is_empty() {
+                            if let Some(e) = self.qualified_arity_error(&qualified_name, args.len(), Some(*call_span)) {
+                                return Err(e);
+                            }
+                        }
                         if !overloads.is_empty() {
                             // Find best overload index first to avoid borrow issues
                             // Even with named args, use positional args for first-arg disambiguation
@@ -10553,6 +10596,11 @@ impl<'a> InferCtx<'a> {
                         // keys always include the arity suffix.
                         let overloads: Vec<FunctionType> = self.env.lookup_all_functions_with_arity(&qualified_name, args.len())
                             .into_iter().cloned().collect();
+                        if overloads.is_empty() {
+                            if let Some(e) = self.qualified_arity_error(&qualified_name, args.len(), Some(*call_span)) {
+                                return Err(e);
+                            }
+                        }
                         if let Some(fn_type) = overloads.into_iter().next() {
                             // Found the function - infer argument types and unify
                             let has_named_args = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
@@ -10726,6 +10774,11 @@ impl<'a> InferCtx<'a> {
                     let qualified_name = format!("{}.{}", receiver_base, method.node);
                     let overloads: Vec<FunctionType> = self.env.lookup_all_functions_with_arity(&qualified_name, args.len())
                         .into_iter().cloned().collect();
+                    if overloads.is_empty() {
+                        if let Some(e) = self.qualified_arity_error(&qualified_name, args.len(), Some(*call_span)) {
+                            return Err(e);
+                        }
+                    }
                     if let Some(fn_type) = overloads.into_iter().next() {
                         let has_named_args = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
                         let mut arg_types = Vec::new();

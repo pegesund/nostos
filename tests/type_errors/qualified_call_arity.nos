@@ -1,0 +1,6 @@
+# expect_error: Wrong number of arguments
+
+# A fully qualified call with the wrong number of arguments is a compile
+# error (it used to run with an unset parameter register).
+
+main() = println(stdlib.list.take([1, 2]).show())

@@ -1,0 +1,16 @@
+# expect: 99;n=5;Disp{show: <function <lambda>>}
+
+# A zero-arg fn field named like an ambiguous builtin (get) dispatches to the
+# field on an unknown receiver, since no builtin get takes just a receiver.
+# A field named like a generic builtin (show) wins only at its own arity;
+# at other arities the builtin keeps the call.
+
+type Lazy = { get: () -> Int }
+type Disp = { show: Int -> String }
+
+pull(l) = l.get()
+
+main() = {
+    d = Disp(show: x => "n=${x}")
+    println("${pull(Lazy(get: () => 99))};${d.show(5)};${d.show()}")
+}

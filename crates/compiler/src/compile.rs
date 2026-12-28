@@ -11458,6 +11458,27 @@ impl Compiler {
     /// Methods that don't have an unqualified version (like `insert`, `remove`)
     /// are NOT included because the UFCS fallback would fail and the existing
     /// error handler already triggers monomorphization for those.
+    /// Whether any builtin/stdlib method candidate with this name can take
+    /// a call with `total_args` arguments (receiver included). When none can,
+    /// the name's ambiguity is moot for this call: no builtin will ever be
+    /// dispatched to, so other interpretations (a fn-typed field) may run.
+    fn some_builtin_method_accepts(&self, method: &str, total_args: usize) -> bool {
+        if self.cached_builtin_signatures.iter().any(|&(name, _, ref ft)| {
+            name == method && ft.params.len() == total_args
+        }) {
+            return true;
+        }
+        for prefix in ["stdlib.list", "stdlib.string"] {
+            if let Some(arities) = self.find_all_function_arities(&format!("{}.{}", prefix, method)) {
+                if arities.contains(&total_args) {
+                    return true;
+                }
+            }
+        }
+        // Option/Result aliases map to stdlib functions; stay conservative.
+        OPTION_METHODS.contains_key(method) || RESULT_METHODS.contains_key(method)
+    }
+
     fn is_ambiguous_builtin_method(&self, method: &str) -> bool {
         // Derived from the actual dispatch candidates instead of a hardcoded
         // name list (issue #55: `remove` exists on Map, Set AND as
@@ -18427,7 +18448,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                             if let nostos_syntax::ast::TypeBody::Record(fields) = &type_def.body {
                                 fields.iter().enumerate().find_map(|(idx, f)| {
                                     if f.name.node == method.node
-                                        && matches!(f.ty, nostos_syntax::ast::TypeExpr::Function(_, _))
+                                        && matches!(&f.ty,
+                                            nostos_syntax::ast::TypeExpr::Function(params, _)
+                                                if params.len() == args.len())
                                     {
                                         Some(idx)
                                     } else {
@@ -18449,7 +18472,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                                                 return None;
                                             }
                                             match &f.ty {
-                                                nostos_syntax::ast::TypeExpr::Function(params, _) => {
+                                                nostos_syntax::ast::TypeExpr::Function(params, _)
+                                                    if params.len() == args.len() =>
+                                                {
                                                     Some((idx, params.len()))
                                                 }
                                                 _ => None,
@@ -18533,7 +18558,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                 if self.expr_type_info(obj).display_name().is_none()
                     && !self.enclosing_can_defer_trait_method()
                     && !self.is_known_trait_method(&method.node)
-                    && !self.is_ambiguous_builtin_method(&method.node)
+                    && (!self.is_ambiguous_builtin_method(&method.node)
+                        || !self.some_builtin_method_accepts(&method.node, args.len() + 1))
                     && !Self::is_generic_builtin_method(&method.node)
                     && self.any_type_has_fn_field(&method.node, args.len())
                 {
@@ -18698,6 +18724,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                 } else {
                     func_expr
                 };
+                let ufcs_code_start = self.chunk.code.len();
+                let ufcs_lines_start = self.chunk.lines.len();
                 match self.compile_call_skipping_variable(&func_expr, &[], &all_args, is_tail, skip_variable) {
                     Ok(r) => {
                         // For shared methods (map/flatMap) that exist on List, Option, and Result:
@@ -18792,6 +18820,29 @@ return Err(CompileError::UnresolvedTraitMethod {
                         }
 
                         Ok(r)
+                    }
+                    Err(CompileError::ArityMismatch { name, expected, found, span, signature })
+                        if self.expr_type_info(obj).display_name().is_none()
+                            && self.any_type_has_fn_field(&method.node, args.len()) =>
+                    {
+                        // No overload of the UFCS function takes this call, but
+                        // some known type carries a function-typed field with
+                        // this name and arity: a method call on an unknown
+                        // receiver defers to runtime dispatch, whose field
+                        // fallback checks the actual value.
+                        let _ = (name, expected, found, span, signature);
+                        self.chunk.code.truncate(ufcs_code_start);
+                        self.chunk.lines.truncate(ufcs_lines_start);
+                        let obj_reg = self.compile_expr_tail(obj, false)?;
+                        let mut arg_regs = vec![obj_reg];
+                        for arg in args {
+                            let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
+                            arg_regs.push(reg);
+                        }
+                        let dispatch = format!("__dispatch_method:{}", method.node);
+                        let dst = self.alloc_reg();
+                        self.emit_call_native(dst, &dispatch, arg_regs.into(), line);
+                        Ok(dst)
                     }
                     Err(nested @ (CompileError::UnknownVariable { .. } | CompileError::UnknownFunction { .. })) => {
                         let (name, span) = match &nested {
