@@ -1,0 +1,18 @@
+# expect: "P<1>,P<2>;P<3>|P<4>;a-b;1-2"
+# join is declared Show a => [a] -> String -> String, so elements with a
+# user Show impl must join through that impl (the native used to format
+# them structurally: "P(1)" instead of "P<1>"), both with a statically
+# typed receiver and a receive-bound one. Plain string/int joins keep the
+# native fast path.
+type P = P { x: Int }
+
+P: Show
+    show(self) = "P<" ++ show(self.x) ++ ">"
+end
+
+main() = {
+    a = [P(x: 1), P(x: 2)].join(",")
+    send(self(), [P(x: 3), P(x: 4)])
+    b = receive { xs -> xs.join("|") }
+    a ++ ";" ++ b ++ ";" ++ ["a", "b"].join("-") ++ ";" ++ [1, 2].join("-")
+}

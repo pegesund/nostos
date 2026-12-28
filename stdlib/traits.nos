@@ -139,6 +139,13 @@ pub eqDynMap(a, b) -> Bool =
 
 # Dynamic list membership for unknown-typed receivers: == is the generic
 # Eq instruction, which follows user Eq impls at any depth.
+joinDynStrs(xs) -> List[String] = match xs {
+    [] -> []
+    [x | rest] -> [show(x) | joinDynStrs(rest)]
+}
+
+pub joinDyn(xs, sep: String) -> String = joinDynStrs(xs).join(sep)
+
 pub containsDyn(xs, x) -> Bool = match xs {
     [] -> false
     [y | ys] -> x == y || containsDyn(ys, x)

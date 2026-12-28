@@ -213,6 +213,8 @@ pub struct AsyncSharedState {
     /// its List arm must honor user Eq impls, which a native cannot, so the
     /// execute loop reroutes that case to the stdlib containsDyn walker.
     pub dispatch_contains_native_idx: std::sync::atomic::AtomicU16,
+    /// Index of the "String.join" native in natives_vec (u16::MAX = unset).
+    pub string_join_native_idx: std::sync::atomic::AtomicU16,
     /// Index of the native "show" function in natives_vec.
     /// Used in the execute loop to detect when show needs dynamic dispatch.
     pub show_native_idx: std::sync::atomic::AtomicU16,
@@ -778,6 +780,22 @@ impl AsyncProcess {
             None => GcValue::List(crate::gc::GcList::from_vec(fields)),
         };
         Some((idx, ctor_val, fields_val))
+    }
+
+    /// join on a list whose elements carry a user Show impl must use that
+    /// impl (join is declared `Show a =>`); the native can only format
+    /// structurally. Returns the stdlib joinDyn walker when needed.
+    fn join_dyn_reroute(&self, recv: &GcValue) -> Option<Arc<FunctionValue>> {
+        if !matches!(recv, GcValue::List(_)) {
+            return None;
+        }
+        let impls = self.shared.show_impls.read().unwrap();
+        if impls.is_empty() || !self.value_contains_user_show(recv, &impls, 0) {
+            return None;
+        }
+        let fn_idx = impls.get("__dynJoin").copied()?;
+        drop(impls);
+        self.shared.function_list.read().unwrap().get(fn_idx as usize).cloned()
     }
 
     /// If `arg_val` is a container holding user-Show records/variants, return
@@ -4404,6 +4422,12 @@ impl AsyncProcess {
                     // contains on a List with user-Eq-bearing values must follow
                     // the user impl: reroute to the stdlib containsDyn walker.
                     let mut routed: Option<Arc<FunctionValue>> = None;
+                    if family == "List" && m == "join" && args.len() == 2 {
+                        let recv_v = reg!(args[0]);
+                        if let Some(f) = self.join_dyn_reroute(&recv_v) {
+                            routed = Some(f);
+                        }
+                    }
                     if family == "List" && m == "contains" && args.len() == 2 {
                         let needle = reg!(args[1]);
                         let needs_user_eq = {
@@ -4596,6 +4620,24 @@ impl AsyncProcess {
                         }
                     }
                 }
+                // join must follow user Show impls on elements.
+                if name == "String.join" && args.len() == 2 {
+                    let recv = reg!(args[0]);
+                    if let Some(func) = self.join_dyn_reroute(&recv) {
+                        let sep = reg!(args[1]);
+                        let mut registers = self.alloc_registers(func.code.register_count);
+                        registers[0] = recv;
+                        registers[1] = sep;
+                        self.frames.push(crate::process::CallFrame {
+                            function: func,
+                            ip: 0,
+                            registers,
+                            captures: Arc::from([] as [GcValue; 0]),
+                            return_reg: Some(*dst),
+                        });
+                        return Ok(StepResult::Continue);
+                    }
+                }
                 // Special dynamic dispatch for "show" and "toString": if arg is a variant/record
                 // with a user-defined Show impl, call that function instead of the native show.
                 if (name == "show" || name == "toString") && args.len() == 1 {
@@ -4730,6 +4772,26 @@ impl AsyncProcess {
                                 }
                             }
                         }
+                    }
+                }
+                // join must follow user Show impls on elements (same contract
+                // as the CallNative arm above).
+                let sj_idx = self.shared.string_join_native_idx.load(std::sync::atomic::Ordering::Relaxed);
+                if *native_idx == sj_idx && sj_idx != u16::MAX && args.len() == 2 {
+                    let recv = reg!(args[0]);
+                    if let Some(func) = self.join_dyn_reroute(&recv) {
+                        let sep = reg!(args[1]);
+                        let mut registers = self.alloc_registers(func.code.register_count);
+                        registers[0] = recv;
+                        registers[1] = sep;
+                        self.frames.push(crate::process::CallFrame {
+                            function: func,
+                            ip: 0,
+                            registers,
+                            captures: Arc::from([] as [GcValue; 0]),
+                            return_reg: Some(*dst),
+                        });
+                        return Ok(StepResult::Continue);
                     }
                 }
                 // Special dynamic dispatch for "show": if arg is a variant/record with a
@@ -13915,6 +13977,7 @@ impl AsyncVM {
             show_impls: RwLock::new(HashMap::new()),
             eq_impls: RwLock::new(HashMap::new()),
             dispatch_contains_native_idx: std::sync::atomic::AtomicU16::new(u16::MAX),
+            string_join_native_idx: std::sync::atomic::AtomicU16::new(u16::MAX),
             show_native_idx: std::sync::atomic::AtomicU16::new(u16::MAX),
             natives: HashMap::new(),
             natives_vec: Vec::new(),
@@ -14001,6 +14064,11 @@ impl AsyncVM {
             // Match pattern: TypeName.*.show/TypeName where * includes "Show"
             // Function key format: "TypeName.Show.show/TypeName"
             // Also match user-defined Show impls with trait names like "Show"
+            if name.split('/').next().unwrap_or(name) == "stdlib.traits.joinDyn"
+                && !func.code.code.is_empty()
+            {
+                show_map.insert("__dynJoin".to_string(), idx as u32);
+            }
             if let Some(rest) = name.strip_prefix("stdlib.traits.showDyn") {
                 // Reserved keys for the dynamic container walkers; "(" etc.
                 // can never collide with a real type name.
@@ -14087,6 +14155,9 @@ impl AsyncVM {
         }
         if name == "__dispatch_contains" {
             shared.dispatch_contains_native_idx.store(idx, std::sync::atomic::Ordering::Relaxed);
+        }
+        if name == "String.join" {
+            shared.string_join_native_idx.store(idx, std::sync::atomic::Ordering::Relaxed);
         }
     }
 

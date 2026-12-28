@@ -7206,12 +7206,17 @@ impl Compiler {
         if self.force_runtime_trait_dispatch {
             return false;
         }
-        // The stdlib dynamic show walkers are invoked by the VM with
-        // runtime-typed values and are never monomorphized: they must compile
-        // to dynamic bytecode (native calls with runtime dispatch), so
-        // deferral-to-mono is never allowed inside them.
+        // The stdlib dynamic walkers (the *Dyn family in stdlib.traits:
+        // showDyn*, showElemDyn, eqDyn*, containsDyn, joinDyn*, ...) are
+        // invoked by the VM with runtime-typed values and are never
+        // monomorphized: they must compile to dynamic bytecode (native calls
+        // with runtime dispatch), so deferral-to-mono is never allowed inside
+        // them. The convention is the name: a stdlib.traits function with
+        // "Dyn" in its base name is such a walker.
         if self.current_function_name.as_deref().is_some_and(|n| {
-            n.starts_with("stdlib.traits.showDyn") || n.starts_with("stdlib.traits.showElemDyn")
+            n.strip_prefix("stdlib.traits.")
+                .map(|rest| rest.split('/').next().unwrap_or(rest))
+                .is_some_and(|base| base.contains("Dyn"))
         }) {
             return false;
         }
