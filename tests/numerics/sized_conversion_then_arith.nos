@@ -1,0 +1,14 @@
+# expect: "6;6;2147483648;3.0;-2147483648"
+# A conversion OUT of a sized type must not leak the receiver's sized type
+# into neighboring literals: i32.asInt64() + 1 coerced the 1 to Int32 (the
+# compiler's sized-type guess recursed through .asInt64() into the
+# receiver) and crashed at runtime with "expected matching numeric types".
+main() = {
+    a = 5.asInt32()
+    b = a.asInt64() + 1
+    c = 5.asInt32().asInt64() + 1
+    big = 2147483647.asInt32().asInt64() + 1
+    f = 1.5.asFloat32().asFloat64() * 2.0
+    wrap = 2147483647.asInt32() + 1.asInt32()
+    show(b) ++ ";" ++ show(c) ++ ";" ++ show(big) ++ ";" ++ show(f) ++ ";" ++ show(wrap)
+}

@@ -8340,13 +8340,20 @@ impl Compiler {
                 // Check for type conversion methods like .asInt32()
                 let method_name = &method.node;
                 match method_name.as_str() {
-                    "asInt8" => Some("Int8"),
-                    "asInt16" => Some("Int16"),
-                    "asInt32" => Some("Int32"),
-                    "asUInt8" => Some("UInt8"),
-                    "asUInt16" => Some("UInt16"),
-                    "asUInt32" => Some("UInt32"),
-                    "asUInt64" => Some("UInt64"),
+                    "asInt8" | "toInt8" => Some("Int8"),
+                    "asInt16" | "toInt16" => Some("Int16"),
+                    "asInt32" | "toInt32" => Some("Int32"),
+                    "asUInt8" | "toUInt8" => Some("UInt8"),
+                    "asUInt16" | "toUInt16" => Some("UInt16"),
+                    "asUInt32" | "toUInt32" => Some("UInt32"),
+                    "asUInt64" | "toUInt64" => Some("UInt64"),
+                    // Conversions OUT of the sized-int family must terminate
+                    // the receiver recursion: a.asInt64() is Int64 whatever a
+                    // is, never a's sized type (recursing here coerced the
+                    // other operand of `i32.asInt64() + 1` to Int32).
+                    "asInt64" | "asInt" | "toInt" | "toInt64"
+                    | "asFloat32" | "toFloat32" | "asFloat64" | "toFloat64"
+                    | "asFloat" | "toFloat" | "asBigInt" | "toBigInt" => None,
                     _ => {
                         // Recursive: check the receiver's type
                         self.get_sized_int_type(receiver)
