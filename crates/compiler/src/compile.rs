@@ -17834,6 +17834,21 @@ return Err(CompileError::UnresolvedTraitMethod {
                         if !self.current_fn_generic_hm
                             && self.current_fn_type_params.is_empty()
                             && self.current_type_bindings.is_empty() {
+                            // Runtime dispatch first: binding the unique impl
+                            // statically assumes the dynamic receiver IS that
+                            // type, and a mistyped message then crashes inside
+                            // the impl (GetFieldByIdx on an Int). CallByName
+                            // reports "no overload accepts argument types: T"
+                            // instead. In deferrable (generic) contexts this
+                            // returns None and monomorphization proceeds.
+                            if let Some(dispatch) = self.lambda_runtime_dispatch_name(&method.node) {
+                                let obj_reg = self.compile_expr_tail(obj, false)?;
+                                let mut arg_regs = vec![obj_reg];
+                                for arg in args {
+                                    arg_regs.push(self.compile_expr_tail(Self::call_arg_expr(arg), false)?);
+                                }
+                                return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
+                            }
                             if let Some((_unique_type, qualified_method)) = self.find_unique_trait_method_impl(&method.node) {
                                 // Try resolve_function_call first, then fall back to prefix search.
                                 // The function may be stored as "MyRec.HasX.getX/MyRec" (concrete type)
@@ -18072,6 +18087,18 @@ return Err(CompileError::UnresolvedTraitMethod {
                     if self.is_known_trait_method(&method.node)
                         && !self.is_ambiguous_builtin_method(&method.node)
                         && !Self::is_generic_builtin_method(&method.node) {
+                        // Runtime dispatch first (see the twin site above):
+                        // a statically bound unique impl crashes inside the
+                        // impl when a mistyped message arrives, while
+                        // CallByName reports the argument types cleanly.
+                        if let Some(dispatch) = self.lambda_runtime_dispatch_name(&method.node) {
+                            let obj_reg = self.compile_expr_tail(obj, false)?;
+                            let mut arg_regs = vec![obj_reg];
+                            for arg in args {
+                                arg_regs.push(self.compile_expr_tail(Self::call_arg_expr(arg), false)?);
+                            }
+                            return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
+                        }
                         // Before giving up: check if exactly ONE type implements this method.
                         // If so, we can dispatch unambiguously even without knowing the receiver
                         // type (e.g., when value comes from receive{} which has unknown msg type).

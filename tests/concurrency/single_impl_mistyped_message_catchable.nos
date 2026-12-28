@@ -1,0 +1,26 @@
+# expect: "-7;6"
+# A mistyped message (Int) hitting a single-impl trait method in a
+# NON-DEFERRABLE context (receive inside a lambda) must fail with the
+# VM's catchable "no overload accepts argument types" dispatch error,
+# not a GetFieldByIdx crash inside the impl body: runtime dispatch is
+# tried before the unique-impl static binding there. A correctly typed
+# message still dispatches.
+trait V
+    v(self) -> Int
+end
+type X = { n: Int }
+X: V
+    v(self) = self.n
+end
+main() = {
+    me = self()
+    w = spawn(() => {
+        receive { m -> send(me, try m.v() catch { e -> -7 }) }
+    })
+    send(w, 42)
+    a = receive { r -> r }
+    w2 = spawn(() => receive { m -> send(me, m.v()) })
+    send(w2, X(6))
+    b = receive { r -> r }
+    show(a) ++ ";" ++ show(b)
+}
