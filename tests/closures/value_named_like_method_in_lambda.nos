@@ -1,0 +1,11 @@
+# expect: ([2, 1], 103)
+# A variable that holds no function does not hide the method in a lambda.
+
+bump(x: Int) = x + 100
+
+main() = {
+    length = 9
+    bump = "text"
+    g = () => 3.bump()
+    ([[1, 2], [3]].map(xs => xs.length()), g())
+}

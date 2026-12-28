@@ -1,0 +1,33 @@
+# expect: ((6, 6), 6, 7, [2, 3], 8)
+# `5.bump()` in a lambda calls the variable `bump`, as it does outside.
+
+bump(x: Int) = x + 100
+
+shadowed() = {
+    bump = x => x + 1
+    g = () => 5.bump()
+    (5.bump(), g())
+}
+
+onlyLocal() = {
+    inc = x => x + 1
+    g = () => 5.inc()
+    g()
+}
+
+nested() = {
+    twoMore = x => x + 2
+    g = () => { h = () => 5.twoMore(); h() }
+    g()
+}
+
+parameter(f: Int -> Int) = [1, 2].map(x => x.f())
+
+reassigned() = {
+    var step = (x: Int) => x + 1
+    step = (x: Int) => x + 3
+    g = () => 5.step()
+    g()
+}
+
+main() = (shadowed(), onlyLocal(), nested(), parameter(x => x + 1), reassigned())
