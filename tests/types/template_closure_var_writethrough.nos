@@ -1,0 +1,20 @@
+# expect: "3;3"
+# A template expansion that defines a closure (local fn / each-lambda)
+# mutating a `var` from the call site's block must write through: the
+# block mutation scan sees template calls as opaque Calls, so it must
+# also scan each call's EXPANSION before deciding which vars become
+# cells.
+template until(cond, body) = quote {
+    loop() = if ~cond then () else { ~body; loop() }
+    loop()
+}
+template rep3(body) = quote {
+    [1, 2, 3].each(_ => { ~body; () })
+}
+main() = {
+    var i = 0
+    until(i >= 3, { i = i + 1 })
+    var j = 0
+    rep3({ j = j + 1 })
+    show(i) ++ ";" ++ show(j)
+}

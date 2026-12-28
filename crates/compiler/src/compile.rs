@@ -4056,9 +4056,24 @@ impl Compiler {
             });
         }
 
-        // Build parameter -> AST substitution map
+        // Build parameter -> AST substitution map.
+        // A named argument must name a template parameter: `tmpl(i = e)` with
+        // no parameter `i` is almost always a mis-parsed assignment the user
+        // meant to pass as code (write `tmpl({ i = e })`), and silently
+        // splicing just `e` loses the assignment.
         let mut substitutions: HashMap<String, AstValue> = HashMap::new();
         for (param, arg) in params.iter().zip(args.iter()) {
+            if let CallArg::Named(name, _) = arg {
+                if !params.iter().any(|p| p == &name.node) {
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "unknown named argument '{}' for template '{}'; valid parameter names are: {}. To pass an assignment as code, wrap it in a block: {{ {} = ... }}",
+                            name.node, template.name.node, params.join(", "), name.node
+                        ),
+                        span: name.span,
+                    });
+                }
+            }
             let arg_expr = Self::call_arg_expr(arg);
             let ast_value = self.expr_to_ast_value(arg_expr);
             substitutions.insert(param.clone(), ast_value);
@@ -27940,6 +27955,30 @@ return Err(CompileError::UnresolvedTraitMethod {
         let block_closure_mutated = find_closure_mutated_vars(stmts);
         let saved_closure_mutated = std::mem::take(&mut self.closure_mutated_vars);
         self.closure_mutated_vars.extend(block_closure_mutated);
+        // Template calls are opaque to the scan above: their expansions may
+        // define closures that mutate this block's vars. Re-run the scan with
+        // each expansion appended as an extra statement.
+        if !self.templates.is_empty() {
+            let mut expansions = Vec::new();
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Expr(e) => collect_template_expansions_free(self, e, &mut expansions, 0),
+                    Stmt::Let(b) => collect_template_expansions_free(self, &b.value, &mut expansions, 0),
+                    Stmt::Assign(_, v, _) => collect_template_expansions_free(self, v, &mut expansions, 0),
+                    Stmt::LocalFnDef(f) => {
+                        for c in &f.clauses {
+                            collect_template_expansions_free(self, &c.body, &mut expansions, 0);
+                        }
+                    }
+                }
+            }
+            if !expansions.is_empty() {
+                let mut aug: Vec<Stmt> = stmts.to_vec();
+                aug.extend(expansions.into_iter().map(Stmt::Expr));
+                let extra = find_closure_mutated_vars(&aug);
+                self.closure_mutated_vars.extend(extra);
+            }
+        }
 
         // Pre-register mutually recursive local lambdas as mutable cells.
         // When two local lambdas call each other (e.g., isE calls isO and isO calls isE),
@@ -33184,6 +33223,142 @@ fn free_vars(expr: &Expr, bound: &std::collections::HashSet<String>) -> std::col
 
 /// Find `var` bindings in a block that are reassigned inside lambdas.
 /// These vars need to be boxed as mutable cells for shared closure capture.
+/// Recursively collect the EXPANSIONS of template calls found anywhere in an
+/// expression. The block mutation scanners work on the source AST, where a
+/// template call is an opaque Call; its expansion may define closures that
+/// mutate (or capture) the block's `var` bindings, so the scan must also see
+/// the expanded code. Depth-capped against pathological nesting; expansion
+/// errors are ignored here (the real compile reports them).
+fn collect_template_expansions_free(compiler: &Compiler, expr: &Expr, out: &mut Vec<Expr>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match expr {
+        Expr::Lambda(_params, body, _) => {
+            collect_template_expansions_free(compiler, body, out, depth);
+        }
+        Expr::Block(stmts, _) => {
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Let(binding) => collect_template_expansions_free(compiler, &binding.value, out, depth),
+                    Stmt::Expr(e) => collect_template_expansions_free(compiler, e, out, depth),
+                    Stmt::Assign(_, val, _) => collect_template_expansions_free(compiler, val, out, depth),
+                    Stmt::LocalFnDef(fn_def) => {
+                        for clause in &fn_def.clauses {
+                            collect_template_expansions_free(compiler, &clause.body, out, depth);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::If(cond, then_e, else_e, _) => {
+            collect_template_expansions_free(compiler, cond, out, depth);
+            collect_template_expansions_free(compiler, then_e, out, depth);
+            collect_template_expansions_free(compiler, else_e, out, depth);
+        }
+        Expr::Call(func, _, args, _) => {
+            collect_template_expansions_free(compiler, func, out, depth);
+            for arg in args {
+                match arg {
+                    CallArg::Positional(e) | CallArg::Named(_, e) => {
+                        collect_template_expansions_free(compiler, e, out, depth);
+                    }
+                }
+            }
+            if let Some(name) = compiler.extract_qualified_name(func) {
+                let qualified = compiler.resolve_name(&name);
+                let (key, template) = if let Some(t) = compiler.templates.get(&qualified) {
+                    (qualified, Some(t.clone()))
+                } else if let Some(t) = compiler.templates.get(&name) {
+                    (name, Some(t.clone()))
+                } else {
+                    (String::new(), None)
+                };
+                if let Some(template) = template {
+                    if let Ok(expanded) = compiler.expand_template(&template, &key, args) {
+                        collect_template_expansions_free(compiler, &expanded, out, depth + 1);
+                        out.push(expanded);
+                    }
+                }
+            }
+        }
+        Expr::MethodCall(recv, _, args, _) => {
+            collect_template_expansions_free(compiler, recv, out, depth);
+            for arg in args {
+                match arg {
+                    CallArg::Positional(e) | CallArg::Named(_, e) => {
+                        collect_template_expansions_free(compiler, e, out, depth);
+                    }
+                }
+            }
+        }
+        Expr::Tuple(elems, _) | Expr::List(elems, _, _) => {
+            for e in elems {
+                collect_template_expansions_free(compiler, e, out, depth);
+            }
+        }
+        Expr::BinOp(l, _, r, _) => {
+            collect_template_expansions_free(compiler, l, out, depth);
+            collect_template_expansions_free(compiler, r, out, depth);
+        }
+        Expr::Receive(arms, after, _) => {
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_template_expansions_free(compiler, guard, out, depth);
+                }
+                collect_template_expansions_free(compiler, &arm.body, out, depth);
+            }
+            if let Some((timeout, body)) = after {
+                collect_template_expansions_free(compiler, timeout, out, depth);
+                collect_template_expansions_free(compiler, body, out, depth);
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            collect_template_expansions_free(compiler, target, out, depth);
+            collect_template_expansions_free(compiler, msg, out, depth);
+        }
+        Expr::Try_(inner, _) => collect_template_expansions_free(compiler, inner, out, depth),
+        Expr::Match(scrutinee, arms, _) => {
+            collect_template_expansions_free(compiler, scrutinee, out, depth);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_template_expansions_free(compiler, guard, out, depth);
+                }
+                collect_template_expansions_free(compiler, &arm.body, out, depth);
+            }
+        }
+        Expr::Try(body, catch_arms, _, _) => {
+            collect_template_expansions_free(compiler, body, out, depth);
+            for arm in catch_arms {
+                collect_template_expansions_free(compiler, &arm.body, out, depth);
+            }
+        }
+        Expr::For(_, start_expr, end_expr, body, _) => {
+            collect_template_expansions_free(compiler, start_expr, out, depth);
+            collect_template_expansions_free(compiler, end_expr, out, depth);
+            collect_template_expansions_free(compiler, body, out, depth);
+        }
+        Expr::While(cond, body, _) => {
+            collect_template_expansions_free(compiler, cond, out, depth);
+            collect_template_expansions_free(compiler, body, out, depth);
+        }
+        Expr::Record(_, fields, _) | Expr::RecordUpdate(_, _, fields, _) => {
+            if let Expr::RecordUpdate(_, base, _, _) = expr {
+                collect_template_expansions_free(compiler, base, out, depth);
+            }
+            for field in fields {
+                match field {
+                    RecordField::Positional(e) | RecordField::Named(_, e) => {
+                        collect_template_expansions_free(compiler, e, out, depth);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively search for lambdas that reassign mutable vars from outer scope.
 fn find_closure_mutated_vars(stmts: &[Stmt]) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut mutable_vars: HashSet<String> = HashSet::new();

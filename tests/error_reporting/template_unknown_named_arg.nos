@@ -1,0 +1,9 @@
+# expect_error: unknown named argument 'i' for template 'bump'
+# tmpl(i = e) with no parameter i is a mis-parsed assignment: error like
+# regular calls instead of silently splicing just `e`.
+template bump(b) = quote { ~b }
+main() = {
+    var i = 0
+    bump(i = i + 1)
+    show(i)
+}
