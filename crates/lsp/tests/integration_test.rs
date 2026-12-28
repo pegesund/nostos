@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read as IoRead, Write};
 use std::process::{Child, Command, Stdio};
 use std::path::PathBuf;
 use std::fs;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
@@ -15,7 +16,8 @@ struct LspClient {
     process: Child,
     request_id: i64,
     stdout_reader: BufReader<std::process::ChildStdout>,
-    stderr: Option<std::process::ChildStderr>,
+    /// What the server has written to stderr so far
+    stderr: Arc<Mutex<String>>,
     buffered_messages: Vec<Value>,
 }
 
@@ -45,7 +47,17 @@ impl LspClient {
             .expect("Failed to start LSP server");
 
         let stdout = process.stdout.take().expect("Failed to get stdout");
-        let stderr = process.stderr.take();
+        // The server waits when the pipe is full, so it must be read all the time
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let mut pipe = BufReader::new(process.stderr.take().expect("Failed to get stderr"));
+        let output = stderr.clone();
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            while pipe.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+                output.lock().unwrap().push_str(&String::from_utf8_lossy(&line));
+                line.clear();
+            }
+        });
         let stdout_reader = BufReader::new(stdout);
 
         LspClient {
@@ -58,18 +70,7 @@ impl LspClient {
     }
 
     fn get_stderr(&mut self) -> String {
-        if let Some(mut stderr) = self.stderr.take() {
-            let mut output = String::new();
-            // Read with a timeout by setting non-blocking
-            // For simplicity, just try to read what's available
-            use std::io::Read;
-            let mut buf = [0u8; 8192];
-            // Set a short deadline - just read what's there
-            if let Ok(n) = stderr.read(&mut buf) { output = String::from_utf8_lossy(&buf[..n]).to_string() }
-            output
-        } else {
-            String::new()
-        }
+        self.stderr.lock().unwrap().clone()
     }
 
     /// Read the next message, checking the buffer first before reading from the stream

@@ -301,7 +301,10 @@ impl NostosLanguageServer {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(missing.len());
             std::thread::scope(|scope| {
                 for _ in 0..threads {
-                    scope.spawn(work);
+                    std::thread::Builder::new()
+                        .stack_size(crate::STACK_SIZE)
+                        .spawn_scoped(scope, work)
+                        .expect("a thread can be started");
                 }
             });
         } else {
@@ -1831,7 +1834,8 @@ impl LanguageServer for NostosLanguageServer {
                 let shared = engine.get_interrupt_handle();
                 let slot = self.engine.clone();
                 let engine_ready = self.engine_ready.clone();
-                std::thread::spawn(move || {
+                let evaluation = std::thread::Builder::new().stack_size(crate::STACK_SIZE);
+                evaluation.spawn(move || {
                     // Debug: log known modules
                     let known_mods = engine.get_known_modules();
                     trace!("REPL eval thread - known modules: {:?}", known_mods);
@@ -1840,7 +1844,7 @@ impl LanguageServer for NostosLanguageServer {
                     drop(running);
                     engine_ready.notify_waiters();
                     let _ = tx.send(result);
-                });
+                }).expect("a thread can be started");
 
                 // Wait for result (with timeout)
                 let mut result = tokio::time::timeout(EVALUATION_LIMIT, &mut rx).await;
