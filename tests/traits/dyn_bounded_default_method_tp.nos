@@ -1,0 +1,23 @@
+# expect: "[1, 2];[3, 4]"
+# A trait default whose params mention a METHOD-level type param
+# (describe[T: Show]) must dispatch on a receive-bound receiver: the
+# materialized default's dispatch key used to keep the literal "T"
+# (J.Q.describe/_,T), so runtime dispatch found no overload for
+# (J, Int64List) and panicked "Unknown function: describe".
+trait Q
+    key(self) -> Int
+    describe[T: Show](self, extra: T) -> String = show(extra)
+end
+
+type J = J { n: Int }
+
+J: Q
+    key(self) = self.n
+end
+
+main() = {
+    a = J(n: 1).describe([1, 2])
+    send(self(), J(n: 2))
+    b = receive { j -> j.describe([3, 4]) }
+    a ++ ";" ++ b
+}

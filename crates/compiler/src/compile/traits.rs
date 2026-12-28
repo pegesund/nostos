@@ -1692,14 +1692,28 @@ impl Compiler {
                                 other => other.clone(),
                             }
                         }
+                        // A type mentioning one of the method's own type
+                        // params (describe[T: Show](self, extra: T)) is
+                        // polymorphic per call: drop the annotation so the
+                        // materialized default compiles generically and its
+                        // dispatch key gets "_" there, matching any runtime
+                        // argument (build_trait_method_infos does the same).
+                        let mentions_method_tp = |s: &str| -> bool {
+                            if trait_method.type_params.is_empty() { return false; }
+                            s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .any(|seg| trait_method.type_params.iter().any(|tp| tp.node == seg))
+                        };
                         let subst_params: Vec<FnParam> = trait_method.params.iter().map(|p| {
                             FnParam {
                                 pattern: p.pattern.clone(),
-                                ty: p.ty.as_ref().map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span)),
+                                ty: p.ty.as_ref()
+                                    .filter(|t| !mentions_method_tp(&self.type_expr_to_string(t)))
+                                    .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span)),
                                 default: p.default.clone(),
                             }
                         }).collect();
                         let subst_return_type = trait_method.return_type.as_ref()
+                            .filter(|t| !mentions_method_tp(&self.type_expr_to_string(t)))
                             .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span));
                         let clause = FnClause {
                             params: subst_params,
@@ -1731,6 +1745,7 @@ impl Compiler {
                         let param_types: Vec<String> = trait_method.params.iter()
                             .map(|p| p.ty.as_ref()
                                 .map(|t| self.type_expr_to_string(t))
+                                .filter(|t| !mentions_method_tp(t))
                                 .unwrap_or_else(|| "_".to_string()))
                             .collect();
                         let arity = param_types.len();
