@@ -1,0 +1,6 @@
+pub type Shape = Circle(Int) | Tri(Int)
+pub areaB(s: Shape) -> Int = match s {
+    Circle(r) -> 3 * r * r
+    Tri(w) -> w * w / 2
+}
+pub mkTriB(w: Int) -> Shape = Tri(w)

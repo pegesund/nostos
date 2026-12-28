@@ -1,0 +1,6 @@
+pub type Shape = Circle(Int) | Square(Int)
+pub areaA(s: Shape) -> Int = match s {
+    Circle(r) -> 3 * r * r
+    Square(w) -> w * w
+}
+pub mkCircleA(r: Int) -> Shape = Circle(r)

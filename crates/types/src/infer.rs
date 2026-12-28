@@ -11341,8 +11341,10 @@ impl<'a> InferCtx<'a> {
                 let resolved_expected = self.env.apply_subst(expected);
                 if let Type::Named { name: expected_type_name, .. } = &resolved_expected {
                     // Resolved expected type: use it to disambiguate the constructor.
-                    let base_name = expected_type_name.rsplit('.').next().unwrap_or(expected_type_name.as_str());
-                    self.current_declared_return_type = Some(base_name.to_string());
+                    // Keep the FULL qualified name: with a.Shape and b.Shape both
+                    // defined, the short hint "Shape" matched either by base name
+                    // (HashMap order), so b's own match picked a.Shape's Circle.
+                    self.current_declared_return_type = Some(expected_type_name.clone());
                 } else if saved_declared_return_for_pat.is_some() {
                     // Expected type is still an unresolved variable, but we have a hint from
                     // the surrounding context (e.g. infer_match_arm set it from the result type).
@@ -11672,6 +11674,21 @@ impl<'a> InferCtx<'a> {
                 let found = if exact_match.is_some() {
                     exact_match
                 } else {
+                    // Among base-name matches, prefer the current module's own type:
+                    // a short hint ("Shape") must not resolve to another module's
+                    // same-named type inside this module's own code.
+                    let current_mod_match = current_module.as_ref().and_then(|m| {
+                        let prefix = format!("{}.", m);
+                        matching_type_names.iter()
+                            .find(|tn| {
+                                let tn_base = tn.rsplit('.').next().unwrap_or(tn.as_str());
+                                tn_base == ret_base && tn.starts_with(&prefix)
+                            })
+                            .cloned()
+                    });
+                    if current_mod_match.is_some() {
+                        current_mod_match
+                    } else {
                     // Among base-name matches, prefer non-stdlib types
                     let non_stdlib = matching_type_names.iter()
                         .find(|tn| {
@@ -11688,6 +11705,7 @@ impl<'a> InferCtx<'a> {
                                 tn_base == ret_base || tn.as_str() == ret_ty_name.as_str()
                             })
                             .cloned()
+                    }
                     }
                 };
                 found

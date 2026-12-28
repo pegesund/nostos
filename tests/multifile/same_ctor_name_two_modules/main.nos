@@ -1,0 +1,10 @@
+# expect: "12;8"
+# Modules a and b both define `type Shape` with a `Circle` constructor. The
+# variant-pattern hint used the SHORT type name ("Shape") and the base-name
+# tiebreak picked by map order, so b's own `match s { Circle(r) -> ... }`
+# resolved Circle to a.Shape: "expected b.Shape, found a.Shape". The hint
+# keeps the fully qualified name now, and a short hint prefers the current
+# module's own type.
+use a.{areaA, mkCircleA}
+use b.{areaB, mkTriB}
+main() = show(areaA(mkCircleA(2))) ++ ";" ++ show(areaB(mkTriB(4)))
