@@ -5303,8 +5303,12 @@ impl NostosLanguageServer {
                 }
             }
         }
-        // Pattern: "unknown variable `NAME`" or "unknown function `NAME`" (backtick-quoted, lowercase)
-        if let Some(start) = msg.find("unknown variable `").or_else(|| msg.find("unknown function `")) {
+        // Pattern: "unknown variable `NAME`", "unknown function `NAME`" (backtick-quoted, lowercase),
+        // or "cannot find value `NAME`" when there are similar names
+        if let Some(start) = msg.find("unknown variable `")
+            .or_else(|| msg.find("unknown function `"))
+            .or_else(|| msg.find("cannot find value `"))
+        {
             let after_tick = &msg[msg[start..].find('`')? + start + 1..];
             if let Some(end) = after_tick.find('`') {
                 let name = &after_tick[..end];
@@ -5496,6 +5500,17 @@ mod tests {
 
     fn check_diag(line: usize, range: Option<(usize, usize)>) -> nostos_repl::CheckDiagnostic {
         nostos_repl::CheckDiagnostic { line: Some(line), range, message: "m".to_string(), related: Vec::new() }
+    }
+
+    #[test]
+    fn test_unknown_name_is_found_in_every_wording() {
+        for message in [
+            "unknown variable `foo`",
+            "unknown function `foo`",
+            "cannot find value `foo` in this scope",
+        ] {
+            assert_eq!(NostosLanguageServer::extract_unknown_name(message).as_deref(), Some("foo"), "{}", message);
+        }
     }
 
     #[test]

@@ -1,0 +1,3 @@
+# expect_error: cannot find value `c` in this scope
+
+main() = [1].map(x => c)

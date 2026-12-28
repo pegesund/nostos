@@ -1,0 +1,6 @@
+# expect_error: did you mean `counter`
+
+main() = {
+    counter = x => x + 1
+    [1].map(conter)
+}
