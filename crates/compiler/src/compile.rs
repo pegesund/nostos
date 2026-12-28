@@ -6760,6 +6760,26 @@ impl Compiler {
     /// Look up a type definition by name, resolving through imports if needed.
     /// Handles cross-module types where HM inference returns bare name (e.g., "Handler")
     /// but type_defs stores the qualified name (e.g., "types.Handler").
+    /// True when any known type declares a FUNCTION-typed field with this
+    /// name taking `arity` arguments: a method call on an unknown-typed
+    /// receiver may then be a field call, resolved at runtime by the VM's
+    /// __dispatch_method record-field fallback.
+    fn any_type_has_fn_field(&self, name: &str, arity: usize) -> bool {
+        use nostos_syntax::ast::{TypeBody, TypeExpr, VariantFields};
+        let field_matches = |fname: &str, fty: &TypeExpr| {
+            fname == name
+                && matches!(fty, TypeExpr::Function(params, _) if params.len() == arity)
+        };
+        self.type_defs.values().any(|td| match &td.body {
+            TypeBody::Record(fields) => fields.iter().any(|f| field_matches(&f.name.node, &f.ty)),
+            TypeBody::Variant(variants) => variants.iter().any(|v| {
+                matches!(&v.fields, VariantFields::Named(fields)
+                    if fields.iter().any(|f| field_matches(&f.name.node, &f.ty)))
+            }),
+            _ => false,
+        })
+    }
+
     fn lookup_type_def(&self, name: &str) -> Option<&nostos_syntax::ast::TypeDef> {
         self.type_defs.get(name)
             .or_else(|| {
@@ -18370,6 +18390,33 @@ return Err(CompileError::UnresolvedTraitMethod {
                         self.chunk.emit(Instruction::Call(dst, fn_reg, arg_regs.into()), line);
                         return Ok(dst);
                     }
+                }
+
+                // A fn-typed FIELD call on a receiver whose type is unknown
+                // at compile time (a receive-bound record): when some known
+                // type declares a function-typed field with this name and
+                // arity, defer to the VM's __dispatch_method, whose
+                // record-field fallback calls the field's function on the
+                // actual runtime value. Known trait/builtin method names keep
+                // their existing paths (the VM fallback still covers their
+                // record receivers).
+                if self.expr_type_info(obj).display_name().is_none()
+                    && !self.enclosing_can_defer_trait_method()
+                    && !self.is_known_trait_method(&method.node)
+                    && !self.is_ambiguous_builtin_method(&method.node)
+                    && !Self::is_generic_builtin_method(&method.node)
+                    && self.any_type_has_fn_field(&method.node, args.len())
+                {
+                    let obj_reg = self.compile_expr_tail(obj, false)?;
+                    let mut arg_regs = vec![obj_reg];
+                    for arg in args {
+                        let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
+                        arg_regs.push(reg);
+                    }
+                    let dispatch = format!("__dispatch_method:{}", method.node);
+                    let dst = self.alloc_reg();
+                    self.emit_call_native(dst, &dispatch, arg_regs.into(), line);
+                    return Ok(dst);
                 }
 
                 // Receiver type COMPLETELY unknown to HM (no span entry at

@@ -1,0 +1,24 @@
+# expect: "6;6;10;9;6;9;12"
+# A function-typed FIELD called with method syntax must work in every
+# receiver shape: record form, ctor form (single-constructor variant,
+# which HM's record_function_field used to reject: "Type H has no
+# method map"), receive-bound receivers (the VM's __dispatch_method
+# now falls back to a fn-valued field of the runtime record/variant),
+# fields shadowing builtin method names (map/head), and named fields
+# on multi-constructor variants.
+type R = { f: (Int) -> Int }
+type H = H { map: (Int) -> Int, head: Int }
+type Shape = Circ { area: (Int) -> Int } | Sq { area: (Int) -> Int }
+
+main() = {
+    r = R(f: (x) => x * 2)
+    a = show(r.f(3))
+    h = H(map: (x) => x * 2, head: 9)
+    b = show(h.map(3))
+    c = show(h.map(5)) ++ ";" ++ show(h.head)
+    send(self(), h)
+    d = receive { g -> show(g.map(3)) ++ ";" ++ show(g.head) }
+    send(self(), Circ(area: (x) => x * 3))
+    e2 = receive { s -> show(s.area(4)) }
+    a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e2
+}

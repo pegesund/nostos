@@ -4692,6 +4692,56 @@ impl AsyncProcess {
                                     return Ok(StepResult::Continue);
                                 }
                             }
+                            // A record (or named-field variant) whose FIELD of
+                            // this name holds a function: the call is a field
+                            // call (cb.action(5) on a receive-bound receiver).
+                            let field_fn: Option<GcValue> = match &recv {
+                                GcValue::Record(ptr) => self.heap.get_record(*ptr).and_then(|r| {
+                                    r.field_names.iter()
+                                        .position(|n| n.as_str() == m.as_str())
+                                        .map(|i| r.fields[i].clone())
+                                }),
+                                GcValue::Variant(ptr) => self.heap.get_variant(*ptr).and_then(|v| {
+                                    let type_name = v.type_name.to_string();
+                                    let ctor = v.constructor.to_string();
+                                    let info = self.shared.types.read().unwrap().get(&type_name).cloned()
+                                        .or_else(|| self.shared.dynamic_types.read().unwrap().get(&type_name).cloned());
+                                    info.and_then(|info| info.constructors.iter()
+                                        .find(|c| c.name == ctor)
+                                        .and_then(|c| c.fields.iter().position(|f| f.name == m.as_str()))
+                                        .and_then(|i| v.fields.get(i).cloned()))
+                                }),
+                                _ => None,
+                            };
+                            let callable = matches!(&field_fn, Some(GcValue::Function(_)) | Some(GcValue::Closure(_, _)));
+                            if let (Some(fv), true) = (field_fn, callable) {
+                                let (func, captures) = match fv {
+                                    GcValue::Function(f) => (f, Arc::from([] as [GcValue; 0])),
+                                    GcValue::Closure(ptr, _) => {
+                                        let c = self.heap.get_closure(ptr)
+                                            .ok_or_else(|| RuntimeError::Panic("Invalid closure reference".into()))?;
+                                        (c.function.clone(), c.captures.clone())
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                let call_args = &args[1..];
+                                if func.arity == call_args.len() && !func.code.code.is_empty() {
+                                    let mut registers = self.alloc_registers(func.code.register_count);
+                                    for (i, r) in call_args.iter().enumerate() {
+                                        if i < registers.len() {
+                                            registers[i] = reg!(*r);
+                                        }
+                                    }
+                                    self.frames.push(crate::process::CallFrame {
+                                        function: func,
+                                        ip: 0,
+                                        registers,
+                                        captures,
+                                        return_reg: Some(*dst),
+                                    });
+                                    return Ok(StepResult::Continue);
+                                }
+                            }
                             return Err(RuntimeError::Panic(format!(
                                 "no method `{}` for runtime type `{}`", m, family_full
                             )));
