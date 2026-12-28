@@ -1,0 +1,17 @@
+# expect_error: no method `v` found for type `Y`
+# With exactly ONE impl of a trait method, a polymorphic helper
+# (getv(x) = x.v()) must NOT freeze that impl into its generic body:
+# getv(Y(5)) for a Y with no impl silently ran X's method on a Y
+# (same field layout) before the unique-impl exception was gated to
+# non-generic contexts. Monomorphization now sees the real type and
+# rejects.
+trait V
+    v(self) -> Int
+end
+type X = { n: Int }
+X: V
+    v(self) = self.n
+end
+type Y = { n: Int }
+getv(x) = x.v()
+main() = show(getv(Y(5)))

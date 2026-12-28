@@ -18117,6 +18117,15 @@ return Err(CompileError::UnresolvedTraitMethod {
                         // Before giving up: check if exactly ONE type implements this method.
                         // If so, we can dispatch unambiguously even without knowing the receiver
                         // type (e.g., when value comes from receive{} which has unknown msg type).
+                        // ONLY in non-generic contexts (same gates as the twin site above):
+                        // inside a generic/polymorphic function the receiver will get a real
+                        // type at monomorphization, and binding the single impl here would
+                        // freeze it for EVERY instantiation - getv(x) = x.v() with one impl
+                        // X compiled getv against X forever, so getv(Y(5)) silently ran
+                        // X's method on a Y.
+                        if !self.current_fn_generic_hm
+                            && self.current_fn_type_params.is_empty()
+                            && self.current_type_bindings.is_empty() {
                         if let Some((_type_name, qualified_method)) = self.find_unique_trait_method_impl(&method.node) {
                             let mut all_args = vec![obj.as_ref().clone()];
                             all_args.extend(args.iter().map(|a| Self::call_arg_expr(a).clone()));
@@ -18187,6 +18196,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 }
                             }
                             // Function not found by index - fall through to error
+                        }
                         }
                         // Inside a lambda/closure body there is no monomorphization
                         // to defer to: the lambda is compiled once. Trait impls are
