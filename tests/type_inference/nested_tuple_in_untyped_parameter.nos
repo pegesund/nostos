@@ -1,0 +1,19 @@
+# expect: ((1.0, 2.0), (3, "b"), ((1, 2), 3), (%{"a": 1.0}, (1.0, 1.0)), 5, [2, 3])
+# The type of an element that is a tuple, a function or a list is part of the
+# inferred type of a parameter without a type.
+
+second(t) -> (Float, Float) = t[1]
+innerFirst(t) -> (Int, String) = t[0]
+deeper(t) -> ((Int, Int), Int) = t[1]
+rebuilt(t) -> (Map[String, Float], (Float, Float)) = (t[0], t[1])
+call(t) -> Int = { f: (Int, Int) -> Int = t[1]; f(2, 3) }
+mapped(t) -> List[Int] = { f: List[Int] -> List[Int] = t[0]; f([1, 2]) }
+
+main() = (
+    second((1, (1.0, 2.0))),
+    innerFirst(((3, "b"), 1)),
+    deeper(("a", ((1, 2), 3))),
+    rebuilt((%{"a": 1.0}, (1.0, 1.0))),
+    call((1, (a, b) => a + b)),
+    mapped((xs => xs.map(x => x + 1), 1))
+)

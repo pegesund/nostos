@@ -2348,6 +2348,26 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// Split "A, B[C, D], (E, F)" at the commas that are not inside brackets.
+    fn split_type_list(s: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '[' | '(' | '{' => depth += 1,
+                ']' | ')' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&s[start..]);
+        parts.into_iter().map(str::trim).filter(|part| !part.is_empty()).collect()
+    }
+
     /// Parse a simple type string from a signature encoding back into a Type.
     /// Handles primitives (Int, String, Bool, etc.), single-letter type params,
     /// and basic compound types (List[X], (X, Y)).
@@ -2371,106 +2391,8 @@ impl<'a> InferCtx<'a> {
             _ => {}
         }
 
-        // List[X]
-        if s.starts_with("List[") && s.ends_with(']') {
-            let inner = &s[5..s.len() - 1];
-            return Type::List(Box::new(Self::parse_simple_type(inner, param_subst, var_subst, next_var, qvar_map)));
-        }
-
-        // Map[K, V]
-        if s.starts_with("Map[") && s.ends_with(']') {
-            let inner = &s[4..s.len() - 1];
-            // Split on comma at depth 0
-            let mut depth = 0i32;
-            let mut split_pos = None;
-            for (i, ch) in inner.char_indices() {
-                match ch {
-                    '[' | '(' => depth += 1,
-                    ']' | ')' => depth -= 1,
-                    ',' if depth == 0 => { split_pos = Some(i); break; }
-                    _ => {}
-                }
-            }
-            if let Some(pos) = split_pos {
-                let k = Self::parse_simple_type(inner[..pos].trim(), param_subst, var_subst, next_var, qvar_map);
-                let v = Self::parse_simple_type(inner[pos+1..].trim(), param_subst, var_subst, next_var, qvar_map);
-                return Type::Map(Box::new(k), Box::new(v));
-            }
-        }
-
-        // Set[X]
-        if s.starts_with("Set[") && s.ends_with(']') {
-            let inner = &s[4..s.len() - 1];
-            return Type::Set(Box::new(Self::parse_simple_type(inner, param_subst, var_subst, next_var, qvar_map)));
-        }
-
-        // Generic named types: Name[Args] (e.g., Option[Int], Result[Int, String])
-        // Must come after List/Map/Set to avoid shadowing built-in types
-        if let Some(bracket_pos) = s.find('[') {
-            if s.ends_with(']') {
-                let name = &s[..bracket_pos];
-                let args_str = &s[bracket_pos + 1..s.len() - 1];
-                // Parse comma-separated args at depth 0
-                let mut args = Vec::new();
-                let mut current = String::new();
-                let mut depth = 0i32;
-                for ch in args_str.chars() {
-                    match ch {
-                        '[' | '(' => { depth += 1; current.push(ch); }
-                        ']' | ')' => { depth -= 1; current.push(ch); }
-                        ',' if depth == 0 => {
-                            if !current.trim().is_empty() {
-                                args.push(Self::parse_simple_type(current.trim(), param_subst, var_subst, next_var, qvar_map));
-                            }
-                            current.clear();
-                        }
-                        _ => current.push(ch),
-                    }
-                }
-                if !current.trim().is_empty() {
-                    args.push(Self::parse_simple_type(current.trim(), param_subst, var_subst, next_var, qvar_map));
-                }
-                return Type::Named { name: name.to_string(), args };
-            }
-        }
-
-        // Handle ?N type variable references (from first-pass inference embedded in HasMethod args)
-        if let Some(stripped) = s.strip_prefix('?') {
-            if let Ok(id) = stripped.parse::<u32>() {
-                return qvar_map.entry(id).or_insert_with(|| {
-                    // Use post-increment to match fresh_var() convention:
-                    // return current value, then increment. Pre-increment caused
-                    // Var ID collisions where parse_simple_type and fresh_var()
-                    // would return the same ID (e.g., both return Var(29)).
-                    let v = *next_var;
-                    *next_var += 1;
-                    Type::Var(v)
-                }).clone();
-            }
-        }
-
-        // Handle parenthesized expressions - could be function types or grouped types
-        if s.starts_with('(') && s.ends_with(')') && s.len() > 2 {
-            let inner = &s[1..s.len() - 1];
-            // Check if outer parens wrap the entire expression (balanced)
-            let mut depth = 0i32;
-            let mut is_wrapped = true;
-            for ch in inner.chars() {
-                match ch {
-                    '(' | '[' | '{' => depth += 1,
-                    ')' | ']' | '}' => {
-                        depth -= 1;
-                        if depth < 0 { is_wrapped = false; break; }
-                    }
-                    _ => {}
-                }
-            }
-            if is_wrapped && depth == 0 {
-                return Self::parse_simple_type(inner, param_subst, var_subst, next_var, qvar_map);
-            }
-        }
-
-        // Handle function types: find "->" at depth 0
+        // Function types: find "->" at depth 0. Before the containers, since
+        // `List[a] -> List[b]` also starts with `List[` and ends with `]`.
         {
             let mut depth = 0i32;
             let bytes = s.as_bytes();
@@ -2525,6 +2447,94 @@ impl<'a> InferCtx<'a> {
                     _ => {}
                 }
                 i += 1;
+            }
+        }
+
+        // List[X]
+        if s.starts_with("List[") && s.ends_with(']') {
+            let inner = &s[5..s.len() - 1];
+            return Type::List(Box::new(Self::parse_simple_type(inner, param_subst, var_subst, next_var, qvar_map)));
+        }
+
+        // Map[K, V]
+        if s.starts_with("Map[") && s.ends_with(']') {
+            let inner = &s[4..s.len() - 1];
+            // Split on comma at depth 0
+            let mut depth = 0i32;
+            let mut split_pos = None;
+            for (i, ch) in inner.char_indices() {
+                match ch {
+                    '[' | '(' => depth += 1,
+                    ']' | ')' => depth -= 1,
+                    ',' if depth == 0 => { split_pos = Some(i); break; }
+                    _ => {}
+                }
+            }
+            if let Some(pos) = split_pos {
+                let k = Self::parse_simple_type(inner[..pos].trim(), param_subst, var_subst, next_var, qvar_map);
+                let v = Self::parse_simple_type(inner[pos+1..].trim(), param_subst, var_subst, next_var, qvar_map);
+                return Type::Map(Box::new(k), Box::new(v));
+            }
+        }
+
+        // Set[X]
+        if s.starts_with("Set[") && s.ends_with(']') {
+            let inner = &s[4..s.len() - 1];
+            return Type::Set(Box::new(Self::parse_simple_type(inner, param_subst, var_subst, next_var, qvar_map)));
+        }
+
+        // Generic named types: Name[Args] (e.g., Option[Int], Result[Int, String])
+        // Must come after List/Map/Set to avoid shadowing built-in types
+        if let Some(bracket_pos) = s.find('[') {
+            let name = &s[..bracket_pos];
+            if s.ends_with(']') && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+                let args_str = &s[bracket_pos + 1..s.len() - 1];
+                let args = Self::split_type_list(args_str).into_iter()
+                    .map(|arg| Self::parse_simple_type(arg, param_subst, var_subst, next_var, qvar_map))
+                    .collect();
+                return Type::Named { name: name.to_string(), args };
+            }
+        }
+
+        // Handle ?N type variable references (from first-pass inference embedded in HasMethod args)
+        if let Some(stripped) = s.strip_prefix('?') {
+            if let Ok(id) = stripped.parse::<u32>() {
+                return qvar_map.entry(id).or_insert_with(|| {
+                    // Use post-increment to match fresh_var() convention:
+                    // return current value, then increment. Pre-increment caused
+                    // Var ID collisions where parse_simple_type and fresh_var()
+                    // would return the same ID (e.g., both return Var(29)).
+                    let v = *next_var;
+                    *next_var += 1;
+                    Type::Var(v)
+                }).clone();
+            }
+        }
+
+        // Handle parenthesized expressions - tuples or grouped types
+        if s.starts_with('(') && s.ends_with(')') && s.len() > 2 {
+            let inner = &s[1..s.len() - 1];
+            // Check if outer parens wrap the entire expression (balanced)
+            let mut depth = 0i32;
+            let mut is_wrapped = true;
+            for ch in inner.chars() {
+                match ch {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth < 0 { is_wrapped = false; break; }
+                    }
+                    _ => {}
+                }
+            }
+            if is_wrapped && depth == 0 {
+                let elems = Self::split_type_list(inner);
+                if elems.len() > 1 {
+                    return Type::Tuple(elems.into_iter()
+                        .map(|elem| Self::parse_simple_type(elem, param_subst, var_subst, next_var, qvar_map))
+                        .collect());
+                }
+                return Self::parse_simple_type(inner, param_subst, var_subst, next_var, qvar_map);
             }
         }
 
