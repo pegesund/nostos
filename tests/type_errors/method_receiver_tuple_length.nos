@@ -1,0 +1,8 @@
+# expect_error: expected (Float, Float), found (Float, Float, Float)
+
+multiply(t: (Float, Float), x: Float) -> (Float, Float) = (t[0] * x, t[1] * x)
+
+main() = {
+    t = (1.0, 2.0, 3.0)
+    t.multiply(2.0)
+}

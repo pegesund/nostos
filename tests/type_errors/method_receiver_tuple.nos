@@ -1,0 +1,6 @@
+# expect_error: expected (Float, Float), found (Map[String, Float], (Float, Float))
+
+multiply(t: (Float, Float), x: Float) -> (Float, Float) = (t[0] * x, t[1] * x)
+g() -> (Map[String, Float], (Float, Float)) = (%{"a": 2.0}, (1.0, 1.0))
+
+main() = g().multiply(2.0)
