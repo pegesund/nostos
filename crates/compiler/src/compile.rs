@@ -34774,10 +34774,50 @@ impl Compiler {
                         }
                     }
 
-                    // Check that the item actually exists in the module (skip stdlib - implicitly public)
+                    // Check that the item actually exists in the module. For stdlib
+                    // modules only existence is checked (stdlib items are implicitly
+                    // public); a silent pass here turns a typo in `use stdlib.x.{y}`
+                    // into a confusing "unknown variable" at the first use site.
                     // Also resolve trait method names: `use mod.{printFoo}` where `printFoo` is a
                     // trait method stored under `mod.Type.mod.Trait.printFoo/Type` in function_visibility.
                     let mut resolved_qualified_name = qualified_name.clone();
+                    if is_stdlib_module {
+                        let fn_prefix = format!("{}/", qualified_name);
+                        let method_suffix = format!(".{}/", item.name.node);
+                        let module_prefix = format!("{}.", module_path);
+                        let exists = self.function_visibility.keys().any(|k| {
+                            k == &qualified_name || k.starts_with(&fn_prefix)
+                        }) || self.functions.keys().any(|k| {
+                            k == &qualified_name || k.starts_with(&fn_prefix)
+                        }) || self.type_visibility.contains_key(&qualified_name)
+                            || self.trait_defs.contains_key(&qualified_name)
+                            || self.constants.contains_key(&qualified_name)
+                            || self.declared_consts.contains(&qualified_name)
+                            || self.top_level_bindings.contains_key(&qualified_name)
+                            || self.mvar_visibility.contains_key(&qualified_name)
+                            || self.templates.contains_key(&qualified_name)
+                            || self.known_constructors.contains(&qualified_name)
+                            || self.known_modules.contains(&qualified_name)
+                            || self.trait_defs.iter().any(|(trait_key, trait_info)| {
+                                trait_key.starts_with(&module_prefix)
+                                    && trait_info.methods.iter().any(|m| m.name == item.name.node)
+                            })
+                            || self.function_visibility.keys().any(|k| {
+                                k.starts_with(&module_prefix) && k.contains(&method_suffix)
+                            })
+                            // Compiler intrinsics are not defined in any stdlib
+                            // module but are conventionally imported from one:
+                            // RHtml(...) is rewritten by html_transform, and the
+                            // json conversion intrinsics are handled at call sites.
+                            || matches!(item.name.node.as_str(),
+                                "RHtml" | "fromJson" | "jsonToType" | "makeRecord");
+                        if !exists {
+                            return Err(CompileError::TypeError {
+                                message: format!("`{}` is not defined in module `{}`", item.name.node, module_path),
+                                span: use_stmt.span,
+                            });
+                        }
+                    }
                     if !is_stdlib_module {
                         let fn_prefix = format!("{}/", qualified_name);
                         // Check both function_visibility and the function table. Functions

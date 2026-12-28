@@ -1,0 +1,3 @@
+# expect_error: `noSuchFn` is not defined in module `stdlib.json`
+use stdlib.json.{noSuchFn}
+main() = 1
