@@ -2844,3 +2844,4 @@ Fixed by restructuring `type_body()` parser to require `|` prefix, fields, or mu
 | 1139 | Batch 403 CLEAN (~1 probe). ${} inside trait default bodies (greet), inside bounded generic fns (describe[T: Show]), on dyn receivers | - | - | - | ~116,900 |
 | 1140 | Batch 404 CLEAN (~2 probes). String/char literal patterns incl. dyn arg, router-style list-of-strings patterns (nested literals + binders, 5 shapes) static + dyn | - | - | - | ~117,100 |
 | 1141 | Batch 405 CLEAN (~3 probes). spawn_monitor with user-typed throw: down-message tuple (ref, pid, reason) delivered, reason carries the shown exception value + stack trace, ref/pid match | - | - | - | ~117,400 |
+| 1142 | Batch 406 CLEAN (~3 probes). Templates/decorators: stacked (@timed @double composition order 22), decorated fn called with receive-bound arg, cross-module template import using ~fn.name and ~fn.body | - | - | - | ~117,700 |
