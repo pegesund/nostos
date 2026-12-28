@@ -1,0 +1,6 @@
+# expect_error: Index 3 out of bounds for string of length 3
+# The length is counted in characters.
+main() = {
+    s = "blå"
+    s[3]
+}
