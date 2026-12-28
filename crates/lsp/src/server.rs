@@ -2437,7 +2437,7 @@ impl LanguageServer for NostosLanguageServer {
         let Some(cursor) = position::byte_offset(&content, position) else {
             return Ok(None);
         };
-        let Some((fn_name, active_param)) = calls::enclosing_call(&content[..cursor]) else {
+        let Some((fn_name, active_param)) = calls::enclosing_call(&content, cursor) else {
             return Ok(None);
         };
 
