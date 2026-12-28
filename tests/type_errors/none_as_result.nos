@@ -1,0 +1,5 @@
+# expect_error: type mismatch: expected Result[Int, String], found Option[
+
+f(x: Int) -> Result[Int, String] = if x > 1 then Ok(x) else None
+
+main() = f(1)

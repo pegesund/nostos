@@ -1,0 +1,5 @@
+# expect_error: type mismatch: expected Int, found Option[
+
+f(x: Int) -> Int = None
+
+main() = println(show(f(1) + 1))

@@ -1,0 +1,6 @@
+# expect_error: type mismatch: expected String, found Option[
+
+main() = {
+    x: String = None
+    x
+}

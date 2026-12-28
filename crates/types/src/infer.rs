@@ -590,8 +590,8 @@ pub struct InferCtx<'a> {
     /// expected-type hint at collection time): each gets a fresh var that
     /// ordinary unification resolves (annotation, parameter, scrutinee);
     /// after solve, still-unresolved ones fall back to the priority-order
-    /// pick (candidates stored in that order).
-    deferred_unit_ctors: Vec<(Type, Vec<String>)>,
+    /// pick (candidates stored in that order). The span is the constructor's.
+    deferred_unit_ctors: Vec<(Type, Vec<String>, Option<Span>)>,
     /// Stack of type variables for the current loop's break value type.
     /// When a while/for loop is entered, a fresh type var is pushed.
     /// `break value` unifies its value type with the top of this stack.
@@ -1251,13 +1251,47 @@ impl<'a> InferCtx<'a> {
         Ok(deferred_overloads)
     }
 
+    /// Whether `ty` is known and none of the types in `candidates`.
+    fn lacks_unit_ctor(&self, ty: &Type, candidates: &[String]) -> bool {
+        fn short(name: &str) -> &str {
+            name.rsplit('.').next().unwrap_or(name)
+        }
+        match ty {
+            Type::Var(_) | Type::TypeParam(_) | Type::Unit | Type::Never | Type::Record(_) | Type::Variant(_) => false,
+            Type::Named { name, .. } => {
+                let name = self.env.resolve_type_name(name);
+                self.env.lookup_type(&name).is_some() && !candidates.iter().any(|c| short(c) == short(&name))
+            }
+            _ => true,
+        }
+    }
+
+    /// A type as it is declared, with its own type parameters.
+    fn declared_type(&self, name: &str) -> Type {
+        let params = match self.env.types.get(name) {
+            Some(TypeDef::Variant { params, .. } | TypeDef::Record { params, .. }) => params.as_slice(),
+            _ => &[],
+        };
+        Type::Named {
+            name: name.to_string(),
+            args: params.iter().map(|p| Type::TypeParam(p.name.clone())).collect(),
+        }
+    }
+
     /// Resolve deferred ambiguous unit constructors after the main solve: a
     /// var that context already pinned needs nothing more; a still-free var
     /// falls back to the priority-order pick (the pre-deferral behavior).
+    /// A context that needs a type without the constructor is an error.
     fn resolve_deferred_unit_ctors(&mut self) {
         let deferred = std::mem::take(&mut self.deferred_unit_ctors);
-        for (var, candidates) in deferred {
+        for (var, candidates, span) in deferred {
             let resolved = self.env.apply_subst(&var);
+            let resolved = self.expand_type_alias(&resolved).unwrap_or(resolved);
+            if self.lacks_unit_ctor(&resolved, &candidates) {
+                let found = candidates.first().map(|name| self.declared_type(name).display()).unwrap_or_default();
+                self.additional_errors.push((TypeError::Mismatch { expected: resolved.display(), found }, span));
+                continue;
+            }
             if matches!(resolved, Type::Var(_)) {
                 if let Some(first) = candidates.first() {
                     let param_count = match self.env.types.get(first.as_str()) {
@@ -11984,7 +12018,7 @@ impl<'a> InferCtx<'a> {
             });
             if all_unit {
                 let v = self.fresh();
-                self.deferred_unit_ctors.push((v.clone(), ordered));
+                self.deferred_unit_ctors.push((v.clone(), ordered, self.instantiation_span));
                 return Some(v);
             }
         }
