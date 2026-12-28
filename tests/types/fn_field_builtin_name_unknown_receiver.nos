@@ -1,0 +1,19 @@
+# expect: 12;1006
+
+# A fn-typed field named like an exclusive builtin list method (tail) called
+# on an unknown receiver must not force the receiver to List: the field wins
+# at runtime. A matching-arity local shadow flips the call to the variable.
+
+type Probe = { tail: Int -> Int }
+
+viaField(p) = p.tail(6)
+
+viaShadow(p) = {
+    tail = (a, b) => 1000 + b
+    p.tail(6)
+}
+
+main() = {
+    p = Probe(tail: x => x * 2)
+    println("${viaField(p)};${viaShadow(p)}")
+}

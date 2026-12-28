@@ -1,0 +1,2 @@
+pub type Probe = { tail: Int -> Int }
+pub mk() = Probe(tail: x => x * 2)

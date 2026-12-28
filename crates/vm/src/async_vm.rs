@@ -3469,10 +3469,11 @@ impl AsyncProcess {
 
                 match callee {
                     GcValue::Function(func) => {
-                        // Check arity - error if too many arguments
+                        // Check arity - too few would leave parameter
+                        // registers unset and read garbage.
                         let expected = func.arity;
                         let got = arg_values.len();
-                        if got > expected {
+                        if got != expected {
                             return Err(RuntimeError::Panic(format!(
                                 "Function '{}' expected {} argument(s) but got {}",
                                 func.name, expected, got
@@ -3504,10 +3505,11 @@ impl AsyncProcess {
                         let func = closure.function.clone();
                         let captures = closure.captures.clone();
 
-                        // Check arity - error if too many arguments
+                        // Check arity - too few would leave parameter
+                        // registers unset and read garbage.
                         let expected = func.arity;
                         let got = arg_values.len();
-                        if got > expected {
+                        if got != expected {
                             return Err(RuntimeError::Panic(format!(
                                 "Lambda expected {} argument(s) but got {}",
                                 expected, got

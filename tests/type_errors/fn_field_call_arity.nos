@@ -1,0 +1,10 @@
+# expect_error: Wrong number of arguments for `run`
+
+# Calling a concrete fn-typed field with the wrong number of arguments is a
+# compile error (it used to run the lambda with a garbage register).
+
+type Calc = { run: (Int, Int) -> Int }
+
+go(c) = c.run(10)
+
+main() = println(go(Calc(run: (x, y) => x * y)).show())

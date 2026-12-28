@@ -5828,6 +5828,7 @@ impl<'a> InferCtx<'a> {
                 let type_name_opt = if type_name_opt.is_none()
                     && matches!(&resolved_receiver, Type::Var(_))
                     && !self.method_call_may_target_variable(call.method_span, call.arg_types.len())
+                    && !self.has_function_field_named(&call.method_name)
                 {
                     // Last-resort inference: if receiver is still Var after all iterations,
                     // assume List for methods that uniquely identify list operations.
@@ -7194,6 +7195,28 @@ impl<'a> InferCtx<'a> {
                                     }
                                 }
                                 let _ = self.unify_types(&call.ret_ty, &ft.ret);
+                            } else if call.arg_types.len() != ft.params.len() + 1 {
+                                // The field cannot take this call. Unless a trait
+                                // method, a UFCS function of the right arity, or a
+                                // variable in scope can, the call is wrong.
+                                let is_trait_method = self.env.traits.values().any(|td| {
+                                    td.required.iter().chain(td.defaults.iter())
+                                        .any(|m| m.name == call.method_name)
+                                });
+                                let has_ufcs_overload = !self.env
+                                    .lookup_all_functions_with_arity(&call.method_name, call.arg_types.len())
+                                    .is_empty();
+                                if !is_trait_method
+                                    && !has_ufcs_overload
+                                    && !self.method_call_may_target_variable(call.method_span, call.arg_types.len())
+                                {
+                                    self.mark_error_span(call.span);
+                                    break 'call Err(Self::method_arity_mismatch(
+                                        &call.method_name,
+                                        ft.params.len() + 1,
+                                        call.arg_types.len(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -7291,7 +7314,8 @@ impl<'a> InferCtx<'a> {
                 };
                 let can_infer_list = (infer_list_methods.contains(&call.method_name.as_str())
                     || assume_list_for_shared)
-                    && !self.method_call_may_target_variable(call.method_span, call.arg_types.len());
+                    && !self.method_call_may_target_variable(call.method_span, call.arg_types.len())
+                    && !self.has_function_field_named(&call.method_name);
                 if matches!(&resolved, Type::Var(_)) && can_infer_list {
                     let elem_ty = self.fresh();
                     let list_ty = Type::List(Box::new(elem_ty));

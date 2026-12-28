@@ -1,0 +1,10 @@
+# expect: 12
+
+# The fn-typed field tail (a builtin list method's name) is declared in
+# another module; calling it on an unknown receiver must dispatch to the
+# field, not force the receiver to List.
+
+use util.{Probe, mk}
+
+run(p) = p.tail(6)
+main() = println(run(mk()).show())
