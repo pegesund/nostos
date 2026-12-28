@@ -1,0 +1,19 @@
+# expect: "6,26,2,4"
+# A trait default method calling Self.mk (static factory) plus a bounded
+# generic using T.mk. Self in default-method EXPRESSIONS substitutes to
+# the implementing type (previously "unknown type Self"), and partial
+# arg bindings combine with the call's HM return type to bind T.
+trait Build
+    mk(v: Int) -> Self
+    pair(v: Int) -> [Self] = [Self.mk(v), Self.mk(v + 10)]
+end
+type A = { x: Int }
+A: Build
+    mk(v) = A(v * 2)
+end
+dup[T: Build](v: Int) -> [T] = [T.mk(v), T.mk(v + 1)]
+main() = {
+    xs: [A] = A.pair(3)
+    ys: [A] = dup(1)
+    (xs ++ ys).map(a => show(a.x)).join(",")
+}

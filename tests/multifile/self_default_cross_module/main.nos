@@ -1,0 +1,13 @@
+# expect: "101,111"
+# Trait default method using Self.mk, implemented for a type in ANOTHER
+# module: the body compiles in the trait module, so Self substitutes to
+# the QUALIFIED impl type, which stays visible (allowed_self_type).
+use t.{Build}
+type B = { x: Int }
+B: Build
+    mk(v) = B(v + 100)
+end
+main() = {
+    xs: [B] = B.pair(1)
+    xs.map(b => show(b.x)).join(",")
+}

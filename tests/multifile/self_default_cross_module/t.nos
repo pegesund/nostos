@@ -1,0 +1,4 @@
+pub trait Build
+    mk(v: Int) -> Self
+    pair(v: Int) -> [Self] = [Self.mk(v), Self.mk(v + 10)]
+end

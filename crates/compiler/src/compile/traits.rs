@@ -5,6 +5,91 @@
 
 use super::*;
 
+
+/// Substitute `Self` (as an expression receiver/constructor name) with the
+/// implementing type name throughout a trait default-method body. Type
+/// annotations are handled separately by subst_self_in_type_expr; this walks
+/// EXPRESSIONS, so `Self.mk(v)` and `Self(x)` in a default body resolve to
+/// the impl's type.
+fn subst_self_in_expr(e: &Expr, repl: &str) -> Expr {
+    use nostos_syntax::ast::{AssignTarget, Binding, CallArg, DoStmt, MatchArm, RecordField, Stmt, StringLit, StringPart};
+    let id = |i: &nostos_syntax::ast::Ident| -> nostos_syntax::ast::Ident {
+        if i.node == "Self" { Spanned::new(repl.to_string(), i.span) } else { i.clone() }
+    };
+    let bx = |e: &Expr| Box::new(subst_self_in_expr(e, repl));
+    let vec_e = |es: &[Expr]| es.iter().map(|x| subst_self_in_expr(x, repl)).collect::<Vec<_>>();
+    let args_f = |args: &[CallArg]| args.iter().map(|a| match a {
+        CallArg::Positional(x) => CallArg::Positional(subst_self_in_expr(x, repl)),
+        CallArg::Named(n, x) => CallArg::Named(n.clone(), subst_self_in_expr(x, repl)),
+    }).collect::<Vec<_>>();
+    let arms_f = |arms: &[MatchArm]| arms.iter().map(|a| MatchArm {
+        pattern: a.pattern.clone(),
+        guard: a.guard.as_ref().map(|g| subst_self_in_expr(g, repl)),
+        body: subst_self_in_expr(&a.body, repl),
+        span: a.span,
+    }).collect::<Vec<_>>();
+    match e {
+        Expr::Var(i) => Expr::Var(id(i)),
+        Expr::BinOp(l, op, r, sp) => Expr::BinOp(bx(l), *op, bx(r), *sp),
+        Expr::UnaryOp(op, x, sp) => Expr::UnaryOp(*op, bx(x), *sp),
+        Expr::Call(f, tas, args, sp) => Expr::Call(bx(f), tas.clone(), args_f(args), *sp),
+        Expr::MethodCall(o, m, args, sp) => Expr::MethodCall(bx(o), m.clone(), args_f(args), *sp),
+        Expr::FieldAccess(o, f, sp) => Expr::FieldAccess(bx(o), f.clone(), *sp),
+        Expr::Index(o, i, sp) => Expr::Index(bx(o), bx(i), *sp),
+        Expr::Lambda(ps, b, sp) => Expr::Lambda(ps.clone(), bx(b), *sp),
+        Expr::If(c, t, f, sp) => Expr::If(bx(c), bx(t), bx(f), *sp),
+        Expr::Match(x, arms, sp) => Expr::Match(bx(x), arms_f(arms), *sp),
+        Expr::Tuple(es, sp) => Expr::Tuple(vec_e(es), *sp),
+        Expr::List(es, rest, sp) => Expr::List(vec_e(es), rest.as_ref().map(|r| bx(r)), *sp),
+        Expr::Map(kvs, sp) => Expr::Map(kvs.iter().map(|(k, v)| (subst_self_in_expr(k, repl), subst_self_in_expr(v, repl))).collect(), *sp),
+        Expr::Set(es, sp) => Expr::Set(vec_e(es), *sp),
+        Expr::Record(n, fs, sp) => Expr::Record(id(n), fs.iter().map(|f| match f {
+            RecordField::Positional(x) => RecordField::Positional(subst_self_in_expr(x, repl)),
+            RecordField::Named(fn_, x) => RecordField::Named(fn_.clone(), subst_self_in_expr(x, repl)),
+        }).collect(), *sp),
+        Expr::RecordUpdate(n, base, fs, sp) => Expr::RecordUpdate(id(n), bx(base), fs.iter().map(|f| match f {
+            RecordField::Positional(x) => RecordField::Positional(subst_self_in_expr(x, repl)),
+            RecordField::Named(fn_, x) => RecordField::Named(fn_.clone(), subst_self_in_expr(x, repl)),
+        }).collect(), *sp),
+        Expr::Block(stmts, sp) => Expr::Block(stmts.iter().map(|st| match st {
+            Stmt::Expr(x) => Stmt::Expr(subst_self_in_expr(x, repl)),
+            Stmt::Let(b) => Stmt::Let(Binding {
+                visibility: b.visibility,
+                mutable: b.mutable,
+                pattern: b.pattern.clone(),
+                ty: b.ty.clone(),
+                value: subst_self_in_expr(&b.value, repl),
+                span: b.span,
+            }),
+            Stmt::Assign(t, x, asp) => Stmt::Assign(match t {
+                AssignTarget::Var(i) => AssignTarget::Var(i.clone()),
+                AssignTarget::Field(o, f) => AssignTarget::Field(Box::new(subst_self_in_expr(o, repl)), f.clone()),
+                AssignTarget::Index(o, i) => AssignTarget::Index(Box::new(subst_self_in_expr(o, repl)), Box::new(subst_self_in_expr(i, repl))),
+            }, subst_self_in_expr(x, repl), *asp),
+            Stmt::LocalFnDef(d) => Stmt::LocalFnDef(d.clone()),
+        }).collect(), *sp),
+        Expr::Try(b, arms, fin, sp) => Expr::Try(bx(b), arms_f(arms), fin.as_ref().map(|f| bx(f)), *sp),
+        Expr::Do(stmts, sp) => Expr::Do(stmts.iter().map(|st| match st {
+            DoStmt::Bind(pat, x) => DoStmt::Bind(pat.clone(), subst_self_in_expr(x, repl)),
+            DoStmt::Expr(x) => DoStmt::Expr(subst_self_in_expr(x, repl)),
+        }).collect(), *sp),
+        Expr::While(c, b, sp) => Expr::While(bx(c), bx(b), *sp),
+        Expr::For(v, from, to, b, sp) => Expr::For(v.clone(), bx(from), bx(to), bx(b), *sp),
+        Expr::Break(x, sp) => Expr::Break(x.as_ref().map(|b| bx(b)), *sp),
+        Expr::Return(x, sp) => Expr::Return(x.as_ref().map(|b| bx(b)), *sp),
+        Expr::Receive(arms, after, sp) => Expr::Receive(arms_f(arms), after.as_ref().map(|(t, b)| (bx(t), bx(b))), *sp),
+        Expr::Spawn(k, f, caps, sp) => Expr::Spawn(*k, bx(f), vec_e(caps), *sp),
+        Expr::Send(to, msg, sp) => Expr::Send(bx(to), bx(msg), *sp),
+        Expr::Try_(x, sp) => Expr::Try_(bx(x), *sp),
+        Expr::TypeAscription(x, t, sp) => Expr::TypeAscription(bx(x), t.clone(), *sp),
+        Expr::String(StringLit::Interpolated(parts), sp) => Expr::String(StringLit::Interpolated(parts.iter().map(|p| match p {
+            StringPart::Lit(t) => StringPart::Lit(t.clone()),
+            StringPart::Expr(x) => StringPart::Expr(subst_self_in_expr(x, repl)),
+        }).collect()), *sp),
+        other => other.clone(),
+    }
+}
+
 impl Compiler {
     /// Compile a trait definition.
     pub(super) fn compile_trait_def(&mut self, def: &TraitDef) -> Result<(), CompileError> {
@@ -1487,7 +1572,14 @@ impl Compiler {
                             params: subst_params,
                             guard: None,
                             return_type: subst_return_type,
-                            body: default_body.clone(),
+                            // The body may compile in the TRAIT's module
+                            // context, where the impl type's unqualified name
+                            // does not resolve: use the qualified name there.
+                            body: subst_self_in_expr(default_body, if is_cross_module_default || compile_in_trait_module {
+                                &qualified_type_name
+                            } else {
+                                &self_type_name
+                            }),
                             span: trait_method.span,
                         };
                         let synthetic_def = FnDef {
@@ -1582,7 +1674,12 @@ impl Compiler {
                             None
                         };
 
+                        let saved_allowed_self = std::mem::replace(
+                            &mut self.allowed_self_type,
+                            Some(qualified_type_name.clone()),
+                        );
                         let compile_result = self.compile_fn_def(&synthetic_def);
+                        self.allowed_self_type = saved_allowed_self;
 
                         if let Some((saved_path, saved_imports)) = saved_ctx {
                             self.module_path = saved_path;

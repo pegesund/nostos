@@ -1293,6 +1293,10 @@ pub struct Compiler {
     /// Functions that need monomorphization (have untyped parameters calling trait methods)
     /// These functions are not compiled normally; specialized variants are compiled at call sites
     polymorphic_fns: HashSet<String>,
+    /// The impl type of the trait default-method body currently compiling.
+    /// Self in such a body substitutes to this (qualified) type, which must
+    /// stay accessible even though the body compiles in the TRAIT's module.
+    allowed_self_type: Option<String>,
     /// Span of the Call expression currently entering compile_call, so the
     /// callee's type params can be bound from the call's own HM-inferred type
     /// when the arguments bind nothing (return-position generics). Consumed
@@ -1890,6 +1894,7 @@ impl Compiler {
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
+            allowed_self_type: None,
             pending_call_expr_span: None,
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             extra_type_errors: std::cell::RefCell::new(Vec::new()),
@@ -2668,6 +2673,7 @@ impl Compiler {
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
+            allowed_self_type: None,
             pending_call_expr_span: None,
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             extra_type_errors: std::cell::RefCell::new(Vec::new()),
@@ -10788,6 +10794,33 @@ impl Compiler {
     }
 
     /// Find the implementation of a trait method for a given type.
+    /// The implementing type of the trait-impl method currently being
+    /// compiled, derived from its name "{Type}.{Trait}.{method}[$Mono]/sig".
+    /// None when the current function is not a trait-impl method.
+    fn self_type_from_current_fn(&self) -> Option<String> {
+        let cf = self.current_function_name.as_ref()?;
+        let no_sig = cf.split('/').next().unwrap_or(cf);
+        let (base, mono) = match no_sig.split_once('$') {
+            Some((b, m)) => (b, Some(m)),
+            None => (no_sig, None),
+        };
+        let parts: Vec<&str> = base.split('.').collect();
+        if parts.len() < 3 {
+            return None;
+        }
+        for i in 1..parts.len() - 1 {
+            let type_name = parts[..i].join(".");
+            let trait_name = parts[i..parts.len() - 1].join(".");
+            if self.trait_impls.contains_key(&(type_name.clone(), trait_name)) {
+                if let Some(m) = mono {
+                    return Some(m.replace('~', "."));
+                }
+                return Some(type_name);
+            }
+        }
+        None
+    }
+
     pub fn find_trait_method(&self, type_name: &str, method_name: &str) -> Option<String> {
         // Look through all traits this type implements
         // Try both the exact type name, qualified version, and import-resolved version.
@@ -14594,6 +14627,19 @@ impl Compiler {
                 // sent the call down the qualified path ("unknown function
                 // `P1.hello`" / arity errors counting self).
                 let module_path_opt = self.extract_module_path(obj).filter(|mp| {
+                    // A TYPE name whose trait has a method of this name is a
+                    // static/UFCS trait call (Vec2.zero()), not a
+                    // module-qualified function call - including when the
+                    // extracted path is already module-qualified ("main.B").
+                    // find_type_for_constructor only covers variant
+                    // constructors, so record types need their own check.
+                    let is_type_static_method = (self.type_defs.contains_key(mp.as_str())
+                            || self.type_defs.contains_key(&self.resolve_name(mp))
+                            || self.type_defs.contains_key(&self.qualify_name(mp)))
+                        && self.find_trait_method(mp, &method.node).is_some();
+                    if is_type_static_method {
+                        return false;
+                    }
                     if mp.contains('.') {
                         return true;
                     }
@@ -14606,15 +14652,7 @@ impl Compiler {
                     let is_unit_ctor_method = ctor
                         .and_then(|c| self.find_type_for_constructor(&c))
                         .is_some_and(|t| self.find_trait_method(&t, &method.node).is_some());
-                    // A TYPE name whose trait has a method of this name is a
-                    // static/UFCS trait call (Vec2.zero()), not a
-                    // module-qualified function call. find_type_for_constructor
-                    // only covers variant constructors, so record types need
-                    // their own check here.
-                    let is_type_static_method = (self.type_defs.contains_key(mp.as_str())
-                            || self.type_defs.contains_key(&self.resolve_name(mp)))
-                        && self.find_trait_method(mp, &method.node).is_some();
-                    !(is_unit_ctor_method || is_type_static_method)
+                    !is_unit_ctor_method
                 });
                 if let Some(module_path) = module_path_opt {
                     // It's a module-qualified call: Module.function(args)
@@ -17246,9 +17284,21 @@ impl Compiler {
                     _ => None,
                 };
                 if let Some(type_ident) = static_recv_ident {
-                    let obj_name = type_ident.node.clone();
+                    let obj_name = if type_ident.node == "Self" {
+                        // In a trait method body, Self is the implementing type.
+                        // Derive it from the function being compiled
+                        // ("{Type}.{Trait}.{method}"), preferring the mono
+                        // suffix ("$w~Pair[w~Leaf]") which carries the
+                        // instantiated type.
+                        self.self_type_from_current_fn().unwrap_or_else(|| type_ident.node.clone())
+                    } else {
+                        type_ident.node.clone()
+                    };
                     let is_local_value = self.locals.contains_key(&obj_name);
-                    let first_upper = obj_name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                    // The name may be module-qualified ("main.B" from a Self
+                    // substitution): judge the type-name case on the LAST segment.
+                    let first_upper = obj_name.rsplit('.').next().unwrap_or(&obj_name)
+                        .chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
                     if !is_local_value && first_upper {
                         let bound = self.current_type_bindings.get(&obj_name).map(|t| t.display());
                         let unbound_type_param = bound.is_none()
@@ -21690,11 +21740,19 @@ impl Compiler {
             // the HM-inferred type of the call expression itself: the solver
             // already flowed the binding annotation (`a: Vec2 = origin()`)
             // into the call's return type.
-            let ret_bound_type_args: Vec<String> = if is_polymorphic && type_args.is_empty() && !has_some_known {
-
+            let ret_bound_type_args: Vec<String> = if is_polymorphic && type_args.is_empty() {
                 (|| {
                     let fn_def = self.fn_asts.get(&call_name)?;
                     if fn_def.type_params.is_empty() {
+                        return None;
+                    }
+                    // Argument types may bind some of the params already; only
+                    // when they do NOT cover every param is the call's own
+                    // HM-inferred type consulted for the rest. When the args
+                    // alone suffice, the regular mono path keeps handling it.
+                    if fn_def.type_params.iter().all(|tp| {
+                        type_param_map.get(&tp.name.node).is_some_and(|t| self.is_type_concrete(t))
+                    }) {
                         return None;
                     }
                     let ret_te = fn_def.clauses.first()?.return_type.as_ref()?;
@@ -21703,10 +21761,10 @@ impl Compiler {
                         return None;
                     }
                     let display = hm_ty.display();
-                    let mut map: HashMap<String, String> = HashMap::new();
+                    let mut map: HashMap<String, String> = type_param_map.clone();
                     Self::extract_type_bindings(ret_te, &display, &mut map);
                     fn_def.type_params.iter()
-                        .map(|tp| map.get(&tp.name.node).cloned())
+                        .map(|tp| map.get(&tp.name.node).filter(|t| self.is_type_concrete(t)).cloned())
                         .collect::<Option<Vec<String>>>()
                 })()
                 .unwrap_or_default()
@@ -27363,7 +27421,12 @@ impl Compiler {
             for i in 1..function_module.len() {
                 let type_name = function_module[..i].join(".");
                 let trait_name = function_module[i..].join(".");
-                if self.trait_impls.contains_key(&(type_name, trait_name)) {
+                // type_traits is registered BEFORE an impl's methods compile,
+                // so default-method bodies (Self.mk inside the same impl) see
+                // the pair even while trait_impls is not yet populated.
+                if self.trait_impls.contains_key(&(type_name.clone(), trait_name.clone()))
+                    || self.type_traits.get(&type_name).is_some_and(|ts| ts.contains(&trait_name))
+                {
                     // This is a trait method call, allow it
                     return Ok(());
                 }
@@ -27531,6 +27594,13 @@ impl Compiler {
 
         // Built-in types are always accessible
         if self.builtin_types.contains_key(qualified_name) {
+            return Ok(());
+        }
+
+        // The impl type of the trait default-method body being compiled:
+        // `Self` substitutes to it, and the impl site always has access to
+        // its own type, whichever module the body text lives in.
+        if self.allowed_self_type.as_deref() == Some(qualified_name) {
             return Ok(());
         }
 
