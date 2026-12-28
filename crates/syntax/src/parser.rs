@@ -2626,7 +2626,17 @@ fn trait_def() -> impl Parser<Token, TraitDef, Error = Simple<Token>> + Clone {
         .then(just(Token::Eq).ignore_then(expr()).or_not())
         .map(|((pattern, ty), default)| FnParam { pattern, ty, default });
 
+    // Method-level type params may carry bounds like [T: Base + Show]; the
+    // bound is enforced structurally by the method body's usage (a call on a
+    // value of type T needs the impl at monomorphization), so only the names
+    // are recorded here, as in TraitMethod::type_params.
     let method_type_params = type_name()
+        .then(
+            just(Token::Colon)
+                .ignore_then(type_name().separated_by(just(Token::Plus)).at_least(1))
+                .or_not(),
+        )
+        .map(|(name, _bounds)| name)
         .separated_by(just(Token::Comma))
         .delimited_by(just(Token::LBracket), just(Token::RBracket))
         .or_not()

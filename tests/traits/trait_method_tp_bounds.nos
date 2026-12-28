@@ -1,0 +1,45 @@
+# expect: "13;P:rapport<RAPPORT>"
+# Trait-method-level type params may carry bounds: combo[T: Base] in a
+# default body parses and the default dispatches other.base() through the
+# bound at the call site (this was a parse error: "unexpected end").
+trait Base
+    base(self) -> Int
+end
+
+trait Extended
+    extra(self) -> Int
+    combo[T: Base](self, other: T) -> Int = extra(self) + other.base()
+end
+
+trait Pretty
+    pretty(self) -> String
+end
+
+trait Report
+    title(self) -> String
+    render(self) -> String = "<" ++ title(self) ++ ">"
+end
+
+type A = A { v: Int }
+type B = B { w: Int }
+type Doc = Doc { name: String }
+
+A: Base
+    base(self) = self.v
+end
+
+B: Extended
+    extra(self) = self.w * 2
+end
+
+Doc: Pretty
+    pretty(self) = "P:" ++ self.name
+end
+
+Doc: Report
+    title(self) = self.name.toUpper()
+end
+
+both[T: Pretty + Report](x: T) -> String = x.pretty() ++ x.render()
+
+main() = show(B(w: 5).combo(A(v: 3))) ++ ";" ++ both(Doc(name: "rapport"))
