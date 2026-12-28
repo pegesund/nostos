@@ -1,0 +1,3 @@
+use domain.traits.{Priced, Describe}
+pub reportOne(x) = x.descr()
+pub grandTotal(xs) = xs.total()

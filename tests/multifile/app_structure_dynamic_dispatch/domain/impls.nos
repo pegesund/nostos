@@ -1,0 +1,16 @@
+use domain.model.{Order, Line}
+use domain.traits.{Priced, Describe}
+Line: Priced
+    total(self) = self.qty * self.price
+end
+Line: Describe
+end
+Order: Priced
+    total(self) = self.lines.fold(0, (a, l) => a + l.total())
+end
+Order: Describe
+    descr(self) = "order#" ++ show(self.id) ++ "=" ++ show(self.total())
+end
+List: Priced when a: Priced
+    total(self) = self.fold(0, (a, x) => a + x.total())
+end

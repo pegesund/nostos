@@ -1,0 +1,2 @@
+pub type Order = { id: Int, lines: [Line] }
+pub type Line = { sku: String, qty: Int, price: Int }

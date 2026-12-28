@@ -1,0 +1,2 @@
+use svc.report.{reportOne}
+pub reporter(parent) = receive { m -> send(parent, reportOne(m)) }

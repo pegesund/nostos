@@ -1,0 +1,6 @@
+pub trait Priced
+    total(self) -> Int
+end
+pub trait Describe
+    descr(self) -> String = "obj(" ++ show(self.total()) ++ ")"
+end

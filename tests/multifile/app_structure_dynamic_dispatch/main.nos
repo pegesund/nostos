@@ -1,0 +1,20 @@
+# expect: "order#1=25;obj(20);25"
+# 7-module app shape: subdir modules, cross-module when-impl on List,
+# default trait method (Line uses Describe default), override (Order),
+# dynamic dispatch through a helper in another module from receive.
+use domain.model.{Order, Line}
+use domain.traits.{Priced, Describe}
+use domain.impls.*
+use svc.report.{reportOne, grandTotal}
+use svc.worker.{reporter}
+main() = {
+    o = Order(1, [Line("a", 2, 10), Line("b", 1, 5)])
+    me = self()
+    w = spawn(() => reporter(me))
+    send(w, o)
+    a = receive { r -> r }
+    w2 = spawn(() => reporter(me))
+    send(w2, o.lines.head())
+    b = receive { r -> r }
+    a ++ ";" ++ b ++ ";" ++ show(grandTotal(o.lines))
+}
