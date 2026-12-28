@@ -1,0 +1,7 @@
+# expect_error: Wrong number of arguments for `slice`: expected 2, found 1
+# Buffer.slice takes both a start and an end.
+
+main() = {
+    b = Buffer.new().append("hello")
+    b.slice(1)
+}

@@ -1,0 +1,19 @@
+# expect: "hei|hei|hei|du|blå|😀|hei!"
+# A part of a buffer can be read without making a string of all of it. The
+# positions are counted in characters.
+
+part(b: Buffer, from: Int, to: Int) = b.slice(from, to)
+
+main() = {
+    b = Buffer.new().append("hei du")
+    utf8 = Buffer.new().append("blå 😀 bær")
+    [
+        b.slice(0, 3),
+        Buffer.slice(b, 0, 3),
+        part(b, 0, 3),
+        b.slice(4, 6),
+        utf8.slice(0, 3),
+        utf8.slice(4, 5),
+        b.slice(0, 3) ++ "!"
+    ].join("|")
+}

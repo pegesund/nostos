@@ -20166,6 +20166,40 @@ mod postgres_module_tests {
     }
 
     #[test]
+    fn test_buffer_length_and_slice() {
+        let config = ReplConfig { enable_jit: false, num_threads: 1 };
+        let mut engine = ReplEngine::new(config);
+        engine.eval("a = Buffer.new().append(\"blåbær\")").unwrap();
+
+        assert_eq!(engine.eval("a.length()").unwrap().trim(), "6");
+        assert!(engine.eval("a.slice(0, 3)").unwrap().contains("blå"));
+
+        let methods = ReplEngine::get_builtin_methods_for_type("Buffer");
+        for name in ["length", "slice"] {
+            assert!(methods.iter().any(|(method, ..)| *method == name), "{name} is not completed");
+        }
+    }
+
+    #[test]
+    fn test_buffer_methods_are_checked_in_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("text.nos"), "pub start(b: Buffer) = b.slice(0, 3)\n").unwrap();
+        std::fs::write(dir.path().join("main.nos"), "use text.*\nmain() = text.start(Buffer.new())\n").unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")), "{status:?}");
+
+        let check = |body: &str| engine.check_module_compiles("text", &format!("pub start(b: Buffer) = {body}\n"));
+        for wrong in ["b.slice(\"a\", 1)", "b.slice(1)", "b.length(1)", "b.length() ++ \"x\""] {
+            assert!(check(wrong).is_err(), "no error for {wrong}");
+        }
+        for right in ["b.slice(1, 2) ++ \"x\"", "show(b.length() + 1)"] {
+            assert_eq!(check(right), Ok(()), "{right}");
+        }
+    }
+
+    #[test]
     fn test_use_statement_in_repl() {
         let config = ReplConfig { enable_jit: false, num_threads: 1 };
         let mut engine = ReplEngine::new(config);

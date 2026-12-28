@@ -1,0 +1,9 @@
+# expect: (4, 3)
+# The fields of a type of the program go before the methods of the builtin
+# type with the same name.
+type Buffer = { slice: (Int, Int) -> Int, length: Int }
+
+main() = {
+    b = Buffer((x, y) => x + y, 4)
+    (b.length, b.slice(1, 2))
+}

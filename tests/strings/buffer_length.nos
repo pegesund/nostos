@@ -1,0 +1,15 @@
+# expect: "0 5 5 5 5 5 6 7 7"
+# The length of a buffer is counted in characters, like the length of a string.
+
+size(b: Buffer) = b.length()
+sizeOf(x) = x.length()
+sizeOf2(x) = length(x)
+
+main() = {
+    b = Buffer.new()
+    empty = b.length()
+    b.append("blåbæ")
+    sizes = [empty, length(b), b.length(), Buffer.length(b), size(b), sizeOf(b), b.length() + 1]
+    b.append("😀r")
+    sizes.map(n => show(n)).join(" ") ++ " " ++ show(sizeOf2(b)) ++ " " ++ show(sizeOf("abcdefg"))
+}

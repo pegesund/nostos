@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# slice on a parameter without a type gives a list.
+firstOf(xs) = xs.slice(0, 1)
+
+main() = {
+    n: Int = firstOf([1, 2])
+    n
+}

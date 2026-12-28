@@ -24,3 +24,31 @@ pub fn drop_chars(s: &str, n: usize) -> &str {
 pub fn char_slice(s: &str, start: usize, end: usize) -> &str {
     take_chars(drop_chars(s, start), end.saturating_sub(start))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The definition that the functions must agree with.
+    fn slice_by_collecting(s: &str, start: usize, end: usize) -> String {
+        s.chars().take(end).skip(start).collect()
+    }
+
+    #[test]
+    fn slices_agree_with_collected_characters() {
+        let bounds = [0, 1, 2, 3, 4, 5, 6, 8, 11, 12, 100, usize::MAX];
+        for s in ["", "a", "hello world", "å", "blå 😀 bær", "abcdé", "e\u{301}x"] {
+            for start in bounds {
+                assert_eq!(take_chars(s, start), slice_by_collecting(s, 0, start));
+                assert_eq!(drop_chars(s, start), slice_by_collecting(s, start, usize::MAX));
+                for end in bounds {
+                    assert_eq!(
+                        char_slice(s, start, end),
+                        slice_by_collecting(s, start, end),
+                        "{s:?} from {start} to {end}"
+                    );
+                }
+            }
+        }
+    }
+}

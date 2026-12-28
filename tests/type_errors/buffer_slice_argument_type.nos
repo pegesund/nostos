@@ -1,0 +1,7 @@
+# expect_error: expected Int, found String
+# The bounds of Buffer.slice are integers.
+
+main() = {
+    b = Buffer.new().append("hello")
+    b.slice("a", 1)
+}
