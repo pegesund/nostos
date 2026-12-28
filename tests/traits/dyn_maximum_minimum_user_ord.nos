@@ -1,0 +1,24 @@
+# expect: "w9,w5,w2;w2;w9;3;1"
+# maximum/minimum compile to the structural ListMax/ListMin opcodes; with a
+# receive-bound (runtime-typed) list of user-Ord values the opcodes used to
+# compare structurally and contradict sort (which dispatches the impl).
+# The opcodes now reroute to the stdlib maximumDyn/minimumDyn walkers when
+# elements carry a user Ord impl. W reverses the order of r.
+type W = W { r: Int }
+
+W: Ord
+    lt(self, other: W) = self.r > other.r
+    lte(self, other: W) = self.r >= other.r
+    gt(self, other: W) = self.r < other.r
+    gte(self, other: W) = self.r <= other.r
+end
+
+W: Show
+    show(self) = "w" ++ show(self.r)
+end
+
+main() = {
+    send(self(), [W(r: 2), W(r: 9), W(r: 5)])
+    a = receive { xs -> xs.sort().join(",") ++ ";" ++ show(xs.maximum()) ++ ";" ++ show(xs.minimum()) }
+    a ++ ";" ++ show([1, 2, 3].maximum()) ++ ";" ++ show([1, 2, 3].minimum())
+}

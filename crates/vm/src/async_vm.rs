@@ -568,6 +568,59 @@ impl AsyncProcess {
     /// call frame, exactly like CallByName. Returns None when the type has
     /// no impl, so the caller keeps its structural/numeric behavior.
     /// Lookups are memoized per (type, Trait.method).
+    /// Find (and cache) the user impl `{ty}.{trait}.{method}`, e.g.
+    /// "W.Ord.lt". Shared by the binop instructions and the structural
+    /// collection opcodes that must honor user impls.
+    fn trait_impl_fn(
+        &mut self,
+        ty: &str,
+        trait_name: &'static str,
+        method: &'static str,
+    ) -> Option<Arc<FunctionValue>> {
+        let cache_key = (ty.to_string(), method);
+        if let Some(cached) = self.binop_dispatch_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let found = {
+            let funcs = self.shared.functions.read().unwrap();
+            let ty_prefix = format!("{}.", ty);
+            let method_end = format!(".{}", method);
+            let trait_mid = format!(".{}.", trait_name);
+            let mut keys: Vec<&String> = funcs
+                .keys()
+                .filter(|k| {
+                    let base = k.split('/').next().unwrap_or(k);
+                    !base.contains('$')
+                        && base.starts_with(&ty_prefix)
+                        && base.ends_with(&method_end)
+                        && base.contains(trait_mid.as_str())
+                })
+                .collect();
+            keys.sort();
+            keys.first().and_then(|k| funcs.get(k.as_str()).cloned())
+        };
+        self.binop_dispatch_cache.insert(cache_key, found.clone());
+        found
+    }
+
+    /// If the list's elements carry a user Ord impl, return the registered
+    /// dynamic walker (e.g. "__dynMaximum") to run instead of the structural
+    /// opcode loop.
+    fn ord_walker_reroute(&mut self, list_val: &GcValue, walker_key: &str) -> Option<Arc<FunctionValue>> {
+        let first = match list_val {
+            GcValue::List(l) => l.iter().next()?.clone(),
+            _ => return None,
+        };
+        let ty = match &first {
+            GcValue::Record(ptr) => self.heap.get_record(*ptr)?.type_name.to_string(),
+            GcValue::Variant(ptr) => self.heap.get_variant(*ptr)?.type_name.to_string(),
+            _ => return None,
+        };
+        self.trait_impl_fn(&ty, "Ord", "lt")?;
+        let fn_idx = self.shared.eq_impls.read().unwrap().get(walker_key).copied()?;
+        self.shared.function_list.read().unwrap().get(fn_idx as usize).cloned()
+    }
+
     fn try_binop_trait_dispatch(
         &mut self,
         trait_name: &'static str,
@@ -581,31 +634,7 @@ impl AsyncProcess {
             GcValue::Variant(ptr) => self.heap.get_variant(*ptr)?.type_name.to_string(),
             _ => return None,
         };
-        let cache_key = (ty.clone(), method);
-        let f = if let Some(cached) = self.binop_dispatch_cache.get(&cache_key) {
-            cached.clone()?
-        } else {
-            let found = {
-                let funcs = self.shared.functions.read().unwrap();
-                let ty_prefix = format!("{}.", ty);
-                let method_end = format!(".{}", method);
-                let trait_mid = format!(".{}.", trait_name);
-                let mut keys: Vec<&String> = funcs
-                    .keys()
-                    .filter(|k| {
-                        let base = k.split('/').next().unwrap_or(k);
-                        !base.contains('$')
-                            && base.starts_with(&ty_prefix)
-                            && base.ends_with(&method_end)
-                            && base.contains(trait_mid.as_str())
-                    })
-                    .collect();
-                keys.sort();
-                keys.first().and_then(|k| funcs.get(k.as_str()).cloned())
-            };
-            self.binop_dispatch_cache.insert(cache_key, found.clone());
-            found?
-        };
+        let f = self.trait_impl_fn(&ty, trait_name, method)?;
         let mut registers = self.alloc_registers(f.code.register_count);
         if !registers.is_empty() {
             registers[0] = va;
@@ -6232,6 +6261,18 @@ impl AsyncProcess {
 
             ListMax(dst, src) => {
                 let val = reg!(src);
+                if let Some(func) = self.ord_walker_reroute(&val, "__dynMaximum") {
+                    let mut registers = self.alloc_registers(func.code.register_count);
+                    registers[0] = val;
+                    self.frames.push(crate::process::CallFrame {
+                        function: func,
+                        ip: 0,
+                        registers,
+                        captures: Arc::from([] as [GcValue; 0]),
+                        return_reg: Some(*dst),
+                    });
+                    return Ok(StepResult::Continue);
+                }
                 match val {
                     GcValue::List(list) => {
                         if list.is_empty() {
@@ -6266,6 +6307,18 @@ impl AsyncProcess {
 
             ListMin(dst, src) => {
                 let val = reg!(src);
+                if let Some(func) = self.ord_walker_reroute(&val, "__dynMinimum") {
+                    let mut registers = self.alloc_registers(func.code.register_count);
+                    registers[0] = val;
+                    self.frames.push(crate::process::CallFrame {
+                        function: func,
+                        ip: 0,
+                        registers,
+                        captures: Arc::from([] as [GcValue; 0]),
+                        return_reg: Some(*dst),
+                    });
+                    return Ok(StepResult::Continue);
+                }
                 match val {
                     GcValue::List(list) => {
                         if list.is_empty() {
@@ -14119,6 +14172,15 @@ impl AsyncVM {
             }
             if name.starts_with("stdlib.traits.containsDyn") {
                 eq_map.insert("__dynContains".to_string(), idx as u32);
+            }
+            {
+                let base = name.split('/').next().unwrap_or(name);
+                if base == "stdlib.traits.maximumDyn" && !func.code.code.is_empty() {
+                    eq_map.insert("__dynMaximum".to_string(), idx as u32);
+                }
+                if base == "stdlib.traits.minimumDyn" && !func.code.code.is_empty() {
+                    eq_map.insert("__dynMinimum".to_string(), idx as u32);
+                }
             }
             if name.contains(".Eq.eq") {
                 let base = if let Some(slash_pos) = name.rfind('/') {

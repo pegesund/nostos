@@ -146,6 +146,22 @@ joinDynStrs(xs) -> List[String] = match xs {
 
 pub joinDyn(xs, sep: String) -> String = joinDynStrs(xs).join(sep)
 
+pub maximumDyn(xs) = match xs {
+    [x] -> x
+    [x | rest] -> {
+        m = maximumDyn(rest)
+        if x > m then x else m
+    }
+}
+
+pub minimumDyn(xs) = match xs {
+    [x] -> x
+    [x | rest] -> {
+        m = minimumDyn(rest)
+        if x < m then x else m
+    }
+}
+
 pub containsDyn(xs, x) -> Bool = match xs {
     [] -> false
     [y | ys] -> x == y || containsDyn(ys, x)
