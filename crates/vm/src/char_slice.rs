@@ -7,7 +7,12 @@ fn char_offset(s: &str, n: usize) -> usize {
         // Fewer than n bytes, so fewer than n characters too.
         None => s.len(),
         Some(head) if head.is_ascii() => n,
-        Some(_) => s.char_indices().nth(n).map_or(s.len(), |(offset, _)| offset),
+        Some(_) => {
+            // `Chars::nth` skips whole blocks, `CharIndices` does not.
+            let mut rest = s.chars();
+            rest.nth(n - 1); // An empty head is ASCII, so n is not 0.
+            s.len() - rest.as_str().len()
+        }
     }
 }
 

@@ -47,6 +47,7 @@ impl<F: Future> Future for AssertSend<F> {
     }
 }
 
+use crate::char_slice::{char_slice, drop_chars, take_chars};
 use crate::extensions::{ext_value_to_vm, vm_value_to_ext, ExtensionManager};
 
 // ============================================================================
@@ -6633,9 +6634,8 @@ impl AsyncProcess {
                     GcValue::String(ptr) => {
                         let s = self.heap.get_string(*ptr)
                             .ok_or_else(|| RuntimeError::Panic("Invalid string reference".into()))?;
-                        let chars: Vec<char> = s.data.chars().collect();
-                        let ch = chars.get(idx_val)
-                            .ok_or_else(|| RuntimeError::Panic(format!("Index {} out of bounds for string of length {}", idx_val, chars.len())))?;
+                        let ch = drop_chars(&s.data, idx_val).chars().next()
+                            .ok_or_else(|| RuntimeError::Panic(format!("Index {} out of bounds for string of length {}", idx_val, s.data.chars().count())))?;
                         GcValue::String(self.heap.alloc_string(ch.to_string()))
                     }
                     _ => return Err(RuntimeError::Panic("Index expects list, tuple, array, or string".into())),
@@ -15656,8 +15656,8 @@ impl AsyncVM {
                 if args.len() < 3 {
                     return Err(RuntimeError::Panic(format!("String.substring requires 3 arguments (string, start, end), got {}", args.len())));
                 }
-                let s = match &args[0] {
-                    GcValue::String(ptr) => heap.get_string(*ptr).map(|s| s.data.clone()),
+                let ptr = match &args[0] {
+                    GcValue::String(ptr) => *ptr,
                     _ => return Err(RuntimeError::TypeError { expected: "String".to_string(), found: "other".to_string() })
                 };
                 let start = match &args[1] {
@@ -15668,15 +15668,9 @@ impl AsyncVM {
                     GcValue::Int64(n) => *n as usize,
                     _ => return Err(RuntimeError::TypeError { expected: "Int".to_string(), found: "other".to_string() })
                 };
-                match s {
-                    Some(s) => {
-                        let chars: Vec<char> = s.chars().collect();
-                        let start = start.min(chars.len());
-                        let end = end.min(chars.len());
-                        let (start, end) = if start <= end { (start, end) } else { (start, start) };
-                        let result: String = chars[start..end].iter().collect();
-                        Ok(GcValue::String(heap.alloc_string(result)))
-                    },
+                let part = heap.get_string(ptr).map(|s| char_slice(&s.data, start, end).to_string());
+                match part {
+                    Some(part) => Ok(GcValue::String(heap.alloc_string(part))),
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
                 }
             }),
@@ -15859,21 +15853,17 @@ impl AsyncVM {
             name: "String.drop".to_string(),
             arity: 2,
             func: Box::new(|args, heap| {
-                let s = match &args[0] {
-                    GcValue::String(ptr) => heap.get_string(*ptr).map(|s| s.data.clone()),
+                let ptr = match &args[0] {
+                    GcValue::String(ptr) => *ptr,
                     _ => return Err(RuntimeError::TypeError { expected: "String".to_string(), found: "other".to_string() })
                 };
                 let n = match &args[1] {
                     GcValue::Int64(n) => *n as usize,
                     _ => return Err(RuntimeError::TypeError { expected: "Int".to_string(), found: "other".to_string() })
                 };
-                match s {
-                    Some(s) => {
-                        let chars: Vec<char> = s.chars().collect();
-                        let start = n.min(chars.len());
-                        let result: String = chars[start..].iter().collect();
-                        Ok(GcValue::String(heap.alloc_string(result)))
-                    },
+                let part = heap.get_string(ptr).map(|s| drop_chars(&s.data, n).to_string());
+                match part {
+                    Some(part) => Ok(GcValue::String(heap.alloc_string(part))),
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
                 }
             }),
@@ -15884,21 +15874,17 @@ impl AsyncVM {
             name: "String.take".to_string(),
             arity: 2,
             func: Box::new(|args, heap| {
-                let s = match &args[0] {
-                    GcValue::String(ptr) => heap.get_string(*ptr).map(|s| s.data.clone()),
+                let ptr = match &args[0] {
+                    GcValue::String(ptr) => *ptr,
                     _ => return Err(RuntimeError::TypeError { expected: "String".to_string(), found: "other".to_string() })
                 };
                 let n = match &args[1] {
                     GcValue::Int64(n) => *n as usize,
                     _ => return Err(RuntimeError::TypeError { expected: "Int".to_string(), found: "other".to_string() })
                 };
-                match s {
-                    Some(s) => {
-                        let chars: Vec<char> = s.chars().collect();
-                        let end = n.min(chars.len());
-                        let result: String = chars[..end].iter().collect();
-                        Ok(GcValue::String(heap.alloc_string(result)))
-                    },
+                let part = heap.get_string(ptr).map(|s| take_chars(&s.data, n).to_string());
+                match part {
+                    Some(part) => Ok(GcValue::String(heap.alloc_string(part))),
                     _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
                 }
             }),
@@ -15993,14 +15979,9 @@ impl AsyncVM {
                 };
                 match &args[0] {
                     GcValue::String(ptr) => {
-                        let s = heap.get_string(*ptr).map(|s| s.data.clone());
-                        match s {
-                            Some(s) => {
-                                let chars: Vec<char> = s.chars().collect();
-                                let end = n.min(chars.len());
-                                let result: String = chars[..end].iter().collect();
-                                Ok(GcValue::String(heap.alloc_string(result)))
-                            },
+                        let part = heap.get_string(*ptr).map(|s| take_chars(&s.data, n).to_string());
+                        match part {
+                            Some(part) => Ok(GcValue::String(heap.alloc_string(part))),
                             _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
                         }
                     }
@@ -16028,14 +16009,9 @@ impl AsyncVM {
                 };
                 match &args[0] {
                     GcValue::String(ptr) => {
-                        let s = heap.get_string(*ptr).map(|s| s.data.clone());
-                        match s {
-                            Some(s) => {
-                                let chars: Vec<char> = s.chars().collect();
-                                let start = n.min(chars.len());
-                                let result: String = chars[start..].iter().collect();
-                                Ok(GcValue::String(heap.alloc_string(result)))
-                            },
+                        let part = heap.get_string(*ptr).map(|s| drop_chars(&s.data, n).to_string());
+                        match part {
+                            Some(part) => Ok(GcValue::String(heap.alloc_string(part))),
                             _ => Err(RuntimeError::Panic("Invalid string pointer".to_string()))
                         }
                     }
