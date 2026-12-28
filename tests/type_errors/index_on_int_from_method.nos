@@ -1,0 +1,3 @@
+# expect_error: type `Int` cannot be indexed
+
+main() = "abc".length()[0]

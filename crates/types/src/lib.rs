@@ -335,7 +335,7 @@ pub enum TypeError {
     #[error("Type {0} is not callable")]
     NotCallable(String),
 
-    #[error("Type {0} is not indexable")]
+    #[error("type `{0}` cannot be indexed with `[]`")]
     NotIndexable(String),
 
     #[error("Type {ty} has no field {field}")]
