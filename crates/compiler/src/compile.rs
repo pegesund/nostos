@@ -1272,6 +1272,9 @@ pub struct Compiler {
     /// Function ASTs for monomorphization: function name -> FnDef
     /// Used to recompile functions with different type contexts
     fn_asts: HashMap<String, FnDef>,
+    /// Guard against recursive dynamic-variant compilation: bases whose
+    /// all-unknown variant is being compiled right now.
+    dyn_variant_in_progress: std::collections::HashSet<String>,
     /// Errors kept by try_hm_inference that would be lost when it returns
     /// None, with the type checker's span for each when it has one.
     hm_inference_errors: Vec<(String, nostos_types::TypeError, Option<Span>)>,
@@ -1896,6 +1899,7 @@ impl Compiler {
             local_types: HashMap::new(),
             param_types: HashMap::new(),
             fn_asts: HashMap::new(),
+            dyn_variant_in_progress: std::collections::HashSet::new(),
             hm_inference_errors: Vec::new(),
             fn_ast_imports: HashMap::new(),
             module_imports: HashMap::new(),
@@ -2677,6 +2681,7 @@ impl Compiler {
             local_types: HashMap::new(),
             param_types: HashMap::new(),
             fn_asts: HashMap::new(),
+            dyn_variant_in_progress: std::collections::HashSet::new(),
             hm_inference_errors: Vec::new(),
             fn_ast_imports: HashMap::new(),
             module_imports: HashMap::new(),
@@ -7307,7 +7312,61 @@ impl Compiler {
         if self.register_trait_dispatch_aliases(name) {
             return Some(name.split('/').next().unwrap_or(name).to_string());
         }
-        self.specialize_bounded_generic_for_all_impls(name)
+        if let Some(n) = self.specialize_bounded_generic_for_all_impls(name) {
+            return Some(n);
+        }
+        self.dynamic_variant_for_polymorphic_fn(name)
+    }
+
+    /// Last-resort fallback for a call to a POLYMORPHIC user function whose
+    /// argument types are only known at runtime (a receive-bound value
+    /// flowing through a helper like `describe(s)` where describe calls
+    /// s.label()): compile the body ONCE with runtime trait dispatch forced,
+    /// so every trait-method call on an unknown-typed value becomes a
+    /// CallByName the VM resolves from actual argument types. The variant is
+    /// registered under the all-unknown monomorphization key and called by
+    /// exact name.
+    fn dynamic_variant_for_polymorphic_fn(&mut self, call_name: &str) -> Option<String> {
+        let (base, sig) = call_name.split_once('/')?;
+        // Only when at least one argument type is genuinely unknown; known
+        // types go through ordinary monomorphization.
+        if !Self::split_type_args(sig).iter().any(|t| t == "_") {
+            return None;
+        }
+        let base = base.to_string();
+        let fn_def = self.fn_asts.get(call_name).cloned()
+            .or_else(|| self.fn_asts.get(&base).cloned())?;
+        let arity = fn_def.clauses.first()?.params.len();
+        let unknowns = vec!["_".to_string(); arity];
+        // The mangled key compile_monomorphized_variant will produce.
+        let expected = format!("{}${}/{}", base, unknowns.join("_"), unknowns.join(","));
+        if self.dyn_variant_in_progress.contains(&base) {
+            // Recursive call inside the variant's own body: the function will
+            // exist under this key by the time it runs.
+            return Some(expected);
+        }
+        if self.functions.get(&expected).is_some_and(|f| !f.code.code.is_empty()) {
+            return Some(expected);
+        }
+        let param_names: Vec<String> = fn_def.clauses[0].params.iter()
+            .filter_map(|p| self.pattern_binding_name(&p.pattern))
+            .collect();
+        self.dyn_variant_in_progress.insert(base.clone());
+        let saved_force = self.force_runtime_trait_dispatch;
+        self.force_runtime_trait_dispatch = true;
+        let ast_key = if self.fn_asts.contains_key(call_name) {
+            call_name.to_string()
+        } else {
+            base.clone()
+        };
+        let result = self.compile_monomorphized_variant(&ast_key, &unknowns, &param_names);
+        self.force_runtime_trait_dispatch = saved_force;
+        self.dyn_variant_in_progress.remove(&base);
+        match result {
+            Ok(mangled) if self.functions.get(&mangled)
+                .is_some_and(|f| !f.code.code.is_empty()) => Some(mangled),
+            _ => None,
+        }
     }
 
     /// Emit a runtime-dispatched call by name (companion to
@@ -13054,7 +13113,7 @@ impl Compiler {
                         self.current_fn_mvar_writes = saved_mvar_writes;
                         self.current_fn_calls = saved_fn_calls;
                         self.current_fn_has_blocking = saved_has_blocking;
-                        return Err(CompileError::UnresolvedTraitMethod { method, span });
+                            return Err(CompileError::UnresolvedTraitMethod { method, span });
                     }
                 }
                 Err(e) => {
@@ -17031,7 +17090,7 @@ impl Compiler {
                                 // function also has type params, so it gets monomorphized too.
                                 // Without this, the current function would call the empty polymorphic stub.
                                 if !self.current_fn_type_params.is_empty() {
-                                    return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                         method: call_name.clone(),
                                         span: method.span,
                                     });
@@ -17041,7 +17100,7 @@ impl Compiler {
                                     let has_empty_code = self.functions.get(&call_name)
                                         .map(|f| f.code.code.is_empty()).unwrap_or(false);
                                     if has_empty_code {
-                                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                             method: call_name.clone(),
                                             span: method.span,
                                         });
@@ -17597,7 +17656,7 @@ impl Compiler {
                                     // this call is re-dispatched with concrete
                                     // types at that point.
                                     if self.enclosing_can_defer_trait_method() {
-                                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                             method: method.node.clone(),
                                             span: method.span,
                                         });
@@ -17810,7 +17869,7 @@ impl Compiler {
                                         // directly panics with empty bytecode.
                                         // Defer so the enclosing function is
                                         // monomorphized with concrete types.
-                                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                             method: method.node.clone(),
                                             span: method.span,
                                         });
@@ -17860,7 +17919,7 @@ impl Compiler {
                             }
                             return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
-                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                             method: method.node.clone(),
                             span: method.span,
                         });
@@ -18046,7 +18105,7 @@ impl Compiler {
                                     // panics with empty bytecode. Defer so the
                                     // enclosing function is monomorphized with
                                     // concrete types and re-dispatches.
-                                    return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                         method: method.node.clone(),
                                         span: method.span,
                                     });
@@ -18102,7 +18161,7 @@ impl Compiler {
                             }
                             return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
-                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                             method: method.node.clone(),
                             span: method.span,
                         });
@@ -18264,7 +18323,7 @@ impl Compiler {
                         }
                         return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                     }
-                    return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                         method: method.node.clone(),
                         span: method.span,
                     });
@@ -18434,7 +18493,7 @@ impl Compiler {
                                             _ => false,
                                         };
                                         if is_unresolved {
-                                            return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                                 method: method.node.clone(),
                                                 span: method.span,
                                             });
@@ -18469,7 +18528,7 @@ impl Compiler {
                                 false
                             };
                             if receiver_unresolved && !is_captured_var {
-                                return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                     method: method.node.clone(),
                                     span: method.span,
                                 });
@@ -18540,7 +18599,7 @@ impl Compiler {
                                     if caller_is_generic {
                                         // In generic functions, defer to monomorphization
                                         // so the correct type-specific dispatch happens.
-                                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                             method: name.clone(),
                                             span,
                                         });
@@ -18680,7 +18739,7 @@ impl Compiler {
                                 false
                             };
                             if receiver_unresolved && !is_captured_var {
-                                return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                     method: method.node.clone(),
                                     span: method.span,
                                 });
@@ -19371,7 +19430,7 @@ impl Compiler {
                         && !Self::is_primitive_type(ty)
                 })
             {
-                return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                     method: format!("{}.{}", trait_name, method_name),
                     span: left.span(),
                 });
@@ -19386,7 +19445,7 @@ impl Compiler {
                             let has_bound = type_param.constraints.iter()
                                 .any(|c| c.node == trait_name);
                             if has_bound {
-                                return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                     method: format!("{}.{}", trait_name, method_name),
                                     span: left.span(),
                                 });
@@ -21393,7 +21452,7 @@ impl Compiler {
                                     && !self.current_function_name.as_deref().is_some_and(|n| n.contains('$'))
                                     && self.enclosing_can_defer_trait_method());
                             if needs_monomorphization {
-                                return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                     method: qualified_name.clone(),
                                     span: func.span(),
                                 });
@@ -22187,7 +22246,7 @@ impl Compiler {
                 if is_polymorphic && !all_types_concrete && !self.current_fn_type_params.is_empty() {
                     // We're in a function with type params, calling a polymorphic function with type params
                     // This means the current function also needs monomorphization
-                    return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                         method: call_name.clone(),
                         span: func.span(),
                     });
@@ -22270,7 +22329,7 @@ impl Compiler {
                         if let Some(dispatch) = self.lambda_runtime_dispatch_name(&call_name) {
                             return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
-                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                             method: call_name.clone(),
                             span: func.span(),
                         });
@@ -22425,7 +22484,7 @@ impl Compiler {
                             // base type. Only trigger monomorphization for truly unknown types
                             // (pure type params like T) or when we're in a generic context.
                             if !self.is_type_concrete(arg_type) && !self.has_known_base_type(arg_type) {
-                                return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                                     method: qualified_name.clone(),
                                     span: func.span(),
                                 });
@@ -22523,7 +22582,7 @@ impl Compiler {
                         if let Some(dispatch) = self.lambda_runtime_dispatch_name(&qualified_name) {
                             return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
                         }
-                        return Err(CompileError::UnresolvedTraitMethod {
+                            return Err(CompileError::UnresolvedTraitMethod {
                             method: qualified_name.clone(),
                             span: func.span(),
                         });

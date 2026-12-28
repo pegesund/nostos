@@ -1,0 +1,3 @@
+use shape.{Shape}
+pub describe(s) = s.label()
+pub totalArea(shapes) = shapes.fold(0.0, (acc, s) => acc + s.area())

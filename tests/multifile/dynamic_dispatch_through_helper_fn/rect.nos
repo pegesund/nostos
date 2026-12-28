@@ -1,0 +1,6 @@
+use shape.{Shape}
+pub type Rect = { w: Float, h: Float }
+Rect: Shape
+    area(self) = self.w * self.h
+    label(self) = "rect!"
+end

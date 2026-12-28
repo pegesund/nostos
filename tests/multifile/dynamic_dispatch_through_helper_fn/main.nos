@@ -1,0 +1,21 @@
+# expect: "shape(12.0);rect!;7.0"
+# A receive-bound value flowing through an ORDINARY polymorphic helper
+# (registry.describe calls s.label() inside) must compile: the compiler
+# builds an all-unknown dynamic variant of the helper with runtime trait
+# dispatch forced, instead of failing with "cannot resolve trait method
+# registry.describe/_ without type information".
+use shape.{Shape}
+use circle.{Circle}
+use rect.{Rect}
+use registry.{describe, totalArea}
+worker(parent) = receive { s -> send(parent, describe(s)) }
+main() = {
+    me = self()
+    w = spawn(() => worker(me))
+    send(w, Circle(2.0))
+    a = receive { x -> x }
+    w2 = spawn(() => worker(me))
+    send(w2, Rect(2.0, 3.0))
+    b = receive { x -> x }
+    a ++ ";" ++ b ++ ";" ++ show(totalArea([Circle(1.0)]) + totalArea([Rect(2.0, 2.0)]))
+}

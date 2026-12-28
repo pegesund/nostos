@@ -1,0 +1,4 @@
+pub trait Shape
+    area(self) -> Float
+    label(self) -> String = "shape(" ++ show(self.area()) ++ ")"
+end

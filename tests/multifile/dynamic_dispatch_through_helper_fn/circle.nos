@@ -1,0 +1,5 @@
+use shape.{Shape}
+pub type Circle = { r: Float }
+Circle: Shape
+    area(self) = 3.0 * self.r * self.r
+end
