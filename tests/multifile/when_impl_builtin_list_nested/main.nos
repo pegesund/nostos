@@ -1,0 +1,8 @@
+# expect: "6;6"
+use t.{Total, Leaf}
+
+main() = {
+    xs = [Leaf(1), Leaf(2), Leaf(3)]
+    nested = [[Leaf(1)], [Leaf(2), Leaf(3)]]
+    show(xs.total()) ++ ";" ++ show(nested.total())
+}

@@ -1,0 +1,13 @@
+pub trait Total
+    total(self) -> Int
+end
+
+pub type Leaf = { v: Int }
+
+Leaf: Total
+    total(self) = self.v
+end
+
+List: Total when a: Total
+    total(self) = self.fold(0, (acc, x) => acc + x.total())
+end

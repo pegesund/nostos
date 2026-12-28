@@ -11135,24 +11135,19 @@ impl Compiler {
     /// If exactly one type implements a trait method, return (type_name, qualified_method_name).
     /// Used for unambiguous trait dispatch when the receiver type is unknown (e.g., from receive{}).
     fn find_unique_trait_method_impl(&self, method_name: &str) -> Option<(String, String)> {
+        // Resolve through find_trait_method, which handles qualification
+        // (type_traits may hold both "Leaf" and "t.Leaf" for one impl, and
+        // the impl functions may be registered under either spelling), and
+        // dedup by the resolved qualified method: the same impl reachable
+        // under two type_traits keys is ONE impl, while two keys resolving
+        // to different impl functions mean the method is ambiguous.
         let mut found: Option<(String, String)> = None;
-        for (type_name, trait_names) in &self.type_traits {
-            for trait_name in trait_names {
-                if let Some(trait_info) = self.trait_defs.get(trait_name) {
-                    if trait_info.methods.iter().any(|m| m.name == method_name) {
-                        let qualified = format!("{}.{}.{}", type_name, trait_name, method_name);
-                        // Check if this impl actually exists as a compiled function
-                        let exists = self.functions.keys().any(|k| {
-                            k == &qualified || k.starts_with(&format!("{}/", qualified))
-                        });
-                        if exists {
-                            if found.is_some() {
-                                // More than one impl - ambiguous
-                                return None;
-                            }
-                            found = Some((type_name.clone(), qualified));
-                        }
-                    }
+        for type_name in self.type_traits.keys() {
+            if let Some(qualified) = self.find_trait_method(type_name, method_name) {
+                match &found {
+                    Some((_, prev)) if prev == &qualified => {}
+                    Some(_) => return None,
+                    None => found = Some((type_name.clone(), qualified)),
                 }
             }
         }
