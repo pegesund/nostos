@@ -3708,9 +3708,14 @@ impl<'a> InferCtx<'a> {
         // generic functions inside its body require (static monomorphization).
         // A lambda genuinely used at several types keeps its polymorphism.
         {
-            let links: Vec<(u32, Vec<u32>)> = self.let_poly_links.iter()
+            let mut links: Vec<(u32, Vec<u32>)> = self.let_poly_links.iter()
                 .map(|(k, v)| (*k, v.clone()))
                 .collect();
+            // In `g = f`, the variables of `g` are copies of those of `f`, and
+            // have copies of their own. A copy has a higher id than its
+            // original, so the uses of `g` are known when `f` is handled.
+            links.sort_by_key(|(orig, _)| std::cmp::Reverse(*orig));
+            let mut used_at_several_types: HashSet<u32> = HashSet::new();
             for (orig, freshes) in links {
                 let orig_res = self.env.apply_subst(&Type::Var(orig));
                 if !matches!(orig_res, Type::Var(id) if id == orig) {
@@ -3720,6 +3725,10 @@ impl<'a> InferCtx<'a> {
                 let mut conflict = false;
                 let mut has_open_use = false;
                 for f in &freshes {
+                    if used_at_several_types.contains(f) {
+                        conflict = true;
+                        break;
+                    }
                     let r = self.env.apply_subst(&Type::Var(*f));
                     if matches!(r, Type::Var(_)) || r.has_any_type_var() {
                         has_open_use = true;
@@ -3732,6 +3741,7 @@ impl<'a> InferCtx<'a> {
                     }
                 }
                 if conflict {
+                    used_at_several_types.insert(orig);
                     continue;
                 }
                 if let Some(c) = concrete {

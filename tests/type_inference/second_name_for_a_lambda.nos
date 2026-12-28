@@ -1,0 +1,95 @@
+# expect: ([(1, "a"), (2, "a"), (3, "a"), (4, "a"), (5, "a"), (6, "a"), (7, "a"), (8, "a"), (9, "a"), (10, "a")], (0, 7), (0, 8, 1.5))
+
+use1() = {
+    first1 = (xs) => xs.head()
+    r = first1([1])
+    second1 = first1
+    (r, second1(["a"]))
+}
+
+use2() = {
+    first2 = (xs) => xs.head()
+    r = first2([2])
+    second2 = first2
+    (r, second2(["a"]))
+}
+
+use3() = {
+    first3 = (xs) => xs.head()
+    r = first3([3])
+    second3 = first3
+    (r, second3(["a"]))
+}
+
+use4() = {
+    first4 = (xs) => xs.head()
+    r = first4([4])
+    second4 = first4
+    (r, second4(["a"]))
+}
+
+use5() = {
+    first5 = (xs) => xs.head()
+    r = first5([5])
+    second5 = first5
+    (r, second5(["a"]))
+}
+
+use6() = {
+    first6 = (xs) => xs.head()
+    r = first6([6])
+    second6 = first6
+    (r, second6(["a"]))
+}
+
+use7() = {
+    first7 = (xs) => xs.head()
+    r = first7([7])
+    second7 = first7
+    (r, second7(["a"]))
+}
+
+use8() = {
+    first8 = (xs) => xs.head()
+    r = first8([8])
+    second8 = first8
+    (r, second8(["a"]))
+}
+
+use9() = {
+    first9 = (xs) => xs.head()
+    r = first9([9])
+    second9 = first9
+    (r, second9(["a"]))
+}
+
+use10() = {
+    first10 = (xs) => xs.head()
+    r = first10([10])
+    second10 = first10
+    (r, second10(["a"]))
+}
+
+bump(x: Int) = x + 100
+
+functions() = {
+    gen = (b, on) => {
+        bump = b.head()
+        if on then 5.bump() else 0
+    }
+    r = gen([3], false)
+    again = gen
+    (r, again([x => x + 2], true))
+}
+
+three() = {
+    gen = (b, on) => {
+        bump = b.head()
+        if on then 5.bump() else 0
+    }
+    second = gen
+    third = second
+    (second(["a"], false), third([x => x + 3], true), [1.5].head())
+}
+
+main() = ([use1(), use2(), use3(), use4(), use5(), use6(), use7(), use8(), use9(), use10()], functions(), three())
