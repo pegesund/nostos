@@ -78,6 +78,25 @@
         assert_eq!(doc, None);
     }
 
+    /// A function without clauses makes the compiler panic. What its type
+    /// parameters stood for must not apply to the next function.
+    #[test]
+    fn test_type_parameters_are_restored_after_a_panic() {
+        let (module, _) = nostos_syntax::parser::parse("f() = 1\n");
+        let mut def = module.unwrap().items.into_iter().find_map(|item| match item {
+            Item::FnDef(def) => Some(def),
+            _ => None,
+        }).unwrap();
+        def.clauses.clear();
+        // The type checker would report it, but does not check local functions
+        def.name.node = "f.__local_g".to_string();
+        def.outer_type_params.insert("Item".to_string(), "a".to_string());
+        let mut compiler = Compiler::new_empty();
+        let result = compiler.compile_fn_def_guarded(&def);
+        assert!(matches!(result, Err(CompileError::InternalError { .. })), "{:?}", result);
+        assert!(compiler.outer_type_params.is_empty());
+    }
+
     /// Regression test: a span_start that lands inside a multi-byte UTF-8
     /// character (here, between the bytes of an em-dash `─`) must not panic.
     /// Before the str::get fix, `&source[..span_start]` would panic with
