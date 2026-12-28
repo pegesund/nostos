@@ -5246,16 +5246,6 @@ impl<'a> InferCtx<'a> {
         }
     }
 
-    /// The error for a method call with a wrong number of arguments. Both
-    /// numbers are given with the receiver, which is not an argument there.
-    fn method_arity_mismatch(method: &str, expected: usize, found: usize) -> TypeError {
-        TypeError::MethodArityMismatch {
-            method: method.to_string(),
-            expected: expected.saturating_sub(1),
-            found: found.saturating_sub(1),
-        }
-    }
-
     /// Whether the unqualified overloads of `name` cannot be told apart for
     /// these argument types yet (issue #69, bug 5b).
     /// Hash constraints arise only from Map-key / Set-element contexts. The
@@ -5377,6 +5367,16 @@ impl<'a> InferCtx<'a> {
             .into_iter()
             .map(|(min, max)| if provided < min { min } else { max })
             .min_by_key(|arity| arity.abs_diff(provided))
+    }
+
+    /// The error for a method call with a wrong number of arguments. Both
+    /// numbers are given with the receiver, which is not an argument there.
+    fn method_arity_mismatch(method: &str, expected: usize, found: usize) -> TypeError {
+        TypeError::MethodArityMismatch {
+            method: method.to_string(),
+            expected: expected.saturating_sub(1),
+            found: found.saturating_sub(1),
+        }
     }
 
     fn check_pending_method_calls(&mut self) -> Result<(), TypeError> {
