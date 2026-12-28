@@ -1,0 +1,8 @@
+pub trait Zero
+    zero() -> Self
+end
+pub type Vec2 = { x: Int, y: Int }
+Vec2: Zero
+    zero() = Vec2(0, 0)
+end
+pub origin[T: Zero]() -> T = T.zero()

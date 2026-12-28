@@ -1,0 +1,13 @@
+# expect: "0;0"
+# Static trait methods via a return-position generic, cross-module: the
+# annotation binds T in main for both the imported type and a local one.
+use f.{Zero, Vec2, origin}
+type M = { v: Int }
+M: Zero
+    zero() = M(0)
+end
+main() = {
+    a: Vec2 = origin()
+    b: M = origin()
+    show(a.x) ++ ";" ++ show(b.v)
+}

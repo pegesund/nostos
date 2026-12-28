@@ -1,0 +1,11 @@
+pub trait Sum
+    total(self) -> Int
+end
+pub type Pair[T] = { a: T, b: T }
+Pair[T]: Sum when T: Sum
+    total(self) = self.a.total() + self.b.total()
+end
+pub type Leaf = { v: Int }
+Leaf: Sum
+    total(self) = self.v
+end

@@ -1293,6 +1293,11 @@ pub struct Compiler {
     /// Functions that need monomorphization (have untyped parameters calling trait methods)
     /// These functions are not compiled normally; specialized variants are compiled at call sites
     polymorphic_fns: HashSet<String>,
+    /// Span of the Call expression currently entering compile_call, so the
+    /// callee's type params can be bound from the call's own HM-inferred type
+    /// when the arguments bind nothing (return-position generics). Consumed
+    /// (taken) at the top of compile_call_skipping_variable.
+    pending_call_expr_span: Option<Span>,
     /// Names type_check_fn had to invent as fresh type variables in its
     /// UnknownIdent retry loop, for the function checked last. When a body is
     /// abandoned until monomorphization, code generation never sees it, so
@@ -1885,6 +1890,7 @@ impl Compiler {
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
+            pending_call_expr_span: None,
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             extra_type_errors: std::cell::RefCell::new(Vec::new()),
             more_errors: Vec::new(),
@@ -2662,6 +2668,7 @@ impl Compiler {
             fn_sources: HashMap::new(),
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
+            pending_call_expr_span: None,
             last_unknown_retry_names: std::cell::RefCell::new(Vec::new()),
             extra_type_errors: std::cell::RefCell::new(Vec::new()),
             more_errors: Vec::new(),
@@ -14017,7 +14024,10 @@ impl Compiler {
                         }
                     }
                 }
-                self.compile_call(func, type_args, args, is_tail)
+                self.pending_call_expr_span = Some(*call_span);
+                let call_result = self.compile_call(func, type_args, args, is_tail);
+                self.pending_call_expr_span = None;
+                call_result
             }
 
             // If expression
@@ -14596,7 +14606,15 @@ impl Compiler {
                     let is_unit_ctor_method = ctor
                         .and_then(|c| self.find_type_for_constructor(&c))
                         .is_some_and(|t| self.find_trait_method(&t, &method.node).is_some());
-                    !is_unit_ctor_method
+                    // A TYPE name whose trait has a method of this name is a
+                    // static/UFCS trait call (Vec2.zero()), not a
+                    // module-qualified function call. find_type_for_constructor
+                    // only covers variant constructors, so record types need
+                    // their own check here.
+                    let is_type_static_method = (self.type_defs.contains_key(mp.as_str())
+                            || self.type_defs.contains_key(&self.resolve_name(mp)))
+                        && self.find_trait_method(mp, &method.node).is_some();
+                    !(is_unit_ctor_method || is_type_static_method)
                 });
                 if let Some(module_path) = module_path_opt {
                     // It's a module-qualified call: Module.function(args)
@@ -17214,6 +17232,66 @@ impl Compiler {
                     }
                 }
 
+                // Static trait-method call on a TYPE name rather than a value:
+                // `Vec2.zero()`, or `T.zero()` inside a monomorphized variant
+                // where current_type_bindings binds T to a concrete type. There
+                // is no self value; the args are passed as written, so this
+                // also covers UFCS-with-explicit-receiver (`Vec2.total(p)`).
+                let static_recv_ident = match obj.as_ref() {
+                    Expr::Var(id) => Some(id),
+                    // A bare `Vec2` receiver parses as an empty record
+                    // construction, so a type-name receiver arrives as
+                    // Record(name, []) too.
+                    Expr::Record(id, fields, _) if fields.is_empty() => Some(id),
+                    _ => None,
+                };
+                if let Some(type_ident) = static_recv_ident {
+                    let obj_name = type_ident.node.clone();
+                    let is_local_value = self.locals.contains_key(&obj_name);
+                    let first_upper = obj_name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                    if !is_local_value && first_upper {
+                        let bound = self.current_type_bindings.get(&obj_name).map(|t| t.display());
+                        let unbound_type_param = bound.is_none()
+                            && self.current_fn_type_params.iter().any(|tp| tp.name.node == obj_name);
+                        if unbound_type_param {
+                            // Inside the generic version of a bounded function:
+                            // defer; monomorphization re-compiles with T bound.
+                            return Err(CompileError::UnresolvedTraitMethod {
+                                method: method.node.clone(),
+                                span: method.span,
+                            });
+                        }
+                        let target_type = bound.unwrap_or_else(|| obj_name.clone());
+                        let base = target_type.split('[').next().unwrap_or(&target_type).to_string();
+                        let is_known_type = self.type_defs.contains_key(&base)
+                            || self.type_defs.contains_key(&self.qualify_name(&base))
+                            || self.imports.get(&base).map(|q| self.type_defs.contains_key(q)).unwrap_or(false);
+                        if is_known_type {
+                            if let Some(qualified_method) = self.find_trait_method(&target_type, &method.node) {
+                                // Only when the impl's method matches the call
+                                // WITHOUT a self value (a static method like
+                                // `zero() -> Self`, or UFCS with the receiver
+                                // passed explicitly). A method that needs self
+                                // falls through to normal value dispatch.
+                                let prefix = format!("{}/", qualified_method);
+                                let arity_matches = self.functions.keys()
+                                    .chain(self.fn_asts.keys())
+                                    .any(|k| k.strip_prefix(&prefix).is_some_and(|suffix| {
+                                        let n = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
+                                        n == args.len()
+                                    }));
+                                if arity_matches {
+                                    let func_expr = Expr::Var(Spanned {
+                                        node: qualified_method,
+                                        span: method.span,
+                                    });
+                                    return self.compile_call(&func_expr, &[], args, is_tail);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Try trait method dispatch if we can determine the type of obj
                 if let Some(type_name) = self.expr_type_info(obj).display_name() {
                     if let Some(qualified_method) = self.find_trait_method(&type_name, &method.node) {
@@ -19766,6 +19844,9 @@ impl Compiler {
     fn compile_call_skipping_variable(&mut self, func: &Expr, type_args: &[TypeExpr], args: &[CallArg], is_tail: bool, skip_variable: bool) -> Result<Reg, CompileError> {
         // Get line number for this call expression
         let line = self.span_line(func.span());
+        // Span of the whole Call expr (set only by the Expr::Call arm); taken
+        // here so nested or synthesized calls never see a stale value.
+        let call_expr_span = self.pending_call_expr_span.take();
 
         // Try to extract a qualified function name from the expression
         let maybe_qualified_name = self.extract_qualified_name(func);
@@ -21604,7 +21685,53 @@ impl Compiler {
             // Monomorphizing on value types alone (qOne$Int_String_...) loses T,
             // and everything downstream of typeNameOf[T]() silently degrades to
             // Unit at runtime.
-            let final_call_name = if is_polymorphic && has_some_known && type_args.is_empty() {
+            // When the callee's type params cannot be bound from the argument
+            // types (a factory like `origin[T: Zero]() -> T`), bind them from
+            // the HM-inferred type of the call expression itself: the solver
+            // already flowed the binding annotation (`a: Vec2 = origin()`)
+            // into the call's return type.
+            let ret_bound_type_args: Vec<String> = if is_polymorphic && type_args.is_empty() && !has_some_known {
+
+                (|| {
+                    let fn_def = self.fn_asts.get(&call_name)?;
+                    if fn_def.type_params.is_empty() {
+                        return None;
+                    }
+                    let ret_te = fn_def.clauses.first()?.return_type.as_ref()?;
+                    let hm_ty = self.inferred_expr_types.get(&call_expr_span?)?;
+                    if !self.is_type_structurally_resolved(hm_ty) {
+                        return None;
+                    }
+                    let display = hm_ty.display();
+                    let mut map: HashMap<String, String> = HashMap::new();
+                    Self::extract_type_bindings(ret_te, &display, &mut map);
+                    fn_def.type_params.iter()
+                        .map(|tp| map.get(&tp.name.node).cloned())
+                        .collect::<Option<Vec<String>>>()
+                })()
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let final_call_name = if !ret_bound_type_args.is_empty() {
+                if let Some(fn_def) = self.fn_asts.get(&call_name).cloned() {
+                    let param_names: Vec<String> = fn_def.clauses[0].params.iter()
+                        .filter_map(|p| self.pattern_binding_name(&p.pattern))
+                        .collect();
+                    match self.compile_monomorphized_variant_with_type_args(
+                        &call_name,
+                        &ret_bound_type_args,
+                        &param_names,
+                        &fn_def.type_params,
+                        &concrete_arg_types,
+                    ) {
+                        Ok(mangled_name) => mangled_name,
+                        Err(_) => call_name.clone(),
+                    }
+                } else {
+                    call_name.clone()
+                }
+            } else if is_polymorphic && has_some_known && type_args.is_empty() {
                 // Build arg type list: strip unresolved inner params for monomorphization key,
                 // use "_" for truly unknown types. Use the RESOLVED-order types
                 // (named args reordered, defaults filled): the variant is
@@ -23857,10 +23984,28 @@ impl Compiler {
             }
         }
 
-        // Restore context — merge inferred_expr_types: variant's fresh entries take priority
-        // over caller's (which may have stale types for the same spans from the generic version)
+        // Restore context — merge inferred_expr_types: the variant's fresh entries
+        // normally take priority over the caller's (which may hold stale types for
+        // the same spans from the generic version). EXCEPT when the caller is itself
+        // compiling a variant of the SAME generic function (nested conditional
+        // impls: Pair[Pair[Leaf]] lazily triggers Pair[Leaf] mid-body): both share
+        // the generic body's spans, and overwriting made `self.b` in the outer
+        // variant adopt the inner variant's narrower type.
+        let caller_same_base = self.current_function_name.as_ref().is_some_and(|cf| {
+            let caller_base = cf.split('$').next().unwrap_or(cf);
+            let caller_base = caller_base.split('/').next().unwrap_or(caller_base);
+            let variant_base = base_name.split('$').next().unwrap_or(base_name);
+            let variant_base = variant_base.split('/').next().unwrap_or(variant_base);
+            caller_base == variant_base
+        });
         let variant_expr_types = std::mem::replace(&mut self.inferred_expr_types, saved_inferred_expr_types);
-        self.inferred_expr_types.extend(variant_expr_types);
+        if caller_same_base {
+            for (k, v) in variant_expr_types {
+                self.inferred_expr_types.entry(k).or_insert(v);
+            }
+        } else {
+            self.inferred_expr_types.extend(variant_expr_types);
+        }
         let variant_method_named_like_value = std::mem::replace(&mut self.inferred_method_named_like_value, saved_method_named_like_value);
         self.inferred_method_named_like_value.extend(variant_method_named_like_value);
         self.param_types = saved_param_types;
@@ -24101,9 +24246,22 @@ impl Compiler {
             }
         }
 
-        // Restore context — merge inferred_expr_types: variant's fresh entries take priority
+        // Restore context — same-base-aware merge; see compile_monomorphized_variant.
+        let caller_same_base = self.current_function_name.as_ref().is_some_and(|cf| {
+            let caller_base = cf.split('$').next().unwrap_or(cf);
+            let caller_base = caller_base.split('/').next().unwrap_or(caller_base);
+            let variant_base = base_name.split('$').next().unwrap_or(base_name);
+            let variant_base = variant_base.split('/').next().unwrap_or(variant_base);
+            caller_base == variant_base
+        });
         let variant_expr_types = std::mem::replace(&mut self.inferred_expr_types, saved_inferred_expr_types);
-        self.inferred_expr_types.extend(variant_expr_types);
+        if caller_same_base {
+            for (k, v) in variant_expr_types {
+                self.inferred_expr_types.entry(k).or_insert(v);
+            }
+        } else {
+            self.inferred_expr_types.extend(variant_expr_types);
+        }
         let variant_method_named_like_value = std::mem::replace(&mut self.inferred_method_named_like_value, saved_method_named_like_value);
         self.inferred_method_named_like_value.extend(variant_method_named_like_value);
         self.param_types = saved_param_types;
@@ -27198,14 +27356,17 @@ impl Compiler {
         let function_name = function_name_with_sig.split('/').next().unwrap_or(function_name_with_sig);
 
         // Check if this is a trait method call (Type.Trait.method pattern)
-        // These don't require imports as they're part of trait dispatch
-        if function_module.len() == 2 {
-            let type_name = function_module[0];
-            let trait_name = function_module[1];
-            // Check if this is a registered trait implementation
-            if self.trait_impls.contains_key(&(type_name.to_string(), trait_name.to_string())) {
-                // This is a trait method call, allow it
-                return Ok(());
+        // These don't require imports as they're part of trait dispatch.
+        // Both the type and the trait may be module-qualified
+        // ("f.Vec2.f.Zero.zero"), so try every split point.
+        if function_module.len() >= 2 {
+            for i in 1..function_module.len() {
+                let type_name = function_module[..i].join(".");
+                let trait_name = function_module[i..].join(".");
+                if self.trait_impls.contains_key(&(type_name, trait_name)) {
+                    // This is a trait method call, allow it
+                    return Ok(());
+                }
             }
         }
 

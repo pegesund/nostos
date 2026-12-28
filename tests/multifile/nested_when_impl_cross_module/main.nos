@@ -1,0 +1,11 @@
+# expect: 10
+# Nested conditional impl instantiated cross-module: Pair[Pair[Leaf]]'s
+# total. The lazily generated inner variant (Pair[Leaf]) shares the
+# generic body's spans; its inferred types must not overwrite the outer
+# variant's live entries (self.b adopted the inner variant's narrower
+# type and dispatched to Leaf's impl: runtime numeric-type error).
+use w.{Sum, Pair, Leaf}
+main() = {
+    p = Pair(Pair(Leaf(1), Leaf(2)), Pair(Leaf(3), Leaf(4)))
+    p.total()
+}

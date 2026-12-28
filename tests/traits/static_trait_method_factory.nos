@@ -1,0 +1,23 @@
+# expect: "0;5;7"
+# Static trait methods (no self): Vec2.zero() direct, T.zero() through a
+# return-position generic bound from the binding annotation, and a
+# one-arg static factory. All three silently failed before: the type-name
+# receiver parsed as an empty record construction and went down the
+# module-qualified call path (runtime "Function not found"), and the
+# factory's T could only be bound from argument types.
+trait Zero
+    zero() -> Self
+    mk(v: Int) -> Self
+end
+type Vec2 = { x: Int, y: Int }
+Vec2: Zero
+    zero() = Vec2(0, 0)
+    mk(v) = Vec2(v, v)
+end
+origin[T: Zero]() -> T = T.zero()
+main() = {
+    a: Vec2 = origin()
+    b = Vec2.mk(5)
+    c = Vec2.mk(7)
+    show(a.x) ++ ";" ++ show(b.x) ++ ";" ++ show(c.y)
+}
