@@ -7436,6 +7436,16 @@ impl ReplEngine {
             }
         }
 
+        // Traits in the text may be newer than those in the live compiler
+        for item in &module.items {
+            if let Item::TraitDef(def) = item {
+                known_functions.extend(def.methods.iter().map(|m| m.name.node.clone()));
+            }
+        }
+
+        // The functions that can be used without an import
+        known_functions.extend(self.compiler.get_prelude_imports().keys().cloned());
+
         // Add types as they can be used as constructors
         for type_name in self.compiler.get_type_names() {
             known_functions.insert(type_name.to_string());
@@ -7462,6 +7472,8 @@ impl ReplEngine {
             "Float32Array.set", "Float32Array.toList", "Float32Array.make",
             "Int64Array.fromList", "Int64Array.length", "Int64Array.get",
             "Int64Array.set", "Int64Array.toList", "Int64Array.make",
+            "Reactive.getChangedRecordIds", "Reactive.flushPending",
+            "RenderStack.push", "RenderStack.pop",
         ] {
             known_functions.insert(name.to_string());
         }
@@ -8735,7 +8747,11 @@ impl ReplEngine {
 
         // Register prelude imports
         for (local_name, qualified_name) in self.compiler.get_prelude_imports() {
-            check_compiler.add_import_alias(local_name, qualified_name);
+            if qualified_name.starts_with("stdlib.") {
+                check_compiler.add_prelude_import(local_name.clone(), qualified_name.clone());
+            } else {
+                check_compiler.add_import_alias(local_name, qualified_name);
+            }
         }
 
         // Whether an unknown name may be a stdlib/builtin function the check
@@ -8789,164 +8805,69 @@ impl ReplEngine {
             module_name.split('.').map(str::to_string).collect()
         };
 
-        // Try to add and compile the module
-        // Report TYPE errors and UNKNOWN VARIABLE errors
-        // (Unknown function errors might be due to missing stdlib, but unknown variables are real errors
-        //  unless the variable name is a known function - then it's just a missing stdlib issue)
-        let add_result = check_compiler.add_module(&module, module_path, source.clone(), source_name);
-        if let Err(e) = add_result {
-            let span = e.span();
-            let line = locate(span);
-            match &e {
-                nostos_compiler::CompileError::TypeError { message, .. } => {
-                    // Filter out "Unknown type" and "Unknown constructor" errors
-                    // where the name is a known type - these occur because check_compiler doesn't have stdlib loaded
-                    // Handles multiple formats: "Unknown type: X", "unknown type `X`"
-                    let should_report = if message.starts_with("Unknown type: ") {
-                        let type_name = message.trim_start_matches("Unknown type: ");
-                        let is_known = known_functions.contains(type_name) ||
-                            known_functions.iter().any(|f| f.ends_with(&format!(".{}", type_name)));
-                        !is_known
-                    } else if message.starts_with("unknown type `") {
-                        // Format: "unknown type `Counter`"
-                        let type_name = message.trim_start_matches("unknown type `").trim_end_matches('`');
-                        let is_known = known_functions.contains(type_name) ||
-                            known_functions.iter().any(|f| f.ends_with(&format!(".{}", type_name)));
-                        !is_known
-                    } else if message.starts_with("Unknown constructor: ") {
-                        let ctor_name = message.trim_start_matches("Unknown constructor: ");
-                        let is_known = known_functions.contains(ctor_name) ||
-                            known_functions.iter().any(|f| f.ends_with(&format!(".{}", ctor_name)));
-                        !is_known
-                    } else if message.starts_with("no method `") {
-                        // Format: "no method `map` found for type `List[Int]`"
-                        // Filter out stdlib UFCS methods that check_compiler doesn't know about
-                        if let Some(method_end) = message.find("` found for type `") {
-                            let method_name = &message[11..method_end]; // 11 = len("no method `")
-                            !is_stdlib_ufcs_method(method_name)
-                        } else {
-                            true
-                        }
-                    } else {
-                        true
-                    };
-                    if should_report {
-                        collected_errors.push(line.error(message.to_string()));
-                    }
-                }
-                nostos_compiler::CompileError::UnknownType { name, .. } => {
-                    // Filter out unknown types that are in our known list
-                    let is_known = known_functions.contains(name) ||
-                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
-                    if !is_known {
-                        collected_errors.push(line.error(format!("unknown type `{}`", name)));
-                    }
-                }
-                nostos_compiler::CompileError::UnknownVariable { name, .. } => {
-                    // Only report if this is not a known function name
-                    // (stdlib functions like map, filter might appear as "unknown variable"
-                    // when the check_compiler doesn't have stdlib loaded)
-                    // Also check if it's a method name (e.g., "contains" from "String.contains")
-                    if !unknown_name_forgiven(name) {
-                        collected_errors.push(line.error(format!("unknown variable `{}`", name)));
-                    }
-                }
-                nostos_compiler::CompileError::UnknownFunction { name, .. } => {
-                    // An unknown name inside a lambda passed to a method is
-                    // re-raised as UnknownFunction by the compiler; report it
-                    // like an unknown variable, with the same stdlib
-                    // forgiveness (issue #69, bug 8).
-                    if !unknown_name_forgiven(name) {
-                        collected_errors.push(line.error(format!("unknown function `{}`", name)));
-                    }
-                }
-                nostos_compiler::CompileError::TraitNotImplemented { ty, trait_name, .. } => {
-                    // Report trait errors (e.g., Color does not implement Ord)
-                    collected_errors.push(line.error(format!("{} does not implement {} (required by this operation)", ty, trait_name)));
-                }
-                nostos_compiler::CompileError::PrivateAccess { .. } => {
-                    // The function exists, so a missing stdlib cannot be the cause.
-                    collected_errors.push(line.error(e.to_string()));
-                }
-                _ => {
-                    // Other errors (like unknown function) might be due to missing stdlib
-                }
-            }
-        }
+        let mut compile_errors = Vec::new();
+        compile_errors.extend(check_compiler.register_module_forward_declarations(&module, module_path.clone()).err());
+        compile_errors.extend(check_compiler.add_module(&module, module_path, source.clone(), source_name).err());
+        // This runs full type checking
+        let mut errors = check_compiler.compile_all_collecting_errors();
+        nostos_compiler::Compiler::drop_errors_of_incomplete_variants(&mut errors);
+        compile_errors.extend(errors.into_iter().map(|(_, error, _, _)| error));
 
-        // Try to compile - this runs full type checking
-        let errors = check_compiler.compile_all_collecting_errors();
-        for (_, error, _, _) in &errors {
-            let span = error.span();
-            let line = locate(span);
+        let is_known_type = |name: &str| {
+            known_functions.contains(name) || known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)))
+        };
+        // The message for an error, or None when the reason can be that the
+        // check compiler lacks something the live compiler has.
+        let message_for = |error: &nostos_compiler::CompileError| -> Option<String> {
+            use nostos_compiler::CompileError;
             match error {
-                nostos_compiler::CompileError::TypeError { message, .. } => {
-                    // Filter out "Unknown type" and "Unknown constructor" errors
-                    // where the name is a known type - these occur because check_compiler doesn't have stdlib loaded
+                CompileError::TypeError { message, .. } => {
                     // Handles multiple formats: "Unknown type: X", "unknown type `X`"
-                    let should_report = if message.starts_with("Unknown type: ") {
-                        let type_name = message.trim_start_matches("Unknown type: ");
-                        let is_known = known_functions.contains(type_name) ||
-                            known_functions.iter().any(|f| f.ends_with(&format!(".{}", type_name)));
-                        !is_known
-                    } else if message.starts_with("unknown type `") {
-                        // Format: "unknown type `Counter`"
-                        let type_name = message.trim_start_matches("unknown type `").trim_end_matches('`');
-                        let is_known = known_functions.contains(type_name) ||
-                            known_functions.iter().any(|f| f.ends_with(&format!(".{}", type_name)));
-                        !is_known
-                    } else if message.starts_with("Unknown constructor: ") {
-                        let ctor_name = message.trim_start_matches("Unknown constructor: ");
-                        let is_known = known_functions.contains(ctor_name) ||
-                            known_functions.iter().any(|f| f.ends_with(&format!(".{}", ctor_name)));
-                        !is_known
-                    } else if message.starts_with("no method `") {
-                        // Format: "no method `map` found for type `List[Int]`"
-                        // Filter out stdlib UFCS methods that check_compiler doesn't know about
-                        if let Some(method_end) = message.find("` found for type `") {
-                            let method_name = &message[11..method_end]; // 11 = len("no method `")
-                            !is_stdlib_ufcs_method(method_name)
-                        } else {
-                            true
-                        }
-                    } else {
-                        true
-                    };
-                    if should_report {
-                        collected_errors.push(line.error(message.to_string()));
+                    let name = message.strip_prefix("Unknown type: ")
+                        .or_else(|| message.strip_prefix("Unknown constructor: "))
+                        .or_else(|| message.strip_prefix("unknown type `").map(|name| name.trim_end_matches('`')));
+                    if name.is_some_and(is_known_type) {
+                        return None;
                     }
-                }
-                nostos_compiler::CompileError::UnknownType { name, .. } => {
-                    // Filter out unknown types that are in our known list
-                    let is_known = known_functions.contains(name) ||
-                        known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)));
-                    if !is_known {
-                        collected_errors.push(line.error(format!("unknown type `{}`", name)));
+                    // Format: "no method `map` found for type `List[Int]`"
+                    let method = message.strip_prefix("no method `").and_then(|rest| rest.split_once("` found for type `"));
+                    if method.is_some_and(|(method, _)| is_stdlib_ufcs_method(method)) {
+                        return None;
                     }
+                    Some(message.clone())
                 }
-                nostos_compiler::CompileError::UnknownVariable { name, .. } => {
-                    // Only report if this is not a known function name or method
-                    if !unknown_name_forgiven(name) {
-                        collected_errors.push(line.error(format!("unknown variable `{}`", name)));
-                    }
+                CompileError::UnknownType { name, .. } => {
+                    (!is_known_type(name)).then(|| format!("unknown type `{}`", name))
                 }
-                nostos_compiler::CompileError::UnknownFunction { name, .. } => {
-                    // See the add_module arm above (issue #69, bug 8).
-                    if !unknown_name_forgiven(name) {
-                        collected_errors.push(line.error(format!("unknown function `{}`", name)));
-                    }
+                // `map` or `filter` can appear as an unknown variable
+                CompileError::UnknownVariable { name, .. } => {
+                    (!unknown_name_forgiven(name)).then(|| format!("unknown variable `{}`", name))
                 }
-                nostos_compiler::CompileError::TraitNotImplemented { ty, trait_name, .. } => {
+                // An unknown name inside a lambda passed to a method is
+                // re-raised as UnknownFunction by the compiler; report it
+                // like an unknown variable, with the same stdlib
+                // forgiveness (issue #69, bug 8).
+                CompileError::UnknownFunction { name, .. } => {
+                    (!unknown_name_forgiven(name)).then(|| format!("unknown function `{}`", name))
+                }
+                CompileError::TraitNotImplemented { ty, trait_name, .. } => {
                     // Report trait errors (e.g., Color does not implement Ord)
-                    collected_errors.push(line.error(format!("{} does not implement {} (required by this operation)", ty, trait_name)));
+                    Some(format!("{} does not implement {} (required by this operation)", ty, trait_name))
                 }
-                nostos_compiler::CompileError::PrivateAccess { .. } => {
-                    // The function exists, so a missing stdlib cannot be the cause.
-                    collected_errors.push(line.error(error.to_string()));
-                }
-                _ => {
-                    // Other errors (like unknown function) might be due to missing stdlib
-                }
+                // The live compiler knows modules that are not in the project,
+                // and the types that select the method.
+                CompileError::ModuleNotImported { .. } | CompileError::UnresolvedTraitMethod { .. } => None,
+                _ => Some(error.to_string()),
+            }
+        };
+        // The checks above only know some of the functions and methods, so
+        // they have no say about code that the compiler accepts.
+        if compile_errors.is_empty() {
+            collected_errors.clear();
+        }
+        for error in &compile_errors {
+            if let Some(message) = message_for(error) {
+                collected_errors.push(locate(error.span()).error(message));
             }
         }
 
@@ -16767,6 +16688,41 @@ fn sort_by_dependencies(files: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod check_module_tests {
     use super::*;
+
+    #[test]
+    fn test_check_accepts_what_the_compiler_accepts() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        for code in [
+            // Methods of the standard library, on a receiver of unknown type
+            "f(rest) = rest[0].keys().first()\nmain() = f([%{\"a\": 1}])",
+            "main() = [2, 1].sortOn(x => x)",
+            "main() = \"a\".chars().map(c => c.isAlpha())",
+            // A trait that the live compiler does not know yet
+            "trait Loud\n  shout(self) -> Int\nend\ntype P = {x: Int}\nP: Loud\n  shout(self) = self.x\nend\nf(p) = p.shout()\nmain() = f(P(1))",
+            "trait A: B\n  a(self) -> Int\nend\ntrait B\n  b(self) -> Int\nend\nmain() = 1",
+            // A field that holds a function and is named like a method
+            "type Ops = {length: Int -> Int}\nmain() = { ops = Ops(length: x => x)\n ops.length(3) }",
+        ] {
+            assert_eq!(engine.check_module_compiles("edited", code), Ok(()), "{}", code);
+        }
+    }
+
+    #[test]
+    fn test_check_reports_every_kind_of_error() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        for (code, expected) in [
+            ("f(a: Int) = a\nmain() = f(1, 2)", "argument"),
+            ("trait A: B\nend\ntrait B: A\nend", "cycle"),
+            ("trait T\n  a(self) -> Int\nend\ntype P = {x: Int}\nP: T\nend", "does not implement method `a`"),
+            ("main() = [1].each(x => { break })", "break"),
+            ("main() = { x = [1]\n x.nosuch() }", "nosuch"),
+        ] {
+            let errors = engine.check_module_compiles("edited", code).err().unwrap_or_default();
+            assert!(errors.iter().any(|e| e.contains(expected)), "{}: {:?}", code, errors);
+        }
+    }
 
     #[test]
     fn test_unknown_name_in_deferred_generic_body_is_marked_at_the_name() {
