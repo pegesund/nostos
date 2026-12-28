@@ -195,7 +195,7 @@ impl<'a> CompletionSource for EditorCompletionSource<'a> {
     }
 
     fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
-        self.engine.get_ufcs_methods_for_type(type_name)
+        self.engine.get_ufcs_methods_in_module(type_name, self.module_name.unwrap_or(""))
     }
 
     fn get_builtin_methods_for_type(&self, type_name: &str) -> Vec<(String, String, String)> {

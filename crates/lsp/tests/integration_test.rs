@@ -4669,6 +4669,122 @@ fn test_lsp_definition_and_references_follow_the_imports() {
     cleanup_test_project(&project_path);
 }
 
+/// The same method name is another function for each type of receiver.
+#[test]
+fn test_lsp_methods_depend_on_the_type_of_the_receiver() {
+    let text = r#"main() = {
+    m = %{"a": 1}
+    s = #{1, 2}
+    l = [1, 2]
+    a = m.remove("a")
+    b = s.remove(1)
+    c = l.remove(1)
+    d = Map.remove(m, "a")
+    e = m.contains("a")
+    f = m.lookup("a")
+    g = [l][0].remove(2)
+    0
+}
+
+unknown(x) = x.remove(1)
+"#;
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "methods_by_receiver", &[("main.nos", text)]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, text);
+    let mut ask = |line: usize, name: &str| {
+        let column = text.lines().nth(line).unwrap().find(name).unwrap() as u32 + 1;
+        let response = project.client.send_request("textDocument/definition", json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": column },
+        }));
+        let is_list = response["result"].to_string().contains("list.nos");
+        assert!(is_list || response["result"].is_null(), "line {}: {}", line, response);
+        (is_list, project.client.hover(&uri, line as u32, column).unwrap_or_default())
+    };
+    for (line, name, receiver) in [
+        (4, "remove", "Map"), (5, "remove", "Set"), (7, "remove", "Map"), (8, "contains", "Map"), (9, "lookup", "Map"),
+    ] {
+        let (is_list, hover) = ask(line, name);
+        assert!(!is_list, "`{}` on line {} is not defined for lists", name, line);
+        assert!(hover.contains(receiver) && !hover.contains("List"), "line {}: {}", line, hover);
+    }
+    for line in [6, 10] {
+        let (is_list, hover) = ask(line, "remove");
+        assert!(is_list, "`remove` on line {} is defined for lists", line);
+        assert!(hover.contains("List"), "line {}: {}", line, hover);
+    }
+    let (is_list, hover) = ask(14, "remove");
+    assert!(!is_list && !hover.contains("List"), "the type is unknown: {}", hover);
+    project.finish();
+}
+
+/// A module can call its own private functions as methods, but not those of
+/// other modules.
+#[test]
+fn test_lsp_completes_own_functions_after_the_dot() {
+    let main = r#"use pairs.*
+
+plus(x: (Float, Float), y: (Float, Float)) -> (Float, Float) = (x[0] + y[0], x[1] + y[1])
+
+shout(s: String) = s ++ "!"
+
+main() = {
+    p = (1.0, (1.0, 2.0))
+    0
+}
+"#;
+    let pairs = "swapped(p: (Float, Float)) = (p[1], p[0])\n\npub flipped(p: (Float, Float)) = p.swapped()\n";
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "own_functions", &[("main.nos", main), ("pairs.nos", pairs)]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, main);
+    let mut version = 1;
+    // The cursor is at the bar
+    let mut complete = |code: &str| {
+        let with_cursor = main.replace("    0\n", &format!("    {}\n    0\n", code));
+        let text = with_cursor.replace('|', "");
+        version += 1;
+        project.client.did_change(&uri, &text, version);
+        let line = with_cursor.lines().position(|line| line.contains('|')).unwrap();
+        let column = with_cursor.lines().nth(line).unwrap().find('|').unwrap();
+        project.client.completion(&uri, line as u32, column as u32)
+    };
+    for code in [
+        "r = p[1].|",
+        "t = (1.0, 2.0)\n    t.|",
+        "f = (t: (Float, Float)) => t.|",
+        "[p].each(q => { tmp = q[1].| })",
+        "[p].each(q => {\n        tmp = q[1].|\n    })",
+    ] {
+        let names = complete(code);
+        let has = |name: &str| names.iter().any(|n| n == name);
+        assert!(has("plus") && has("flipped"), "{}: {:?}", code, names);
+        assert!(!has("swapped") && !has("shout"), "{}: {:?}", code, names);
+    }
+    project.finish();
+}
+
+/// The signature of a function is known as soon as it is written, and the type
+/// of the call is not shown in its place.
+#[test]
+fn test_lsp_hover_on_a_function_that_is_not_loaded_yet() {
+    let before = "main() = {\n    x = 1\n    println(x)\n}\n";
+    let after = "place(p: (Float, Int), n: Int) -> (Float, Int) = (p[0], p[1] + n)\n\nmain() = {\n    rest = place((1.5, 2), 3)\n    text = \"a\"\n    println(text)\n}\n";
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "hover_not_loaded", &[("main.nos", before)]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, before);
+    project.client.did_change(&uri, after, 2);
+    let hover = project.client.hover(&uri, 3, 13).unwrap_or_default();
+    assert!(hover.contains("place: (Float, Int) -> Int -> (Float, Int)"), "got: {}", hover);
+    let hover = project.client.hover(&uri, 5, 14).unwrap_or_default();
+    assert!(hover.contains("text: String"), "got: {}", hover);
+
+    // A mistake in the function does not hide the signature that is written out
+    project.client.did_change(&uri, &after.replace("p[1] + n", "p[1] + missing"), 3);
+    let hover = project.client.hover(&uri, 3, 13).unwrap_or_default();
+    assert!(hover.contains("place: (Float, Int) -> Int -> (Float, Int)"), "got: {}", hover);
+    project.finish();
+}
+
 /// Test autocomplete for supertrait methods
 /// When a type implements a trait that has a supertrait, autocomplete should show
 /// methods from both the trait AND all supertraits in the hierarchy.

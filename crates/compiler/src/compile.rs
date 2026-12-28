@@ -73,6 +73,16 @@ fn resolve_builtin_method(base_type: &str, method_name: &str) -> Option<&'static
     BUILTIN_METHODS.get(&(base_type, method_name)).copied()
 }
 
+/// The function that a method on a type in the language or the standard library
+/// calls, when it does not have the name of the method.
+pub fn method_function_name(type_name: &str, method_name: &str) -> Option<&'static str> {
+    match type_name {
+        "Option" => resolve_option_method(method_name),
+        "Result" => resolve_result_method(method_name),
+        _ => resolve_builtin_method(type_name, method_name),
+    }
+}
+
 /// Look up an Option method alias.
 pub fn resolve_option_method(method_name: &str) -> Option<&'static str> {
     OPTION_METHODS.get(method_name).copied()
@@ -9996,6 +10006,16 @@ impl Compiler {
             }
             _ => None,
         }
+    }
+
+    /// The signature of a function when all of its types are written out.
+    pub fn written_signature(&self, def: &FnDef) -> Option<String> {
+        let clause = def.clauses.first()?;
+        clause.params.iter().map(|param| param.ty.as_ref())
+            .chain([clause.return_type.as_ref()])
+            .map(|ty| ty.map(|ty| self.type_expr_to_string(ty)))
+            .collect::<Option<Vec<_>>>()
+            .map(|types| types.join(" -> "))
     }
 
     /// Convert a type expression to a string representation.
@@ -32741,13 +32761,6 @@ scope_depth: self.block_depth,
                 continue;
             }
 
-            // Skip private functions (unless prelude)
-            if let Some(visibility) = self.function_visibility.get(fn_name) {
-                if *visibility == Visibility::Private && !self.prelude_functions.contains(fn_name) {
-                    continue;
-                }
-            }
-
             let first_param = &func.param_types[0];
 
             // Index under multiple normalized keys so lookups from any form match
@@ -32790,7 +32803,9 @@ scope_depth: self.block_depth,
         }
     }
 
-    pub fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
+    /// The functions that can be called as methods on a type, from code in
+    /// `module`. The private functions of other modules are left out.
+    pub fn get_ufcs_methods_for_type(&self, type_name: &str, module: &str) -> Vec<(String, String, Option<String>)> {
         let mut methods = Vec::new();
         let mut seen_names = std::collections::HashSet::new();
 
@@ -32813,6 +32828,13 @@ scope_depth: self.block_depth,
 
         for fn_name in &candidate_fn_names {
             let Some(func) = self.functions.get(*fn_name) else { continue };
+
+            let is_private = self.function_visibility.get(*fn_name) == Some(&Visibility::Private);
+            let base = fn_name.split('/').next().unwrap_or(fn_name);
+            let defined_in = base.rsplit_once('.').map_or("", |(module, _)| module);
+            if is_private && defined_in != module && !self.prelude_functions.contains(*fn_name) {
+                continue;
+            }
 
             // Extract local function name (remove module prefix and signature suffix)
             let local_name = fn_name

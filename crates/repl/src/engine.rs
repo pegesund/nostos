@@ -183,6 +183,35 @@ pub struct NostletInfo {
     pub key_handler_fn: String,
 }
 
+/// What [`ReplEngine::check_module_diagnostics_with_types`] finds out about a
+/// text, whether or not it has errors.
+#[derive(Debug, Clone, Default)]
+pub struct CheckedTypes {
+    /// The type of each expression, as start, end and type.
+    pub expressions: Vec<(usize, usize, String)>,
+    /// The signatures of the functions in the text, by name.
+    pub signatures: HashMap<String, String>,
+}
+
+impl CheckedTypes {
+    /// The type of the smallest expression at `offset`.
+    pub fn at(&self, offset: usize) -> Option<&str> {
+        self.expressions.iter()
+            .filter(|(start, end, _)| (*start..*end).contains(&offset))
+            .min_by_key(|(start, end, _)| end - start)
+            .map(|(.., ty)| ty.as_str())
+    }
+
+    /// The type of the longest expression that ends at `offset` and does not
+    /// start before `from`.
+    pub fn ending_at(&self, offset: usize, from: usize) -> Option<&str> {
+        self.expressions.iter()
+            .filter(|(start, end, _)| *start >= from && *end == offset)
+            .min_by_key(|(start, ..)| *start)
+            .map(|(.., ty)| ty.as_str())
+    }
+}
+
 /// One error from [`ReplEngine::check_module_diagnostics`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckDiagnostic {
@@ -3226,7 +3255,34 @@ impl ReplEngine {
     /// Get UFCS methods for a type (functions whose first parameter matches the type)
     /// Returns (local_name, signature, doc) tuples
     pub fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
-        self.compiler.get_ufcs_methods_for_type(type_name)
+        self.compiler.get_ufcs_methods_for_type(type_name, "")
+    }
+
+    /// The same for code in `module`, which can call its own private functions.
+    pub fn get_ufcs_methods_in_module(&self, type_name: &str, module: &str) -> Vec<(String, String, Option<String>)> {
+        self.compiler.get_ufcs_methods_for_type(type_name, module)
+    }
+
+    /// The builtin or the function in the standard library that is called by a
+    /// method on a value of the type, or by the name of the type and a dot.
+    pub fn get_library_method(&self, type_name: &str, method_name: &str) -> Option<String> {
+        let base = |ty: &str| {
+            let ty = ty.split('[').next().unwrap_or(ty).trim();
+            ty.rsplit('.').next().unwrap_or(ty).to_string()
+        };
+        let receiver = base(type_name);
+        if receiver.is_empty() || receiver.starts_with('(') {
+            return None;
+        }
+        let function = nostos_compiler::compile::method_function_name(&receiver, method_name);
+        for name in function.map(str::to_string).into_iter().chain([format!("{}.{}", receiver, method_name)]) {
+            if Compiler::get_builtin_signature(&name).is_some() {
+                return Some(name);
+            }
+        }
+        let name = self.get_prelude_name(function.unwrap_or(method_name))?;
+        let (_, first, ..) = self.compiler.get_function_params(name)?.into_iter().next()?;
+        (base(&first) == receiver).then(|| name.to_string())
     }
 
     /// Get trait methods available for a type.
@@ -7204,7 +7260,7 @@ impl ReplEngine {
         &self,
         module_name: &str,
         content: &str,
-    ) -> (Vec<CheckDiagnostic>, Vec<(usize, usize, String)>) {
+    ) -> (Vec<CheckDiagnostic>, CheckedTypes) {
         let (diags, types) = self.check_module_diagnostics_impl(module_name, content, true);
         (diags, types.unwrap_or_default())
     }
@@ -7214,7 +7270,7 @@ impl ReplEngine {
         module_name: &str,
         content: &str,
         want_types: bool,
-    ) -> (Vec<CheckDiagnostic>, Option<Vec<(usize, usize, String)>>) {
+    ) -> (Vec<CheckDiagnostic>, Option<CheckedTypes>) {
         // Helper to check if a method name is a stdlib UFCS method
         fn is_stdlib_ufcs_method(method: &str) -> bool {
             const STDLIB_METHODS: &[&str] = &[
@@ -7348,6 +7404,12 @@ impl ReplEngine {
             Some(m) => m,
             None => return (vec![CheckDiagnostic::without_location("Failed to parse module")], None),
         };
+        let functions: Vec<nostos_syntax::FnDef> = module.items.iter()
+            .filter_map(|item| match item {
+                Item::FnDef(def) if want_types => Some(def.clone()),
+                _ => None,
+            })
+            .collect();
 
         // Collect all validation errors instead of returning on first one
         let mut collected_errors: Vec<CheckDiagnostic> = Vec::new();
@@ -8884,7 +8946,20 @@ impl ReplEngine {
         // full_content offsets (with the prepended prefix) back into offsets
         // of the user's `content`.
         let expr_types = if want_types {
-            Some(
+            let module = match module_name {
+                "" => String::new(),
+                name => format!("{}.", name),
+            };
+            let signatures = functions.into_iter()
+                .filter_map(|def| {
+                    let name = def.name.node.clone();
+                    // A function with a mistake in it has no signature but the written one
+                    let signature = check_compiler.get_function_signature(&format!("{}{}", module, name))
+                        .or_else(|| check_compiler.written_signature(&def))?;
+                    Some((name, signature))
+                })
+                .collect();
+            Some(CheckedTypes { signatures, expressions:
                 check_compiler
                     .get_all_inferred_types()
                     .iter()
@@ -8898,8 +8973,8 @@ impl ReplEngine {
                         }
                         Some((span.start - prefix_len, span.end - prefix_len, display))
                     })
-                    .collect::<Vec<_>>(),
-            )
+                    .collect(),
+            })
         } else {
             None
         };
@@ -17919,7 +17994,7 @@ main() = {
         // shift hints onto other expressions.
         let engine = ReplEngine::new(ReplConfig::default());
         let edited = "g() = {\n    a = 1\n    a2 = 1\n    b = \"x\"\n    c = [true]\n    d = 2.5\n    (a, b, c, d)\n}\n\nmain() = g()\n";
-        let (_, types) = engine.check_module_diagnostics_with_types("", edited);
+        let (_, CheckedTypes { expressions: types, .. }) = engine.check_module_diagnostics_with_types("", edited);
         let type_at = |off: usize| -> Option<String> {
             types.iter()
                 .filter(|(s, e, _)| *s <= off && *e > off)
