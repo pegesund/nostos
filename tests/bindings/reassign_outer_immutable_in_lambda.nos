@@ -1,0 +1,8 @@
+# expect_error: cannot reassign immutable variable 'x'; use 'var' to declare a mutable variable
+# The old value is not used.
+
+main() = {
+    x = 1
+    [1, 2].each(k => { x = "s" })
+    x
+}

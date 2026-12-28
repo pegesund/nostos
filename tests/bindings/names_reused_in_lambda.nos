@@ -1,0 +1,16 @@
+# expect: (4, [2, 3], [10, 20], 7, 1, [6])
+# A parameter or a new `var` in a lambda may have the name of an outer
+# variable, and an outer `var` can still be assigned to.
+
+helper(n: Int) = { y = n * 10; y }
+
+main() = {
+    x = 1
+    y = 7
+    var total = 1
+    [1, 2].each(k => { total = total + k })
+    parameter = [1, 2].map(x => x + 1)
+    other = [1, 2].map(v => helper(v))
+    inner = [5].map(v => { var x = v; x = x + 1; x })
+    (total, parameter, other, y, x, inner)
+}

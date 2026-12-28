@@ -1,0 +1,5 @@
+# expect_error: cannot reassign immutable variable 'x'; use 'var' to declare a mutable variable
+
+f(x: Int) = [1].map(a => [2].map(b => { x = a + b; x }))
+
+main() = f(1)
