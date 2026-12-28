@@ -1,0 +1,19 @@
+# expect: 701;701;49
+
+# A method call that may target a variable in scope (unknown type, or a
+# function accepting the call) must not force the receiver's type from the
+# method name (tail would infer List), nor put a HasMethod bound on it.
+
+localKnown(g) = {
+    tail = (a, b) => a * 100 + b
+    g.tail(1)
+}
+
+paramUnknown(tail, g) = g.tail(1)
+
+main() = {
+    a = localKnown(7)
+    b = paramUnknown((x, y) => x * 100 + y, 7)
+    c = paramUnknown((x, y) => x - y, 50)
+    println("${a};${b};${c}")
+}

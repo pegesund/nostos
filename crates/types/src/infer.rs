@@ -5632,6 +5632,23 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// Whether `receiver.m(..)` may be a call of the variable `m` that was
+    /// in scope at the call: the variable's type is still unknown, or it is
+    /// a function that accepts the call's arguments (receiver included).
+    /// Such a call must not force a receiver type or a HasMethod bound on
+    /// the receiver, since the variable may be what is called.
+    fn method_call_may_target_variable(&self, method_span: Option<Span>, argc: usize) -> bool {
+        let Some((ty, _)) = method_span.and_then(|sp| self.method_variable_types.get(&sp)) else {
+            return false;
+        };
+        let ty = self.deep_expand_aliases(&self.env.apply_subst(ty));
+        match ty {
+            Type::Function(ft) => ft.params.len() == argc || (argc == 1 && ft.params.len() > 1),
+            Type::Var(_) | Type::TypeParam(_) | Type::IO(_) => true,
+            _ => false,
+        }
+    }
+
     fn method_arity_impossible(&self, method: &str, provided: usize, call_span: Span) -> Option<usize> {
         if self.method_calls_with_local_name.contains(&call_span) || self.env.lookup(method).is_some() {
             return None;
@@ -5808,7 +5825,10 @@ impl<'a> InferCtx<'a> {
                 // If receiver is still a Var but method uniquely identifies a type,
                 // infer the receiver type. This ensures the method call gets processed
                 // (lookup, param/return unification) instead of being silently dropped.
-                let type_name_opt = if type_name_opt.is_none() && matches!(&resolved_receiver, Type::Var(_)) {
+                let type_name_opt = if type_name_opt.is_none()
+                    && matches!(&resolved_receiver, Type::Var(_))
+                    && !self.method_call_may_target_variable(call.method_span, call.arg_types.len())
+                {
                     // Last-resort inference: if receiver is still Var after all iterations,
                     // assume List for methods that uniquely identify list operations.
                     // NOTE: "reverse", "take", "drop" are NOT exclusive - String also has them
@@ -6239,6 +6259,24 @@ impl<'a> InferCtx<'a> {
                         let max_args = ft.params.len();
                         let provided = call.arg_types.len();
                         if provided < min_args || provided > max_args {
+                            // The chosen method cannot take this call. A
+                            // variable in scope holding a function that can
+                            // is what the call means (same rule as the
+                            // UndefinedMethod sites).
+                            if let Some(var_ft) = self.in_scope_fn_for_method_call(call.method_span, provided) {
+                                for (param_ty, arg_ty) in var_ft.params.iter().zip(call.arg_types.iter()) {
+                                    match call.span {
+                                        Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
+                                        None => self.unify(param_ty.clone(), arg_ty.clone()),
+                                    }
+                                }
+                                match call.span {
+                                    Some(sp) => self.unify_at(call.ret_ty.clone(), *var_ft.ret, sp),
+                                    None => self.unify(call.ret_ty.clone(), *var_ft.ret),
+                                }
+                                made_progress = true;
+                                break 'call Ok(());
+                            }
                             // Set error span for precise error location
                             self.mark_error_span(call.span);
                             break 'call Err(Self::method_arity_mismatch(
@@ -7251,8 +7289,9 @@ impl<'a> InferCtx<'a> {
                 } else {
                     false
                 };
-                let can_infer_list = infer_list_methods.contains(&call.method_name.as_str())
-                    || assume_list_for_shared;
+                let can_infer_list = (infer_list_methods.contains(&call.method_name.as_str())
+                    || assume_list_for_shared)
+                    && !self.method_call_may_target_variable(call.method_span, call.arg_types.len());
                 if matches!(&resolved, Type::Var(_)) && can_infer_list {
                     let elem_ty = self.fresh();
                     let list_ty = Type::List(Box::new(elem_ty));
@@ -7358,13 +7397,18 @@ impl<'a> InferCtx<'a> {
                 // These will be encoded as HasMethod(name) in the function signature so that
                 // call sites can validate the method when the type becomes concrete.
                 if matches!(&resolved, Type::Var(_)) {
-                    self.deferred_method_on_var.push((
-                        call.receiver_ty.clone(),
-                        call.method_name.clone(),
-                        call.arg_types.clone(),
-                        call.ret_ty.clone(),
-                        call.span,
-                    ));
+                    // A call that may target a variable in scope is decided at
+                    // runtime: it must not put a HasMethod bound on the
+                    // receiver in the signature.
+                    if !self.method_call_may_target_variable(call.method_span, call.arg_types.len()) {
+                        self.deferred_method_on_var.push((
+                            call.receiver_ty.clone(),
+                            call.method_name.clone(),
+                            call.arg_types.clone(),
+                            call.ret_ty.clone(),
+                            call.span,
+                        ));
+                    }
                     self.method_calls_stuck_on_var.push(call.clone());
                 }
             }
@@ -7543,6 +7587,14 @@ impl<'a> InferCtx<'a> {
                             // Ambiguous: could be UFCS method OR function-typed field
                             candidate_type = None;
                         }
+                    }
+                    // Ambiguous in the same way when a variable in scope at
+                    // the call may be what is called: do not force the
+                    // receiver to the candidate's type.
+                    if candidate_type.is_some()
+                        && self.method_call_may_target_variable(call.method_span, call.arg_types.len())
+                    {
+                        candidate_type = None;
                     }
                     if !multiple {
                         if let Some(type_name) = candidate_type {
