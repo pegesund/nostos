@@ -18435,24 +18435,48 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     }
                                 })
                             } else if let nostos_syntax::ast::TypeBody::Variant(variants) = &type_def.body {
-                                // Single-constructor variant with named fields (e.g., type Handler = Handler { apply: (Int) -> Int })
-                                if variants.len() == 1 {
-                                    if let nostos_syntax::ast::VariantFields::Named(fields) = &variants[0].fields {
-                                        fields.iter().enumerate().find_map(|(idx, f)| {
-                                            if f.name.node == method.node
-                                                && matches!(f.ty, nostos_syntax::ast::TypeExpr::Function(_, _))
-                                            {
-                                                Some(idx)
-                                            } else {
-                                                None
+                                // A variant field is callable when EVERY constructor
+                                // carries a function-typed field with this name. The
+                                // field's position may differ per constructor, so a
+                                // usable common index exists only when they agree;
+                                // otherwise usize::MAX signals lookup by name.
+                                let mut common_idx: Option<usize> = None;
+                                let mut common_arity: Option<usize> = None;
+                                let all_have = !variants.is_empty() && variants.iter().all(|v| {
+                                    if let nostos_syntax::ast::VariantFields::Named(fields) = &v.fields {
+                                        let found = fields.iter().enumerate().find_map(|(idx, f)| {
+                                            if f.name.node != method.node {
+                                                return None;
                                             }
-                                        })
+                                            match &f.ty {
+                                                nostos_syntax::ast::TypeExpr::Function(params, _) => {
+                                                    Some((idx, params.len()))
+                                                }
+                                                _ => None,
+                                            }
+                                        });
+                                        match found {
+                                            Some((idx, arity)) => {
+                                                match common_idx {
+                                                    None => common_idx = Some(idx),
+                                                    Some(prev) if prev != idx => common_idx = Some(usize::MAX),
+                                                    Some(_) => {}
+                                                }
+                                                match common_arity {
+                                                    None => {
+                                                        common_arity = Some(arity);
+                                                        true
+                                                    }
+                                                    Some(prev) => prev == arity,
+                                                }
+                                            }
+                                            None => false,
+                                        }
                                     } else {
-                                        None
+                                        false
                                     }
-                                } else {
-                                    None
-                                }
+                                });
+                                if all_have { common_idx } else { None }
                             } else {
                                 None
                             }
@@ -18465,7 +18489,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                 };
 
                 if let Some(field_idx) = fn_field_index {
-                    // Compile as field access + call
+                    // Compile as field access + call. usize::MAX means the
+                    // constructors place the field at different positions, so
+                    // it is fetched by name.
                     let obj_reg = self.compile_expr_tail(obj, false)?;
                     let fn_reg = self.alloc_reg();
                     if field_idx <= 255 {

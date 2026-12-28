@@ -1,0 +1,14 @@
+# expect: [12, 16];[11, 20]
+
+# A fn-typed field carried by EVERY constructor of a variant (same type) is
+# callable with method syntax on a known receiver, also when the field sits
+# at different positions per constructor (fetched by name).
+
+type Shape = Circle { area: Int -> Int, r: Int } | Square { area: Int -> Int, s: Int }
+type Mix = A { f: Int -> Int, x: Int } | B { y: Int, f: Int -> Int }
+
+main() = {
+    shapes = [Circle(area: x => x * 3, r: 1), Square(area: x => x * x, s: 2)]
+    vals = [A(f: n => n + 1, x: 0), B(y: 9, f: n => n * 2)]
+    println("${shapes.map(sh => sh.area(4))};${vals.map(v => v.f(10))}")
+}

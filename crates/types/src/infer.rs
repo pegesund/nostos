@@ -1009,16 +1009,25 @@ impl<'a> InferCtx<'a> {
             Some(TypeDef::Record { fields, .. }) => fields.iter()
                 .find(|(fname, _, _)| fname == name)
                 .and_then(|(_, fty, _)| as_fn(fty)),
-            // The ctor form (type H = H { f: ... }) is a single-constructor
-            // variant whose named fields are accessed like record fields, so
-            // a function-typed field is callable the same way.
-            Some(TypeDef::Variant { constructors, .. }) if constructors.len() == 1 => {
-                match &constructors[0] {
-                    Constructor::Named(_, fields) => fields.iter()
+            // Variants with named fields are accessed like record fields, so
+            // a function-typed field is callable the same way when EVERY
+            // constructor carries it with the same type (the ctor form
+            // type H = H { f: ... } is the one-constructor case).
+            Some(TypeDef::Variant { constructors, .. }) if !constructors.is_empty() => {
+                let mut found: Option<FunctionType> = None;
+                for ctor in constructors {
+                    let Constructor::Named(_, fields) = ctor else { return None };
+                    let fty = fields
+                        .iter()
                         .find(|(fname, _)| fname == name)
-                        .and_then(|(_, fty)| as_fn(fty)),
-                    _ => None,
+                        .and_then(|(_, fty)| as_fn(fty))?;
+                    match &found {
+                        Some(first) if *first != fty => return None,
+                        Some(_) => {}
+                        None => found = Some(fty),
+                    }
                 }
+                found
             }
             _ => None,
         }
