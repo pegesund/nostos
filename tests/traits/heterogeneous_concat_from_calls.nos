@@ -1,0 +1,20 @@
+# expect: "dog:b;cat:a"
+# Same-module version, with the operand order swapped: the dispatch must
+# follow each element's runtime type, not the concat's left operand.
+type Cat = { n: String }
+type Dog = { n: String }
+trait Speak
+    speak(self) -> String
+end
+Cat: Speak
+    speak(self) = "cat:" ++ self.n
+end
+Dog: Speak
+    speak(self) = "dog:" ++ self.n
+end
+cats() = [Cat("a")]
+dogs() = [Dog("b")]
+main() = {
+    all = dogs() ++ cats()
+    all.map(x => x.speak()).join(";")
+}

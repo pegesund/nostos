@@ -23067,17 +23067,31 @@ impl Compiler {
                     }
                     // String/List concatenation - try to preserve type
                     BinOp::Concat => {
-                        if let Some(lhs_type) = self.expr_type_name(lhs) {
-                            return Some(lhs_type);
+                        // When BOTH operand types are known but DIFFERENT, this is a
+                        // heterogeneous list concat: claiming either side's type would
+                        // statically bind trait dispatch to that side's impl (speak on
+                        // cats() ++ dogs() called Cat's impl on the Dog). Return None
+                        // so element dispatch stays dynamic.
+                        let lhs_type = self.expr_type_name(lhs);
+                        let rhs_type = self.expr_type_name(rhs);
+                        match (lhs_type, rhs_type) {
+                            (Some(l), Some(r)) if l == r => Some(l),
+                            (Some(l), Some(r)) => {
+                                // Unresolved vars on one side still propagate the other
+                                let l_unres = l.contains('?');
+                                let r_unres = r.contains('?');
+                                if l_unres && !r_unres { Some(r) }
+                                else if r_unres && !l_unres { Some(l) }
+                                else { None }
+                            }
+                            (Some(l), None) => Some(l),
+                            (None, Some(r)) => Some(r),
+                            // When both operands have unknown types (e.g., generic function
+                            // parameters), return None instead of defaulting to String. This
+                            // prevents incorrect dispatch of .length() (and other methods) to
+                            // String.length when the operands might be lists.
+                            (None, None) => None,
                         }
-                        if let Some(rhs_type) = self.expr_type_name(rhs) {
-                            return Some(rhs_type);
-                        }
-                        // When both operands have unknown types (e.g., generic function parameters),
-                        // return None instead of defaulting to String. This prevents incorrect
-                        // dispatch of .length() (and other methods) to String.length when the
-                        // operands might be lists. The generic Instruction::Length handles both.
-                        None
                     }
                     // List cons - returns a list
                     BinOp::Cons => {
@@ -31888,17 +31902,21 @@ scope_depth: self.block_depth,
                     // Concat (++) is used for both string and list concatenation.
                     // Try to infer type from operands rather than assuming String.
                     BinOp::Concat => {
-                        // Check operand types to determine if this is string or list concat
-                        if let Some(left_type) = self.infer_type_from_expr(left) {
-                            return Some(left_type);
+                        // Same heterogeneous-list guard as expr_type_name's Concat arm:
+                        // two known but DIFFERENT operand types mean the element type
+                        // must stay open for dynamic dispatch.
+                        let lt = self.infer_type_from_expr(left);
+                        let rt = self.infer_type_from_expr(right);
+                        match (lt, rt) {
+                            (Some(l), Some(r)) if l == r => Some(l),
+                            (Some(_), Some(_)) => None,
+                            (Some(l), None) => Some(l),
+                            (None, Some(r)) => Some(r),
+                            // Can't determine operand types (e.g., generic params).
+                            // Return None to let HM inference or pending_fn_signatures
+                            // provide the correct type rather than assuming String.
+                            (None, None) => None,
                         }
-                        if let Some(right_type) = self.infer_type_from_expr(right) {
-                            return Some(right_type);
-                        }
-                        // Can't determine operand types (e.g., generic params).
-                        // Return None to let HM inference or pending_fn_signatures
-                        // provide the correct type rather than assuming String.
-                        None
                     }
                     // Comparison operators return Bool
                     BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {

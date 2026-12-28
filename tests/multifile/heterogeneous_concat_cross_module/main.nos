@@ -1,0 +1,11 @@
+# expect: "cat:a;dog:b"
+# Concatenating lists that come from FUNCTION CALLS (not literals) must give
+# a heterogeneous list whose element dispatch is dynamic. Two bugs hid here:
+# the (Var, Var) concat arm hard-unified the operand types (making this an
+# inference ERROR), and the compile-time Concat heuristic claimed the LEFT
+# operand's type, statically binding speak to Cat's impl on the Dog.
+use an.{Cat, Dog, Speak, cats, dogs}
+main() = {
+    all = cats() ++ dogs()
+    all.map(x => x.speak()).join(";")
+}

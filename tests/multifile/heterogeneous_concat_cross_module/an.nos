@@ -1,0 +1,13 @@
+pub type Cat = { n: String }
+pub type Dog = { n: String }
+pub trait Speak
+    speak(self) -> String
+end
+Cat: Speak
+    speak(self) = "cat:" ++ self.n
+end
+Dog: Speak
+    speak(self) = "dog:" ++ self.n
+end
+pub cats() = [Cat("a")]
+pub dogs() = [Dog("b")]

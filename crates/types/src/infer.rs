@@ -383,6 +383,11 @@ pub struct InferCtx<'a> {
     /// element stays a free variable, so trait calls on elements dispatch
     /// dynamically instead of statically binding one side's impl.
     deferred_concat_results: Vec<(Type, Type, Type)>,
+    /// Concat (++) where BOTH OPERANDS were still variables at emission
+    /// (e.g. `cats() ++ dogs()`: call returns not yet resolved). Hard-unifying
+    /// the operands made heterogeneous list concat through function calls
+    /// fail; decide post-solve instead: (left, right, result, span).
+    deferred_concat_operands: Vec<(Type, Type, Type, Option<Span>)>,
     /// Two-phase seeding: (body param type, concrete enriched signature type)
     /// pairs, applied inside solve() once Equal constraints are processed.
     param_seeds: Vec<(Type, Type)>,
@@ -611,6 +616,7 @@ impl<'a> InferCtx<'a> {
             deferred_length_checks: Vec::new(),
             deferred_concat_checks: Vec::new(),
             deferred_concat_results: Vec::new(),
+            deferred_concat_operands: Vec::new(),
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
@@ -4365,6 +4371,70 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
+
+        // Post-solve: decide concats whose OPERANDS were both still variables
+        // at emission (`a ++ b` in a wrapper, `cats() ++ dogs()`). Mirror of
+        // the element-level pass below: unify only what unification cannot
+        // break, leave heterogeneous list results with a free element type so
+        // element method calls dispatch dynamically by runtime type.
+        // NB: unify_types (immediate substitution), not unify (queued
+        // constraint): the solve loop has already drained, so a queued
+        // constraint would never apply and the result would stay a bare Var,
+        // sending the compile phase to its operand heuristics (which claim
+        // the LEFT operand's type and mis-dispatch heterogeneous lists).
+        let mut still_unresolved_concat_operands = Vec::new();
+        for (left_ty, right_ty, result_ty, span) in std::mem::take(&mut self.deferred_concat_operands) {
+            let rl = self.expand_alias_chain(self.env.apply_subst(&left_ty));
+            let rr = self.expand_alias_chain(self.env.apply_subst(&right_ty));
+            match (&rl, &rr) {
+                // Both operands still unresolved: solve() can run several
+                // times on one context (more constraints are emitted between
+                // runs), and the operands often resolve only in a later run.
+                // Deciding now would either merge the operands (the static
+                // mis-dispatch this pass exists to prevent) or leave the
+                // result a bare Var. Keep the entry for the next run.
+                (Type::Var(_), Type::Var(_)) if rl != rr => {
+                    still_unresolved_concat_operands.push((left_ty, right_ty, result_ty, span));
+                }
+                _ if rl == rr => { let _ = self.unify_types(&result_ty, &rl); }
+                (Type::List(a), Type::List(b)) => {
+                    let ra = self.env.apply_subst(a);
+                    let rb = self.env.apply_subst(b);
+                    match (&ra, &rb) {
+                        _ if ra == rb => { let _ = self.unify_types(&result_ty, &rl); }
+                        (Type::Var(_), _) => {
+                            let _ = self.unify_types(a, &rb);
+                            let _ = self.unify_types(&result_ty, &Type::List(Box::new(rb)));
+                        }
+                        (_, Type::Var(_)) => {
+                            let _ = self.unify_types(b, &ra);
+                            let _ = self.unify_types(&result_ty, &Type::List(Box::new(ra)));
+                        }
+                        _ => {
+                            // Heterogeneous: the result element stays free so
+                            // dispatch on elements is by runtime type.
+                            let free_elem = self.fresh();
+                            let _ = self.unify_types(&result_ty, &Type::List(Box::new(free_elem)));
+                        }
+                    }
+                }
+                (Type::Var(_), _) => {
+                    let _ = self.unify_types(&left_ty, &rr);
+                    let _ = self.unify_types(&result_ty, &rr);
+                }
+                (_, Type::Var(_)) => {
+                    let _ = self.unify_types(&right_ty, &rl);
+                    let _ = self.unify_types(&result_ty, &rl);
+                }
+                (Type::String, Type::String) => { let _ = self.unify_types(&result_ty, &Type::String); }
+                _ => {
+                    // Incompatible (List vs String, or non-concat types):
+                    // reported by the deferred_concat_checks pass below.
+                    let _ = span;
+                }
+            }
+        }
+        self.deferred_concat_operands = still_unresolved_concat_operands;
 
         // Post-method-call: check deferred concat (++) operations
         // ++ only works on String ++ String or List[T] ++ List[T].
@@ -10894,14 +10964,27 @@ impl<'a> InferCtx<'a> {
                             resolved_right.clone(),
                         ))
                     }
-                    // Both are type variables - defer check until types resolve
+                    // Both are type variables - defer the decision until types
+                    // resolve. Unifying the operands here made heterogeneous
+                    // list concat fail when the lists came from function calls
+                    // (`cats() ++ dogs()`: both returns are vars at emission,
+                    // unify forced [Cat] = [Dog]). The post-solve pass
+                    // (deferred_concat_operands) unifies only when that is
+                    // still the right thing.
                     (Type::Var(_), Type::Var(_)) => {
-                        self.unify(left_ty.clone(), right_ty.clone());
-                        // Add Concat trait bound so it propagates through wrapper signatures
+                        // Add Concat trait bounds so they propagate through wrapper signatures
                         self.require_trait_at(left_ty.clone(), "Concat", span);
+                        self.require_trait_at(right_ty.clone(), "Concat", span);
                         // Store for deferred check after type resolution
                         self.deferred_concat_checks.push((left_ty.clone(), right_ty.clone(), span));
-                        Ok(left_ty)
+                        let result = self.fresh();
+                        self.deferred_concat_operands.push((
+                            left_ty,
+                            right_ty,
+                            result.clone(),
+                            Some(span),
+                        ));
+                        Ok(result)
                     }
                     _ => {
                         // Concrete non-string, non-list type used with ++
