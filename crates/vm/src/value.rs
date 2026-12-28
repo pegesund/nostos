@@ -2298,6 +2298,8 @@ pub enum Instruction {
     /// Get variant tag: dst = tagOf(value)
     /// Returns tag name for variants, empty string otherwise
     TagOf(Reg, Reg),
+    /// dst = whether src can be called
+    IsFunction(Reg, Reg),
     /// Reflect value to Json: dst = reflect(value)
     /// Converts any value to the Json sum type
     Reflect(Reg, Reg),
