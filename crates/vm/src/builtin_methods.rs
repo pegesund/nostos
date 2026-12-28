@@ -101,6 +101,9 @@ pub static BUILTIN_METHODS: LazyLock<HashMap<(&'static str, &'static str), &'sta
         ("Char", "toInt", "toInt"),
         // List methods (join dispatches to String.join)
         ("List", "join", "String.join"),
+        // Buffer methods (append and toString have instructions of their own)
+        ("Buffer", "length", "Buffer.length"),
+        ("Buffer", "slice", "Buffer.slice"),
         // Float64Array methods
         ("Float64Array", "length", "Float64Array.length"),
         ("Float64Array", "get", "Float64Array.get"),

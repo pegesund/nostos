@@ -3163,8 +3163,7 @@ impl ReplEngine {
         for builtin in Compiler::get_builtin_names() {
             functions.push(builtin.to_string());
         }
-        // Add Buffer methods for autocomplete (not in BUILTINS to avoid type conflicts with html.nos)
-        functions.push("Buffer.new".to_string());
+        // Add the Buffer methods that are not in BUILTINS (to avoid type conflicts with html.nos)
         functions.push("Buffer.append".to_string());
         functions.push("Buffer.toString".to_string());
         // Add imported function names (local aliases from use statements)
@@ -3451,6 +3450,8 @@ impl ReplEngine {
             vec![
                 ("append", "(data) -> ()", "Append data to buffer"),
                 ("toString", "() -> String", "Convert buffer to string"),
+                ("length", "() -> Int", "Get the length in characters"),
+                ("slice", "(start, end) -> String", "Get the part from start to end index"),
                 ("show", "() -> String", "Convert to string"),
             ]
         } else if base_type == "HttpRequest" {
@@ -8044,6 +8045,8 @@ impl ReplEngine {
                     "new" => Some("Buffer".to_string()),
                     "append" => Some("()".to_string()),
                     "toString" => Some("String".to_string()),
+                    "length" => Some("Int".to_string()),
+                    "slice" => Some("String".to_string()),
                     _ => None,
                 },
                 _ => None,
@@ -8243,7 +8246,8 @@ impl ReplEngine {
                 "Buffer" => match method {
                     // Instance methods (UFCS arity = args besides receiver)
                     "append" => Some(1),
-                    "toString" => Some(0),
+                    "toString" | "length" => Some(0),
+                    "slice" => Some(2),
                     // Static methods (new) handled via known_functions
                     _ => None,
                 },

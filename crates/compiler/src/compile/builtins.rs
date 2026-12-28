@@ -161,8 +161,10 @@ pub const BUILTINS: &[BuiltinInfo] = &[
 
     // === Buffer (efficient string building) ===
     // Note: Buffer.append and Buffer.toString are NOT here due to type inference conflicts
-    // with html.nos where buf is an untyped parameter. Only Buffer.new is safe.
+    // with html.nos where buf is an untyped parameter.
     BuiltinInfo { name: "Buffer.new", signature: "() -> Buffer", doc: "Create a new mutable string buffer" },
+    BuiltinInfo { name: "Buffer.length", signature: "Buffer -> Int", doc: "Get the length in characters" },
+    BuiltinInfo { name: "Buffer.slice", signature: "Buffer -> Int -> Int -> String", doc: "Get the part from start to end index as a string" },
 
     // === Type Conversions (as<Type> methods) ===
     // Available on all numeric types: Int, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float, Float32, Float64, BigInt

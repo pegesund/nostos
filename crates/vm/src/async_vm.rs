@@ -6153,6 +6153,9 @@ impl AsyncProcess {
                     GcValue::Set(ptr) => {
                         self.heap.get_set(ptr).map(|s| s.items.len() as i64).unwrap_or(0)
                     }
+                    GcValue::Buffer(ptr) => {
+                        self.heap.get_buffer(ptr).map(|b| b.length() as i64).unwrap_or(0)
+                    }
                     other => return Err(RuntimeError::Panic(format!("Length: unsupported type ({:?})", other))),
                 };
                 set_reg!(dst, GcValue::Int64(len));
@@ -17964,6 +17967,53 @@ impl AsyncVM {
                         Ok(GcValue::Set(new_ptr))
                     }
                     _ => Err(RuntimeError::TypeError { expected: "List".to_string(), found: args[0].type_name(heap).to_string() })
+                }
+            }),
+        }));
+
+        // === Buffer Functions ===
+
+        // Buffer.length(buf) -> Int
+        self.register_native("Buffer.length", Arc::new(GcNativeFn {
+            name: "Buffer.length".to_string(),
+            arity: 1,
+            func: Box::new(|args, heap| {
+                match &args[0] {
+                    GcValue::Buffer(ptr) => {
+                        let buf = heap.get_buffer(*ptr)
+                            .ok_or_else(|| RuntimeError::Panic("Invalid Buffer pointer".to_string()))?;
+                        Ok(GcValue::Int64(buf.length() as i64))
+                    }
+                    other => Err(RuntimeError::TypeError {
+                        expected: "Buffer".to_string(),
+                        found: other.type_name(heap).to_string(),
+                    }),
+                }
+            }),
+        }));
+
+        // Buffer.slice(buf, start, end) -> String, with the bounds of String.substring
+        self.register_native("Buffer.slice", Arc::new(GcNativeFn {
+            name: "Buffer.slice".to_string(),
+            arity: 3,
+            func: Box::new(|args, heap| {
+                match (&args[0], &args[1], &args[2]) {
+                    (GcValue::Buffer(ptr), GcValue::Int64(start), GcValue::Int64(end)) => {
+                        let part = heap.get_buffer(*ptr)
+                            .ok_or_else(|| RuntimeError::Panic("Invalid Buffer pointer".to_string()))?
+                            .slice(*start as usize, *end as usize);
+                        Ok(GcValue::String(heap.alloc_string(part)))
+                    }
+                    (GcValue::Buffer(_), GcValue::Int64(_), other) | (GcValue::Buffer(_), other, _) => {
+                        Err(RuntimeError::TypeError {
+                            expected: "Int".to_string(),
+                            found: other.type_name(heap).to_string(),
+                        })
+                    }
+                    (other, _, _) => Err(RuntimeError::TypeError {
+                        expected: "Buffer".to_string(),
+                        found: other.type_name(heap).to_string(),
+                    }),
                 }
             }),
         }));

@@ -454,7 +454,7 @@ code --install-extension nostos-*.vsix --force
 ## BUILTINS Array Notes
 
 - Float64Array, Int64Array, Float32Array methods are in BUILTINS for type inference
-- Buffer methods are NOT in BUILTINS (causes type conflicts with html.nos) but are handled via:
+- Buffer.append and Buffer.toString are NOT in BUILTINS (causes type conflicts with html.nos) but are handled via:
   - Direct UFCS dispatch in compile.rs (Buffer.append, Buffer.toString)
   - Expression pattern detection in engine.rs/repl.rs for type inference
 

@@ -15585,6 +15585,20 @@ return Err(CompileError::UnresolvedTraitMethod {
                             self.chunk.emit(Instruction::BufferToString(dst, buf_reg), line);
                             return Ok(dst);
                         }
+                        "Buffer.length" if args.len() == 1 => {
+                            let buf_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let dst = self.alloc_reg();
+                            self.emit_call_native(dst, &qualified_name, vec![buf_reg].into(), line);
+                            return Ok(dst);
+                        }
+                        "Buffer.slice" if args.len() == 3 => {
+                            let buf_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
+                            let start_reg = self.compile_expr_tail(Self::call_arg_expr(&args[1]), false)?;
+                            let end_reg = self.compile_expr_tail(Self::call_arg_expr(&args[2]), false)?;
+                            let dst = self.alloc_reg();
+                            self.emit_call_native(dst, &qualified_name, vec![buf_reg, start_reg, end_reg].into(), line);
+                            return Ok(dst);
+                        }
                         // === Reactive Render Context (for RHtml) ===
                         "RenderStack.push" if args.len() == 1 => {
                             let id_reg = self.compile_expr_tail(Self::call_arg_expr(&args[0]), false)?;
@@ -17389,7 +17403,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                 if let Some(type_name) = obj_type_info.display_name() {
                     // Use ExprTypeInfo for unified base type extraction
                     // (tries structural Type first, falls back to string parsing)
-                    let effective_base_type = obj_type_info.base_name();
+                    // A type of the program shadows a builtin type of the same name
+                    let effective_base_type = obj_type_info.base_name()
+                        .filter(|name| !self.types.contains_key(*name));
 
                     // Table-driven builtin method dispatch
                     let builtin_name: Option<&str> = effective_base_type
