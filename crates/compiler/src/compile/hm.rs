@@ -755,8 +755,18 @@ impl Compiler {
                     format!("/{}", vec!["_"; func_type.params.len()].join(","))
                 };
                 let wildcard_name = format!("{}{}", base_name, wildcard_suffix);
-                // Overwrite any existing wildcard entry (e.g., from pending_fn_signatures)
-                env.insert_function(wildcard_name, func_type.clone());
+                // Overwrite any existing wildcard entry (e.g., from pending_fn_signatures),
+                // but not that of an overload that accepts more types
+                let accepts_more = |entry: Option<&nostos_types::FunctionType>| {
+                    use nostos_types::Type;
+                    let is_generic = |ty: &Type| matches!(ty, Type::Var(_) | Type::TypeParam(_));
+                    entry.is_some_and(|e| {
+                        e.params.iter().zip(&func_type.params).any(|(p, own)| is_generic(p) && !is_generic(own))
+                    })
+                };
+                if !accepts_more(env.functions.get(&wildcard_name)) {
+                    env.insert_function(wildcard_name, func_type.clone());
+                }
 
                 // Insert just name with arity (e.g., "optMap/_,_")
                 if let Some(dot_pos) = base_name.rfind('.') {
@@ -784,7 +794,9 @@ impl Compiler {
                         env.insert_function(short_qualified, func_type.clone());
                         // Also with wildcard suffix
                         let short_wildcard = format!("{}{}", short_name, wildcard_suffix);
-                        env.insert_function(short_wildcard, func_type.clone());
+                        if !accepts_more(env.functions.get(&short_wildcard)) {
+                            env.insert_function(short_wildcard, func_type.clone());
+                        }
                         // Also insert bare name for simple lookups
                         // User module functions (not stdlib) should override builtins
                         // e.g., user's `nat.toInt` should shadow builtin `toInt: a -> Int`

@@ -1828,6 +1828,16 @@ fn pattern_specificity(pattern: &Pattern) -> i32 {
     }
 }
 
+/// How the type of a parameter fits the type of an argument.
+enum TypeFit {
+    /// The types are the same.
+    Same,
+    /// A type parameter stands for some part of the argument's type. `depth`
+    /// is the number of type constructors the two have in common, so that the
+    /// most specific overload can be chosen.
+    Generic { depth: usize },
+}
+
 impl Compiler {
     pub fn new_empty() -> Self {
         // Pre-register built-in pseudo-modules for native functions
@@ -10071,7 +10081,11 @@ impl Compiler {
         // tied overloads could resolve differently across runs.
         candidates.sort();
 
-        // Score each candidate: exact type match = 2, wildcard (_) = 1, mismatch = 0
+        // An exact type match weighs more than any number of nested type
+        // constructors in common, which weigh more than a parameter that
+        // accepts anything.
+        const EXACT: usize = 20;
+        const ANYTHING: usize = 10;
         let mut best_match: Option<(String, usize)> = None;
         let mut tie_count: usize = 0;
 
@@ -10121,7 +10135,7 @@ impl Compiler {
 
                 if *cand_type == "_" || is_type_param {
                     // Wildcard or type parameter accepts anything
-                    score += 1;
+                    score += ANYTHING;
                 } else if let Some(arg_type) = arg_type {
                     // Check for exact match or module-qualified match
                     // e.g., "Vec" matches "nalgebra.Vec"
@@ -10131,21 +10145,26 @@ impl Compiler {
 
                     if types_match {
                         // Exact type match (or module-qualified match)
-                        score += 2;
+                        score += EXACT;
+                    } else if let Some(fit) = self.param_type_fit(candidate, cand_type, arg_type) {
+                        score += match fit {
+                            TypeFit::Same => EXACT,
+                            TypeFit::Generic { depth } => ANYTHING + depth.min(EXACT - ANYTHING - 1),
+                        };
                     } else if cand_type.starts_with(arg_type) && cand_type[arg_type.len()..].starts_with('[') {
                         // Parameterized type match: arg_type="List", cand_type="List[Html]"
                         // This is a compatible match but less specific than exact
-                        score += 1;
+                        score += ANYTHING;
                     } else if Self::types_are_compatible(arg_type, cand_type) {
                         // Polymorphic type compatible with concrete type
                         // e.g., "Map k v" compatible with "Map[String, String]"
-                        score += 1;
+                        score += ANYTHING;
                     } else if Self::types_are_compatible(cand_type, arg_type) {
                         // Mirror image: the CANDIDATE is the polymorphic side
                         // (generic impl key "Wrap[t]" against concrete receiver
                         // "Wrap[Int]"); without this the generic trait impl was
                         // rejected and the call fell back to a wildcard key.
-                        score += 1;
+                        score += ANYTHING;
                     } else if arg_type.contains('?') {
                         // Arg type has unresolved type variables. Judge what IS
                         // known: "Result[Int, ?31]" fits Result[...] but never
@@ -10157,12 +10176,12 @@ impl Compiler {
                         let cand_base = cand_type.split('[').next().unwrap_or(cand_type).trim();
                         if arg_base.contains('?') || arg_base.contains("->") || arg_base.contains('(') {
                             // Wholly unknown or a function type: no base to compare
-                            score += 1;
+                            score += ANYTHING;
                         } else if arg_base == cand_base
                             || arg_base.ends_with(&format!(".{}", cand_base))
                             || cand_base.ends_with(&format!(".{}", arg_base))
                         {
-                            score += 1;
+                            score += ANYTHING;
                         } else {
                             valid = false;
                             break;
@@ -10170,7 +10189,7 @@ impl Compiler {
                     } else if Self::types_structurally_compatible(arg_type, cand_type) {
                         // Structurally compatible types (e.g., List[Module.Item] vs List[Item])
                         // where the inner types differ only by module qualification
-                        score += 1;
+                        score += ANYTHING;
                     } else if self.known_constructors.contains(arg_type) {
                         // Arg type is a constructor name (e.g., "Trees.Leaf") - map to parent type
                         // and check if it matches the candidate type (e.g., "Tree")
@@ -10180,7 +10199,7 @@ impl Compiler {
                                 || parent.ends_with(&format!(".{}", cand_type))
                                 || cand_type.ends_with(&format!(".{}", parent));
                             if parent_matches {
-                                score += 2;
+                                score += EXACT;
                             } else {
                                 valid = false;
                                 break;
@@ -10202,7 +10221,7 @@ impl Compiler {
                     // and the overload is picked from real inferred types.
                     // (A "prefer primitives" heuristic here silently bound
                     // meter(x) = sz(x) to the String overload for a List.)
-                    score += 1;
+                    score += ANYTHING;
                 }
             }
 
@@ -10231,6 +10250,64 @@ impl Compiler {
         }
 
         best_match.map(|(name, _)| name)
+    }
+
+    /// How the type of a parameter of `function`, which may contain its type
+    /// parameters as in `Option[T]`, fits an argument of a known type. None if
+    /// it does not.
+    fn param_type_fit(&self, function: &str, param_type: &str, arg_type: &str) -> Option<TypeFit> {
+        use nostos_types::Type;
+
+        fn fit(param: &Type, arg: &Type, type_params: &[Type], generic: &mut bool) -> Option<usize> {
+            if matches!(param, Type::Var(_) | Type::TypeParam(_)) || type_params.contains(param) {
+                *generic = true;
+                return Some(0);
+            }
+            let mut all = |ps: &[&Type], args: &[&Type]| -> Option<usize> {
+                if ps.len() != args.len() {
+                    return None;
+                }
+                ps.iter().zip(args).try_fold(1, |sum, (p, a)| Some(sum + fit(p, a, type_params, generic)?))
+            };
+            match (param, arg) {
+                (Type::List(p), Type::List(a))
+                | (Type::Array(p), Type::Array(a))
+                | (Type::Set(p), Type::Set(a))
+                | (Type::IO(p), Type::IO(a)) => all(&[p], &[a]),
+                (Type::Map(pk, pv), Type::Map(ak, av)) => all(&[pk, pv], &[ak, av]),
+                (Type::Tuple(ps), Type::Tuple(args)) => {
+                    all(&ps.iter().collect::<Vec<_>>(), &args.iter().collect::<Vec<_>>())
+                }
+                (Type::Function(p), Type::Function(a)) => all(
+                    &p.params.iter().chain([&*p.ret]).collect::<Vec<_>>(),
+                    &a.params.iter().chain([&*a.ret]).collect::<Vec<_>>(),
+                ),
+                (Type::Named { name: p, args: ps }, Type::Named { name: a, args }) => {
+                    let same = p == a || p.ends_with(&format!(".{}", a)) || a.ends_with(&format!(".{}", p));
+                    if !same {
+                        return None;
+                    }
+                    all(&ps.iter().collect::<Vec<_>>(), &args.iter().collect::<Vec<_>>())
+                }
+                _ => (param == arg).then_some(1),
+            }
+        }
+
+        // Nothing certain can be said about an argument that is not fully known
+        if arg_type.contains('?') {
+            return None;
+        }
+        let type_params: Vec<Type> = self.fn_asts.get(function)
+            .map(|def| def.type_params.iter().map(|p| self.type_name_to_type(&p.name.node)).collect())
+            .unwrap_or_default();
+        let mut generic = false;
+        let depth = fit(
+            &self.type_name_to_type(param_type),
+            &self.type_name_to_type(arg_type),
+            &type_params,
+            &mut generic,
+        )?;
+        Some(if generic { TypeFit::Generic { depth } } else { TypeFit::Same })
     }
 
     /// Given a constructor name (e.g., "Trees.Leaf" or "Leaf"), find the parent type name.
