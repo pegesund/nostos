@@ -3908,6 +3908,44 @@ fn test_lsp_errors_of_a_file_named_like_one_outside_the_project() {
     cleanup_test_project(&other);
 }
 
+/// After a rename in several files, they can be committed in any order.
+#[test]
+fn test_lsp_commits_a_rename_in_several_files() {
+    let names = ["a", "b", "c", "d", "e"];
+    let texts = |function: &str| {
+        let mut texts: Vec<(String, String)> = names.iter().map(|name| {
+            (format!("{}.nos", name), format!("use lib.*\n\npub {}() = {}(1)\n", name, function))
+        }).collect();
+        texts.push(("lib.nos".to_string(), format!("pub {}(n: Int) = n\n", function)));
+        texts
+    };
+    let before = texts("old");
+    let files: Vec<(&str, &str)> = before.iter().map(|(file, text)| (file.as_str(), text.as_str())).collect();
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "commit_rename", &files);
+    let commit = |project: &mut WatchedProject, name: &str, arguments: Value| {
+        project.client.send_request("workspace/executeCommand", json!({ "command": name, "arguments": arguments }))["result"].clone()
+    };
+    let mut version = 1;
+    for (function, with_one_first) in [("renamed", true), ("again", false)] {
+        version += 1;
+        for (file, text) in texts(function) {
+            let uri = project.uri(&file);
+            if version == 2 {
+                project.client.did_open(&uri, &text);
+            }
+            project.client.did_change(&uri, &text, version);
+        }
+        if with_one_first {
+            let uri = project.uri("a.nos");
+            assert_eq!(commit(&mut project, "nostos.commit", json!([uri]))["success"], json!(false));
+        }
+        let all = commit(&mut project, "nostos.commitAll", json!([]));
+        assert_eq!(all["success"], json!(true), "{}", all);
+        project.wait_for_value("a.a() + e.e()", "2");
+    }
+    project.finish();
+}
+
 /// A closed file that needs text in an open one is compiled again when that
 /// text is committed.
 #[test]

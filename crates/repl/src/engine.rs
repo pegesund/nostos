@@ -6828,13 +6828,15 @@ impl ReplEngine {
 
         // If nothing changed, still do type checking to catch errors from changed dependencies
         if to_add_or_update.is_empty() && to_delete.is_empty() {
-            // Check if any function is STALE - if so, force recompilation. An
-            // error in the file as a whole can have kept all of it from being compiled.
+            // Check if any function is STALE or has an error - if so, force
+            // recompilation. What the error is about can be corrected in another
+            // file. An error in the file as a whole can have kept all of it from
+            // being compiled.
             let mut has_stale = had_file_error;
             for fn_name in new_sources.keys() {
                 let qualified = format!("{}{}", prefix, fn_name);
-                if matches!(self.compile_status.get(&qualified), Some(CompileStatus::Stale { .. })) {
-                    eprintln!("LSP: Function {} is stale, forcing recompilation", qualified);
+                if matches!(self.compile_status.get(&qualified), Some(CompileStatus::Stale { .. } | CompileStatus::CompileError(_))) {
+                    eprintln!("LSP: Function {} is stale or has an error, forcing recompilation", qualified);
                     has_stale = true;
                     break;
                 }
