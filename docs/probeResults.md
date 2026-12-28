@@ -2842,3 +2842,4 @@ Fixed by restructuring `type_body()` parser to require `|` prefix, fields, or mu
 | 1137 | Batch 401 CLEAN (~4 probes). Cached-project incremental arity/clause edits: fmt arity 1->2 flags stale caller, fix compiles, split into multi-clause with literal-0 pattern dispatches correctly | - | - | - | ~116,500 |
 | 1138 | Batch 402 CLEAN (~3 probes). String interpolation ${}: variables, user-Show records (impl honored), expressions, method chains with inner strings/lambdas, escaped \$, receive-bound values. Bare {x} is literal text (no brace interpolation) | - | - | - | ~116,800 |
 | 1139 | Batch 403 CLEAN (~1 probe). ${} inside trait default bodies (greet), inside bounded generic fns (describe[T: Show]), on dyn receivers | - | - | - | ~116,900 |
+| 1140 | Batch 404 CLEAN (~2 probes). String/char literal patterns incl. dyn arg, router-style list-of-strings patterns (nested literals + binders, 5 shapes) static + dyn | - | - | - | ~117,100 |
