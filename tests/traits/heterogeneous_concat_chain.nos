@@ -1,0 +1,34 @@
+# expect: "cat:a;dog:b;cat:a|cat:a;dog:b|12"
+# A chained heterogeneous concat (a ++ b ++ c) and a generic wrapper
+# (combine(a, b) = a ++ b) must both keep element dispatch dynamic. The
+# element var of a heterogeneous concat is deliberately free; absorbing one
+# side's concrete type in a later link of the chain re-bound dispatch.
+type Cat = { n: String }
+type Dog = { n: String }
+trait Speak
+    speak(self) -> String
+end
+Cat: Speak
+    speak(self) = "cat:" ++ self.n
+end
+Dog: Speak
+    speak(self) = "dog:" ++ self.n
+end
+trait Pts
+    pts(self) -> Int
+end
+Cat: Pts
+    pts(self) = 1
+end
+Dog: Pts
+    pts(self) = 10
+end
+combine(a, b) = a ++ b
+cats() = [Cat("a")]
+dogs() = [Dog("b")]
+main() = {
+    three = cats() ++ dogs() ++ cats()
+    two = combine(cats(), dogs())
+    total = (cats() ++ cats() ++ dogs()).fold(0, (acc, x) => acc + x.pts())
+    three.map(x => x.speak()).join(";") ++ "|" ++ two.map(x => x.speak()).join(";") ++ "|" ++ show(total)
+}

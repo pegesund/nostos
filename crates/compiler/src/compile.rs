@@ -1783,6 +1783,13 @@ pub struct TraitImplInfo {
     pub constraints: Vec<(String, Vec<String>)>,
 }
 
+/// Result of classifying a ++ chain for the compile-time type heuristics.
+enum ConcatTypeClass {
+    Known(String),
+    Hetero,
+    Unknown,
+}
+
 /// Determine the implicit type string of a literal pattern, e.g. Pattern::Int → "Int".
 /// Returns None for variable, wildcard, constructor patterns, etc.
 fn literal_pattern_type_str(pattern: &Pattern) -> Option<&'static str> {
@@ -22394,6 +22401,48 @@ impl Compiler {
         }
     }
 
+    /// Classify a ++ chain for the type heuristics: Known(t) when every
+    /// resolvable operand agrees on t, Hetero when two operands have known
+    /// but DIFFERENT types (anywhere in the chain), Unknown otherwise.
+    fn concat_chain_type_class(&self, expr: &Expr) -> ConcatTypeClass {
+        self.concat_chain_type_class_by(expr, &|e| self.expr_type_name(e))
+    }
+
+    fn concat_chain_type_class_by(
+        &self,
+        expr: &Expr,
+        leaf_type: &dyn Fn(&Expr) -> Option<String>,
+    ) -> ConcatTypeClass {
+        use nostos_syntax::BinOp;
+        if let Expr::BinOp(l, BinOp::Concat, r, _) = expr {
+            let cl = self.concat_chain_type_class_by(l, leaf_type);
+            let cr = self.concat_chain_type_class_by(r, leaf_type);
+            return match (cl, cr) {
+                (ConcatTypeClass::Hetero, _) | (_, ConcatTypeClass::Hetero) => ConcatTypeClass::Hetero,
+                (ConcatTypeClass::Known(a), ConcatTypeClass::Known(b)) => {
+                    if a == b {
+                        ConcatTypeClass::Known(a)
+                    } else {
+                        // An unresolved var on one side still propagates the other
+                        let a_unres = a.contains('?');
+                        let b_unres = b.contains('?');
+                        if a_unres && !b_unres { ConcatTypeClass::Known(b) }
+                        else if b_unres && !a_unres { ConcatTypeClass::Known(a) }
+                        else if a_unres && b_unres { ConcatTypeClass::Unknown }
+                        else { ConcatTypeClass::Hetero }
+                    }
+                }
+                (ConcatTypeClass::Known(a), ConcatTypeClass::Unknown) => ConcatTypeClass::Known(a),
+                (ConcatTypeClass::Unknown, ConcatTypeClass::Known(b)) => ConcatTypeClass::Known(b),
+                (ConcatTypeClass::Unknown, ConcatTypeClass::Unknown) => ConcatTypeClass::Unknown,
+            };
+        }
+        match leaf_type(expr) {
+            Some(t) => ConcatTypeClass::Known(t),
+            None => ConcatTypeClass::Unknown,
+        }
+    }
+
     /// Try to determine the type name of an expression at compile time.
     /// This is used for trait method dispatch.
     ///
@@ -23071,26 +23120,12 @@ impl Compiler {
                         // heterogeneous list concat: claiming either side's type would
                         // statically bind trait dispatch to that side's impl (speak on
                         // cats() ++ dogs() called Cat's impl on the Dog). Return None
-                        // so element dispatch stays dynamic.
-                        let lhs_type = self.expr_type_name(lhs);
-                        let rhs_type = self.expr_type_name(rhs);
-                        match (lhs_type, rhs_type) {
-                            (Some(l), Some(r)) if l == r => Some(l),
-                            (Some(l), Some(r)) => {
-                                // Unresolved vars on one side still propagate the other
-                                let l_unres = l.contains('?');
-                                let r_unres = r.contains('?');
-                                if l_unres && !r_unres { Some(r) }
-                                else if r_unres && !l_unres { Some(l) }
-                                else { None }
-                            }
-                            (Some(l), None) => Some(l),
-                            (None, Some(r)) => Some(r),
-                            // When both operands have unknown types (e.g., generic function
-                            // parameters), return None instead of defaulting to String. This
-                            // prevents incorrect dispatch of .length() (and other methods) to
-                            // String.length when the operands might be lists.
-                            (None, None) => None,
+                        // so element dispatch stays dynamic. The classification is
+                        // recursive over the ++ chain, so (cats() ++ dogs()) ++ cats()
+                        // is heterogeneous too (Hetero poisons, Unknown propagates).
+                        match self.concat_chain_type_class(expr) {
+                            ConcatTypeClass::Known(t) => Some(t),
+                            ConcatTypeClass::Hetero | ConcatTypeClass::Unknown => None,
                         }
                     }
                     // List cons - returns a list
@@ -31902,20 +31937,12 @@ scope_depth: self.block_depth,
                     // Concat (++) is used for both string and list concatenation.
                     // Try to infer type from operands rather than assuming String.
                     BinOp::Concat => {
-                        // Same heterogeneous-list guard as expr_type_name's Concat arm:
-                        // two known but DIFFERENT operand types mean the element type
-                        // must stay open for dynamic dispatch.
-                        let lt = self.infer_type_from_expr(left);
-                        let rt = self.infer_type_from_expr(right);
-                        match (lt, rt) {
-                            (Some(l), Some(r)) if l == r => Some(l),
-                            (Some(_), Some(_)) => None,
-                            (Some(l), None) => Some(l),
-                            (None, Some(r)) => Some(r),
-                            // Can't determine operand types (e.g., generic params).
-                            // Return None to let HM inference or pending_fn_signatures
-                            // provide the correct type rather than assuming String.
-                            (None, None) => None,
+                        // Same heterogeneous-list guard as expr_type_name's Concat arm,
+                        // recursive over the ++ chain (Hetero poisons the whole chain,
+                        // Unknown propagates the known side).
+                        match self.concat_chain_type_class_by(expr, &|e| self.infer_type_from_expr(e)) {
+                            ConcatTypeClass::Known(t) => Some(t),
+                            ConcatTypeClass::Hetero | ConcatTypeClass::Unknown => None,
                         }
                     }
                     // Comparison operators return Bool

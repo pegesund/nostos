@@ -388,6 +388,10 @@ pub struct InferCtx<'a> {
     /// the operands made heterogeneous list concat through function calls
     /// fail; decide post-solve instead: (left, right, result, span).
     deferred_concat_operands: Vec<(Type, Type, Type, Option<Span>)>,
+    /// Element vars that are free BECAUSE a concat was heterogeneous. They
+    /// must never absorb one side's concrete type (chains like
+    /// a ++ b ++ c would re-bind dispatch to that side's impl).
+    hetero_elem_vars: std::collections::HashSet<u32>,
     /// Two-phase seeding: (body param type, concrete enriched signature type)
     /// pairs, applied inside solve() once Equal constraints are processed.
     param_seeds: Vec<(Type, Type)>,
@@ -617,6 +621,7 @@ impl<'a> InferCtx<'a> {
             deferred_concat_checks: Vec::new(),
             deferred_concat_results: Vec::new(),
             deferred_concat_operands: Vec::new(),
+            hetero_elem_vars: std::collections::HashSet::new(),
             param_seeds: Vec::new(),
             field_result_vars: HashSet::new(),
             method_ret_vars: HashSet::new(),
@@ -807,6 +812,18 @@ impl<'a> InferCtx<'a> {
     /// Look up the Var type that a TypeParam name maps to.
     pub fn get_type_param_mapping(&self, name: &str) -> Option<Type> {
         self.type_param_mappings.get(name).cloned()
+    }
+
+    /// Mark a fresh var as a heterogeneous-concat element.
+    fn mark_hetero_elem(&mut self, ty: &Type) {
+        if let Type::Var(id) = ty {
+            self.hetero_elem_vars.insert(*id);
+        }
+    }
+
+    /// Whether this (substituted) type is a heterogeneous-concat element var.
+    fn is_hetero_elem(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Var(id) if self.hetero_elem_vars.contains(id))
     }
 
     /// Get deferred HasTrait constraints (type, trait_name, span triples).
@@ -4400,21 +4417,28 @@ impl<'a> InferCtx<'a> {
                 (Type::List(a), Type::List(b)) => {
                     let ra = self.env.apply_subst(a);
                     let rb = self.env.apply_subst(b);
-                    match (&ra, &rb) {
-                        _ if ra == rb => { let _ = self.unify_types(&result_ty, &rl); }
-                        (Type::Var(_), _) => {
-                            let _ = self.unify_types(a, &rb);
-                            let _ = self.unify_types(&result_ty, &Type::List(Box::new(rb)));
-                        }
-                        (_, Type::Var(_)) => {
-                            let _ = self.unify_types(b, &ra);
-                            let _ = self.unify_types(&result_ty, &Type::List(Box::new(ra)));
-                        }
-                        _ => {
-                            // Heterogeneous: the result element stays free so
-                            // dispatch on elements is by runtime type.
-                            let free_elem = self.fresh();
-                            let _ = self.unify_types(&result_ty, &Type::List(Box::new(free_elem)));
+                    let hetero = self.is_hetero_elem(&ra) || self.is_hetero_elem(&rb)
+                        || !matches!((&ra, &rb), _ if ra == rb)
+                            && !matches!(&ra, Type::Var(_)) && !matches!(&rb, Type::Var(_));
+                    if hetero {
+                        // Heterogeneous (directly, or chained through an earlier
+                        // heterogeneous concat): the result element stays free so
+                        // dispatch on elements is by runtime type.
+                        let free_elem = self.fresh();
+                        self.mark_hetero_elem(&free_elem);
+                        let _ = self.unify_types(&result_ty, &Type::List(Box::new(free_elem)));
+                    } else {
+                        match (&ra, &rb) {
+                            _ if ra == rb => { let _ = self.unify_types(&result_ty, &rl); }
+                            (Type::Var(_), _) => {
+                                let _ = self.unify_types(a, &rb);
+                                let _ = self.unify_types(&result_ty, &Type::List(Box::new(rb)));
+                            }
+                            (_, Type::Var(_)) => {
+                                let _ = self.unify_types(b, &ra);
+                                let _ = self.unify_types(&result_ty, &Type::List(Box::new(ra)));
+                            }
+                            _ => unreachable!(),
                         }
                     }
                 }
@@ -4476,7 +4500,8 @@ impl<'a> InferCtx<'a> {
                     let should_unify = match (&ra, &rb) {
                         _ if ra == rb => true,
                         (Type::Var(_), Type::Var(_)) => false,
-                        (Type::Var(_), _) | (_, Type::Var(_)) => true,
+                        (Type::Var(_), _) | (_, Type::Var(_)) =>
+                            !self.is_hetero_elem(&ra) && !self.is_hetero_elem(&rb),
                         _ => false,
                     };
                     if should_unify {
@@ -4495,6 +4520,12 @@ impl<'a> InferCtx<'a> {
         for (left_el, right_el, result_el) in std::mem::take(&mut self.deferred_concat_results) {
             let rl = self.env.apply_subst(&left_el);
             let rr = self.env.apply_subst(&right_el);
+            if self.is_hetero_elem(&rl) || self.is_hetero_elem(&rr) {
+                // Chained heterogeneous concat: keep the result free too.
+                let sub = self.env.apply_subst(&result_el);
+                self.mark_hetero_elem(&sub);
+                continue;
+            }
             match (&rl, &rr) {
                 _ if rl == rr => { self.unify(result_el, rl); }
                 (Type::Var(_), _) => {
@@ -4509,6 +4540,8 @@ impl<'a> InferCtx<'a> {
                     // Two different concrete element types: heterogeneous list.
                     // The result element stays free, so element method calls
                     // dispatch dynamically by runtime type.
+                    let sub = self.env.apply_subst(&result_el);
+                    self.mark_hetero_elem(&sub);
                 }
             }
         }
@@ -10896,10 +10929,20 @@ impl<'a> InferCtx<'a> {
                         let should_unify = match (&resolved_el, &resolved_er) {
                             _ if resolved_el == resolved_er => true,    // Same type - safe no-op
                             (Type::Var(_), Type::Var(_)) => false,      // Two independent vars - skip
-                            (Type::Var(_), _) | (_, Type::Var(_)) => true, // One var - propagate
+                            // One var - propagate, UNLESS the var is free because an
+                            // earlier concat in the chain was heterogeneous: absorbing
+                            // would re-bind dispatch to one side's impl.
+                            (Type::Var(_), _) | (_, Type::Var(_)) =>
+                                !self.is_hetero_elem(&resolved_el) && !self.is_hetero_elem(&resolved_er),
                             _ => false,                                 // Two different concrete types - skip
                         };
-                        if should_unify {
+                        let chain_hetero = self.is_hetero_elem(&resolved_el) || self.is_hetero_elem(&resolved_er);
+                        if chain_hetero {
+                            // Chained heterogeneous concat: result element stays free too.
+                            let result_elem = self.fresh();
+                            self.mark_hetero_elem(&result_elem);
+                            Ok(Type::List(Box::new(result_elem)))
+                        } else if should_unify {
                             let _ = self.unify_types(elem_left, elem_right);
                             Ok(resolved_left.clone())
                         } else if matches!((&resolved_el, &resolved_er), (Type::Var(_), Type::Var(_))) {
@@ -10923,7 +10966,9 @@ impl<'a> InferCtx<'a> {
                             // [Cat] ++ [Dog] list called Cat's impl on the Dog): give
                             // the result a fresh element type instead, so method calls
                             // on the elements go through dynamic dispatch.
-                            Ok(Type::List(Box::new(self.fresh())))
+                            let result_elem = self.fresh();
+                            self.mark_hetero_elem(&result_elem);
+                            Ok(Type::List(Box::new(result_elem)))
                         }
                     }
                     // Left is list, right is type variable - constrain right to be SOME list
