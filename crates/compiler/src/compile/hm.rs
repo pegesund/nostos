@@ -420,23 +420,25 @@ impl Compiler {
             env.bind(var_name.clone(), ty.clone(), false);
         }
 
-        // Add throw/panic to the inference env
-        {
-            let throw_type = nostos_types::FunctionType {
-                type_params: vec![
-                    nostos_types::TypeParam { name: "a".to_string(), constraints: vec![] },
-                    nostos_types::TypeParam { name: "b".to_string(), constraints: vec![] },
-                ],
-                params: vec![nostos_types::Type::TypeParam("a".to_string())],
-                ret: Box::new(nostos_types::Type::TypeParam("b".to_string())),
-                required_params: None,
-                var_bounds: vec![],
-            };
-            env.insert_function("throw".to_string(), throw_type.clone());
-            env.insert_function("panic".to_string(), throw_type);
-        }
+        Self::register_diverging_fns(&mut env);
 
         env
+    }
+
+    /// Add throw and panic, which never return, to the inference environment.
+    fn register_diverging_fns(env: &mut nostos_types::TypeEnv) {
+        let ty = nostos_types::FunctionType {
+            type_params: vec![
+                nostos_types::TypeParam { name: "a".to_string(), constraints: vec![] },
+                nostos_types::TypeParam { name: "b".to_string(), constraints: vec![] },
+            ],
+            params: vec![nostos_types::Type::TypeParam("a".to_string())],
+            ret: Box::new(nostos_types::Type::TypeParam("b".to_string())),
+            required_params: None,
+            var_bounds: vec![],
+        };
+        env.insert_function("throw".to_string(), ty.clone());
+        env.insert_function("panic".to_string(), ty);
     }
 
     /// Remember the methods that are called on the generic parameters of `def`.
@@ -2112,6 +2114,40 @@ impl Compiler {
     /// resolving local names (to avoid cross-module conflicts when functions in different
     /// modules have the same local name but different arities).
     pub fn type_check_fn(&self, def: &FnDef, qualified_name: &str) -> Result<(Vec<(Span, nostos_types::Type)>, HashMap<Span, usize>, Option<HashMap<Span, bool>>), CompileError> {
+        let checked = self.type_check_fn_strict(def, qualified_name);
+        match &checked {
+            Err(_) if Self::has_mixed_collection_and_throws(def) => {
+                self.extra_type_errors.borrow_mut().retain(|(name, _, _)| name != qualified_name);
+                Ok((vec![], HashMap::new(), None))
+            }
+            _ => checked,
+        }
+    }
+
+    /// Whether a function calls throw or panic, and has a map, set or list
+    /// literal whose elements are visibly of different types. Such collections are
+    /// rejected elsewhere, but accepted in a function that throws.
+    fn has_mixed_collection_and_throws(def: &FnDef) -> bool {
+        fn kind(e: &Expr) -> Option<std::mem::Discriminant<Expr>> {
+            matches!(e, Expr::Int(..) | Expr::Float(..) | Expr::String(..) | Expr::Bool(..) | Expr::Char(..)
+                | Expr::Tuple(..) | Expr::List(..) | Expr::Map(..) | Expr::Set(..))
+                .then(|| std::mem::discriminant(e))
+        }
+        fn mixed<'a>(exprs: impl Iterator<Item = &'a Expr>) -> bool {
+            let mut kinds = exprs.filter_map(kind);
+            kinds.next().is_some_and(|first| kinds.any(|k| k != first))
+        }
+        let any = |pred: &mut dyn FnMut(&Expr) -> bool| def.clauses.iter().any(|clause| clause.body.any(pred));
+        any(&mut |e| match e {
+            Expr::Map(pairs, _) => mixed(pairs.iter().map(|(k, _)| k)) || mixed(pairs.iter().map(|(_, v)| v)),
+            Expr::Set(items, _) | Expr::List(items, _, _) => mixed(items.iter()),
+            _ => false,
+        })
+            && any(&mut |e| matches!(e, Expr::Call(callee, ..)
+                if matches!(&**callee, Expr::Var(name) if matches!(name.node.as_str(), "throw" | "panic"))))
+    }
+
+    fn type_check_fn_strict(&self, def: &FnDef, qualified_name: &str) -> Result<(Vec<(Span, nostos_types::Type)>, HashMap<Span, usize>, Option<HashMap<Span, bool>>), CompileError> {
         // Further errors from an earlier check of this function (a probe, or
         // the other pass) are replaced by this check's.
         self.extra_type_errors.borrow_mut().retain(|(name, _, _)| name != qualified_name);
@@ -3314,15 +3350,9 @@ impl Compiler {
             }
         }
 
-        // NOTE: throw/panic are intentionally NOT added to type_check_fn's env.
-        // They ARE in try_hm_inference (for signature inference) but not here (for error detection).
-        // Reason: throw's `a -> b` type allows HM inference to proceed further in functions
-        // that call throw, which exposes false positives from heterogeneous maps/sets
-        // (e.g., %{"id": 123, "data": "..."} causes String vs Int unification failure).
-        // Without throw, HM inference fails with UnknownIdent when it hits throw() calls,
-        // which prevents these false positives. Callers of throw-containing functions still
-        // get proper error checking because the callee's signature was correctly inferred
-        // via try_hm_inference (which has throw in its env).
+        // Without these, a call to throw would end the inference and leave the
+        // rest of the function unchecked.
+        Self::register_diverging_fns(&mut env);
 
         // Create inference context
         let mut ctx = InferCtx::new(&mut env);
@@ -3364,8 +3394,6 @@ impl Compiler {
         // intentionally erroneous), register the unknown name as a fresh type variable and retry.
         // This allows type info for other expressions (e.g., local variable types for
         // monomorphization) to still be collected.
-        // EXCEPTION: throw/panic are intentionally excluded from type_check_fn's env to prevent
-        // false positive type errors from heterogeneous maps. Don't retry for them.
         let span = def.name.span;
         let mut did_retry = false;
         // Names invented here must be re-verified if the body is later

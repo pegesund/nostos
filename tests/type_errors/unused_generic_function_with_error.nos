@@ -1,0 +1,14 @@
+# expect_error: continue outside of loop is not yet implemented
+# The function is generic and never called, but its mistake is still reported.
+
+mvar partial: Map[String, List[(Map[String, Float], (Float, Float))]] = %{}
+f(n) = {
+    if n == "x" { throw("missing") }
+    partial.get(n).each(p => {
+        p[0].keys().each(k => {
+            if k == "b" { continue }
+            println(k)
+        })
+    })
+}
+main() = 1

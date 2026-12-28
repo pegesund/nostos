@@ -1,0 +1,12 @@
+# expect_error: type mismatch: expected (Float, Float), found Option[(Float, Float)]
+
+scale(t: (Float, Float), x: Float) -> (Float, Float) = (t[0] * x, t[1] * x)
+lookUp(n: String) -> Option[(Float, Float)] = Some((1.0, 2.0))
+mvar partial: Map[String, List[(Map[String, Float], (Float, Float))]] = %{}
+f(n) = {
+    if n == "x" { throw("missing") }
+    partial.get(n).each(p => {
+        p[0].keys().each(k => println(show(lookUp(k).scale(3.0))))
+    })
+}
+main() = f("a")

@@ -2822,8 +2822,15 @@ impl Compiler {
                     let saved_stranded = self.compiling_stranded_fn;
                     self.compiling_stranded_fn = true;
 
-                    // Try recompilation - if it succeeds, the function now has real code
-                    let _ = self.compile_fn_def_guarded(fn_def);
+                    // Try recompilation - if it succeeds, the function now has real code.
+                    // A type that is still unknown is no error here: a later
+                    // call can make it known. Any other error is a mistake in
+                    // the function, which nothing else would report.
+                    if let Err(e) = self.compile_fn_def_guarded(fn_def) {
+                        if !Self::is_mono_deferrable_error(&e) && !errors.iter().any(|(_, other, _, _)| other.span() == e.span()) {
+                            errors.push((compiled_name.clone(), e, source_name.clone(), source.clone()));
+                        }
+                    }
 
                     self.compiling_stranded_fn = saved_stranded;
 

@@ -7249,10 +7249,11 @@ impl Compiler {
     }
 
     /// THE whitelist for errors that may abort a monomorphization attempt and
-    /// be propagated (or deferred) instead of falling back to the empty
-    /// polymorphic stub, which would crash at runtime with "Instruction
-    /// pointer out of bounds". One definition — every mono-attempt error
-    /// handler must use this, not its own copy.
+    /// be deferred: the types were not known well enough, and a later attempt
+    /// can succeed. Any other error is a mistake in the function itself, and
+    /// is always propagated. Falling back to the empty polymorphic stub would
+    /// hide it until the program calls the function. One definition — every
+    /// mono-attempt error handler must use this, not its own copy.
     fn is_mono_deferrable_error(e: &CompileError) -> bool {
         matches!(
             e,
@@ -17033,12 +17034,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                         .collect();
                                     match self.compile_monomorphized_variant(&call_name, &mono_arg_types_ufcs, &param_names_mono) {
                                         Ok(mangled_name) => mangled_name,
-                                        Err(e) => {
-                                            if Self::is_mono_deferrable_error(&e) {
-                                                return Err(e);
-                                            }
-                                            call_name.clone()
-                                        }
+                                        Err(e) => return Err(e),
                                     }
                                 } else {
                                     call_name.clone()
@@ -17081,12 +17077,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                             .collect();
                                         match self.compile_monomorphized_variant(&call_name, &resolved_concrete, &param_names_mono) {
                                             Ok(mangled_name) => mangled_name,
-                                            Err(e) => {
-                                                if Self::is_mono_deferrable_error(&e) {
-                                                    return Err(e);
-                                                }
-                                                call_name.clone()
-                                            }
+                                            Err(e) => return Err(e),
                                         }
                                     } else {
                                         call_name.clone()
@@ -17130,7 +17121,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                                                     }
                                                     mangled_name
                                                 }
-                                                Err(_) => call_name.clone(),
+                                                Err(e) if !Self::is_mono_deferrable_error(&e) => return Err(e),
+                                Err(_) => call_name.clone(),
                                             }
                                         } else {
                                             call_name.clone()
@@ -17693,7 +17685,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                             // compiles without stdlib fn
                                             // bodies, so its monos can fail
                                             // here spuriously).
-                                            if Self::is_mono_deferrable_error(&e) && self.enclosing_can_defer_trait_method() {
+                                            if !Self::is_mono_deferrable_error(&e) || self.enclosing_can_defer_trait_method() {
                                                 return Err(e);
                                             }
                                             call_name
@@ -22157,7 +22149,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     // No existing variant found - propagate error
                                     return Err(e);
                                 }
-                            } else if Self::is_mono_deferrable_error(&e) {
+                            } else {
                                 // In a lambda body a mono failure may just mean the
                                 // argument types are genuinely polymorphic there:
                                 // specialize for every impl of the bound and dispatch
@@ -22171,8 +22163,6 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 // of falling back to the empty polymorphic stub which would crash
                                 // at runtime with "Instruction pointer out of bounds".
                                 return Err(e);
-                            } else {
-                                call_name.clone()
                             }
                         }
                     }
@@ -22268,6 +22258,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 &concrete_arg_types,
                             ) {
                                 Ok(mangled_name) => mangled_name,
+                                Err(e) if !Self::is_mono_deferrable_error(&e) => return Err(e),
                                 Err(_) => call_name.clone(),
                             }
                         } else {
@@ -22315,12 +22306,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                             .collect();
                         match self.compile_monomorphized_variant(&call_name, &resolved_concrete, &param_names) {
                             Ok(mangled_name) => mangled_name,
-                            Err(e) => {
-                                if Self::is_mono_deferrable_error(&e) {
-                                    return Err(e);
-                                }
-                                call_name.clone()
-                            }
+                            Err(e) => return Err(e),
                         }
                     } else {
                         call_name.clone()
@@ -22364,6 +22350,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     }
                                     mangled_name
                                 }
+                                Err(e) if !Self::is_mono_deferrable_error(&e) => return Err(e),
                                 Err(_) => call_name.clone(),
                             }
                         } else {
@@ -29849,6 +29836,17 @@ scope_depth: self.block_depth,
         }
         // Enforce that type must be predeclared
         if !self.known_constructors.contains(type_name) {
+            // An alias only names another type, it does not construct values
+            let alias_target = self.imports.get(type_name)
+                .and_then(|qualified| self.type_alias_targets.get(qualified))
+                .or_else(|| self.type_alias_targets.get(&self.qualify_name(type_name)))
+                .or_else(|| self.type_alias_targets.get(type_name));
+            if let Some(target) = alias_target {
+                return Err(CompileError::TypeError {
+                    message: format!("`{}` is an alias for the type `{}`, and cannot be used as a constructor", type_name, target),
+                    span: Span::default(),
+                });
+            }
             // Check if this is a private type from an imported module
             // by looking at all known types with matching local name
             let local_name = type_name.rsplit('.').next().unwrap_or(type_name);

@@ -1,0 +1,8 @@
+# expect_error: `Position` is an alias for the type `(Float, Float)`, and cannot be used as a constructor
+
+type Position = (Float, Float)
+f(s) = {
+    c = s.split(",")
+    Position(String.toFloat(c[0]).unwrap(), 2.0)
+}
+main() = println(show(f("1,2")))

@@ -523,6 +523,94 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Whether `pred` holds for this expression or any expression inside it.
+    /// Expressions in patterns (map keys and pins) are not visited.
+    pub fn any(&self, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+        if pred(self) {
+            return true;
+        }
+        fn args_any(args: &[CallArg], pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+            args.iter().any(|arg| match arg {
+                CallArg::Positional(e) | CallArg::Named(_, e) => e.any(pred),
+            })
+        }
+        fn arms_any(arms: &[MatchArm], pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+            arms.iter().any(|arm| arm.guard.as_ref().is_some_and(|g| g.any(pred)) || arm.body.any(pred))
+        }
+        fn fields_any(fields: &[RecordField], pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+            fields.iter().any(|field| match field {
+                RecordField::Positional(e) | RecordField::Named(_, e) => e.any(pred),
+            })
+        }
+        fn stmt_any(stmt: &Stmt, pred: &mut dyn FnMut(&Expr) -> bool) -> bool {
+            match stmt {
+                Stmt::Expr(e) => e.any(pred),
+                Stmt::Let(binding) => binding.value.any(pred),
+                Stmt::Assign(target, value, _) => {
+                    let in_target = match target {
+                        AssignTarget::Var(_) => false,
+                        AssignTarget::Field(e, _) => e.any(pred),
+                        AssignTarget::Index(e, i) => e.any(pred) || i.any(pred),
+                    };
+                    in_target || value.any(pred)
+                }
+                Stmt::LocalFnDef(def) => def.clauses.iter().any(|clause| {
+                    clause.params.iter().any(|p| p.default.as_ref().is_some_and(|d| d.any(pred)))
+                        || clause.guard.as_ref().is_some_and(|g| g.any(pred))
+                        || clause.body.any(pred)
+                }),
+            }
+        }
+        match self {
+            Expr::Int(..) | Expr::Int8(..) | Expr::Int16(..) | Expr::Int32(..)
+            | Expr::UInt8(..) | Expr::UInt16(..) | Expr::UInt32(..) | Expr::UInt64(..)
+            | Expr::BigInt(..) | Expr::Float(..) | Expr::Float32(..) | Expr::Decimal(..)
+            | Expr::Char(..) | Expr::Bool(..) | Expr::Unit(..) | Expr::Wildcard(..)
+            | Expr::Continue(..) | Expr::Var(..) => false,
+            Expr::String(lit, _) => match lit {
+                StringLit::Plain(_) => false,
+                StringLit::Interpolated(parts) => parts.iter().any(|part| match part {
+                    StringPart::Lit(_) => false,
+                    StringPart::Expr(e) => e.any(pred),
+                }),
+            },
+            Expr::BinOp(l, _, r, _) => l.any(pred) || r.any(pred),
+            Expr::UnaryOp(_, e, _) => e.any(pred),
+            Expr::Call(callee, _, args, _) => callee.any(pred) || args_any(args, pred),
+            Expr::MethodCall(receiver, _, args, _) => receiver.any(pred) || args_any(args, pred),
+            Expr::FieldAccess(e, _, _) => e.any(pred),
+            Expr::Index(e, i, _) => e.any(pred) || i.any(pred),
+            Expr::Lambda(_, body, _) => body.any(pred),
+            Expr::If(c, t, e, _) => c.any(pred) || t.any(pred) || e.any(pred),
+            Expr::Match(scrutinee, arms, _) => scrutinee.any(pred) || arms_any(arms, pred),
+            Expr::Tuple(items, _) | Expr::Set(items, _) => items.iter().any(|e| e.any(pred)),
+            Expr::List(items, tail, _) => {
+                items.iter().any(|e| e.any(pred)) || tail.as_ref().is_some_and(|t| t.any(pred))
+            }
+            Expr::Map(pairs, _) => pairs.iter().any(|(k, v)| k.any(pred) || v.any(pred)),
+            Expr::Record(_, fields, _) => fields_any(fields, pred),
+            Expr::RecordUpdate(_, base, fields, _) => base.any(pred) || fields_any(fields, pred),
+            Expr::Block(stmts, _) => stmts.iter().any(|s| stmt_any(s, pred)),
+            Expr::Try(body, arms, finally, _) => {
+                body.any(pred) || arms_any(arms, pred) || finally.as_ref().is_some_and(|f| f.any(pred))
+            }
+            Expr::Do(stmts, _) => stmts.iter().any(|s| match s {
+                DoStmt::Bind(_, e) | DoStmt::Expr(e) => e.any(pred),
+            }),
+            Expr::While(c, b, _) => c.any(pred) || b.any(pred),
+            Expr::For(_, from, to, body, _) => from.any(pred) || to.any(pred) || body.any(pred),
+            Expr::Break(e, _) | Expr::Return(e, _) => e.as_ref().is_some_and(|e| e.any(pred)),
+            Expr::Receive(arms, after, _) => {
+                arms_any(arms, pred)
+                    || after.as_ref().is_some_and(|(t, b)| t.any(pred) || b.any(pred))
+            }
+            Expr::Spawn(_, f, args, _) => f.any(pred) || args.iter().any(|e| e.any(pred)),
+            Expr::Send(a, b, _) => a.any(pred) || b.any(pred),
+            Expr::Try_(e, _) | Expr::Quote(e, _) | Expr::Splice(e, _)
+            | Expr::TypeAscription(e, _, _) => e.any(pred),
+        }
+    }
+
     /// Get the span of this expression.
     pub fn span(&self) -> Span {
         match self {

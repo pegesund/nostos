@@ -1,0 +1,12 @@
+# expect_error: type mismatch: expected (Float, Float), found Option[(Float, Float)]
+# A call to throw must not keep the rest of the function from being checked.
+
+scale(t: (Float, Float), x: Float) -> (Float, Float) = (t[0] * x, t[1] * x)
+lookUp(n: String) -> Option[(Float, Float)] = Some((1.0, 2.0))
+
+f(n) = {
+    if n == "x" { throw("missing") }
+    lookUp(n).scale(3.0)
+}
+
+main() = println(show(f("a")))
