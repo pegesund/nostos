@@ -1,0 +1,18 @@
+# expect: "2;hei,ha;abc;HEIA;[2, 3];5"
+# Methods from the shared builtin table on receive-bound (runtime-typed)
+# receivers: indexOf, replace, split (String-only in the table), toUpper,
+# drop on a List, Map.getOrThrow - all dispatched by the VM against the
+# receiver's actual type via __dispatch_method. indexOf/split used to
+# bind to the stdlib LIST functions or fail to compile at all.
+main() = {
+    send(self(), ("heia", [1, 2, 3], Map.fromList([("k", 5)])))
+    receive { (s, xs, mp) -> {
+        a = show(s.indexOf("i"))
+        b = s.replace("ia", "i,ha")
+        c = "b,a,c".split(",").sort().join("")
+        d = s.toUpper()
+        e = show(xs.drop(1))
+        f = show(mp.getOrThrow("k"))
+        a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e ++ ";" ++ f
+    } }
+}

@@ -4379,6 +4379,172 @@ impl AsyncProcess {
                     Value::String(s) => s.to_string(),
                     _ => return Err(RuntimeError::Panic("CallNative: expected string constant".into())),
                 };
+                // Generic runtime method dispatch for unknown-receiver method
+                // calls: resolve against the shared BUILTIN_METHODS table by
+                // the receiver's actual type, then stdlib list functions, then
+                // trait overload dispatch.
+                if let Some(m) = name.strip_prefix("__dispatch_method:") {
+                    let m = m.to_string();
+                    if args.is_empty() {
+                        return Err(RuntimeError::Panic(format!("__dispatch_method:{} without receiver", m)));
+                    }
+                    let recv = reg!(args[0]);
+                    let family_full: String = match &recv {
+                        GcValue::Record(ptr) => self.heap.get_record(*ptr)
+                            .map(|r| r.type_name.to_string()).unwrap_or_else(|| "Record".into()),
+                        GcValue::Variant(ptr) => self.heap.get_variant(*ptr)
+                            .map(|v| v.type_name.to_string()).unwrap_or_else(|| "Variant".into()),
+                        other => other.type_name(&self.heap).to_string(),
+                    };
+                    let family: &str = match family_full.as_str() {
+                        "Int64List" => "List",
+                        other => other,
+                    };
+                    // contains on a List with user-Eq-bearing values must follow
+                    // the user impl: reroute to the stdlib containsDyn walker.
+                    let mut routed: Option<Arc<FunctionValue>> = None;
+                    if family == "List" && m == "contains" && args.len() == 2 {
+                        let needle = reg!(args[1]);
+                        let needs_user_eq = {
+                            let impls = self.shared.eq_impls.read().unwrap();
+                            !impls.is_empty()
+                                && (self.value_contains_user_show(&recv, &impls, 0)
+                                    || self.value_contains_user_show(&needle, &impls, 0))
+                        };
+                        if needs_user_eq {
+                            if let Some(fn_idx) = self.shared.eq_impls.read().unwrap().get("__dynContains").copied() {
+                                routed = self.shared.function_list.read().unwrap()
+                                    .get(fn_idx as usize).cloned();
+                            }
+                        }
+                    }
+                    // Shared builtin table: "Int64" also answers for "Int",
+                    // "Float64" for "Float" (nostos-level names).
+                    if routed.is_none() {
+                        let table = &crate::builtin_methods::BUILTIN_METHODS;
+                        let target = table.get(&(family, m.as_str())).copied()
+                            .or_else(|| match family {
+                                "Int64" => table.get(&("Int", m.as_str())).copied(),
+                                "Float64" => table.get(&("Float", m.as_str())).copied(),
+                                _ => None,
+                            });
+                        if let Some(target) = target {
+                            if let Some(native) = self.shared.natives.get(target).cloned() {
+                                let arg_values: Vec<GcValue> = args.iter().map(|r| reg!(*r)).collect();
+                                if arg_values.len() < native.arity {
+                                    return Err(RuntimeError::Panic(format!(
+                                        "{} expects {} arguments, got {}",
+                                        native.name, native.arity, arg_values.len()
+                                    )));
+                                }
+                                let result = match (native.func)(&arg_values, &mut self.heap) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        let stack_trace = crate::process::format_stack_trace(&self.frames);
+                                        return Err(e.with_stack_trace(stack_trace));
+                                    }
+                                };
+                                set_reg!(dst, result);
+                                return Ok(StepResult::Continue);
+                            }
+                            // Target is a bytecode function (rare): frame-push it.
+                            let funcs = self.shared.functions.read().unwrap();
+                            routed = funcs.get(target).cloned().filter(|f| !f.code.code.is_empty())
+                                .or_else(|| {
+                                    let prefix = format!("{}/", target);
+                                    funcs.iter()
+                                        .find(|(k, f)| k.starts_with(&prefix)
+                                            && !f.code.code.is_empty()
+                                            && f.arity == args.len())
+                                        .map(|(_, f)| f.clone())
+                                });
+                        }
+                    }
+                    // Instruction-backed List methods with no native or stdlib
+                    // function: answer inline (mirrors the ListIsEmpty opcode).
+                    if routed.is_none() && family == "List" && (m == "isEmpty" || m == "empty") && args.len() == 1 {
+                        let is_empty = match &recv {
+                            GcValue::List(l) => l.is_empty(),
+                            GcValue::Int64List(l) => l.is_empty(),
+                            _ => false,
+                        };
+                        set_reg!(dst, GcValue::Bool(is_empty));
+                        return Ok(StepResult::Continue);
+                    }
+                    // List receivers: the stdlib list function of that name.
+                    if routed.is_none() && family == "List" {
+                        let prefix = format!("stdlib.list.{}/", m);
+                        let funcs = self.shared.functions.read().unwrap();
+                        routed = funcs.iter()
+                            .find(|(k, f)| k.starts_with(&prefix)
+                                && !f.code.code.is_empty()
+                                && f.arity == args.len())
+                            .map(|(_, f)| f.clone());
+                    }
+                    // Anything else (records, variants): ordinary overload /
+                    // trait dispatch by the actual argument types.
+                    if routed.is_none() {
+                        let mut type_parts = Vec::with_capacity(args.len());
+                        for r in args.iter() {
+                            let val = reg!(*r);
+                            let tn = match &val {
+                                GcValue::Int64(_) => "Int".to_string(),
+                                GcValue::Float64(_) => "Float".to_string(),
+                                GcValue::Record(ptr) => self.heap.get_record(*ptr)
+                                    .map(|r| r.type_name.to_string())
+                                    .unwrap_or_else(|| "Record".to_string()),
+                                GcValue::Variant(ptr) => self.heap.get_variant(*ptr)
+                                    .map(|v| v.type_name.to_string())
+                                    .unwrap_or_else(|| "Variant".to_string()),
+                                other => other.type_name(&self.heap).to_string(),
+                            };
+                            type_parts.push(tn);
+                        }
+                        let funcs = self.shared.functions.read().unwrap();
+                        let overloaded = format!("{}/{}", m, type_parts.join(","));
+                        routed = funcs.get(&overloaded).cloned()
+                            .or_else(|| Self::dispatch_by_base_types(&funcs, &m, &type_parts).ok());
+                    }
+                    match routed {
+                        Some(func) => {
+                            let mut registers = self.alloc_registers(func.code.register_count);
+                            for (i, r) in args.iter().enumerate() {
+                                if i < registers.len() {
+                                    registers[i] = reg!(*r);
+                                }
+                            }
+                            self.frames.push(crate::process::CallFrame {
+                                function: func,
+                                ip: 0,
+                                registers,
+                                captures: Arc::from([] as [GcValue; 0]),
+                                return_reg: Some(*dst),
+                            });
+                            return Ok(StepResult::Continue);
+                        }
+                        None => {
+                            // Last resort: a generic native with the bare name
+                            // (length, toInt, ...) that dispatches on the value.
+                            if let Some(native) = self.shared.natives.get(&m).cloned() {
+                                let arg_values: Vec<GcValue> = args.iter().map(|r| reg!(*r)).collect();
+                                if arg_values.len() >= native.arity {
+                                    let result = match (native.func)(&arg_values, &mut self.heap) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            let stack_trace = crate::process::format_stack_trace(&self.frames);
+                                            return Err(e.with_stack_trace(stack_trace));
+                                        }
+                                    };
+                                    set_reg!(dst, result);
+                                    return Ok(StepResult::Continue);
+                                }
+                            }
+                            return Err(RuntimeError::Panic(format!(
+                                "no method `{}` for runtime type `{}`", m, family_full
+                            )));
+                        }
+                    }
+                }
                 // __dispatch_contains on a LIST with user-Eq-bearing values must
                 // follow the user impl; reroute to the stdlib containsDyn walker
                 // (same contract as the CallNativeIdx arm below).

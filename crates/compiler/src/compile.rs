@@ -29,122 +29,9 @@ mod traits;
 mod patterns;
 mod modules;
 
-/// Builtin UFCS method dispatch table.
-/// Maps (base_type, method_name) → qualified_function_name.
-/// Used by compile_expr for MethodCall dispatch on builtin types.
-static BUILTIN_METHODS: LazyLock<HashMap<(&str, &str), &str>> = LazyLock::new(|| {
-    let entries: &[(&str, &str, &str)] = &[
-        // Map methods
-        ("Map", "get", "Map.get"),
-        ("Map", "lookup", "Map.lookup"),
-        ("Map", "getOrThrow", "Map.getOrThrow"),
-        ("Map", "insert", "Map.insert"),
-        ("Map", "remove", "Map.remove"),
-        ("Map", "contains", "Map.contains"),
-        ("Map", "keys", "Map.keys"),
-        ("Map", "values", "Map.values"),
-        ("Map", "size", "Map.size"),
-        ("Map", "isEmpty", "Map.isEmpty"),
-        ("Map", "union", "Map.union"),
-        ("Map", "merge", "Map.union"),
-        ("Map", "intersection", "Map.intersection"),
-        ("Map", "difference", "Map.difference"),
-        ("Map", "toList", "Map.toList"),
-        // Set methods
-        ("Set", "contains", "Set.contains"),
-        ("Set", "insert", "Set.insert"),
-        ("Set", "remove", "Set.remove"),
-        ("Set", "size", "Set.size"),
-        ("Set", "isEmpty", "Set.isEmpty"),
-        ("Set", "union", "Set.union"),
-        ("Set", "intersection", "Set.intersection"),
-        ("Set", "difference", "Set.difference"),
-        ("Set", "symmetricDifference", "Set.symmetricDifference"),
-        ("Set", "isSubset", "Set.isSubset"),
-        ("Set", "isProperSubset", "Set.isProperSubset"),
-        ("Set", "toList", "Set.toList"),
-        // String methods
-        ("String", "length", "String.length"),
-        ("String", "chars", "String.chars"),
-        ("String", "toInt", "String.toInt"),
-        ("String", "parseInt", "String.toInt"),
-        ("String", "toFloat", "String.toFloat"),
-        ("String", "parseFloat", "String.toFloat"),
-        ("String", "toBigInt", "String.toBigInt"),
-        ("String", "trim", "String.trim"),
-        ("String", "trimStart", "String.trimStart"),
-        ("String", "trimEnd", "String.trimEnd"),
-        ("String", "toUpper", "String.toUpper"),
-        ("String", "toLower", "String.toLower"),
-        ("String", "contains", "String.contains"),
-        ("String", "startsWith", "String.startsWith"),
-        ("String", "endsWith", "String.endsWith"),
-        ("String", "replace", "String.replace"),
-        ("String", "replaceAll", "String.replaceAll"),
-        ("String", "indexOf", "String.indexOf"),
-        ("String", "lastIndexOf", "String.lastIndexOf"),
-        ("String", "substring", "String.substring"),
-        ("String", "repeat", "String.repeat"),
-        ("String", "padStart", "String.padStart"),
-        ("String", "padEnd", "String.padEnd"),
-        ("String", "reverse", "String.reverse"),
-        ("String", "lines", "String.lines"),
-        ("String", "words", "String.words"),
-        ("String", "isEmpty", "String.isEmpty"),
-        ("String", "split", "String.split"),
-        ("String", "drop", "String.drop"),
-        ("String", "take", "String.take"),
-        // Int/numeric methods
-        ("Int", "toChar", "toChar"),
-        ("Int8", "toChar", "toChar"),
-        ("Int16", "toChar", "toChar"),
-        ("Int32", "toChar", "toChar"),
-        ("Int64", "toChar", "toChar"),
-        ("UInt8", "toChar", "toChar"),
-        ("UInt16", "toChar", "toChar"),
-        ("UInt32", "toChar", "toChar"),
-        // Numeric conversion methods - these dispatch to the generic natives that handle
-        // multiple numeric types (not the String-specific String.toFloat/String.toInt).
-        // This ensures n.toFloat() works correctly in local functions where HM inference
-        // is skipped but param_types still provides the concrete type.
-        ("Int", "toFloat", "toFloat"),
-        ("Int", "toFloat64", "toFloat"),
-        ("Int", "toInt", "toInt"),
-        ("Int8", "toFloat", "toFloat"),
-        ("Int16", "toFloat", "toFloat"),
-        ("Int32", "toFloat", "toFloat"),
-        ("Int64", "toFloat", "toFloat"),
-        ("UInt8", "toFloat", "toFloat"),
-        ("UInt16", "toFloat", "toFloat"),
-        ("UInt32", "toFloat", "toFloat"),
-        ("Float", "toInt", "toInt"),
-        ("Float", "toFloat", "toFloat"),
-        ("Float64", "toInt", "toInt"),
-        ("Float64", "toFloat", "toFloat"),
-        ("Float32", "toInt", "toInt"),
-        ("Float32", "toFloat", "toFloat"),
-        // Char methods
-        ("Char", "toInt", "toInt"),
-        // List methods (join dispatches to String.join)
-        ("List", "join", "String.join"),
-        // Float64Array methods
-        ("Float64Array", "length", "Float64Array.length"),
-        ("Float64Array", "get", "Float64Array.get"),
-        ("Float64Array", "set", "Float64Array.set"),
-        ("Float64Array", "toList", "Float64Array.toList"),
-        // Int64Array methods
-        ("Int64Array", "length", "Int64Array.length"),
-        ("Int64Array", "get", "Int64Array.get"),
-        ("Int64Array", "set", "Int64Array.set"),
-        ("Int64Array", "toList", "Int64Array.toList"),
-        // Float32Array methods
-        ("Float32Array", "length", "Float32Array.length"),
-        ("Float32Array", "get", "Float32Array.get"),
-        ("Float32Array", "set", "Float32Array.set"),
-        ("Float32Array", "toList", "Float32Array.toList"),
-    ];
-    entries.iter().map(|&(ty, meth, func)| ((ty, meth), func)).collect()
-});
+/// Builtin UFCS method dispatch table (shared with the VM for runtime
+/// dispatch of unknown-receiver method calls).
+use nostos_vm::builtin_methods::BUILTIN_METHODS;
 
 /// Option method aliasing table.
 /// Maps method_name → stdlib function name (e.g., opt.map(f) → optMap(opt, f))
@@ -7265,6 +7152,50 @@ impl Compiler {
     /// direct call. A concrete caller (like main) cannot defer: there the
     /// direct call stands and the runtime recompile-on-use machinery resolves
     /// it.
+    /// Runtime dispatch name for a method call whose receiver type is only
+    /// known at runtime (receive-bound values in a context monomorphization
+    /// will never reach). Covers every method in the shared BUILTIN_METHODS
+    /// table: the VM resolves __dispatch_method:<name> against the actual
+    /// receiver type with the same table, falling back to stdlib list
+    /// functions and trait overload dispatch.
+    fn runtime_method_dispatch_name_for(&self, method: &str, obj: &Expr) -> Option<String> {
+        // A receiver whose concrete type is already known to the current
+        // specialization (a monomorphized variant's parameter) resolves
+        // statically: the static path compiles dedicated instructions and
+        // gives argument-position diagnostics.
+        if let Expr::Var(v) = obj {
+            if let Some(t) = self.param_types.get(&v.node) {
+                if !matches!(t, nostos_types::Type::Var(_)) {
+                    return None;
+                }
+            }
+        }
+        self.runtime_method_dispatch_name(method)
+    }
+
+    fn runtime_method_dispatch_name(&self, method: &str) -> Option<String> {
+        // Only for methods where the receiver family changes the TARGET
+        // (contains on String vs List vs Map...). Unambiguous methods keep
+        // the static fallback, which may compile to dedicated instructions
+        // (ListIsEmpty) or produce richer argument-position diagnostics.
+        if self.is_ambiguous_builtin_method(method) {
+            Some(format!("__dispatch_method:{}", method))
+        } else {
+            None
+        }
+    }
+
+    /// Like runtime_method_dispatch_name, but for contexts that previously
+    /// produced a hard "cannot resolve trait method" error: ANY builtin-table
+    /// method is worth dispatching at runtime there.
+    fn runtime_method_dispatch_name_broad(&self, method: &str) -> Option<String> {
+        if BUILTIN_METHODS.keys().any(|(_, m)| *m == method) {
+            Some(format!("__dispatch_method:{}", method))
+        } else {
+            self.runtime_method_dispatch_name(method)
+        }
+    }
+
     fn enclosing_can_defer_trait_method(&self) -> bool {
         // A compilation running under force_runtime_trait_dispatch is
         // TERMINAL (a "$_" dynamic variant, a __dyn trait body): nothing will
@@ -18463,12 +18394,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                             let dispatch_name = if self.current_function_name.is_none()
                                 || !self.enclosing_can_defer_trait_method()
                             {
-                                match method.node.as_str() {
-                                    "take" | "drop" | "reverse" | "contains" => {
-                                        Some(format!("__dispatch_{}", method.node))
-                                    }
-                                    _ => None,
-                                }
+                                self.runtime_method_dispatch_name_for(&method.node, obj)
                             } else {
                                 None
                             };
@@ -18496,20 +18422,16 @@ return Err(CompileError::UnresolvedTraitMethod {
                         if self.current_function_name.is_none()
                             || !self.enclosing_can_defer_trait_method()
                         {
-                            match method.node.as_str() {
-                                "take" | "drop" | "reverse" | "contains" => {
-                                    let dispatch_fn = format!("__dispatch_{}", method.node);
-                                    let obj_reg = self.compile_expr_tail(obj, false)?;
-                                    let mut arg_regs = vec![obj_reg];
-                                    for arg in args {
-                                        let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
-                                        arg_regs.push(reg);
-                                    }
-                                    let dst = self.alloc_reg();
-                                    self.emit_call_native(dst, &dispatch_fn, arg_regs.into(), line);
-                                    return Ok(dst);
+                            if let Some(dispatch_fn) = self.runtime_method_dispatch_name_for(&method.node, obj) {
+                                let obj_reg = self.compile_expr_tail(obj, false)?;
+                                let mut arg_regs = vec![obj_reg];
+                                for arg in args {
+                                    let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
+                                    arg_regs.push(reg);
                                 }
-                                _ => {}
+                                let dst = self.alloc_reg();
+                                self.emit_call_native(dst, &dispatch_fn, arg_regs.into(), line);
+                                return Ok(dst);
                             }
                         }
                         Expr::Var(method.clone())
@@ -18724,6 +18646,22 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 let dst = self.alloc_reg();
                                 self.emit_call_native(dst, native_name, arg_regs.into(), line);
                                 return Ok(dst);
+                            }
+                            // No unique builtin: if nothing will ever
+                            // monomorphize this caller, dispatch the builtin
+                            // method by the receiver's runtime type.
+                            if !self.enclosing_can_defer_trait_method() {
+                                if let Some(dispatch_fn) = self.runtime_method_dispatch_name_broad(&method.node) {
+                                    let obj_reg = self.compile_expr_tail(obj, false)?;
+                                    let mut arg_regs = vec![obj_reg];
+                                    for arg in args {
+                                        let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
+                                        arg_regs.push(reg);
+                                    }
+                                    let dst = self.alloc_reg();
+                                    self.emit_call_native(dst, &dispatch_fn, arg_regs.into(), line);
+                                    return Ok(dst);
+                                }
                             }
 return Err(CompileError::UnresolvedTraitMethod {
                                 method: name.clone(),

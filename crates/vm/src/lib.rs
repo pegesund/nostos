@@ -14,6 +14,7 @@
 pub mod async_vm;
 pub mod cache;
 pub mod extensions;
+pub mod builtin_methods;
 pub mod gc;
 pub mod inspect;
 pub mod io_runtime;
