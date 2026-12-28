@@ -26261,6 +26261,10 @@ impl Compiler {
         if matches!(t, "Int" | "Float" | "String" | "Bool" | "Char" | "()" | "List" | "Map" | "Set" | "Tuple") {
             return true;
         }
+        // A type parameter of the function being compiled, whatever its name
+        if self.current_fn_type_params.iter().any(|p| p.name.node == t) {
+            return false;
+        }
         // Single uppercase letters that aren't known types are type parameters
         if t.len() == 1 && t.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
             return false;
@@ -26357,6 +26361,11 @@ impl Compiler {
                     if !self.types.contains_key(name) {
                         return false; // It's a leaked type parameter
                     }
+                }
+                if args.is_empty() && !self.types.contains_key(name)
+                    && self.current_fn_type_params.iter().any(|p| p.name.node == *name)
+                {
+                    return false;
                 }
                 // Check if unresolved type variables are baked into the name string
                 // (e.g., "Option[?26]" instead of Named { name: "Option", args: [Var(26)] })

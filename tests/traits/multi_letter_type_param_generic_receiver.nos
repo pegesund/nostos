@@ -1,0 +1,15 @@
+# expect: ("int,int", "str", "int", ("lint", ["lint", "lint"], ["lint"]))
+
+trait Desc desc(self) -> String end
+Int: Desc desc(self) = "int" end
+String: Desc desc(self) = "str" end
+type Lst[T] = { items: List[T] }
+Lst[S]: Desc when S: Desc
+  desc(self) = self.items.map(x => x.desc()).join(",")
+end
+twice[Telem: Desc](x: Telem) = Lst(items: [x, x]).desc()
+ofList[Telem: Desc](x: List[Telem]) = Lst(items: x).desc()
+ofLst[Telem: Desc](x: Lst[Telem]) = x.desc()
+gen[Telem: Desc](x: Telem) = "l" ++ Lst(items: [x]).desc()
+outer[Uelem: Desc](x: Uelem) = gen(x)
+main() = (twice(1), ofList(["a"]), ofLst(Lst(items: [2])), (outer(1), [1, 2].map(gen), [1].map(z => gen(z))))
