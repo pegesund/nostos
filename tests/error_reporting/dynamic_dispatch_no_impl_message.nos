@@ -1,0 +1,21 @@
+# expect_error: no overload accepts argument types: String
+# A dynamically dispatched trait method on a value with NO impl must say
+# which argument types failed to match, not just "Unknown function".
+trait Act
+    act(self) -> Int
+end
+type X = { v: Int }
+type Y = { v: Int }
+X: Act
+    act(self) = self.v
+end
+Y: Act
+    act(self) = self.v
+end
+runner(parent) = receive { m -> send(parent, m.act()) }
+main() = {
+    me = self()
+    w = spawn(() => runner(me))
+    send(w, "a string")
+    receive { r -> show(r) }
+}

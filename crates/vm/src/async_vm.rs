@@ -883,7 +883,11 @@ impl AsyncProcess {
         }
         match matches.len() {
             1 => Ok(funcs[matches[0]].clone()),
-            0 => Err(RuntimeError::Panic(format!("Unknown function: {}", func_name))),
+            0 => Err(RuntimeError::Panic(format!(
+                "Unknown function: {} (no overload accepts argument types: {})",
+                func_name,
+                type_parts.join(", ")
+            ))),
             _ => Err(RuntimeError::Panic(format!(
                 "Ambiguous call to {}: {} overloads match argument types ({})",
                 func_name,
