@@ -1,0 +1,27 @@
+# expect: "[a:1!];[b:2!]"
+# CHAINED polymorphic helpers over a receive-bound value: outer calls
+# inner calls the trait method. Both helpers compile dynamic variants.
+trait L
+    label(self) -> String
+end
+type A = { s: String }
+type B = { s: String }
+A: L
+    label(self) = "a:" ++ self.s
+end
+B: L
+    label(self) = "b:" ++ self.s
+end
+inner(x) = x.label() ++ "!"
+outer(x) = "[" ++ inner(x) ++ "]"
+worker(parent) = receive { m -> send(parent, outer(m)) }
+main() = {
+    me = self()
+    w = spawn(() => worker(me))
+    send(w, A("1"))
+    r1 = receive { v -> v }
+    w2 = spawn(() => worker(me))
+    send(w2, B("2"))
+    r2 = receive { v -> v }
+    r1 ++ ";" ++ r2
+}

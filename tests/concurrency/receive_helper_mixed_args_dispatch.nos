@@ -1,0 +1,27 @@
+# expect: "60;8"
+# A receive-bound value passed to a polymorphic helper TOGETHER WITH a
+# concrete argument (scaled(m, 10) - signature "_,Int"): the helper's
+# monomorphized variant is terminal, so trait-method calls on its
+# still-unknown parameters must compile as runtime dispatch instead of
+# an unresolvable error that strands the caller with empty bytecode.
+# The helper is also called statically with a known type.
+trait V
+    v(self) -> Int
+end
+type X = { n: Int }
+X: V
+    v(self) = self.n
+end
+type Y = { n: Int }
+Y: V
+    v(self) = self.n * 2
+end
+scaled(x, k: Int) = x.v() * k
+worker(parent) = receive { m -> send(parent, scaled(m, 10)) }
+main() = {
+    me = self()
+    w = spawn(() => worker(me))
+    send(w, Y(3))
+    r = receive { x -> x }
+    show(r) ++ ";" ++ show(scaled(X(4), 2))
+}
