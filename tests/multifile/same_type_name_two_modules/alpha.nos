@@ -1,0 +1,6 @@
+use core.{Label}
+pub type Item = { id: Int }
+Item: Label
+    label(self) = "A" ++ show(self.id)
+end
+pub mkA(n: Int) -> Item = Item(n)

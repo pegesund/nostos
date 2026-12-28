@@ -5683,7 +5683,23 @@ impl<'a> InferCtx<'a> {
 
                 // Look up the function by qualified name first
                 let arity = call.arg_types.len();
-                let fn_type_opt = self.env.functions.get(&qualified_name).cloned().or_else(|| {
+                // Receivers of module-qualified Named types try the FULLY
+                // qualified key first ("beta.Item.label"): the short key
+                // ("Item.label") is one slot shared by every module's type of
+                // that name, so whichever impl registered last would win and
+                // its self type would be unified into the wrong receiver.
+                let full_qualified_name = match &resolved_receiver {
+                    Type::Named { name, .. } if name.contains('.') => {
+                        let base = name.split('[').next().unwrap_or(name);
+                        Some(format!("{}.{}", base, call.method_name))
+                    }
+                    _ => None,
+                };
+                let fn_type_opt = full_qualified_name.as_ref().and_then(|q| {
+                    self.env.functions.get(q).cloned()
+                        .or_else(|| self.env.lookup_function_with_arity(q, arity).cloned())
+                });
+                let fn_type_opt = if fn_type_opt.is_some() { fn_type_opt } else { self.env.functions.get(&qualified_name).cloned().or_else(|| {
                     // Try stdlib qualified name first (has real types from source),
                     // then fall back to BUILTINS unqualified name (generic types).
                     let stdlib_module = match type_name.as_str() {
@@ -5801,7 +5817,7 @@ impl<'a> InferCtx<'a> {
                         }
                         _ => None,
                     }
-                });
+                }) };
 
                 // Fallback: arity-based lookup for custom type trait methods.
                 // Trait impl methods are registered as {TypeName}.{method}/_,_,...
@@ -7291,7 +7307,20 @@ impl<'a> InferCtx<'a> {
                         if let Some(type_name) = self.get_type_name(&resolved_receiver) {
                             let qualified_name = format!("{}.{}", type_name, call.method_name);
                             let arity = call.arg_types.len();
-                            let fn_type_opt = self.env.functions.get(&qualified_name).cloned()
+                            // Fully qualified key first (see check_pending_method_calls):
+                            // the short key is shared across modules.
+                            let full_qualified_name = match &resolved_receiver {
+                                Type::Named { name, .. } if name.contains('.') => {
+                                    let base = name.split('[').next().unwrap_or(name);
+                                    Some(format!("{}.{}", base, call.method_name))
+                                }
+                                _ => None,
+                            };
+                            let fn_type_opt = full_qualified_name.as_ref().and_then(|q| {
+                                self.env.functions.get(q).cloned()
+                                    .or_else(|| self.env.lookup_function_with_arity(q, arity).cloned())
+                            });
+                            let fn_type_opt = fn_type_opt.or_else(|| self.env.functions.get(&qualified_name).cloned())
                                 .or_else(|| self.env.lookup_function_with_arity(&qualified_name, arity).cloned());
                             if let Some(fn_type) = fn_type_opt {
                                 let func_ty = self.instantiate_function(&fn_type);

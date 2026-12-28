@@ -1,0 +1,14 @@
+# expect: "A1,A2;B1"
+# Two modules both define a type named Item with their own Label impl. The
+# HM method lookup used the SHORT key ("Item.label"), one slot shared by
+# every module's type of that name, so beta.Item's label unified against
+# alpha.Item's self type: "expected alpha.Item, found beta.Item". The
+# fully qualified key ("beta.Item.label") is tried first now.
+use core.{Label, tagAll}
+use alpha.{mkA}
+use beta.{mkB}
+main() = {
+    xs = tagAll([mkA(1), mkA(2)])
+    ys = tagAll([mkB(1)])
+    xs.join(",") ++ ";" ++ ys.join(",")
+}

@@ -1,0 +1,4 @@
+pub trait Label
+    label(self) -> String
+end
+pub tagAll[T: Label](xs: [T]) -> [String] = xs.map(x => x.label())
