@@ -1,0 +1,18 @@
+# expect: "gave-up:2"
+# A supervisor retrying a crashing child: the child dies from division
+# by zero inside a numeric helper. The crash must become a DOWN message
+# to the monitor, not a process-wide SIGILL from JIT-compiled sdiv.
+risky(n) = if n > 2 then 100 / 0 else n * 10
+childLoop() = receive { (from, n) -> { send(from, risky(n)); childLoop() } }
+superv(parent, tries) = {
+    (p, r) = spawn_monitor(childLoop)
+    send(p, (self(), 5))
+    receive {
+        (ref, _, why) when ref == r -> if tries < 2 then superv(parent, tries + 1) else send(parent, "gave-up:" ++ show(tries))
+    }
+}
+main() = {
+    me = self()
+    spawn(() => superv(me, 0))
+    receive { m -> m, after 5000 -> "timeout" }
+}

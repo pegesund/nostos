@@ -1,0 +1,7 @@
+# expect: -1
+# Integer division lives in a helper that the JIT considers numeric.
+# Cranelift sdiv TRAPS on a zero divisor (SIGILL killed the whole VM),
+# so div/mod functions must stay interpreted and raise the catchable
+# DivisionByZero exception.
+risky(n) = if n > 2 then 100 / 0 else n * 10
+main() = show(try { risky(5) } catch { _ -> -1 })

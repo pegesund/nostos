@@ -1,0 +1,17 @@
+# expect: "true;down-with-reason"
+# A receive-bound value has no static type. s.contains(..) in a
+# NON-generic enclosing fn (main) used to bind statically to the stdlib
+# List contains and crash on a String ("Decons: expected list"); it must
+# use runtime dispatch. Same for a polymorphic helper f(s) =
+# s.contains(..) called with a receive-bound arg: its dynamic "$_"
+# variant used to be stranded as an empty stub (generic-deferral inside
+# a terminal variant) and the call errored at compile time.
+hasE(s) = s.contains("e")
+main() = {
+    send(self(), ("hei", 1))
+    a = receive { (s, _) -> show(s.contains("e") && hasE(s)) }
+    (p, r) = spawn_monitor(() => receive { m -> m.contains("x") })
+    send(p, 42)
+    b = receive { (ref, _, why) when ref == r -> if why.length() > 0 then "down-with-reason" else "empty", after 3000 -> "no DOWN" }
+    a ++ ";" ++ b
+}

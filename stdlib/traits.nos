@@ -137,6 +137,13 @@ eqDynMapEntries(entries, b) -> Bool = match entries {
 pub eqDynMap(a, b) -> Bool =
     Map.size(a) == Map.size(b) && eqDynMapEntries(Map.toList(a), b)
 
+# Dynamic list membership for unknown-typed receivers: == is the generic
+# Eq instruction, which follows user Eq impls at any depth.
+pub containsDyn(xs, x) -> Bool = match xs {
+    [] -> false
+    [y | ys] -> x == y || containsDyn(ys, x)
+}
+
 pub showDynMap(m) -> String = "%{" ++ showDynPairStrs(Map.toList(m)).join(", ") ++ "}"
 
 pub showDynSet(s) -> String = "#{" ++ showDynStrs(Set.toList(s)).sort().join(", ") ++ "}"

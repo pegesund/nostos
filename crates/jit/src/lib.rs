@@ -857,13 +857,23 @@ impl JitCompiler {
                 Instruction::AddInt(_, _, _) |
                 Instruction::SubInt(_, _, _) |
                 Instruction::MulInt(_, _, _) |
-                Instruction::DivInt(_, _, _) |
-                Instruction::ModInt(_, _, _) |
                 Instruction::NegInt(_, _) => {
                     // Integer instructions - if no type detected yet, default to Int64
                     if detected_type.is_none() {
                         detected_type = Some(NumericType::Int64);
                     }
+                }
+                // Integer division and modulo are implicit throw paths: a zero
+                // divisor must raise the catchable DivisionByZero exception,
+                // but Cranelift sdiv/srem TRAP the whole process (SIGILL)
+                // instead. Same invariant as the Throw rejection above: code
+                // that can raise cannot be JIT-compiled until the JIT learns
+                // to unwind. (i64::MIN / -1 also traps natively.)
+                Instruction::DivInt(_, _, _) |
+                Instruction::ModInt(_, _, _) => {
+                    return Err(JitError::NotSuitable(
+                        "contains integer division/modulo - zero divisor must unwind to catch block".to_string()
+                    ));
                 }
 
                 // Integer comparison (produces Bool, not Int!)

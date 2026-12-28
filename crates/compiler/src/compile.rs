@@ -7266,6 +7266,12 @@ impl Compiler {
     /// direct call stands and the runtime recompile-on-use machinery resolves
     /// it.
     fn enclosing_can_defer_trait_method(&self) -> bool {
+        // A compilation running under force_runtime_trait_dispatch is
+        // TERMINAL (a "$_" dynamic variant, a __dyn trait body): nothing will
+        // ever monomorphize it, so deferral would strand it as an empty stub.
+        if self.force_runtime_trait_dispatch {
+            return false;
+        }
         // The stdlib dynamic show walkers are invoked by the VM with
         // runtime-typed values and are never monomorphized: they must compile
         // to dynamic bytecode (native calls with runtime dispatch), so
@@ -18448,7 +18454,15 @@ return Err(CompileError::UnresolvedTraitMethod {
                             // For top-level functions (current_function_name is Some),
                             // monomorphization will create a typed version, so let the
                             // default UFCS resolution handle it.
-                            let dispatch_name = if self.current_function_name.is_none() {
+                            // Runtime dispatch also when the enclosing fn is
+                            // NOT generic (e.g. main with a receive-bound
+                            // var): no monomorphization will ever fix the
+                            // receiver type there, and the default UFCS
+                            // fallback would silently pick one overload
+                            // (stdlib list contains on a String receiver).
+                            let dispatch_name = if self.current_function_name.is_none()
+                                || !self.enclosing_can_defer_trait_method()
+                            {
                                 match method.node.as_str() {
                                     "take" | "drop" | "reverse" | "contains" => {
                                         Some(format!("__dispatch_{}", method.node))
@@ -18479,7 +18493,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                         // compiled via compile_lambda_with_types but the param span
                         // doesn't match an entry). In a lambda (current_function_name
                         // is None), use runtime dispatch to avoid wrong UFCS resolution.
-                        if self.current_function_name.is_none() {
+                        if self.current_function_name.is_none()
+                            || !self.enclosing_can_defer_trait_method()
+                        {
                             match method.node.as_str() {
                                 "take" | "drop" | "reverse" | "contains" => {
                                     let dispatch_fn = format!("__dispatch_{}", method.node);

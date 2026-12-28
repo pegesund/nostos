@@ -209,6 +209,10 @@ pub struct AsyncSharedState {
     /// Type names with a user Eq impl, plus the dynamic eq walker indices
     /// ("__dynEqList", "__dynEqMap"). Mirrors show_impls.
     pub eq_impls: RwLock<HashMap<String, u32>>,
+    /// Index of the native "__dispatch_contains" function in natives_vec:
+    /// its List arm must honor user Eq impls, which a native cannot, so the
+    /// execute loop reroutes that case to the stdlib containsDyn walker.
+    pub dispatch_contains_native_idx: std::sync::atomic::AtomicU16,
     /// Index of the native "show" function in natives_vec.
     /// Used in the execute loop to detect when show needs dynamic dispatch.
     pub show_native_idx: std::sync::atomic::AtomicU16,
@@ -4375,6 +4379,41 @@ impl AsyncProcess {
                     Value::String(s) => s.to_string(),
                     _ => return Err(RuntimeError::Panic("CallNative: expected string constant".into())),
                 };
+                // __dispatch_contains on a LIST with user-Eq-bearing values must
+                // follow the user impl; reroute to the stdlib containsDyn walker
+                // (same contract as the CallNativeIdx arm below).
+                if name == "__dispatch_contains" && args.len() == 2 {
+                    let recv = reg!(args[0]);
+                    if matches!(recv, GcValue::List(_)) {
+                        let needle = reg!(args[1]);
+                        let needs_user_eq = {
+                            let impls = self.shared.eq_impls.read().unwrap();
+                            !impls.is_empty()
+                                && (self.value_contains_user_show(&recv, &impls, 0)
+                                    || self.value_contains_user_show(&needle, &impls, 0))
+                        };
+                        if needs_user_eq {
+                            let fn_idx = self.shared.eq_impls.read().unwrap().get("__dynContains").copied();
+                            if let Some(fn_idx) = fn_idx {
+                                let func = self.shared.function_list.read().unwrap()
+                                    .get(fn_idx as usize).cloned();
+                                if let Some(func) = func {
+                                    let mut registers = self.alloc_registers(func.code.register_count);
+                                    registers[0] = recv;
+                                    registers[1] = needle;
+                                    self.frames.push(crate::process::CallFrame {
+                                        function: func,
+                                        ip: 0,
+                                        registers,
+                                        captures: Arc::from([] as [GcValue; 0]),
+                                        return_reg: Some(*dst),
+                                    });
+                                    return Ok(StepResult::Continue);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Special dynamic dispatch for "show" and "toString": if arg is a variant/record
                 // with a user-defined Show impl, call that function instead of the native show.
                 if (name == "show" || name == "toString") && args.len() == 1 {
@@ -4473,6 +4512,44 @@ impl AsyncProcess {
 
             // Fast path for native function calls - uses index instead of string lookup
             CallNativeIdx(dst, native_idx, ref args) => {
+                // __dispatch_contains on a LIST whose values involve a user Eq
+                // impl must follow that impl (exactly like the generic Eq
+                // instruction); the native can only compare structurally, so
+                // reroute to the stdlib containsDyn walker, whose per-element
+                // == dispatches dynamically.
+                let dc_idx = self.shared.dispatch_contains_native_idx.load(std::sync::atomic::Ordering::Relaxed);
+                if *native_idx == dc_idx && dc_idx != u16::MAX && args.len() == 2 {
+                    let recv = reg!(args[0]);
+                    if matches!(recv, GcValue::List(_)) {
+                        let needle = reg!(args[1]);
+                        let needs_user_eq = {
+                            let impls = self.shared.eq_impls.read().unwrap();
+                            !impls.is_empty()
+                                && (self.value_contains_user_show(&recv, &impls, 0)
+                                    || self.value_contains_user_show(&needle, &impls, 0))
+                        };
+                        if needs_user_eq {
+                            let fn_idx = self.shared.eq_impls.read().unwrap().get("__dynContains").copied();
+                            if let Some(fn_idx) = fn_idx {
+                                let func = self.shared.function_list.read().unwrap()
+                                    .get(fn_idx as usize).cloned();
+                                if let Some(func) = func {
+                                    let mut registers = self.alloc_registers(func.code.register_count);
+                                    registers[0] = recv;
+                                    registers[1] = needle;
+                                    self.frames.push(crate::process::CallFrame {
+                                        function: func,
+                                        ip: 0,
+                                        registers,
+                                        captures: Arc::from([] as [GcValue; 0]),
+                                        return_reg: Some(*dst),
+                                    });
+                                    return Ok(StepResult::Continue);
+                                }
+                            }
+                        }
+                    }
+                }
                 // Special dynamic dispatch for "show": if arg is a variant/record with a
                 // user-defined Show impl, call that function instead of the native show.
                 // This handles cases where the type is unknown at compile time (e.g., try/catch).
@@ -13655,6 +13732,7 @@ impl AsyncVM {
             function_list: RwLock::new(Vec::new()),
             show_impls: RwLock::new(HashMap::new()),
             eq_impls: RwLock::new(HashMap::new()),
+            dispatch_contains_native_idx: std::sync::atomic::AtomicU16::new(u16::MAX),
             show_native_idx: std::sync::atomic::AtomicU16::new(u16::MAX),
             natives: HashMap::new(),
             natives_vec: Vec::new(),
@@ -13789,6 +13867,9 @@ impl AsyncVM {
                     eq_map.insert(key.to_string(), idx as u32);
                 }
             }
+            if name.starts_with("stdlib.traits.containsDyn") {
+                eq_map.insert("__dynContains".to_string(), idx as u32);
+            }
             if name.contains(".Eq.eq") {
                 let base = if let Some(slash_pos) = name.rfind('/') {
                     &name[..slash_pos]
@@ -13821,6 +13902,9 @@ impl AsyncVM {
         // Track the show native index for dynamic dispatch
         if name == "show" {
             shared.show_native_idx.store(idx, std::sync::atomic::Ordering::Relaxed);
+        }
+        if name == "__dispatch_contains" {
+            shared.dispatch_contains_native_idx.store(idx, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
