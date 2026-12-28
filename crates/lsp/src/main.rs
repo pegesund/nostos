@@ -29,8 +29,20 @@ mod references;
 mod rename;
 mod symbols;
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() {
+/// What the parser and the compiler need for deeply nested code, also without
+/// optimisations.
+const STACK_SIZE: usize = 16 * 1024 * 1024;
+
+fn main() {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(STACK_SIZE)
+        .enable_all()
+        .build()
+        .expect("the runtime can be started")
+        .block_on(run())
+}
+
+async fn run() {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info")
     )
