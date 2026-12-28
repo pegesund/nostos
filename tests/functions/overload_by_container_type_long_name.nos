@@ -1,0 +1,6 @@
+# expect: ("option", "list", "list", "option")
+# Also in the other order and with a long name of the type parameter
+
+kindOf[Elem](x: List[Elem]) = "list"
+kindOf[Elem](x: Option[Elem]) = "option"
+main() = (kindOf(Some(1)), kindOf([1]), [1].kindOf(), Some(1).kindOf())

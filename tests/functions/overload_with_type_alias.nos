@@ -1,0 +1,7 @@
+# expect: ("ints", "names", "names")
+# A type alias of a parameter is the type it stands for
+
+type Names = List[String]
+f(x: Names) = "names"
+f(s: List[Int]) = "ints"
+main() = (f([1]), f(["a"]), ["b"].f())

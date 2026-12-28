@@ -1,0 +1,6 @@
+# expect: (2, -1)
+
+size2[Elem]([]: List[Elem]) = 0
+size2[Elem](xs: List[Elem]) = 1 + size2(xs.tail())
+size2(s: String) = -1
+main() = (size2([1, 2]), size2("x"))

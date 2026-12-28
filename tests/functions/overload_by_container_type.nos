@@ -1,0 +1,6 @@
+# expect: ("option", "list", "list", "option")
+# The outermost type decides between overloads with a type parameter
+
+kindOf[T](x: Option[T]) = "option"
+kindOf[T](x: List[T]) = "list"
+main() = (kindOf(Some(1)), kindOf([1]), [1].kindOf(), Some(1).kindOf())

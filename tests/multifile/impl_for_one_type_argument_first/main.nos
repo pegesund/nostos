@@ -1,0 +1,4 @@
+# expect: ("bx int", "colour")
+use boxes.*
+
+main() = (Bx(1).desc(), Bx(Red).desc())

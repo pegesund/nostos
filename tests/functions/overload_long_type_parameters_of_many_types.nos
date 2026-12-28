@@ -1,0 +1,12 @@
+# expect: ("score", "string", "map", "int", "intint", "score")
+
+trait Desc desc(self) -> String end
+type Pack[T] = { items: List[T] }
+type Score = Int
+Int: Desc desc(self) = "int" end
+String: Desc desc(self) = "string" end
+f[Elem: Desc](p: Pack[Elem]) = p.items[0].desc()
+f(x: Score) = "score"
+f[Elem: Desc](p: Map[String, Elem]) = "map"
+f[Elem: Desc](p: (Elem, Elem)) = p.0.desc() ++ p.1.desc()
+main() = (f(1), f(Pack(items: ["a"])), f(%{"a": 1}), Pack(items: [1]).f(), f((1, 2)), 5.f())

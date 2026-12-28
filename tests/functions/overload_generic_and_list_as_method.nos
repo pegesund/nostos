@@ -1,0 +1,9 @@
+# expect: ("int", "list", "any", "list", "any", "any", "list", "any", "any")
+
+noise(n: Int) = "int"
+noise(xs: List[Int]) = "list"
+sound[T](x: T) = "any"
+sound(xs: List[Int]) = "list"
+cry(x) = "any"
+cry(xs: List[Int]) = "list"
+main() = (3.noise(), [3].noise(), 3.sound(), [3].sound(), ["a"].sound(), 3.cry(), [3].cry(), sound(3), cry("a"))

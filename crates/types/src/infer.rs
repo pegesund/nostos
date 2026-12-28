@@ -1343,6 +1343,27 @@ impl<'a> InferCtx<'a> {
         compatible > 1
     }
 
+    /// Whether two types are the same when a type variable or type parameter
+    /// of one may stand for any type variable or type parameter of the other.
+    fn same_apart_from_type_variables(a: &Type, b: &Type) -> bool {
+        let same = Self::same_apart_from_type_variables;
+        let all_same = |xs: &[Type], ys: &[Type]| {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
+        };
+        match (a, b) {
+            (Type::Var(_) | Type::TypeParam(_), Type::Var(_) | Type::TypeParam(_)) => true,
+            (Type::List(x), Type::List(y))
+            | (Type::Array(x), Type::Array(y))
+            | (Type::Set(x), Type::Set(y))
+            | (Type::IO(x), Type::IO(y)) => same(x, y),
+            (Type::Map(xk, xv), Type::Map(yk, yv)) => same(xk, yk) && same(xv, yv),
+            (Type::Tuple(xs), Type::Tuple(ys)) => all_same(xs, ys),
+            (Type::Function(x), Type::Function(y)) => all_same(&x.params, &y.params) && same(&x.ret, &y.ret),
+            (Type::Named { name: x, args: xs }, Type::Named { name: y, args: ys }) => x == y && all_same(xs, ys),
+            _ => a == b,
+        }
+    }
+
     fn find_best_overload_idx(&self, overloads: &[&FunctionType], arg_types: &[Type]) -> (Option<usize>, bool) {
         // Resolve argument types through current substitution
         let resolved_args: Vec<Type> = arg_types.iter()
@@ -9001,7 +9022,7 @@ impl<'a> InferCtx<'a> {
                             // defer overload selection until after constraint solving.
                             // Return early to skip normal func_ty unification.
                             if (is_ambiguous || self.overload_pick_premature(&overload_refs, &types_for_overload))
-                                && overloads.len() > 1 && !is_recursive {
+                                && overloads.len() > 1 {
                                 let ret_ty = self.fresh();
                                 // When named args are present, store only the positional arg types
                                 // in the deferred entry. This matches how find_best_overload_idx
@@ -12996,10 +13017,8 @@ impl<'a> InferCtx<'a> {
                 // Clone to avoid borrow conflicts with self
                 let all_overloads: Vec<FunctionType> = self.env.lookup_all_functions_with_arity(name, arity)
                     .into_iter().cloned().collect();
-                if all_overloads.len() <= 1 {
-                    all_overloads.into_iter().next()
-                } else {
-                    // Multiple overloads: match by declared param types to find the
+                {
+                    // Match by declared param types to find the
                     // correct pre-registered entry. This prevents cross-contamination
                     // between overloads (e.g., add(Int,Int) picking up add(String,String)'s
                     // return type var during batch inference).
@@ -13013,9 +13032,14 @@ impl<'a> InferCtx<'a> {
                         }).collect())
                         .unwrap_or_default();
 
-                    // Find the overload whose concrete param types match
-                    let mut best: Option<FunctionType> = None;
-                    for overload in &all_overloads {
+                    // Find the overload whose param types are the declared ones, or
+                    // else one whose concrete param types match
+                    let mut best: Option<FunctionType> = all_overloads.iter()
+                        .find(|o| o.params.len() == declared_param_types.len()
+                            && o.params.iter().zip(&declared_param_types)
+                                .all(|(op, dp)| Self::same_apart_from_type_variables(op, dp)))
+                        .cloned();
+                    for overload in all_overloads.iter().filter(|_| best.is_none()) {
                         if overload.params.len() != declared_param_types.len() {
                             continue;
                         }
@@ -13034,7 +13058,14 @@ impl<'a> InferCtx<'a> {
                             break;
                         }
                     }
-                    best.or_else(|| all_overloads.into_iter().next())
+                    // An overload with other parameter types says nothing about
+                    // this function
+                    best.or_else(|| all_overloads.into_iter().find(|o| {
+                        o.params.len() == declared_param_types.len()
+                            && o.params.iter().zip(&declared_param_types).all(|(op, dp)| {
+                                self.types_compatible(&self.deep_expand_aliases(op), &self.deep_expand_aliases(dp)).is_some()
+                            })
+                    }))
                 }
             });
 
@@ -13479,7 +13510,14 @@ impl<'a> InferCtx<'a> {
             format!("/{}", vec!["_"; arity].join(","))
         };
         let qualified_name = format!("{}{}", name, arity_suffix);
-        if self.env.functions.contains_key(&qualified_name) {
+        // Not when that entry is another overload, one that takes any type
+        // where this function declares one.
+        let is_this_function = self.env.functions.get(&qualified_name)
+            .is_some_and(|entry| !entry.params.iter().zip(&declared_param_types).any(|(param, declared)| {
+                matches!(param, Type::Var(_) | Type::TypeParam(_))
+                    && declared.as_ref().is_some_and(|d| !matches!(d, Type::Var(_) | Type::TypeParam(_)))
+            }));
+        if is_this_function {
             self.env.insert_function(qualified_name, func_ty.clone());
         }
 
