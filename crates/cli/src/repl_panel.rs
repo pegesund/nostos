@@ -3,19 +3,6 @@
 //! Provides a notebook-style REPL where each input/output pair is displayed
 //! in a scrollable view with syntax highlighting.
 
-/// Debug logging disabled. Uncomment to enable file logging.
-#[allow(unused)]
-fn debug_log(_msg: &str) {
-    // if let Ok(mut f) = std::fs::OpenOptions::new()
-    //     .create(true)
-    //     .append(true)
-    //     .open("/tmp/nostos_repl_panel.log")
-    // {
-    //     use std::io::Write;
-    //     let _ = writeln!(f, "{}", _msg);
-    // }
-}
-
 use cursive::event::{Callback, Event, EventResult, Key};
 use cursive::theme::{Color, ColorStyle, Style};
 use cursive::view::{View, CannotFocus};
@@ -334,7 +321,6 @@ impl ReplPanel {
             debug_session: None,
             pending_tui_command: None,
         };
-        debug_log(&format!("[ReplPanel::new] repl_id={}, self_ptr={:p}", instance_id, &panel as *const _));
         panel
     }
 
@@ -398,11 +384,9 @@ impl ReplPanel {
 
         if has_breakpoints {
             // Use debug mode when breakpoints are set
-            debug_log(&format!("[submit_input] repl_id={}, starting debug session", self.instance_id));
             let debug_result = self.engine.borrow_mut().start_debug_async(&input_text);
             match debug_result {
                 Ok(session) => {
-                    debug_log(&format!("[submit_input] repl_id={}, debug session created successfully", self.instance_id));
                     // Set breakpoints on the debug session
                     for bp in self.engine.borrow().get_vm_breakpoints() {
                         let _ = session.send(nostos_vm::shared_types::DebugCommand::AddBreakpoint(bp));
@@ -411,7 +395,6 @@ impl ReplPanel {
                     let _ = session.send(nostos_vm::shared_types::DebugCommand::Continue);
 
                     self.debug_session = Some(session);
-                    debug_log(&format!("[submit_input] repl_id={}, debug_session set, has_session={}, self_ptr={:p}", self.instance_id, self.debug_session.is_some(), self as *const _));
                     self.eval_in_progress = true;
                     self.current.output = Some(ReplOutput::Definition("Debugging...".to_string()));
                 }
@@ -527,8 +510,6 @@ impl ReplPanel {
 
     /// Poll for async evaluation result. Returns true if result was received.
     pub fn poll_eval_result(&mut self) -> bool {
-        debug_log(&format!("[poll_eval_result] repl_id={}, eval_in_progress={}, has_debug_session={}, self_ptr={:p}",
-            self.instance_id, self.eval_in_progress, self.debug_session.is_some(), self as *const _));
         if !self.eval_in_progress {
             return false;
         }
@@ -536,10 +517,8 @@ impl ReplPanel {
         // Check debug session first
         if let Some(session) = &self.debug_session {
             let result = session.try_result();
-            debug_log(&format!("[poll_eval_result] repl_id={}, try_result={:?}", self.instance_id, result.as_ref().map(|r| r.is_ok())));
             match result {
                 Some(Ok(result)) => {
-                    debug_log(&format!("[poll_eval_result] repl_id={}, debug session completed OK", self.instance_id));
                     // Since expressions are wrapped in show(), result is a String
                     // Extract it directly to avoid double-quoting
                     let output = match result {
@@ -558,7 +537,6 @@ impl ReplPanel {
                     return true;
                 }
                 Some(Err(e)) => {
-                    debug_log(&format!("[poll_eval_result] repl_id={}, debug session error: {}", self.instance_id, e));
                     let err_msg = if e.contains("Interrupted") {
                         "Interrupted".to_string()
                     } else {
@@ -570,7 +548,6 @@ impl ReplPanel {
                 }
                 None => {
                     // Still running or paused - don't finish yet
-                    debug_log(&format!("[poll_eval_result] repl_id={}, debug session still running", self.instance_id));
                     return false;
                 }
             }
@@ -634,8 +611,6 @@ impl ReplPanel {
 
     /// Append debug output to the current entry (shown in real-time during debugging)
     pub fn append_debug_output(&mut self, output: &[String]) {
-        debug_log(&format!("[append_debug_output] repl_id={}, output={:?}, self_ptr={:p}", self.instance_id, output, self as *const _));
-        debug_log(&format!("[append_debug_output] BEFORE current.output={:?}", self.current.output));
         if output.is_empty() {
             return;
         }
@@ -664,7 +639,6 @@ impl ReplPanel {
                 self.current.output = Some(ReplOutput::Success(new_output));
             }
         }
-        debug_log(&format!("[append_debug_output] AFTER current.output={:?}", self.current.output));
     }
 
     /// Cancel the current async evaluation
@@ -1817,12 +1791,10 @@ impl ReplPanel {
     /// Take the debug state for preservation across rebuilds.
     /// Returns None if no debug session is in progress.
     pub fn take_debug_state(&mut self) -> Option<(nostos_vm::DebugSession, Vec<String>)> {
-        debug_log(&format!("[take_debug_state] repl_id={}, has_session={}, self_ptr={:p}", self.instance_id, self.debug_session.is_some(), self as *const _));
         if self.debug_session.is_some() {
             self.eval_in_progress = false;
             let session = self.debug_session.take();
             let input = self.current.input.clone();
-            debug_log(&format!("[take_debug_state] repl_id={}, session taken, self_ptr={:p}", self.instance_id, self as *const _));
             session.map(|s| (s, input))
         } else {
             None
@@ -1831,12 +1803,10 @@ impl ReplPanel {
 
     /// Restore debug state after a rebuild.
     pub fn restore_debug_state(&mut self, session: nostos_vm::DebugSession, input: Vec<String>) {
-        debug_log(&format!("[restore_debug_state] repl_id={}, restoring session, self_ptr={:p}", self.instance_id, self as *const _));
         self.debug_session = Some(session);
         self.eval_in_progress = true;
         self.current.input = input;
         self.current.output = Some(ReplOutput::Definition("Debugging...".to_string()));
-        debug_log(&format!("[restore_debug_state] repl_id={}, session restored, has_session={}, self_ptr={:p}", self.instance_id, self.debug_session.is_some(), self as *const _));
     }
 
     /// Load history entry by index (or restore stashed if None)

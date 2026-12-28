@@ -379,8 +379,6 @@ impl ReplEngine {
     }
 
     pub fn new(config: ReplConfig) -> Self {
-        // Log at the very start to verify logging works
-        Self::output_log("[ReplEngine::new] STARTING");
         let mut compiler = Compiler::new_empty();
         compiler.set_repl_mode(true); // REPL can access private functions
         let vm_config = AsyncConfig {
@@ -395,18 +393,6 @@ impl ReplEngine {
         // This ensures the compiler uses the TUI versions of inspect/output/panel
         let inspect_receiver = Some(vm.setup_inspect());
         let output_receiver = Some(vm.setup_output());
-        // Log the receiver pointer for debugging
-        if let Some(ref r) = output_receiver {
-            let receiver_ptr = r as *const _ as usize;
-            Self::output_log(&format!("[ReplEngine::new] receiver_ptr={:#x}", receiver_ptr));
-            // Send a test message through the VM's sender
-            vm.test_output_channel("__TEST_MESSAGE__");
-            // Try to receive it
-            match r.try_recv() {
-                Ok(msg) => Self::output_log(&format!("[ReplEngine::new] Channel test PASSED: received '{}'", msg)),
-                Err(e) => Self::output_log(&format!("[ReplEngine::new] Channel test FAILED: {:?}", e)),
-            }
-        }
         let panel_receiver = Some(vm.setup_panel());
         vm.setup_eval();
 
@@ -5295,38 +5281,18 @@ impl ReplEngine {
         let path_buf = PathBuf::from(path);
 
         if !path_buf.is_dir() {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                use std::io::Write;
-                let _ = writeln!(f, "load_directory: NOT A DIR - returning early");
-            }
             return Err(format!("Not a directory: {}", path));
         }
 
         // Try to initialize SourceManager (non-fatal if it fails)
         let sm = SourceManager::new(path_buf.clone()).ok();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: SourceManager created: {}", sm.is_some());
-        }
 
         // Load dependencies from nostos.toml (if it exists)
         self.load_package_dependencies(&path_buf)?;
 
         // Load all .nos files from the main directory (excluding .nostos/)
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: calling visit_dirs");
-        }
         // Sorted, for deterministic compilation order across filesystems
         let source_files = crate::project::source_files(&path_buf)?;
-
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: found {} .nos files in {}", source_files.len(), path);
-            for fp in &source_files {
-                let _ = writeln!(f, "  - {:?}", fp);
-            }
-        }
 
         // Two-pass compilation for cross-module imports:
         // Pass 1: Parse all files and register forward declarations (function/type names)
@@ -5355,14 +5321,6 @@ impl ReplEngine {
 
             let (module_opt, errors) = parse(&source);
             if !errors.is_empty() {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                    use std::io::Write;
-                    let _ = writeln!(f, "load_directory: PARSE ERRORS in {:?}: {}", file_path, errors.len());
-                    for e in &errors {
-                        let _ = writeln!(f, "  parse error: {}", e);
-                    }
-                    let _ = writeln!(f, "  source content:\n{}", source);
-                }
                 unparsed_files.push(file_path);
                 continue; // Skip files with parse errors
             }
@@ -5379,12 +5337,8 @@ impl ReplEngine {
 
                 // Register forward declarations before any compilation
                 // This ensures all exports are known when use statements are processed
-                if let Err(e) = self.compiler.register_module_forward_declarations(&module, components.clone()) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: forward declaration error for {:?}: {}", file_path, e);
-                    }
-                }
+                // An error here is reported when the module itself is compiled below
+                let _ = self.compiler.register_module_forward_declarations(&module, components.clone());
 
                 // Store file_id mapping for LSP type lookups
                 let module_name = components.join(".");
@@ -5397,11 +5351,6 @@ impl ReplEngine {
                     file_path: file_path.clone(),
                 });
             }
-        }
-
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: Pass 1 complete - registered {} modules", parsed_modules.len());
         }
 
         // Record the syntax errors, now that the other modules have their file ids
@@ -5445,10 +5394,6 @@ impl ReplEngine {
                 parsed.file_path.to_str().unwrap_or("unknown").to_string(),
             ) {
                 let error_msg = format!("{}", e);
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                    use std::io::Write;
-                    let _ = writeln!(f, "load_directory: pre_register_module_metadata error: {}", error_msg);
-                }
                 self.record_file_error(&path_buf, &parsed.file_path, &error_msg);
             }
         }
@@ -5599,11 +5544,6 @@ impl ReplEngine {
 
                 // Try to load from cache first (Feature #1: Cache loading)
                 let cache_hit = if let Some(cached_data) = self.module_cache.get(&module_name, &source_hash) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: CACHE HIT for {}", module_name);
-                    }
-
                     // Load cached bytecode into VM
                     for cached_fn in &cached_data.cached.functions {
                         let func_value = cached_to_function(cached_fn);
@@ -5618,18 +5558,8 @@ impl ReplEngine {
                         &cached_data.cached.exports
                     );
 
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "  Populated compiler state for {} ({} types, {} exports)",
-                            module_name, cached_data.cached.types.len(), cached_data.cached.exports.len());
-                    }
-
                     true // Cache loaded successfully
                 } else {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: CACHE MISS for {} (will compile)", module_name);
-                    }
                     false
                 };
 
@@ -5641,13 +5571,6 @@ impl ReplEngine {
                         Arc::new(source.clone()),
                         file_path.to_str().unwrap().to_string(),
                     );
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: add_module for {:?} result: {:?}", components, result.is_ok());
-                        if result.is_err() {
-                            let _ = writeln!(f, "  error: {:?}", result.as_ref().err());
-                        }
-                    }
 
                     if result.is_ok() {
                         // Store compiled module in cache (Feature #1: Cache storing)
@@ -10055,19 +9978,6 @@ impl ReplEngine {
         entries
     }
 
-    /// Debug logging disabled. Uncomment to enable file logging.
-    #[allow(unused)]
-    fn output_log(_msg: &str) {
-        // if let Ok(mut f) = std::fs::OpenOptions::new()
-        //     .create(true)
-        //     .append(true)
-        //     .open("/tmp/nostos_output_channel.log")
-        // {
-        //     use std::io::Write;
-        //     let _ = writeln!(f, "{}", _msg);
-        // }
-    }
-
     /// Drain all available output (println) from any VM process (non-blocking).
     /// Returns an empty vec if no output is available.
     pub fn drain_output(&self) -> Vec<String> {
@@ -11082,21 +10992,11 @@ Keyboard shortcuts (TUI):
                         Some(actual_sig) => {
                             // Compare signatures - if different, cache is stale
                             if actual_sig != expected_sig {
-                                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                                    use std::io::Write;
-                                    let _ = writeln!(f, "Cache INVALID: {}.{} signature changed", dep_module_name, fn_name);
-                                    let _ = writeln!(f, "  Expected: {:?}", expected_sig);
-                                    let _ = writeln!(f, "  Actual: {:?}", actual_sig);
-                                }
                                 return false;
                             }
                         }
                         None => {
                             // Expected function no longer exists - cache is stale
-                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                                use std::io::Write;
-                                let _ = writeln!(f, "Cache INVALID: {}.{} no longer exists", dep_module_name, fn_name);
-                            }
                             return false;
                         }
                     }

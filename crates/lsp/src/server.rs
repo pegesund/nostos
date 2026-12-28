@@ -2176,15 +2176,6 @@ impl LanguageServer for NostosLanguageServer {
 
         trace!("Hover word: '{}' at {}..{}", word, word_start, word_end);
 
-        // Debug: write hover details to file for debugging VS Code issues
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "--- HOVER ---");
-            let _ = writeln!(f, "line_num={}, cursor={}", line_num, cursor);
-            let _ = writeln!(f, "line='{}'", line);
-            let _ = writeln!(f, "word='{}', start={}, end={}", word, word_start, word_end);
-        }
-
         // Compute byte offset for HM type lookup
         let byte_offset = Self::line_col_to_byte_offset(&content, position.line as usize, word_start);
 
@@ -2221,18 +2212,8 @@ impl LanguageServer for NostosLanguageServer {
         // because it picks up the type of the first subexpression instead of the
         // whole expression (e.g., `server.accept()` → scans "server" first → Server,
         // but the actual type is HttpRequest).
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "is_lhs_binding={}, engine_available={}", is_lhs_binding, engine_ref.is_some());
-            let _ = writeln!(f, "local_vars={:?}", local_vars);
-        }
-
         if is_lhs_binding {
             if let Some(ty) = local_vars.get(&*word) {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-                    use std::io::Write;
-                    let _ = writeln!(f, "LHS binding fast path: {} = {}", word, ty);
-                }
                 let info = format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty));
                 drop(engine_guard);
                 return Ok(Some(Hover {
@@ -2354,13 +2335,6 @@ impl LanguageServer for NostosLanguageServer {
         } else {
             None
         };
-
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "is_function_name={}, hm_type={:?}", is_function_name, hm_type);
-            let _ = writeln!(f, "hover_info={:?}", hover_info.as_ref().map(|s| &s[..s.len().min(100)]));
-            let _ = writeln!(f, "");
-        }
 
         drop(engine_guard);
 
@@ -4752,25 +4726,10 @@ impl NostosLanguageServer {
             let partial_after = &text_to_cursor[dot_pos + 1..];
 
             trace!("REPL dot completion: before='{}', partial='{}'", before_dot, partial_after);
-            {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                    let _ = writeln!(f, "=== REPL DOT COMPLETION ===");
-                    let _ = writeln!(f, "text_to_cursor: '{}'", text_to_cursor);
-                    let _ = writeln!(f, "before_dot: '{}'", before_dot);
-                    let _ = writeln!(f, "partial_after: '{}'", partial_after);
-                }
-            }
 
             // Extract the full receiver expression (handles [1,2,3], "hello", etc.)
             let expr = inference::extract_receiver_expression(before_dot);
             trace!("REPL receiver expr: '{}'", expr);
-            {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                    let _ = writeln!(f, "expr (after extract_receiver_expression): '{}'", expr);
-                }
-            }
 
             // Check if it's a module name (uppercase identifier)
             let known_modules = engine.get_known_modules();
@@ -4863,13 +4822,6 @@ impl NostosLanguageServer {
                 // 2. Check for literal types ([1,2], "hello", etc.)
                 // 3. Use engine's expression type inference
                 let is_simple_ident = expr.chars().all(|c| c.is_alphanumeric() || c == '_');
-                {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                        let _ = writeln!(f, "is_simple_ident: {}", is_simple_ident);
-                        let _ = writeln!(f, "lambda_type: {:?}", lambda_type);
-                    }
-                }
 
                 let type_name = lambda_type.or_else(|| {
                     if is_simple_ident {
@@ -4886,12 +4838,6 @@ impl NostosLanguageServer {
                 }).or_else(|| {
                     // Check for literal types
                     let literal_type = inference::detect_literal_type(expr);
-                    {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                            let _ = writeln!(f, "detect_literal_type('{}') = {:?}", expr, literal_type);
-                        }
-                    }
                     literal_type.map(|s| {
                         trace!("REPL detected literal type: {}", s);
                         s.to_string()
@@ -4903,17 +4849,6 @@ impl NostosLanguageServer {
 
                 if let Some(ref type_name) = type_name {
                     trace!("REPL inferred type: {}", type_name);
-                    {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                            let _ = writeln!(f, "FINAL type_name: {}", type_name);
-                            let methods = nostos_repl::ReplEngine::get_builtin_methods_for_type(type_name);
-                            let _ = writeln!(f, "get_builtin_methods_for_type returned {} methods", methods.len());
-                            for (m, s, d) in methods.iter().take(3) {
-                                let _ = writeln!(f, "  - {} : {} -> {}", m, s, d);
-                            }
-                        }
-                    }
                 }
 
                 if let Some(type_name) = type_name {
@@ -5161,17 +5096,6 @@ impl NostosLanguageServer {
         // Limit results
         if items.len() > 100 {
             items.truncate(100);
-        }
-
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                let _ = writeln!(f, "RETURNING {} completion items", items.len());
-                if !items.is_empty() {
-                    let _ = writeln!(f, "First item: {}", serde_json::to_string(&items[0]).unwrap_or_default());
-                }
-                let _ = writeln!(f, "=== END ===\n");
-            }
         }
 
         items
