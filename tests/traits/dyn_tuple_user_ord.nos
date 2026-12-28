@@ -1,0 +1,25 @@
+# expect: "falsetrue;(w1, "a");(w5, "b");(w5, "b")"
+# Comparisons and max/min on TUPLES holding user-Ord values must dispatch
+# the impls elementwise also when the values are runtime-typed
+# (receive-bound): the structural tuple compare ignored the impls, so dyn
+# maximum() contradicted the static result. W reverses the order of r.
+type W = W { r: Int }
+
+W: Ord
+    lt(self, other: W) = self.r > other.r
+    lte(self, other: W) = self.r >= other.r
+    gt(self, other: W) = self.r < other.r
+    gte(self, other: W) = self.r <= other.r
+end
+
+W: Show
+    show(self) = "w" ++ show(self.r)
+end
+
+main() = {
+    send(self(), ((W(r: 1), 5), (W(r: 3), 2)))
+    a = receive { (x, y) -> show(x < y) ++ show(x > y) }
+    send(self(), [(W(r: 1), "a"), (W(r: 5), "b")])
+    b = receive { xs -> show(xs.maximum()) ++ ";" ++ show(xs.sort().head()) ++ ";" ++ show(xs.minimum()) }
+    a ++ ";" ++ b
+}

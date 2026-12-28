@@ -603,22 +603,82 @@ impl AsyncProcess {
         found
     }
 
-    /// If the list's elements carry a user Ord impl, return the registered
-    /// dynamic walker (e.g. "__dynMaximum") to run instead of the structural
-    /// opcode loop.
+    /// Does the value hold, anywhere a comparison would reach, a
+    /// record/variant whose type has a user Ord lt impl?
+    fn value_contains_user_ord(&mut self, v: &GcValue, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match v {
+            GcValue::Record(ptr) => {
+                let (ty, fields) = match self.heap.get_record(*ptr) {
+                    Some(r) => (r.type_name.to_string(), r.fields.clone()),
+                    None => return false,
+                };
+                self.trait_impl_fn(&ty, "Ord", "lt").is_some()
+                    || fields.iter().any(|f| self.value_contains_user_ord(f, depth + 1))
+            }
+            GcValue::Variant(ptr) => {
+                let (ty, fields) = match self.heap.get_variant(*ptr) {
+                    Some(x) => (x.type_name.to_string(), x.fields.clone()),
+                    None => return false,
+                };
+                self.trait_impl_fn(&ty, "Ord", "lt").is_some()
+                    || fields.iter().any(|f| self.value_contains_user_ord(f, depth + 1))
+            }
+            GcValue::Tuple(ptr) => {
+                let items = match self.heap.get_tuple(*ptr) {
+                    Some(t) => t.items.clone(),
+                    None => return false,
+                };
+                items.iter().any(|e| self.value_contains_user_ord(e, depth + 1))
+            }
+            GcValue::List(l) => l.iter().any(|e| self.value_contains_user_ord(e, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// If the list's elements carry a user Ord impl (directly or inside
+    /// tuples/nested containers), return the registered dynamic walker
+    /// (e.g. "__dynMaximum") to run instead of the structural opcode loop.
     fn ord_walker_reroute(&mut self, list_val: &GcValue, walker_key: &str) -> Option<Arc<FunctionValue>> {
         let first = match list_val {
             GcValue::List(l) => l.iter().next()?.clone(),
             _ => return None,
         };
-        let ty = match &first {
-            GcValue::Record(ptr) => self.heap.get_record(*ptr)?.type_name.to_string(),
-            GcValue::Variant(ptr) => self.heap.get_variant(*ptr)?.type_name.to_string(),
-            _ => return None,
-        };
-        self.trait_impl_fn(&ty, "Ord", "lt")?;
+        if !self.value_contains_user_ord(&first, 0) {
+            return None;
+        }
         let fn_idx = self.shared.eq_impls.read().unwrap().get(walker_key).copied()?;
         self.shared.function_list.read().unwrap().get(fn_idx as usize).cloned()
+    }
+
+    /// Comparison of tuples whose elements carry user Ord impls must go
+    /// elementwise through those impls; the structural compare ignores them.
+    /// Returns the registered tuple walker for the comparison op, if needed.
+    fn tuple_cmp_walker(&mut self, va: &GcValue, vb: &GcValue, walker_key: &str) -> Option<Arc<FunctionValue>> {
+        if !matches!((va, vb), (GcValue::Tuple(_), GcValue::Tuple(_))) {
+            return None;
+        }
+        if !self.value_contains_user_ord(va, 0) && !self.value_contains_user_ord(vb, 0) {
+            return None;
+        }
+        let fn_idx = self.shared.eq_impls.read().unwrap().get(walker_key).copied()?;
+        self.shared.function_list.read().unwrap().get(fn_idx as usize).cloned()
+    }
+
+    fn push_binary_walker(&mut self, func: Arc<FunctionValue>, dst: crate::value::Reg, va: GcValue, vb: GcValue) -> StepResult {
+        let mut registers = self.alloc_registers(func.code.register_count);
+        registers[0] = va;
+        registers[1] = vb;
+        self.frames.push(crate::process::CallFrame {
+            function: func,
+            ip: 0,
+            registers,
+            captures: Arc::from([] as [GcValue; 0]),
+            return_reg: Some(dst),
+        });
+        StepResult::Continue
     }
 
     fn try_binop_trait_dispatch(
@@ -4212,6 +4272,12 @@ impl AsyncProcess {
                         return Ok(step);
                     }
                 }
+                if let (GcValue::Tuple(_), GcValue::Tuple(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(func) = self.tuple_cmp_walker(&ca, &cb, "__dynLtTuple") {
+                        return Ok(self.push_binary_walker(func, *dst, ca, cb));
+                    }
+                }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
                     Some(ord) => set_reg!(dst, GcValue::Bool(ord == std::cmp::Ordering::Less)),
                     None => return Err(RuntimeError::Panic("Lt: values are not comparable".into())),
@@ -4222,6 +4288,12 @@ impl AsyncProcess {
                     let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
                     if let Some(step) = self.try_binop_trait_dispatch("Ord", "lte", *dst, ca, cb) {
                         return Ok(step);
+                    }
+                }
+                if let (GcValue::Tuple(_), GcValue::Tuple(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(func) = self.tuple_cmp_walker(&ca, &cb, "__dynLteTuple") {
+                        return Ok(self.push_binary_walker(func, *dst, ca, cb));
                     }
                 }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
@@ -4236,6 +4308,12 @@ impl AsyncProcess {
                         return Ok(step);
                     }
                 }
+                if let (GcValue::Tuple(_), GcValue::Tuple(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(func) = self.tuple_cmp_walker(&ca, &cb, "__dynGtTuple") {
+                        return Ok(self.push_binary_walker(func, *dst, ca, cb));
+                    }
+                }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
                     Some(ord) => set_reg!(dst, GcValue::Bool(ord == std::cmp::Ordering::Greater)),
                     None => return Err(RuntimeError::Panic("Gt: values are not comparable".into())),
@@ -4246,6 +4324,12 @@ impl AsyncProcess {
                     let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
                     if let Some(step) = self.try_binop_trait_dispatch("Ord", "gte", *dst, ca, cb) {
                         return Ok(step);
+                    }
+                }
+                if let (GcValue::Tuple(_), GcValue::Tuple(_)) = (reg_ref!(a), reg_ref!(b)) {
+                    let (ca, cb) = (reg_ref!(a).clone(), reg_ref!(b).clone());
+                    if let Some(func) = self.tuple_cmp_walker(&ca, &cb, "__dynGteTuple") {
+                        return Ok(self.push_binary_walker(func, *dst, ca, cb));
                     }
                 }
                 match self.heap.gc_values_compare(reg_ref!(a), reg_ref!(b)) {
@@ -14175,11 +14259,19 @@ impl AsyncVM {
             }
             {
                 let base = name.split('/').next().unwrap_or(name);
-                if base == "stdlib.traits.maximumDyn" && !func.code.code.is_empty() {
-                    eq_map.insert("__dynMaximum".to_string(), idx as u32);
-                }
-                if base == "stdlib.traits.minimumDyn" && !func.code.code.is_empty() {
-                    eq_map.insert("__dynMinimum".to_string(), idx as u32);
+                if !func.code.code.is_empty() {
+                    let walker_key = match base {
+                        "stdlib.traits.maximumDyn" => Some("__dynMaximum"),
+                        "stdlib.traits.minimumDyn" => Some("__dynMinimum"),
+                        "stdlib.traits.ltDynTuple" => Some("__dynLtTuple"),
+                        "stdlib.traits.lteDynTuple" => Some("__dynLteTuple"),
+                        "stdlib.traits.gtDynTuple" => Some("__dynGtTuple"),
+                        "stdlib.traits.gteDynTuple" => Some("__dynGteTuple"),
+                        _ => None,
+                    };
+                    if let Some(key) = walker_key {
+                        eq_map.insert(key.to_string(), idx as u32);
+                    }
                 }
             }
             if name.contains(".Eq.eq") {

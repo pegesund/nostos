@@ -146,6 +146,19 @@ joinDynStrs(xs) -> List[String] = match xs {
 
 pub joinDyn(xs, sep: String) -> String = joinDynStrs(xs).join(sep)
 
+cmpDynTupleFrom(a, b, i, n) -> Int =
+    if i >= n then 0
+    else if a[i] < b[i] then -1
+    else if b[i] < a[i] then 1
+    else cmpDynTupleFrom(a, b, i + 1, n)
+
+pub cmpDynTuple(a, b) -> Int = cmpDynTupleFrom(a, b, 0, a.length())
+
+pub ltDynTuple(a, b) -> Bool = cmpDynTuple(a, b) < 0
+pub lteDynTuple(a, b) -> Bool = cmpDynTuple(a, b) <= 0
+pub gtDynTuple(a, b) -> Bool = cmpDynTuple(a, b) > 0
+pub gteDynTuple(a, b) -> Bool = cmpDynTuple(a, b) >= 0
+
 pub maximumDyn(xs) = match xs {
     [x] -> x
     [x | rest] -> {
