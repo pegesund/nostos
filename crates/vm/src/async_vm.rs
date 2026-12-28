@@ -15606,6 +15606,9 @@ impl AsyncVM {
             name: "String.join".to_string(),
             arity: 2,
             func: Box::new(|args, heap| {
+                // Declared as `Show a => [a] -> String -> String`: any element
+                // kind joins via its display form, and the unboxed Int64List
+                // representation is a list here too.
                 let strings: Result<Vec<String>, _> = match &args[0] {
                     GcValue::List(list) => {
                         let mut result = Vec::new();
@@ -15618,15 +15621,12 @@ impl AsyncVM {
                                         return Err(RuntimeError::Panic("Invalid string pointer".to_string()));
                                     }
                                 }
-                                GcValue::Char(c) => {
-                                    let mut buf = [0u8; 4];
-                                    result.push(c.encode_utf8(&mut buf).to_string());
-                                }
-                                _ => return Err(RuntimeError::TypeError { expected: "String".to_string(), found: "other".to_string() })
+                                other => result.push(heap.display_value(other)),
                             }
                         }
                         Ok(result)
                     },
+                    GcValue::Int64List(list) => Ok(list.iter().map(|i| i.to_string()).collect()),
                     _ => return Err(RuntimeError::TypeError { expected: "List".to_string(), found: "other".to_string() })
                 };
                 let delim = match &args[1] {

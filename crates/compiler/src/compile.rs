@@ -23918,6 +23918,7 @@ return Err(CompileError::UnresolvedTraitMethod {
         let sig_suffix = arg_type_names.join(",");
         let mangled_name = format!("{}${}/{}", fn_base, type_suffix, sig_suffix);
 
+
         // Check if variant exists and is NOT stale (marked by __stale__ prefix in name)
         if let Some(existing) = self.functions.get(&mangled_name) {
             if !existing.name.starts_with("__stale__") {

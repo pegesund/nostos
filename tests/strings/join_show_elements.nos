@@ -1,0 +1,15 @@
+# expect: "9-8;he;1-2-3;a-b;9,8,7"
+# String.join is declared Show a => [a] -> String -> String: it must accept
+# any element kind (via display form) and the unboxed Int64List
+# representation, also when the list comes out of a generic helper
+# (firstBit([9,8,7]) returns an Int64List slice; join used to reject it
+# with "expected List, got other").
+firstBit(x) = x.take(2)
+main() = {
+    a = firstBit([9, 8, 7]).join("-")
+    b = firstBit("heia")
+    c = [1, 2, 3].join("-")
+    d = firstBit(["a", "b", "c"]).join("-")
+    e = [9, 8, 7].join(",")
+    a ++ ";" ++ b ++ ";" ++ c ++ ";" ++ d ++ ";" ++ e
+}
