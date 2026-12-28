@@ -209,15 +209,6 @@ impl Renaming<'_> {
         if symbols.implicit_types.iter().any(|start| *symbol == Symbol::Local(*start)) && self.new.chars().count() != 1 {
             return Err(format!("`{}` must be a single letter, as it is not declared", self.new));
         }
-        if let Symbol::Local(start) = symbol {
-            self.check_type_parameter(symbols.types_of_parameters.get(start))?;
-            // A longer name changes which of the definitions is called
-            if symbols.overloaded.contains(start) && self.new.chars().count() != 1 {
-                return Err(format!(
-                    "`{}` must be a single letter, as the function has several definitions", self.new
-                ));
-            }
-        }
         if self.project.is_visible_mvar(file, self.new) {
             return Err(format!("`{}` is an mvar, and assigning to it would change that", self.new));
         }
@@ -231,18 +222,6 @@ impl Renaming<'_> {
         for range in ranges {
             self.check_resolved(file, symbols, range.clone())?;
             self.check_unused(file, symbols, range)?;
-        }
-        Ok(())
-    }
-
-    /// The compiler takes a longer name for a type when a trait implementation
-    /// for the type has a `when` clause.
-    fn check_type_parameter(&self, ty: Option<&String>) -> Result<(), String> {
-        let is_conditional = ty.is_some_and(|ty| self.project.files.iter().any(|f| f.has_conditional_impl(ty)));
-        if is_conditional && self.new.chars().count() != 1 {
-            return Err(format!(
-                "`{}` must be a single letter, as a trait implementation for the type has a `when` clause", self.new
-            ));
         }
         Ok(())
     }
@@ -838,10 +817,13 @@ mod tests {
         );
         check("f(0, x: §a) -> a = x\nf(n: Int, x: a) -> a = x\n", "b", "f(0, x: b) -> b = x\nf(n: Int, x: b) -> b = x\n");
         let text = "f(x: List[Int]) = 1\nf[§T: Show](x: T) = 2\n";
-        check_error(&[("main", text)], "Item", "several definitions");
-        assert!(renamed(&[("main", text)], "U").is_ok());
-        let text = "type Pack[§T] = { v: T }\ntrait Area\n  area(self) -> Int\nend\nPack[T]: Area when T: Area\n  area(self) = 1\nend\n";
-        check_error(&[("main", text)], "Elem", "a `when` clause");
+        check(text, "Item", "f(x: List[Int]) = 1\nf[Item: Show](x: Item) = 2\n");
+        let implementation = "trait Area\n  area(self) -> Int\nend\nPack[T]: Area when T: Area\n  area(self) = 1\nend\n";
+        check(
+            &format!("type Pack[§T] = {{ v: T }}\n{implementation}"),
+            "Elem",
+            &format!("type Pack[Elem] = {{ v: Elem }}\n{implementation}"),
+        );
     }
 
     #[test]

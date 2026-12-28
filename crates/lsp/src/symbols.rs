@@ -77,10 +77,6 @@ pub struct FileSymbols {
     pub implicit_types: HashSet<usize>,
     /// Names that the compiler looks for, by the same offset
     pub fixed: HashSet<usize>,
-    /// The types that the declared type parameters of types belong to
-    pub types_of_parameters: HashMap<usize, String>,
-    /// The type parameters of functions with several definitions
-    pub overloaded: HashSet<usize>,
 }
 
 /// A source file and its syntax tree.
@@ -175,17 +171,6 @@ impl SourceFile {
             .filter(|(_, span)| self.text[span.clone()].starts_with(['"', '\'']))
             .find(|(_, span)| self.text[span.clone()].split(|c| !is_word(c)).any(|word| word == name))
             .map(|(_, span)| span.start)
-    }
-
-    /// Whether the file has a trait implementation for `ty` with a `when` clause.
-    pub fn has_conditional_impl(&self, ty: &str) -> bool {
-        self.items.iter().any(|item| match item {
-            Item::TraitImpl(def) if !def.when_clause.is_empty() => match &def.ty {
-                TypeExpr::Name(name) | TypeExpr::Generic(name, _) => last_segment(&name.node) == ty,
-                _ => false,
-            },
-            _ => false,
-        })
     }
 }
 
@@ -337,8 +322,6 @@ pub struct Project {
     type_modules: HashMap<String, Vec<String>>,
     /// The functions, types, variants and fields that a decorator is given
     decorated: HashSet<Symbol>,
-    /// The functions with several definitions
-    overloaded: HashSet<Symbol>,
 }
 
 /// What the project can use without defining it.
@@ -387,7 +370,6 @@ impl Project {
             trait_methods: HashSet::new(),
             type_modules: HashMap::new(),
             decorated: HashSet::new(),
-            overloaded: HashSet::new(),
         };
         for file in &files {
             project.add_definitions(&file.module, &file.items);
@@ -413,10 +395,6 @@ impl Project {
             self.add_decorated(module, item);
             match item {
                 Item::FnDef(def) => {
-                    if self.defines(module, &def.name.node) {
-                        let name = def.name.node.clone();
-                        self.overloaded.insert(Symbol::Global { module: module.to_string(), name });
-                    }
                     self.add_name(module, &def.name, def.visibility, false)
                 }
                 Item::MvarDef(def) => self.add_name(module, &def.name, def.visibility, true),
@@ -1178,9 +1156,6 @@ impl<'a> Resolver<'a> {
         self.decorators(&def.decorators);
         self.declare_global(&def.name);
         self.type_parameters(&def.type_params);
-        for param in &def.type_params {
-            self.found.types_of_parameters.insert(param.name.span.start, def.name.node.clone());
-        }
         match &def.body {
             TypeBody::Record(fields) => self.fields(fields),
             TypeBody::Variant(variants) => {
@@ -1216,15 +1191,7 @@ impl<'a> Resolver<'a> {
     fn function(&mut self, def: &FnDef, symbol: Option<Symbol>) {
         self.decorators(&def.decorators);
         self.type_scopes.push(Vec::new());
-        let before = self.found.occurrences.len();
         self.type_parameters(&def.type_params);
-        if symbol.as_ref().is_some_and(|symbol| self.project.overloaded.contains(symbol)) {
-            for occurrence in &self.found.occurrences[before..] {
-                if let [Symbol::Local(start)] = occurrence.symbols[..] {
-                    self.found.overloaded.insert(start);
-                }
-            }
-        }
         for clause in &def.clauses {
             self.scoped(|r| {
                 r.parameters(&clause.params, symbol.as_ref());
