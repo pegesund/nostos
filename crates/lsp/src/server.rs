@@ -498,9 +498,11 @@ impl NostosLanguageServer {
                 warn!("Failed to list the project files: {}", error);
             }
 
-            // Get compile status for all modules
+            // Get compile status for all modules. Without an engine nothing is
+            // known, and an empty list would remove every mark in the editor.
             let engine_guard = self.engine.lock().unwrap();
-            if let Some(engine) = engine_guard.as_ref() {
+            let Some(engine) = engine_guard.as_ref() else { return };
+            {
                 let mut failed = std::collections::HashSet::new();
                 let mut stale = std::collections::HashSet::new();
                 for (name, status) in engine.get_all_compile_status_detailed() {
@@ -581,6 +583,8 @@ impl NostosLanguageServer {
             return;
         }
         self.evaluation_ended().await;
+        // No status is sent while the evaluation has the engine
+        self.send_file_status_notification().await;
         self.check_is_waiting.store(false, Ordering::SeqCst);
         let open: Vec<Uri> = self.documents.iter().map(|entry| entry.key().clone()).collect();
         for uri in open {
@@ -590,6 +594,11 @@ impl NostosLanguageServer {
                 self.check_file_now(&uri, &content).await;
             }
         }
+    }
+
+    /// Whether a running evaluation has taken the engine.
+    fn evaluation_has_engine(&self) -> bool {
+        self.evaluating.load(Ordering::SeqCst) && self.engine.lock().unwrap().is_none()
     }
 
     async fn evaluation_ended(&self) {
@@ -702,12 +711,22 @@ impl NostosLanguageServer {
         // Few requests are handled at a time, so only one of them waits. It
         // reads the files that the others have added.
         let reloading = match self.reloading.try_lock() {
-            Ok(reloading) => reloading,
-            Err(_) => {
+            Ok(reloading) if !self.evaluation_has_engine() => reloading,
+            lock => {
+                drop(lock);
                 if self.reload_is_waiting.swap(true, Ordering::SeqCst) {
                     return;
                 }
-                let reloading = self.reloading.lock().await;
+                let reloading = loop {
+                    // An evaluation can need `reloading` to start, so the lock
+                    // is not held while waiting for one to end
+                    let reloading = self.reloading.lock().await;
+                    if !self.evaluation_has_engine() {
+                        break reloading;
+                    }
+                    drop(reloading);
+                    self.evaluation_ended().await;
+                };
                 self.reload_is_waiting.store(false, Ordering::SeqCst);
                 reloading
             }
