@@ -1182,7 +1182,7 @@ impl Compiler {
                 if !env.function_param_names_by_key.contains_key(fn_name.as_str()) {
                     let key_names = self.get_param_names_for_key(fn_name);
                     if !key_names.is_empty() {
-                        env.function_param_names_by_key.insert(fn_name.clone(), key_names);
+                        Arc::make_mut(&mut env.function_param_names_by_key).insert(fn_name.clone(), key_names);
                     }
                 }
                 // Register param names for named argument resolution in type inference.
@@ -1275,11 +1275,10 @@ impl Compiler {
             // the bare name "compute" must map to all overload keys.
             for (bare_name, keys) in &self.functions_by_base {
                 if !bare_name.contains('.') {
+                    let mut keys: Vec<_> = keys.iter().collect();
+                    keys.sort();
                     for key in keys {
-                        env.functions_by_base
-                            .entry(bare_name.clone())
-                            .or_default()
-                            .insert(key.clone());
+                        env.index_function(bare_name.clone(), key.clone());
                     }
                 }
             }

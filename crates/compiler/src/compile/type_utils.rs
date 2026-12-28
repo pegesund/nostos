@@ -5,6 +5,66 @@
 
 use super::*;
 
+/// All that decides which type a type name stands for.
+#[derive(Default)]
+struct TypeNameScope {
+    module_path: Vec<String>,
+    imports: HashMap<String, String>,
+    aliases: HashMap<String, String>,
+    types: HashSet<String>,
+}
+
+impl TypeNameScope {
+    fn of(compiler: &Compiler) -> Self {
+        Self {
+            module_path: compiler.module_path.clone(),
+            imports: compiler.imports.clone(),
+            aliases: compiler.type_alias_targets.clone(),
+            types: compiler.types.keys().cloned().collect(),
+        }
+    }
+
+    fn is_current(&self, compiler: &Compiler) -> bool {
+        self.module_path == compiler.module_path
+            && self.imports == compiler.imports
+            && self.aliases == compiler.type_alias_targets
+            && self.types.len() == compiler.types.len()
+            && compiler.types.keys().all(|name| self.types.contains(name))
+    }
+}
+
+/// Signature strings that have been parsed, and the scope they were parsed in.
+#[derive(Default)]
+pub(super) struct ParsedSignatures {
+    scope: TypeNameScope,
+    types: HashMap<String, Option<Arc<nostos_types::FunctionType>>>,
+}
+
+/// Looks up the types of signature strings, and parses each string only once.
+pub(super) struct SignatureTypes<'a> {
+    compiler: &'a Compiler,
+    parsed: std::cell::RefMut<'a, ParsedSignatures>,
+}
+
+impl SignatureTypes<'_> {
+    /// The type of `signature`, for a function that needs `required_params`
+    /// arguments, which the string does not tell.
+    pub(super) fn get(&mut self, signature: &str, required_params: Option<usize>) -> Option<Arc<nostos_types::FunctionType>> {
+        let fn_type = match self.parsed.types.get(signature) {
+            Some(known) => known.clone(),
+            None => {
+                let parsed = self.compiler.parse_signature_string(signature).map(Arc::new);
+                self.parsed.types.insert(signature.to_string(), parsed.clone());
+                parsed
+            }
+        }?;
+        if fn_type.required_params == required_params {
+            return Some(fn_type);
+        }
+        Some(Arc::new(nostos_types::FunctionType { required_params, ..(*fn_type).clone() }))
+    }
+}
+
 impl Compiler {
     /// Resolve an unqualified type name to its fully-qualified form.
     /// Checks module_path first, then imports, then falls back to the original name.
@@ -602,6 +662,17 @@ impl Compiler {
             ret: Box::new(ret),
             var_bounds: vec![],
         })
+    }
+
+    /// The parsed signatures that are valid where the compiler is now. They
+    /// are kept between functions, since each function that is checked needs
+    /// the types of all the others.
+    pub(super) fn signature_types(&self) -> SignatureTypes<'_> {
+        let mut parsed = self.parsed_signatures.borrow_mut();
+        if !parsed.scope.is_current(self) {
+            *parsed = ParsedSignatures { scope: TypeNameScope::of(self), types: HashMap::new() };
+        }
+        SignatureTypes { compiler: self, parsed }
     }
 
     /// Split a signature string by " -> " while respecting nested brackets.
