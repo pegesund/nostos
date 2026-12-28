@@ -2841,3 +2841,4 @@ Fixed by restructuring `type_body()` parser to require `|` prefix, fields, or mu
 | 1136 | Batch 400 CLEAN (~3 probes). show() of Map/Set holding user-Show records honors the impl ("%{1: P<1>}") both static and on receive-bound containers, static==dyn | - | - | - | ~116,100 |
 | 1137 | Batch 401 CLEAN (~4 probes). Cached-project incremental arity/clause edits: fmt arity 1->2 flags stale caller, fix compiles, split into multi-clause with literal-0 pattern dispatches correctly | - | - | - | ~116,500 |
 | 1138 | Batch 402 CLEAN (~3 probes). String interpolation ${}: variables, user-Show records (impl honored), expressions, method chains with inner strings/lambdas, escaped \$, receive-bound values. Bare {x} is literal text (no brace interpolation) | - | - | - | ~116,800 |
+| 1139 | Batch 403 CLEAN (~1 probe). ${} inside trait default bodies (greet), inside bounded generic fns (describe[T: Show]), on dyn receivers | - | - | - | ~116,900 |
