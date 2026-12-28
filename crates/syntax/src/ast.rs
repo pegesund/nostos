@@ -777,6 +777,9 @@ pub struct TraitDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitMethod {
     pub name: Ident,
+    /// Method-level type parameters, e.g. `mapIt[B](self, f: (Int) -> B)`.
+    /// They scope only over this signature; impls may redeclare them.
+    pub type_params: Vec<Ident>,
     pub params: Vec<FnParam>,
     pub return_type: Option<TypeExpr>,
     pub default_impl: Option<Expr>,

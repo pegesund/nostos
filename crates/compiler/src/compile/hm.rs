@@ -365,7 +365,7 @@ impl Compiler {
                         trait_var_base += 1;
                         params.push(nostos_types::Type::Var(trait_var_base));
                     }
-                    let ret = if method.return_type != "()" && !method.return_type.is_empty()
+                    let ret = if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
                         && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
                         && !method.return_type.contains("->")
                     {
@@ -400,7 +400,7 @@ impl Compiler {
                             }
                             p
                         },
-                        ret: Box::new(if method.return_type != "()" && !method.return_type.is_empty()
+                        ret: Box::new(if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
                             && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
                             && !method.return_type.contains("->")
                         {
@@ -2980,7 +2980,7 @@ impl Compiler {
                         trait_var_base += 1;
                         params.push(nostos_types::Type::Var(trait_var_base));
                     }
-                    let ret = if method.return_type != "()" && !method.return_type.is_empty()
+                    let ret = if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
                         && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
                         && !method.return_type.contains("->")
                     {
@@ -3015,7 +3015,7 @@ impl Compiler {
                             }
                             p
                         },
-                        ret: Box::new(if method.return_type != "()" && !method.return_type.is_empty()
+                        ret: Box::new(if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
                             && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
                             && !method.return_type.contains("->")
                         {

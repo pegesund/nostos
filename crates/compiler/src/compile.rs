@@ -23638,6 +23638,11 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     if m.name == method.node {
                                         // Found a trait method! The return type is in the trait definition.
                                         // If return type is "Self", substitute the actual type.
+                                        if m.return_type == "_" {
+                                            // Mentions a method-level type
+                                            // parameter: unknown per call.
+                                            return None;
+                                        }
                                         if m.return_type == "Self" {
                                             return Some(effective_obj_type.clone());
                                         } else {
@@ -32688,7 +32693,7 @@ scope_depth: self.block_depth,
         if let Some(trait_info) = self.trait_defs.get(trait_name) {
             for method in &trait_info.methods {
                 if method.name == method_name {
-                    if !method.return_type.is_empty() {
+                    if !method.return_type.is_empty() && method.return_type != "_" {
                         return Some(method.return_type.clone());
                     }
                 }

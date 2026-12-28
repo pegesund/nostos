@@ -1317,6 +1317,9 @@ impl Compiler {
                 if let Some(trait_method) = trait_info.methods.iter().find(|m| m.name == method_name) {
                     let ret_type = &trait_method.return_type;
                     let is_injectable = ret_type != "()"
+                        // "_" = mentions a method-level type parameter:
+                        // polymorphic per call, nothing to inject.
+                        && ret_type != "_"
                         && !ret_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
                         && !ret_type.contains("->");
                     if is_injectable {
@@ -1862,6 +1865,15 @@ impl Compiler {
         let raw: Vec<TraitMethodInfo> = methods
             .iter()
             .map(|m| {
+                // A type mentioning one of the method's own type parameters
+                // (mapIt[B](self, f: (Int) -> B) -> [B]) is polymorphic per
+                // call: treat it as unannotated ("_"), like the classic
+                // untyped trait-signature style.
+                let mentions_method_tp = |s: &str| -> bool {
+                    if m.type_params.is_empty() { return false; }
+                    s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|seg| m.type_params.iter().any(|tp| tp.node == seg))
+                };
                 let param_types: Vec<(String, String)> = m.params.iter()
                     .map(|p| {
                         let pname = self.pattern_binding_name(&p.pattern)
@@ -1871,7 +1883,9 @@ impl Compiler {
                                 let s = self.type_expr_to_string(ty);
                                 // Normalize lowercase "self" to "Self" so downstream
                                 // .replace("Self", impl_type) works for params like `other: self`
-                                if s == "self" { "Self".to_string() } else { s }
+                                if s == "self" { "Self".to_string() }
+                                else if mentions_method_tp(&s) { "_".to_string() }
+                                else { s }
                             })
                             .unwrap_or_else(|| "_".to_string());
                         (pname, ptype)
@@ -1884,7 +1898,10 @@ impl Compiler {
                     return_type: m.return_type.as_ref()
                         .map(|ty| {
                             let s = self.type_expr_to_string(ty);
-                            if s == "self" { "Self".to_string() } else { s }
+                            if s == "self" { "Self".to_string() }
+                            // "_" = unknown (per-call polymorphic), NOT unit
+                            else if mentions_method_tp(&s) { "_".to_string() }
+                            else { s }
                         })
                         .unwrap_or_else(|| "()".to_string()),
                     param_types,

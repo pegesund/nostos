@@ -1,0 +1,19 @@
+# expect: "60;123"
+# A trait SIGNATURE may declare method-level type parameters:
+# mapIt[B](self, f: (Int) -> B) -> [B]. Types mentioning B are treated
+# as per-call polymorphic ("_"), like the untyped signature style, and
+# the return type is NOT injected into impls (it was previously parsed
+# as a syntax error, and "()" injection made callers see Unit).
+trait Mapper
+    mapIt[B](self, f: (Int) -> B) -> [B]
+end
+type Box3 = { a: Int, b: Int, c: Int }
+Box3: Mapper
+    mapIt(self, f) = [f(self.a), f(self.b), f(self.c)]
+end
+main() = {
+    bx = Box3(1, 2, 3)
+    xs = bx.mapIt(x => x * 10)
+    ss = bx.mapIt(x => show(x))
+    show(xs.sum()) ++ ";" ++ ss.join("")
+}

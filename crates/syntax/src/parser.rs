@@ -2626,8 +2626,15 @@ fn trait_def() -> impl Parser<Token, TraitDef, Error = Simple<Token>> + Clone {
         .then(just(Token::Eq).ignore_then(expr()).or_not())
         .map(|((pattern, ty), default)| FnParam { pattern, ty, default });
 
+    let method_type_params = type_name()
+        .separated_by(just(Token::Comma))
+        .delimited_by(just(Token::LBracket), just(Token::RBracket))
+        .or_not()
+        .map(|t| t.unwrap_or_default());
+
     let method = nl.clone()
         .ignore_then(method_name())
+        .then(method_type_params)
         .then(
             method_param
                 .separated_by(just(Token::Comma))
@@ -2635,8 +2642,9 @@ fn trait_def() -> impl Parser<Token, TraitDef, Error = Simple<Token>> + Clone {
         )
         .then(just(Token::RightArrow).ignore_then(type_expr()).or_not())
         .then(just(Token::Eq).ignore_then(expr()).or_not())
-        .map_with_span(|(((name, params), return_type), default_impl), span| TraitMethod {
+        .map_with_span(|((((name, type_params), params), return_type), default_impl), span| TraitMethod {
             name,
+            type_params,
             params,
             return_type,
             default_impl,
