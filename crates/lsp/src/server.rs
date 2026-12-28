@@ -7,7 +7,7 @@ use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer};
 
-use nostos_repl::{ReplEngine, ReplConfig};
+use nostos_repl::{CheckedTypes, ReplEngine, ReplConfig};
 use nostos_repl::inference;
 use crate::references::Target;
 use crate::symbols::{Library, Project, SourceFile, Symbol};
@@ -95,7 +95,7 @@ pub struct NostosLanguageServer {
     /// they were computed from. Inlay hints only use entries whose hash
     /// matches the current text, so stale offsets never show other
     /// expressions' types (issue #69, bug 12).
-    inlay_types: DashMap<Uri, (u64, Vec<(usize, usize, String)>)>,
+    checked_types: DashMap<Uri, (u64, Arc<CheckedTypes>)>,
     /// Files that have changed on disk since they were read
     changed_files: Mutex<Vec<PathBuf>>,
     /// Held while changed files are read, so that this is done in order
@@ -145,7 +145,7 @@ impl NostosLanguageServer {
             engine_ready: Arc::default(),
             evaluating: Arc::default(),
             check_is_waiting: AtomicBool::new(false),
-            inlay_types: DashMap::new(),
+            checked_types: DashMap::new(),
             changed_files: Mutex::new(Vec::new()),
             reloading: tokio::sync::Mutex::new(()),
             reload_is_waiting: AtomicBool::new(false),
@@ -314,9 +314,54 @@ impl NostosLanguageServer {
         files.into_iter().flatten().collect()
     }
 
+    /// The types in a text, from the last check when the text is the same.
+    fn types_in(&self, engine: &ReplEngine, uri: &Uri, content: &str) -> Arc<CheckedTypes> {
+        self.known_types(uri, content).unwrap_or_else(|| {
+            let (_, types) = engine.check_module_diagnostics_with_types(&self.module_name_for_uri(uri), content);
+            let types = Arc::new(types);
+            self.checked_types.insert(uri.clone(), (Self::content_hash(content), types.clone()));
+            types
+        })
+    }
+
+    /// The types from the last check, if it was of the same text.
+    fn known_types(&self, uri: &Uri, content: &str) -> Option<Arc<CheckedTypes>> {
+        self.checked_types.get(uri)
+            .filter(|entry| entry.0 == Self::content_hash(content))
+            .map(|entry| entry.1.clone())
+    }
+
+    /// The type of the value in front of the dot before `name`, which is the
+    /// offset of a method.
+    fn receiver_type(&self, engine: &ReplEngine, uri: &Uri, content: &str, name: usize) -> Option<String> {
+        let receiver = content.get(..name)?.trim_end().strip_suffix('.')?.trim_end();
+        self.types_in(engine, uri, content).ending_at(receiver.len(), 0).map(str::to_string)
+    }
+
+    /// The type of the value before the dot at `dot`, where a name is being
+    /// written. The text without the dot is a complete program, and often the
+    /// one that was checked last.
+    fn type_before_dot(&self, engine: &ReplEngine, uri: &Uri, content: &str, dot: usize) -> Option<String> {
+        let after = content.get(dot + 1..)?;
+        let name = after.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after.len());
+        let mut text = content.to_string();
+        text.replace_range(dot..dot + 1 + name, "");
+        let module = self.module_name_for_uri(uri);
+        let types = self.known_types(uri, &text).unwrap_or_else(|| {
+            Arc::new(engine.check_module_diagnostics_with_types(&module, &text).1)
+        });
+        let before = content[..dot].trim_end();
+        // In `x => x` and `1 + x`, only the last `x` is what the dot follows
+        let start = before.len() - inference::extract_receiver_expression(before).len();
+        let ty = types.ending_at(before.len(), start)?;
+        // Types from this module are known without its name
+        Some(ty.replace(&format!("{}.", module), ""))
+    }
+
     /// Where the standard library or an extension defines a name that is used in
-    /// one of the files and not defined in the project.
-    fn library_definitions(&self, project: &Project, file: usize, name: &str) -> Vec<Location> {
+    /// one of the files and not defined in the project. `receiver` is the type
+    /// of the value when the name is a method, or none when it is unknown.
+    fn library_definitions(&self, project: &Project, file: usize, name: &str, receiver: Option<Option<&str>>) -> Vec<Location> {
         let mut qualified = vec![name.to_string()];
         qualified.extend(project.wildcards(file).iter().map(|module| format!("{}.{}", module, name)));
         // The files are read after the engine is released
@@ -326,8 +371,11 @@ impl NostosLanguageServer {
                 return Vec::new();
             };
             // Imports hide what is always available
-            let short = name.rsplit('.').next().unwrap_or(name);
-            qualified.extend(engine.get_prelude_name(short).map(str::to_string));
+            qualified.extend(match (receiver, name.rsplit_once('.')) {
+                (Some(receiver), _) => receiver.and_then(|ty| engine.get_library_method(ty, name)),
+                (None, Some((ty, name))) => engine.get_library_method(ty, name),
+                (None, None) => engine.get_prelude_name(name).map(str::to_string),
+            });
             qualified.iter().filter_map(|qualified| {
                 let (module, name) = qualified.rsplit_once('.')?;
                 Some((module.to_string(), name.to_string(), engine.get_library_source_path(module)?))
@@ -633,7 +681,7 @@ impl NostosLanguageServer {
             let (r, expr_types) = engine.check_module_diagnostics_with_types(&module_name, content);
             let fm = engine.get_failed_modules();
             let um = engine.get_unanalyzed_modules();
-            self.inlay_types.insert(uri.clone(), (Self::content_hash(content), expr_types));
+            self.checked_types.insert(uri.clone(), (Self::content_hash(content), Arc::new(expr_types)));
             (r, fm, um)
         };
 
@@ -2003,7 +2051,8 @@ impl LanguageServer for NostosLanguageServer {
                 trace!("Detected lambda parameter with type: {}", lt);
             }
 
-            self.get_dot_completions(before_dot, &local_vars, lambda_type.as_deref(), &content)
+            let line_start = Self::line_col_to_byte_offset(&content, line_num, 0);
+            self.get_dot_completions(before_dot, &local_vars, lambda_type.as_deref(), &content, uri, line_start + dot_pos)
         } else {
             // General identifier completion
             let partial = prefix.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -2058,12 +2107,19 @@ impl LanguageServer for NostosLanguageServer {
         // Compute byte offset for HM type lookup
         let byte_offset = Self::line_col_to_byte_offset(&content, position.line as usize, word_start);
 
+        let target = self.project_sources(uri).and_then(|(sources, file)| {
+            let names = sources.project.symbols(file);
+            let offset = Self::line_col_to_byte_offset(&content, line_num, cursor);
+            (sources.project.files[file].text == content).then(|| Target::at(names, file, offset))?
+        });
+
         // Get local bindings for type inference
         let engine_guard = self.engine.lock().unwrap();
         let engine_ref = engine_guard.as_ref();
         let local_vars = inference::extract_local_bindings_in(
             Self::loaded_module(engine_ref, uri), &content, line_num + 1, engine_ref,
         );
+        let checked = engine_ref.map(|engine| self.types_in(engine, uri, &content)).unwrap_or_default();
 
         // The module name is the key for the file_id lookup
         let module_name = self.module_name_for_uri(uri);
@@ -2112,9 +2168,8 @@ impl LanguageServer for NostosLanguageServer {
         }
 
         // Try HM-inferred type (uses position-based lookup)
-        let hm_type = if let Some(engine) = engine_ref {
-            let file_id = engine.get_file_id_for_module(&module_name).unwrap_or(0);
-
+        let is_call = line[word_end..].trim_start().starts_with('(');
+        let hm_type = {
             if is_lhs_binding {
                 // For LHS bindings, scan the RHS to find the expression type.
                 // Scan from the END of the RHS toward the start, since the outermost
@@ -2133,7 +2188,7 @@ impl LanguageServer for NostosLanguageServer {
 
                         // Scan from end toward start to find outermost expression type
                         for delta in (0..rhs_len.min(80)).rev() {
-                            if let Some(ty) = engine.get_inferred_type_at_position(file_id, rhs_byte_offset + delta) {
+                            if let Some(ty) = checked.at(rhs_byte_offset + delta).map(str::to_string) {
                                 if !ty.contains('?') {
                                     result = Some(ty);
                                     break;
@@ -2146,20 +2201,30 @@ impl LanguageServer for NostosLanguageServer {
                     }
                 }
                 result
+            } else if is_call {
+                // The expression here is the call or something around it
+                None
             } else {
-                engine.get_inferred_type_at_position(file_id, byte_offset)
+                checked.at(byte_offset).map(str::to_string)
             }
-        } else {
-            None
         };
 
         // Try to get type/signature information
         // For function names (qualified like "File.exists" or followed by "("),
         // prefer showing the full signature over the HM expression type (which
         // is just the call's return type).
-        let is_function_name = word.contains('.') || {
-            let after_word = &line[word_end..];
-            after_word.trim_start().starts_with('(')
+        let is_function_name = word.contains('.') || is_call;
+
+        // What a method is depends on the type of the value before it
+        let is_method = target.as_ref().is_some_and(|target| target.method().is_some());
+        let name = word.rsplit('.').next().unwrap_or(&word);
+        let library_method = |engine: &ReplEngine| {
+            let target = target.as_ref()?;
+            let ty = match target.method() {
+                Some(start) => self.receiver_type(engine, uri, &content, start)?,
+                None => target.unknown_names().find_map(|name| name.rsplit_once('.'))?.0.to_string(),
+            };
+            Self::function_hover(engine, &engine.get_library_method(&ty, name)?, word.trim_start_matches('.'))
         };
 
         // Another module can have a function with the same name, so the names
@@ -2168,14 +2233,22 @@ impl LanguageServer for NostosLanguageServer {
             if local_vars.contains_key(&*word) {
                 return None;
             }
-            Self::names_in_scope(&content, &module_name, &word).into_iter()
-                .find_map(|name| Self::function_hover(engine, &name, &word))
+            library_method(engine).or_else(|| {
+                let word = if is_method { name } else { &word };
+                // The functions in this file can have changed since they were loaded
+                if let Some(signature) = checked.signatures.get(word) {
+                    let doc = engine.get_function_doc(&format!("{}.{}", module_name, word));
+                    return Some(Self::signature_hover(word, signature, doc));
+                }
+                Self::names_in_scope(&content, &module_name, word).into_iter()
+                    .find_map(|name| Self::function_hover(engine, &name, word))
+            })
         };
 
         let hover_info = if is_function_name {
             // For function names, try signature first, then HM type as fallback
             if let Some(engine) = engine_ref {
-                function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, line))
+                function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, is_method))
                     .or_else(|| hm_type.as_ref().map(|ty| {
                         format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty))
                     }))
@@ -2190,13 +2263,13 @@ impl LanguageServer for NostosLanguageServer {
                 Some(format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty)))
             } else if let Some(engine) = engine_ref {
                 // Type has unresolved vars - try fallback
-                function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, line))
+                function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, is_method))
                     .or_else(|| Some(format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty))))
             } else {
                 Some(format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty)))
             }
         } else if let Some(engine) = engine_ref {
-            function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, line))
+            function_in_scope(engine).or_else(|| self.get_hover_info(engine, &word, &local_vars, is_method))
         } else {
             None
         };
@@ -2244,28 +2317,15 @@ impl LanguageServer for NostosLanguageServer {
         // text changed since the last check (or no check ran yet), show no
         // hints rather than stale ones: byte offsets into other text describe
         // other expressions (issue #69, bug 12).
-        let content_hash = Self::content_hash(&content);
-        // The map entry must be released before the insert below: it holds a
-        // read lock on the shard the insert needs to write to.
-        let cached = self.inlay_types.get(uri)
-            .filter(|entry| entry.0 == content_hash)
-            .map(|entry| entry.1.clone());
-        let expr_types: Vec<(usize, usize, String)> = match cached {
-            Some(types) => types,
-            None => {
-                let engine_guard = self.engine.lock().unwrap();
-                let Some(engine) = engine_guard.as_ref() else {
-                    return Ok(None);
-                };
-                let module_name = self.module_name_for_uri(uri);
-                let (_, types) = engine.check_module_diagnostics_with_types(&module_name, &content);
-                drop(engine_guard);
-                self.inlay_types.insert(uri.clone(), (content_hash, types.clone()));
-                types
-            }
+        let checked = {
+            let engine_guard = self.engine.lock().unwrap();
+            let Some(engine) = engine_guard.as_ref() else {
+                return Ok(None);
+            };
+            self.types_in(engine, uri, &content)
         };
         let type_at = |offset: usize| -> Option<String> {
-            expr_types
+            checked.expressions
                 .iter()
                 .filter(|(s, e, _)| *s <= offset && *e > offset)
                 .min_by_key(|(s, e, _)| e - s)
@@ -2347,7 +2407,12 @@ impl LanguageServer for NostosLanguageServer {
             })
             .collect();
         if locations.is_empty() {
-            locations.extend(target.unknown_names().flat_map(|name| self.library_definitions(project, file, name)));
+            let receiver = target.method().map(|name| {
+                let engine_guard = self.engine.lock().unwrap();
+                self.receiver_type(engine_guard.as_ref()?, uri, &project.files[file].text, name)
+            });
+            let receiver = receiver.as_ref().map(|ty| ty.as_deref());
+            locations.extend(target.unknown_names().flat_map(|name| self.library_definitions(project, file, name, receiver)));
         }
         Ok(match locations.len() {
             0 => None,
@@ -3822,7 +3887,8 @@ impl NostosLanguageServer {
     }
 
     /// Get completions after a dot (module functions or UFCS methods)
-    fn get_dot_completions(&self, before_dot: &str, local_vars: &std::collections::HashMap<String, String>, lambda_param_type: Option<&str>, document_content: &str) -> Vec<CompletionItem> {
+    fn get_dot_completions(&self, before_dot: &str, local_vars: &std::collections::HashMap<String, String>, lambda_param_type: Option<&str>, document_content: &str, uri: &Uri, dot: usize) -> Vec<CompletionItem> {
+        let module_name = self.module_name_for_uri(uri);
         let mut items = Vec::new();
 
         // Collect intermediate data under the lock, then build CompletionItems after dropping it.
@@ -3857,7 +3923,7 @@ impl NostosLanguageServer {
                 fields
             };
 
-            let ufcs_methods = engine.get_ufcs_methods_for_type(param_type);
+            let ufcs_methods = engine.get_ufcs_methods_in_module(param_type, &module_name);
 
             // Add trait methods for lambda parameter types
             let trait_methods = engine.get_trait_methods_for_type(param_type);
@@ -4074,6 +4140,11 @@ impl NostosLanguageServer {
                 // which handles method chains, index expressions, and local bindings
                 engine.infer_expression_type(expr_to_infer, &local_vars)
             };
+            // The compiler knows more, but takes longer
+            if inferred_type.is_none() {
+                inferred_type = self.type_before_dot(engine, uri, document_content, dot)
+                    .filter(|ty| !Self::is_unresolved_type_variable(ty));
+            }
 
             // Fallback: if type is still unknown, scan the document for field access
             // patterns like `identifier.fieldName` and find which type has those fields.
@@ -4194,7 +4265,7 @@ impl NostosLanguageServer {
             };
 
             let ufcs_methods = if let Some(ref type_name) = inferred_type {
-                engine.get_ufcs_methods_for_type(type_name)
+                engine.get_ufcs_methods_in_module(type_name, &module_name)
             } else {
                 Vec::new()
             };
@@ -5140,7 +5211,9 @@ impl NostosLanguageServer {
         // e.g., "List[a]", "Map[a, b]", "Option[a]"
         // Check if inner bracket contents are all single-letter type vars
         if let Some(bracket_start) = ty.find('[') {
-            if let Some(bracket_end) = ty.rfind(']') {
+            // In `Int]) -> List[Int`, a part of a longer type, they are the other way around
+            let bracket_end = ty.rfind(']').filter(|end| *end > bracket_start);
+            if let Some(bracket_end) = bracket_end {
                 let inner = &ty[bracket_start + 1..bracket_end];
                 let all_unresolved = inner.split(',').all(|part| {
                     let part = part.trim();
@@ -5194,11 +5267,15 @@ impl NostosLanguageServer {
 
     /// The signature and documentation of the function `name`, shown as `label`.
     fn function_hover(engine: &ReplEngine, name: &str, label: &str) -> Option<String> {
-        let mut info = format!("```nostos\n{}: {}\n```", label, engine.get_function_signature(name)?);
-        if let Some(doc) = engine.get_function_doc(name) {
+        Some(Self::signature_hover(label, &engine.get_function_signature(name)?, engine.get_function_doc(name)))
+    }
+
+    fn signature_hover(label: &str, signature: &str, doc: Option<String>) -> String {
+        let mut info = format!("```nostos\n{}: {}\n```", label, signature);
+        if let Some(doc) = doc {
             info.push_str(&format!("\n\n{}", doc));
         }
-        Some(info)
+        info
     }
 
     /// The qualified names that `word` can have in a file: in the module
@@ -5225,7 +5302,7 @@ impl NostosLanguageServer {
         engine: &nostos_repl::ReplEngine,
         word: &str,
         local_vars: &std::collections::HashMap<String, String>,
-        _line: &str,
+        is_method: bool,
     ) -> Option<String> {
         // Check if it's a local variable
         if let Some(ty) = local_vars.get(word) {
@@ -5237,9 +5314,10 @@ impl NostosLanguageServer {
             return Some(info);
         }
 
-        // Try with module prefix stripped
+        // Try with module prefix stripped. A function in the standard library
+        // need not accept the value that a method is called on.
         let simple_name = word.rsplit('.').next().unwrap_or(word);
-        if simple_name != word {
+        if simple_name != word && !(is_method && engine.get_prelude_name(simple_name).is_some()) {
             if let Some(info) = Self::function_hover(engine, simple_name, simple_name) {
                 return Some(info);
             }
@@ -5493,6 +5571,14 @@ impl NostosLanguageServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unresolved_type_variables_in_function_types() {
+        let unresolved = NostosLanguageServer::is_unresolved_type_variable;
+        assert!(!unresolved("(List[Int]) -> List[Int]"));
+        assert!(!unresolved("Map[String, Int]"));
+        assert!(unresolved("Map[a, b]"));
+    }
 
     fn check_diag(line: usize, range: Option<(usize, usize)>) -> nostos_repl::CheckDiagnostic {
         nostos_repl::CheckDiagnostic { line: Some(line), range, message: "m".to_string(), related: Vec::new() }

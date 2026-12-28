@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::symbols::{occurrence_at, FileSymbols, Occurrence, Project, Symbol};
+use crate::symbols::{occurrence_at, FileSymbols, Follows, Occurrence, Project, Symbol};
 
 /// The symbols that the name under the cursor can refer to.
 pub struct Target {
@@ -13,18 +13,22 @@ pub struct Target {
     file: usize,
     /// Whether the cursor is on the name of an argument in a call
     is_argument: bool,
+    /// Where the name starts when it is a method on a value.
+    method: Option<usize>,
 }
 
 impl Target {
     /// `names` are the names in `file`.
     pub fn at(names: &FileSymbols, file: usize, offset: usize) -> Option<Target> {
-        let mut symbols = occurrence_at(names, offset)?.symbols.clone();
+        let occurrence = occurrence_at(names, offset)?;
+        let method = (occurrence.follows == Follows::Receiver).then_some(occurrence.span.start);
+        let mut symbols = occurrence.symbols.clone();
         let is_argument = matches!(symbols[..], [Symbol::Parameter { .. }, ..]);
         if let [Symbol::Local(start)] = symbols[..] {
             // Calls can name the parameter
             symbols.extend(names.parameters.get(&start).cloned());
         }
-        Some(Target { symbols, file, is_argument })
+        Some(Target { symbols, file, is_argument, method })
     }
 
     /// Whether a name in a file refers to the same symbol. A method call that
@@ -89,6 +93,12 @@ impl Target {
             }
         }
         found
+    }
+
+    /// The start of the name when it is a method on a value, which is before
+    /// the dot in front of it.
+    pub fn method(&self) -> Option<usize> {
+        self.method
     }
 
     /// The names that are not defined in the project.
