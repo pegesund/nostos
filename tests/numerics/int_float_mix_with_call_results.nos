@@ -1,0 +1,19 @@
+# expect: (1.5, 5.0, 0.5, 1.5, 3.0, 0.75, 1.5, 2.5, 7, [0.5, 1.0], 4.5)
+# Int and Float can be mixed also when the type of an operand comes from a call.
+
+g(x: Int) -> Float = x.toFloat()
+
+method(x: Int) = x.toFloat() / 2
+plus(x: Int) = x.toFloat() + 2
+flipped(x: Int) = 2 / x.toFloat()
+function(x: Int) = toFloat(x) / 2
+declared(x: Int) = g(x) * 1
+element(x: (Float, Float)) = x[0] / 2
+variable(x: Int) = { y = x.toFloat(); y / 2 }
+chained(x: Int) = x.toFloat() / 2 + 1
+ints(s: String) = s.length() * 2 + 1
+inLambda(xs: List[Int]) = xs.map(x => x.toFloat() / 2)
+bothCalls(x: Int, s: String) = x.toFloat() * s.length()
+
+main() = (method(3), plus(3), flipped(4), function(3), declared(3), element((1.5, 0.0)),
+    variable(3), chained(3), ints("abc"), inLambda([1, 2]), bothCalls(3, "a") * 1.5)
