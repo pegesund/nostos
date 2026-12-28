@@ -3729,6 +3729,31 @@ fn test_lsp_errors_follow_files_that_are_not_open() {
     project.finish();
 }
 
+/// A rename or an undo can change several files at once. All of them are
+/// checked, not only the last one.
+#[test]
+fn test_lsp_checks_every_file_that_is_edited() {
+    let files = ["a.nos", "b.nos", "main.nos"];
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "edit_many", &files.map(|file| (file, "f() = 1\n")));
+    for file in files {
+        let uri = project.uri(file);
+        project.client.did_open(&uri, "f() = 1\n");
+        project.wait_for_errors(file, "");
+    }
+    for file in files {
+        let uri = project.uri(file);
+        project.client.did_change(&uri, "f() = nosuch\n", 2);
+    }
+    let mut missing: Vec<String> = files.iter().map(|file| project.uri(file)).collect();
+    while !missing.is_empty() {
+        let message = project.client.read_message().unwrap_or_else(|| panic!("not checked: {:?}", missing));
+        if message["method"] == "textDocument/publishDiagnostics" && message.to_string().contains("nosuch") {
+            missing.retain(|uri| message["params"]["uri"] != json!(uri));
+        }
+    }
+    project.finish();
+}
+
 #[test]
 fn test_lsp_reads_changed_file_when_it_is_closed() {
     let mut project = WatchedProject::start(&require_lsp_binary!(), "watched_closed", &[
