@@ -1,0 +1,17 @@
+# expect: "25"
+use t.{Job, Add, Mul}
+worker(parent) = {
+    receive {
+        j -> send(parent, j.work())
+    }
+}
+main() = {
+    me = self()
+    w1 = spawn(() => worker(me))
+    send(w1, Add(2, 3))
+    r1 = receive { x -> x }
+    w2 = spawn(() => worker(me))
+    send(w2, Mul(4, 5))
+    r2 = receive { x -> x }
+    show(r1 + r2)
+}

@@ -1,0 +1,30 @@
+# expect: "25"
+# A receive-bound value calling a trait method with TWO impls, inside a
+# plain (non-generic) function: no monomorphization can ever supply the
+# receiver type, so the call must compile to runtime dispatch.
+trait Job
+    work(self) -> Int
+end
+type Add = { a: Int, b: Int }
+type Mul = { a: Int, b: Int }
+Add: Job
+    work(self) = self.a + self.b
+end
+Mul: Job
+    work(self) = self.a * self.b
+end
+worker(parent) = {
+    receive {
+        j -> send(parent, j.work())
+    }
+}
+main() = {
+    me = self()
+    w = spawn(() => worker(me))
+    send(w, Add(2, 3))
+    r1 = receive { x -> x }
+    w2 = spawn(() => worker(me))
+    send(w2, Mul(4, 5))
+    r2 = receive { x -> x }
+    show(r1 + r2)
+}

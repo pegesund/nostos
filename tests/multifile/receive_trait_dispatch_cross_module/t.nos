@@ -1,0 +1,11 @@
+pub trait Job
+    work(self) -> Int
+end
+pub type Add = { a: Int, b: Int }
+pub type Mul = { a: Int, b: Int }
+Add: Job
+    work(self) = self.a + self.b
+end
+Mul: Job
+    work(self) = self.a * self.b
+end

@@ -7269,7 +7269,9 @@ impl Compiler {
 
     /// THE decision point for runtime trait dispatch from a lambda/closure
     /// body (current_function_name is None — the lambda compiles ONCE, so
-    /// there is no enclosing monomorphization to defer to). Tries, in order:
+    /// there is no enclosing monomorphization to defer to) or from a named
+    /// function that can never defer (no type params to monomorphize on).
+    /// Tries, in order:
     /// trait-method dispatch aliases ("method/Type" per impl), then whole-impl
     /// specialization of a trait-bounded generic callee. Returns the name to
     /// CallByName when some strategy registered dispatch targets; the caller
@@ -7277,7 +7279,13 @@ impl Compiler {
     /// UnresolvedTraitMethod in lambda context must go through this, not wire
     /// its own strategy subset.
     fn lambda_runtime_dispatch_name(&mut self, name: &str) -> Option<String> {
-        if self.current_function_name.is_some() {
+        // Also used from NAMED functions that monomorphization can never
+        // help: a non-generic function has no type parameters for a caller
+        // to bind, so a receiver whose type is genuinely dynamic (a
+        // receive-bound message, say) can only be dispatched by runtime
+        // type. A generic enclosing function instead defers, and is
+        // recompiled with concrete types.
+        if self.current_function_name.is_some() && self.enclosing_can_defer_trait_method() {
             return None;
         }
         if self.register_trait_dispatch_aliases(name) {
