@@ -1987,13 +1987,15 @@ impl LanguageServer for NostosLanguageServer {
         info!("Closed: {}", uri.as_str());
 
         // Remove from our document cache
-        self.documents.remove(&uri);
+        let text = self.documents.remove(&uri).map(|(_, text)| text);
 
         // Without an editor it is the file that counts
         if let Some(path) = uri.to_file_path().map(|p| p.into_owned()) {
             let was_edited = self.dirty_files.contains_key(&path.to_string_lossy().to_string());
             let was_changed = self.changed_while_open.remove(&path).is_some();
-            if was_edited || was_changed {
+            // The text can have been committed without being saved
+            let is_saved = || std::fs::read_to_string(&path).ok() == text;
+            if was_edited || was_changed || !is_saved() {
                 self.changed_files.lock().unwrap().push(path);
                 self.reload_changed_files().await;
             }
