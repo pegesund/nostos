@@ -1,0 +1,20 @@
+# expect: [2, 3];21;9;9
+
+# A variable whose name collides with a builtin method (List.tail) is called
+# when it holds a function accepting the call and the receiver has no such
+# method; the real method and fn-typed fields keep precedence.
+
+type Pod = { tail: Int -> Int }
+
+tail = (a, b) => a + b
+
+localCase() = {
+    tail = (a, b) => a + b
+    4.tail(5)
+}
+
+main() = {
+    p = Pod(tail: x => x * 7)
+    xs = [1, 2, 3]
+    println("${xs.tail()};${p.tail(3)};${4.tail(5)};${localCase()}")
+}

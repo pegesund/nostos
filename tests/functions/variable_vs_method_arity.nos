@@ -1,0 +1,41 @@
+# expect: 10;105;7005;10;9
+
+# A variable named like the method is only called when it can accept the
+# call's arguments (receiver included). A function of the wrong arity is as
+# good as no function: the method or fn-typed field must be meant.
+
+type Box = { scale: Int -> Int, v: Int }
+
+# Static: local `scale` is known to be a 1-arg fn, the call passes 2 args,
+# and the receiver type is unknown -> the fn field wins, the local still
+# works as a plain call.
+staticShadow(b) = {
+    scale = x => x + 100
+    "${b.scale(5)};${scale(5)}"
+}
+
+# Runtime: received value has unknown type. Wrong arity -> field wins.
+runtimeWrongArity() = {
+    me = self()
+    spawn { me <- (x => x + 100) }
+    receive { scale -> {
+        b = Box(scale: x => x * 2, v: 1)
+        b.scale(5)
+    } }
+}
+
+# Runtime: right arity -> the received function wins (UFCS).
+runtimeRightArity() = {
+    me = self()
+    spawn { me <- ((x, y) => x * 1000 + y) }
+    receive { combine -> 7.combine(5) }
+}
+
+# Runtime: not a function at all -> the list method wins (PR #121's case).
+runtimeNotFunction() = {
+    me = self()
+    spawn { me <- 42 }
+    receive { head -> [9, 8].head() }
+}
+
+main() = println("${staticShadow(Box(scale: x => x * 2, v: 1))};${runtimeRightArity()};${runtimeWrongArity()};${runtimeNotFunction()}")

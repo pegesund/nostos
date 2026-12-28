@@ -11217,11 +11217,18 @@ impl AsyncProcess {
                 set_reg!(dst, GcValue::String(str_ptr));
             }
 
-            IsFunction(dst, src) => {
-                let is_function = matches!(
-                    reg!(src),
-                    GcValue::Closure(_, _) | GcValue::Function(_) | GcValue::NativeFunction(_)
-                );
+            IsFunction(dst, src, argc) => {
+                let argc = *argc as usize;
+                let accepts = |arity: usize| arity == argc || (argc == 1 && arity > 1);
+                let is_function = match reg!(src) {
+                    GcValue::Function(f) => accepts(f.arity),
+                    GcValue::Closure(ptr, _) => self
+                        .heap
+                        .get_closure(ptr)
+                        .is_some_and(|c| accepts(c.function.arity)),
+                    GcValue::NativeFunction(_) => true,
+                    _ => false,
+                };
                 set_reg!(dst, GcValue::Bool(is_function));
             }
 

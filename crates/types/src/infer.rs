@@ -284,6 +284,9 @@ pub struct PendingMethodCall {
     pub named_args: Vec<(String, usize)>,
     pub ret_ty: Type,
     pub span: Option<Span>,
+    /// Span of the method name itself: the key into `method_variable_types`
+    /// when the name is also a variable in scope at the call.
+    pub method_span: Option<Span>,
 }
 
 /// Arithmetic whose operand types are found while solving.
@@ -432,8 +435,9 @@ pub struct InferCtx<'a> {
     /// time pending calls are checked, so it is recorded here.
     method_calls_with_local_name: HashSet<Span>,
     /// For each method name that is also the name of a variable in scope at
-    /// the call (local or module-level): the type of that variable.
-    method_variable_types: HashMap<Span, Type>,
+    /// the call (local or module-level): the type of that variable and the
+    /// number of arguments the call passes it (receiver included).
+    method_variable_types: HashMap<Span, (Type, usize)>,
     /// Type variables that were operands of arithmetic while still unknown,
     /// with the span of the first such operator. When a pending method call
     /// later resolves such a variable to a type without Num, the misuse is
@@ -1787,6 +1791,7 @@ impl<'a> InferCtx<'a> {
                                 named_args: vec![],
                                 ret_ty: result_ty,
                                 span: None,
+                                method_span: None,
                             });
                         } else {
                             // HasMethod(name) - simple existence check
@@ -1945,6 +1950,7 @@ impl<'a> InferCtx<'a> {
                                             named_args: vec![],
                                             ret_ty: result_ty,
                                             span: None,
+                                            method_span: None,
                                         });
                                     } else {
                                         self.deferred_method_existence_checks.push((
@@ -2257,6 +2263,7 @@ impl<'a> InferCtx<'a> {
                     named_args: pmc.named_args.clone(),
                     ret_ty: fresh_ret,
                     span: pmc.span,
+                    method_span: pmc.method_span,
                 });
             }
         }
@@ -3906,7 +3913,7 @@ impl<'a> InferCtx<'a> {
                     if has_open_use {
                         // Another use can pass a function.
                         let unknown = self.fresh();
-                        for ty in self.method_variable_types.values_mut() {
+                        for (ty, _) in self.method_variable_types.values_mut() {
                             if self.env.apply_subst(ty) == Type::Var(orig) {
                                 *ty = unknown.clone();
                             }
@@ -5230,10 +5237,15 @@ impl<'a> InferCtx<'a> {
             resolved_types.insert(*span, resolved_ty);
         }
 
-        for (span, ty) in &self.method_variable_types {
+        for (span, (ty, argc)) in &self.method_variable_types {
             let ty = self.deep_expand_aliases(&self.apply_full_subst(ty));
             let holds_no_function = match &ty {
-                Type::Function(_) => false,
+                // A function the call cannot invoke (wrong arity, and no
+                // chance of the lone-tuple-argument destructuring) is as good
+                // as no function: the method must be meant.
+                Type::Function(ft) => {
+                    ft.params.len() != *argc && !(*argc == 1 && ft.params.len() > 1)
+                }
                 Type::Var(_) | Type::TypeParam(_) | Type::IO(_) => continue,
                 Type::Named { name, .. } => match self.env.lookup_type(name) {
                     Some(TypeDef::Record { .. } | TypeDef::Variant { .. }) => true,
@@ -5602,6 +5614,24 @@ impl<'a> InferCtx<'a> {
     /// method name was a local name in scope at the call (`call_span` in
     /// `method_calls_with_local_name`) or is a global binding, and when it
     /// can be a field that holds a function.
+    /// The function type of the variable the method name may denote: for
+    /// `receiver.m(..)` where `m` was also a variable in scope at the call,
+    /// and that variable holds a function accepting the call's arguments
+    /// (receiver included), the variable is what the call means. `None` when
+    /// there is no such variable or its function cannot take this call.
+    fn in_scope_fn_for_method_call(
+        &self,
+        method_span: Option<Span>,
+        argc: usize,
+    ) -> Option<FunctionType> {
+        let (ty, _) = self.method_variable_types.get(&method_span?)?;
+        let ty = self.deep_expand_aliases(&self.env.apply_subst(ty));
+        match ty {
+            Type::Function(ft) if ft.params.len() == argc => Some(ft),
+            _ => None,
+        }
+    }
+
     fn method_arity_impossible(&self, method: &str, provided: usize, call_span: Span) -> Option<usize> {
         if self.method_calls_with_local_name.contains(&call_span) || self.env.lookup(method).is_some() {
             return None;
@@ -6959,6 +6989,22 @@ impl<'a> InferCtx<'a> {
                     let field_fn = self.record_function_field(&resolved_receiver, &call.method_name);
 
                     if (is_list_only || is_string_method) && !is_tuple_length && field_fn.is_none() {
+                        // A variable in scope at the call holding a function
+                        // that accepts the call is what the call means.
+                        if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                            for (param_ty, arg_ty) in ft.params.iter().zip(call.arg_types.iter()) {
+                                match call.span {
+                                    Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
+                                    None => self.unify(param_ty.clone(), arg_ty.clone()),
+                                }
+                            }
+                            match call.span {
+                                Some(sp) => self.unify_at(call.ret_ty.clone(), *ft.ret, sp),
+                                None => self.unify(call.ret_ty.clone(), *ft.ret),
+                            }
+                            made_progress = true;
+                            break 'call Ok(());
+                        }
                         self.mark_error_span(call.span);
                         break 'call Err(TypeError::UndefinedMethod {
                             method: call.method_name.clone(),
@@ -7269,6 +7315,23 @@ impl<'a> InferCtx<'a> {
                 );
 
                 if is_list_only && is_primitive {
+                    // Same variable fallback as above: a primitive receiver
+                    // has no List methods, but the name may be a variable in
+                    // scope holding a function that accepts the call.
+                    if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                        for (param_ty, arg_ty) in ft.params.iter().zip(call.arg_types.iter()) {
+                            match call.span {
+                                Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
+                                None => self.unify(param_ty.clone(), arg_ty.clone()),
+                            }
+                        }
+                        match call.span {
+                            Some(sp) => self.unify_at(call.ret_ty.clone(), *ft.ret, sp),
+                            None => self.unify(call.ret_ty.clone(), *ft.ret),
+                        }
+                        made_progress = true;
+                        break 'call Ok(());
+                    }
                     let type_name = resolved.display();
                     self.mark_error_span(call.span);
                     break 'call Err(TypeError::UndefinedMethod {
@@ -10389,9 +10452,9 @@ impl<'a> InferCtx<'a> {
             Expr::MethodCall(receiver, method, args, call_span) => {
                 if let Some((variable_ty, _)) = self.env.lookup(&method.node).cloned() {
                     // Expansions of one template share their spans.
-                    let differs = self.method_variable_types.get(&method.span).is_some_and(|ty| *ty != variable_ty);
+                    let differs = self.method_variable_types.get(&method.span).is_some_and(|(ty, _)| *ty != variable_ty);
                     let variable_ty = if differs { self.fresh() } else { variable_ty };
-                    self.method_variable_types.insert(method.span, variable_ty);
+                    self.method_variable_types.insert(method.span, (variable_ty, args.len() + 1));
                 }
                 // Check if this is a qualified function call like "Panel.show(id)"
                 // where receiver is Record("Panel", [], _) and method is "show"
@@ -10688,6 +10751,7 @@ impl<'a> InferCtx<'a> {
                     named_args,
                     ret_ty: ret_ty.clone(),
                     span: Some(*call_span),
+                    method_span: Some(method.span),
                 });
 
                 Ok(ret_ty)

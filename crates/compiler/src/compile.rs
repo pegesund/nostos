@@ -22912,7 +22912,7 @@ return Err(CompileError::UnresolvedTraitMethod {
         let value = self.compile_expr_tail(&Expr::Var(method.clone()), false)?;
         let is_function = self.alloc_reg();
         let dst = self.alloc_reg();
-        self.chunk.emit(Instruction::IsFunction(is_function, value), line);
+        self.chunk.emit(Instruction::IsFunction(is_function, value, args.len() as u32), line);
         let to_value = self.chunk.emit(Instruction::JumpIfTrue(is_function, 0), line);
         let callee = Expr::Var(Ident { node: function.to_string(), span: method.span });
         match self.compile_call_skipping_variable(&callee, &[], args, is_tail, true) {

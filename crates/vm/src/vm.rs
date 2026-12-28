@@ -1537,8 +1537,15 @@ impl VM {
                 set_reg!(dst, Value::String(Rc::new(type_name)));
             }
 
-            Instruction::IsFunction(dst, src) => {
-                let is_function = matches!(reg!(src), Value::Closure(_) | Value::Function(_) | Value::NativeFunction(_));
+            Instruction::IsFunction(dst, src, argc) => {
+                let argc = argc as usize;
+                let accepts = |arity: usize| arity == argc || (argc == 1 && arity > 1);
+                let is_function = match reg!(src) {
+                    Value::Function(f) => accepts(f.arity),
+                    Value::Closure(c) => accepts(c.function.arity),
+                    Value::NativeFunction(_) => true,
+                    _ => false,
+                };
                 set_reg!(dst, Value::Bool(is_function));
             }
 

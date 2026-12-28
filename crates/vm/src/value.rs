@@ -2298,8 +2298,10 @@ pub enum Instruction {
     /// Get variant tag: dst = tagOf(value)
     /// Returns tag name for variants, empty string otherwise
     TagOf(Reg, Reg),
-    /// dst = whether src can be called
-    IsFunction(Reg, Reg),
+    /// dst = whether src can be called with the given number of arguments.
+    /// A single argument also satisfies a higher arity, since Call
+    /// auto-destructures a lone tuple argument into separate arguments.
+    IsFunction(Reg, Reg, u32),
     /// Reflect value to Json: dst = reflect(value)
     /// Converts any value to the Json sum type
     Reflect(Reg, Reg),
