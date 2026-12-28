@@ -17914,6 +17914,21 @@ main() = {
             .collect()
     }
 
+    /// `add` is a method of the trait `Num` too. These files have so many
+    /// expressions that there are as many type variables as in all traits.
+    #[test]
+    fn test_functions_named_like_trait_methods_among_many_expressions() {
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().unwrap();
+        for code in [
+            include_str!("../../../tests/functions/named_basic.nos"),
+            include_str!("../../../tests/functions/named_method_style.nos"),
+            include_str!("../../../tests/functions/default_nested.nos"),
+        ] {
+            assert_eq!(engine.check_module_compiles("", code), Ok(()), "{}", code);
+        }
+    }
+
     #[test]
     fn test_check_expr_types_describe_the_current_text() {
         // Issue #69, bug 12: inlay hints must come from an analysis of the
