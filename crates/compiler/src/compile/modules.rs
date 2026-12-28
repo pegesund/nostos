@@ -1079,17 +1079,6 @@ impl Compiler {
                 }
             }
 
-            // Update next_var to avoid collisions with type variables in registered functions
-            let max_var_in_functions = env.functions.values()
-                .filter_map(|ft| ft.max_var_id())
-                .filter(|&id| id != u32::MAX)
-                .max();
-            if let Some(max_id) = max_var_in_functions {
-                if env.next_var <= max_id {
-                    env.next_var = max_id.saturating_add(1);
-                }
-            }
-
             // Bind REPL local variables in the TypeEnv for HM inference
             // This allows expressions like `v * 2.0` to know that `v: testvec.Vec`
             // and dispatch correctly to scalar operations
@@ -1267,6 +1256,17 @@ impl Compiler {
                             });
                         }
                     }
+                }
+            }
+
+            // Update next_var to avoid collisions with type variables in registered functions
+            let max_var_in_functions = env.functions.values()
+                .filter_map(|ft| ft.max_var_id())
+                .filter(|&id| id != u32::MAX)
+                .max();
+            if let Some(max_id) = max_var_in_functions {
+                if env.next_var <= max_id {
+                    env.next_var = max_id.saturating_add(1);
                 }
             }
 

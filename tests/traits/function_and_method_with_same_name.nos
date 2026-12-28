@@ -1,0 +1,12 @@
+# expect: (6, Box{w: 6}, 6)
+# A function and a trait method may have the same name.
+
+trait Scalable
+    scale(self, k: Int) -> Self
+end
+type Box = { w: Int }
+Box: Scalable
+    scale(self, k: Int) -> Box = Box(self.w * k)
+end
+scale(x: Int, k: Int) = x * k
+main() = (scale(2, 3), Box(2).scale(3), 2.scale(3))

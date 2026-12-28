@@ -1,0 +1,13 @@
+# expect_error: type mismatch: expected `Int`, found `String`
+# The function goes before the trait method of the same name.
+
+trait Scalable
+    scale(self, k: Int) -> Self
+end
+type Box = { w: Int }
+Box: Scalable
+    scale(self, k: Int) -> Box = Box(self.w * k)
+end
+scale(x: Int, k: Int) = x * k
+word() -> String = "a"
+main() = scale(word(), 3)
