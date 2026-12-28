@@ -1,0 +1,11 @@
+pub trait Fmt
+    fmt(self, pre: String = ">") -> String
+end
+pub type A = { s: String }
+pub type B = { n: Int }
+A: Fmt
+    fmt(self, pre = ">") = pre ++ self.s
+end
+B: Fmt
+    fmt(self, pre = "#") = pre ++ show(self.n)
+end

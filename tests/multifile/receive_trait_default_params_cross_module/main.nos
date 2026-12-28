@@ -1,0 +1,13 @@
+# expect: ">x#7"
+use t.{Fmt, A, B}
+echoer(parent) = receive { m -> send(parent, m.fmt()) }
+main() = {
+    me = self()
+    w1 = spawn(() => echoer(me))
+    send(w1, A("x"))
+    r1 = receive { x -> x }
+    w2 = spawn(() => echoer(me))
+    send(w2, B(7))
+    r2 = receive { x -> x }
+    r1 ++ r2
+}

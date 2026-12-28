@@ -7323,17 +7323,21 @@ impl Compiler {
         let any = !impls.is_empty();
         for (type_name, trait_name) in impls {
             let impl_prefix = format!("{}.{}.{}/", type_name, trait_name, method_name);
+            // Reduced-arity default-filling wrappers, compiled next to the
+            // impl ("...fmt__dflt1/A"): alias them too, so a dynamic call
+            // that omits defaulted parameters still finds this impl.
+            let shim_prefix = format!("{}.{}.{}__dflt", type_name, trait_name, method_name);
             let found: Vec<(String, String)> = self.functions.keys()
-                .filter(|k| k.starts_with(&impl_prefix))
-                .map(|k| {
-                    let suffix = &k[impl_prefix.len()..];
+                .filter(|k| k.starts_with(&impl_prefix) || k.starts_with(&shim_prefix))
+                .filter_map(|k| {
+                    let suffix = k.split_once('/').map(|(_, s)| s)?;
                     let mut parts = Self::split_type_args(suffix);
                     if parts.is_empty() {
                         parts.push(type_name.clone());
                     } else {
                         parts[0] = type_name.clone();
                     }
-                    (k.clone(), format!("{}/{}", method_name, parts.join(",")))
+                    Some((k.clone(), format!("{}/{}", method_name, parts.join(","))))
                 })
                 .collect();
             for (impl_key, alias_key) in found {

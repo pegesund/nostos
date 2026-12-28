@@ -1,0 +1,25 @@
+# expect: ">x!7"
+# Runtime trait dispatch on a receive-bound value must also find impls
+# whose methods have DEFAULT parameters: dynamic calls match by exact
+# arity, so reduced-arity wrappers are compiled next to each impl.
+trait Fmt
+    fmt(self, pre: String = ">") -> String
+end
+type A = { s: String }
+type B = { n: Int }
+A: Fmt
+    fmt(self, pre = ">") = pre ++ self.s
+end
+B: Fmt
+    fmt(self, pre = ">") = pre ++ show(self.n)
+end
+echoer(parent) = receive { m -> send(parent, m.fmt()) }
+echoer2(parent) = receive { m -> send(parent, m.fmt("!")) }
+main() = {
+    me = self()
+    spawn(() => echoer(me)) |> (w => send(w, A("x")))
+    r1 = receive { x -> x }
+    spawn(() => echoer2(me)) |> (w => send(w, B(7)))
+    r2 = receive { x -> x }
+    r1 ++ r2
+}
