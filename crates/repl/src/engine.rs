@@ -16757,13 +16757,13 @@ mod check_module_tests {
 
     #[test]
     fn test_impossible_method_arity_on_untyped_receiver_is_marked_at_the_call() {
-        // Issue #69, bug 9: no `unwrapOr` takes one argument, so the editor
+        // Issue #69, bug 9: no `unwrapOr` takes only the receiver, so the editor
         // reports the call even though nothing calls `f`.
         let engine = ReplEngine::new(ReplConfig::default());
         let code = "f(o) = o.unwrapOr()\n\nmain() = 0\n";
         let diags = engine.check_module_diagnostics("", code);
         let start = code.find("o.unwrapOr()").unwrap();
-        assert!(diags.iter().any(|d| d.message.contains("expected 2, found 1")
+        assert!(diags.iter().any(|d| d.message.contains("expected 1, found 0")
                 && d.range.map(|r| r.0) == Some(start)),
             "diagnostics: {:?}", diags);
     }
@@ -16806,7 +16806,7 @@ mod check_module_tests {
         let code = "f(line) = line.split()\n\nmain() = f(\"a b\")\n";
         let diags = engine.check_module_diagnostics("", code);
         let start = code.find("line.split()").unwrap();
-        assert!(diags.iter().any(|d| d.message.contains("expected 2, found 1")
+        assert!(diags.iter().any(|d| d.message.contains("expected 1, found 0")
                 && d.range.map(|r| r.0) == Some(start)),
             "diagnostics: {:?}", diags);
     }

@@ -1,0 +1,6 @@
+# expect_error: Wrong number of arguments: expected 3, found 2
+# An ordinary call counts every argument.
+
+add3(a: Int, b: Int, c: Int) = a + b + c
+
+main() = add3(1, 2)

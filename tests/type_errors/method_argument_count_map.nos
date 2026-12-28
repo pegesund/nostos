@@ -1,0 +1,3 @@
+# expect_error: Wrong number of arguments for `insert`: expected 2, found 1
+
+main() = println(show(%{"a": 1}.insert("b")))

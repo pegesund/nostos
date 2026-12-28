@@ -1119,7 +1119,7 @@ impl Compiler {
                     // inference errors stay swallowed as possible false
                     // positives from specialized function types.
                     if def.name.node.contains('$')
-                        && matches!(e, nostos_types::TypeError::ArityMismatch { .. })
+                        && matches!(e, nostos_types::TypeError::ArityMismatch { .. } | nostos_types::TypeError::MethodArityMismatch { .. })
                     {
                         return (None, Some((def.name.node.clone(), e, ctx.last_error_span())));
                     }
