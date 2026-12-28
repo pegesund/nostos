@@ -7288,9 +7288,14 @@ impl Compiler {
     /// exact name.
     fn dynamic_variant_for_polymorphic_fn(&mut self, call_name: &str) -> Option<String> {
         let (base, sig) = call_name.split_once('/')?;
-        // Only when at least one argument type is genuinely unknown; known
-        // types go through ordinary monomorphization.
-        if !Self::split_type_args(sig).iter().any(|t| t == "_") {
+        // Only when at least one argument type is genuinely unknown ("_" or an
+        // unresolved type variable like "List[(Int, T)]" from a first-class
+        // reference whose type params never resolved); known types go through
+        // ordinary monomorphization.
+        if !Self::split_type_args(sig)
+            .iter()
+            .any(|t| t == "_" || !self.is_type_concrete(t))
+        {
             return None;
         }
         let base = base.to_string();
@@ -13774,6 +13779,31 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                                 } else {
                                     key.clone()
                                 }
+                            };
+                            // A polymorphic function referenced as a VALUE whose type
+                            // params never resolved (compose(st1, st3) called later
+                            // through a variable) would load the generic stub, whose
+                            // empty bytecode panics at call time. Compile the
+                            // runtime-dispatch dynamic variant and load that instead.
+                            let resolved_key = if resolved_key == key
+                                && key.contains('/')
+                                && self.functions.get(&key).is_none_or(|f| f.code.code.is_empty())
+                            {
+                                let sig = key.split_once('/').map(|(_, s)| s).unwrap_or("");
+                                let any_unresolved = Self::split_type_args(sig)
+                                    .iter()
+                                    .any(|t| t == "_" || !self.is_type_concrete(t));
+                                let generic_def = self.fn_asts.get(&key)
+                                    .or_else(|| self.fn_asts.get(fn_base))
+                                    .is_some_and(|d| !d.type_params.is_empty());
+                                if any_unresolved && generic_def {
+                                    self.dynamic_variant_for_polymorphic_fn(&key)
+                                        .unwrap_or(resolved_key)
+                                } else {
+                                    resolved_key
+                                }
+                            } else {
+                                resolved_key
                             };
                             let dst = self.alloc_reg();
                             let name_idx = self.chunk.add_constant(Value::String(Arc::new(resolved_key)));

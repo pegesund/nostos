@@ -1,0 +1,21 @@
+# expect: "0:4,1:5;0:a"
+# A bounded generic fn referenced as a VALUE whose type params never
+# resolve at the reference site (compose(st1, st3), called later through
+# a variable) used to load the generic stub and panic at call time with
+# "Function 'st3' failed to compile (empty bytecode)". The first-class
+# fallback now compiles the runtime-dispatch dynamic variant instead.
+st1[T](xs: List[T]) -> List[(T, Int)] = xs.zipWith(range(0, xs.length()), (x, i) => (x, i))
+st2[T](ps: List[(T, Int)]) -> List[(Int, T)] = ps.map(p => (p.1, p.0))
+st3[T: Show](ps: List[(Int, T)]) -> List[String] = ps.map(p => show(p.0) ++ ":" ++ show(p.1))
+
+compose(f, g) = (x) => g(f(x))
+
+idf[T](x: T) -> T = x
+
+main() = {
+    pipeline = compose(compose(st1, st2), st3)
+    a = pipeline([4, 5]).join(",")
+    short = compose(idf, st3)
+    b = short([(0, "a")]).join(",")
+    a ++ ";" ++ b
+}
