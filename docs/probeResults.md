@@ -2845,3 +2845,4 @@ Fixed by restructuring `type_body()` parser to require `|` prefix, fields, or mu
 | 1140 | Batch 404 CLEAN (~2 probes). String/char literal patterns incl. dyn arg, router-style list-of-strings patterns (nested literals + binders, 5 shapes) static + dyn | - | - | - | ~117,100 |
 | 1141 | Batch 405 CLEAN (~3 probes). spawn_monitor with user-typed throw: down-message tuple (ref, pid, reason) delivered, reason carries the shown exception value + stack trace, ref/pid match | - | - | - | ~117,400 |
 | 1142 | Batch 406 CLEAN (~3 probes). Templates/decorators: stacked (@timed @double composition order 22), decorated fn called with receive-bound arg, cross-module template import using ~fn.name and ~fn.body | - | - | - | ~117,700 |
+| 1143 | Batch 407 CLEAN (~2 probes). Two-phase templates: editing the template module in a cached project refreshes the expansion in dependent module; type error inside expansion reported with clear message | - | - | - | ~117,900 |
