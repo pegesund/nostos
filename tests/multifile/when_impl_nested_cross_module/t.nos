@@ -1,0 +1,11 @@
+pub trait Sized2
+    sizeOf(self) -> Int
+end
+pub type Wrap[T] = { v: T }
+Wrap: Sized2 when T: Sized2
+    sizeOf(self) = 1 + self.v.sizeOf()
+end
+pub type Unit2 = { x: Int }
+Unit2: Sized2
+    sizeOf(self) = 1
+end

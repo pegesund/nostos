@@ -1,0 +1,11 @@
+# expect: "3;3;1"
+# A conditional impl (Wrap: Sized2 when T: Sized2) used from ANOTHER module
+# must apply recursively: Wrap[Wrap[Unit2]] is Sized2 because Wrap[Unit2] is.
+# The flexible (module-qualified) impl matcher used to require equal arg
+# counts, so a generic impl never matched an instantiated type cross-module.
+use t.{Sized2, Wrap, Unit2}
+measure[T: Sized2](x: T) -> Int = x.sizeOf()
+main() = {
+    w = Wrap(Wrap(Unit2(5)))
+    show(w.sizeOf()) ++ ";" ++ show(measure(w)) ++ ";" ++ show(measure(Unit2(1)))
+}

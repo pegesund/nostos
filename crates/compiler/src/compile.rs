@@ -11352,6 +11352,25 @@ impl Compiler {
     }
 
     /// Check if a type implements a specific trait.
+    /// The when-clause constraints of the user impl `type_name: trait_name`,
+    /// tolerant of qualified/unqualified spellings on either side: the impl
+    /// may be stored under "t.Wrap" while a caller iterates "Wrap" (or the
+    /// other way round). Losing the constraints here would register a
+    /// conditional impl as unconditional.
+    pub(crate) fn impl_when_constraints(&self, type_name: &str, trait_name: &str) -> Vec<(String, Vec<String>)> {
+        if let Some(info) = self.trait_impls.get(&(type_name.to_string(), trait_name.to_string())) {
+            return info.constraints.clone();
+        }
+        let short = |n: &str| n.rsplit('.').next().unwrap_or(n).to_string();
+        let (sty, str_) = (short(type_name), short(trait_name));
+        for ((k_ty, k_tr), info) in &self.trait_impls {
+            if short(k_ty) == sty && short(k_tr) == str_ {
+                return info.constraints.clone();
+            }
+        }
+        Vec::new()
+    }
+
     fn type_implements_trait(&self, _type_name: &str, trait_name: &str) -> bool {
         self.find_implemented_trait(_type_name, trait_name).is_some()
     }

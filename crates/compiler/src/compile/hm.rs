@@ -229,10 +229,7 @@ impl Compiler {
                 };
                 for trait_name in traits {
                     if !builtin_traits.contains(&trait_name.as_str()) {
-                        let constraints = self.trait_impls
-                            .get(&(type_name.clone(), trait_name.clone()))
-                            .map(|i| i.constraints.clone())
-                            .unwrap_or_default();
+                        let constraints = self.impl_when_constraints(type_name, trait_name);
                         env.impls.push(nostos_types::TraitImpl {
                             trait_name: trait_name.clone(),
                             for_type: for_type.clone(),
@@ -2320,10 +2317,7 @@ impl Compiler {
             };
             for trait_name in traits {
                 if !builtin_traits.contains(&trait_name.as_str()) {
-                    let constraints = self.trait_impls
-                        .get(&(type_name.clone(), trait_name.clone()))
-                        .map(|i| i.constraints.clone())
-                        .unwrap_or_default();
+                    let constraints = self.impl_when_constraints(type_name, trait_name);
                     env.impls.push(nostos_types::TraitImpl {
                         trait_name: trait_name.clone(),
                         for_type: for_type.clone(),

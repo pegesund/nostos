@@ -1386,7 +1386,7 @@ impl Compiler {
                             env.impls.push(nostos_types::TraitImpl {
                                 trait_name: trait_name.clone(),
                                 for_type: for_type.clone(),
-                                constraints: vec![],
+                                constraints: self.impl_when_constraints(type_name, trait_name),
                             });
                         }
                     }

@@ -1770,18 +1770,26 @@ impl TypeEnv {
         }
         match (a, b) {
             (Type::Named { name: a_name, args: a_args }, Type::Named { name: b_name, args: b_args }) => {
-                // If args don't match in length, they're different
-                if a_args.len() != b_args.len() {
-                    return false;
-                }
                 // Extract unqualified names and compare
                 let a_short = a_name.rsplit('.').next().unwrap_or(a_name);
                 let b_short = b_name.rsplit('.').next().unwrap_or(b_name);
                 if a_short != b_short {
                     return false;
                 }
-                // Check args recursively
-                a_args.iter().zip(b_args.iter()).all(|(x, y)| self.types_match_flexible(x, y))
+                // Like types_match: an impl registered with no args (or with
+                // TypeParam args) is generic and covers every instantiation.
+                // Its when-bounds are checked by impl_bounds_satisfied.
+                if a_args.is_empty() != b_args.is_empty() {
+                    return true;
+                }
+                if a_args.len() != b_args.len() {
+                    return false;
+                }
+                // Check args recursively; TypeParams are wildcards
+                a_args.iter().zip(b_args.iter()).all(|(x, y)| {
+                    matches!(x, Type::TypeParam(_)) || matches!(y, Type::TypeParam(_))
+                        || self.types_match_flexible(x, y)
+                })
             }
             // For other type variants, use exact matching
             _ => false,

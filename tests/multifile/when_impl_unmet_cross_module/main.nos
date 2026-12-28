@@ -1,0 +1,9 @@
+# expect_error: does not implement Sized2
+# The when-bound must still be ENFORCED cross-module: String is not Sized2,
+# so Wrap[String] is not either. One registration path dropped the
+# when-constraints, which would have made the impl unconditional.
+use t.{Sized2, Wrap, Unit2}
+main() = {
+    w = Wrap(Wrap("oops"))
+    show(w.sizeOf())
+}
