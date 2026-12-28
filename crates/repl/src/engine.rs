@@ -11505,6 +11505,30 @@ mod tests {
         fs::remove_dir_all(&temp_dir).ok();
     }
 
+    /// A module in a subdirectory is named by its path, `lib.a.f(1)`. A field
+    /// of a local variable looks the same.
+    #[test]
+    fn test_dependency_on_a_module_in_a_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        std::fs::write(dir.path().join("lib/a.nos"), "pub f(n: Int) = n + 1\n").unwrap();
+        let main = "type Point = { a: Int }\n\nplus(n: Int, m: Int) = n + m\n\nmain() = lib.a.f(1)\nlocal(lib: Point) = lib.a.plus(1)\n";
+        std::fs::write(dir.path().join("main.nos"), main).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig { enable_jit: false, num_threads: 1 });
+        engine.load_stdlib().ok();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let deps = engine.call_graph.direct_dependencies("main.main");
+        assert!(deps.contains("lib.a.f"), "{:?}", deps);
+        let deps = engine.call_graph.direct_dependencies("main.local");
+        assert!(!deps.iter().any(|dep| dep.starts_with("lib.")), "{:?}", deps);
+
+        engine.recompile_module_with_content("lib.a", "pub g(n: Int) = n + 1\n").unwrap();
+        assert!(matches!(engine.get_compile_status("main.main"), Some(CompileStatus::Stale { .. })),
+            "{:?}", engine.get_compile_status("main.main"));
+        assert!(matches!(engine.get_compile_status("main.local"), Some(CompileStatus::Compiled)),
+            "{:?}", engine.get_compile_status("main.local"));
+    }
+
     #[test]
     fn test_qualified_call_dependency_propagation() {
         // Test that direct qualified calls (good.multiply()) track dependencies correctly
