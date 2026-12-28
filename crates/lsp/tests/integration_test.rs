@@ -4904,6 +4904,32 @@ fn test_lsp_autocomplete_nested_list_lambda() {
     assert!(has_list_method, "Nested list map should give List methods for lambda param");
 }
 
+/// An error of any kind stays when the file is opened and edited, also next
+/// to another one, and code without errors gets none.
+#[test]
+fn test_lsp_keeps_errors_that_the_compiler_reports() {
+    let start = "f() = [1].each(x => { break })\n";
+    let correct = "trait Loud\n  shout(self) -> Int\nend\nInt: Loud\n  shout(self) = self\nend\ng(rest) = rest[0].keys().first()\nh(x) = x.shout()\nmain() = h(1)\n";
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "keeps_errors", &[("main.nos", start)]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, start);
+    project.wait_for_errors("main.nos", "break");
+    // The marker shows which text the errors are for
+    project.client.did_change(&uri, &format!("{start}\ng() = nosuch\n"), 2);
+    project.wait_for_errors("main.nos", "nosuch");
+    project.client.did_change(&uri, &format!("{start}\ng() = nosuch2\n"), 3);
+    let both = loop {
+        let message = project.client.read_message().expect("no errors for the last text");
+        if message["method"] == "textDocument/publishDiagnostics" && message.to_string().contains("nosuch2") {
+            break message.to_string();
+        }
+    };
+    assert!(both.contains("break"), "{}", both);
+    project.client.did_change(&uri, correct, 4);
+    project.wait_for_errors("main.nos", "");
+    project.finish();
+}
+
 /// Test autocomplete for doubly nested lambda
 /// [[1,2]].map(inner => inner.map(x => x.)) should give Int methods for x
 #[test]

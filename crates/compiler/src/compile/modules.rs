@@ -7,25 +7,24 @@
 use super::*;
 
 impl Compiler {
+    /// Drop the type errors of monomorphized variants that were instantiated
+    /// with incomplete types, with variables like `?N` in the name. They arise
+    /// when a polymorphic function is monomorphized before all type variables
+    /// are resolved, and are no mistakes in the program.
+    pub fn drop_errors_of_incomplete_variants(errors: &mut Vec<(String, CompileError, String, Arc<String>)>) {
+        errors.retain(|(fn_name, error, _, _)| {
+            let is_incomplete = fn_name.contains('$') && fn_name.contains('?');
+            let is_mismatch = matches!(error, CompileError::TypeError { message, .. } if message.contains("type mismatch"));
+            !(is_incomplete && is_mismatch)
+        });
+    }
+
     /// Compile all pending functions.
     /// Returns (error, source_filename, source_code) on failure.
     pub fn compile_all(&mut self) -> Result<(), (CompileError, String, Arc<String>)> {
         self.more_errors.clear();
         let mut errors = self.compile_all_collecting_errors();
-        // Filter out false positive type errors from monomorphized variants that were
-        // instantiated with incomplete type information (type variables like ?N in the name).
-        // These arise when polymorphic functions are monomorphized before all type variables
-        // are resolved, leading to spurious StructuralMismatch errors.
-        errors.retain(|(fn_name, e, _, _)| {
-            if fn_name.contains('$') && fn_name.contains('?') {
-                if let CompileError::TypeError { message, .. } = e {
-                    if message.contains("type mismatch") {
-                        return false; // suppress
-                    }
-                }
-            }
-            true
-        });
+        Self::drop_errors_of_incomplete_variants(&mut errors);
         if errors.is_empty() {
             return Ok(());
         }
