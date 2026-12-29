@@ -2750,6 +2750,20 @@ fn report_errors(errors: &[nostos_syntax::SourceError], filename: &str, source: 
 }
 
 fn main() -> ExitCode {
+    // Compilation walks the AST recursively, so very deep expressions
+    // (thousands of chained terms) can exhaust the default 8 MiB main
+    // stack and abort. Run everything on a thread with a large stack;
+    // untouched pages cost nothing.
+    std::thread::Builder::new()
+        .name("nostos-main".to_string())
+        .stack_size(512 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("failed to spawn main thread")
+        .join()
+        .expect("main thread panicked")
+}
+
+fn real_main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {

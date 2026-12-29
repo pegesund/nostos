@@ -1123,6 +1123,11 @@ pub struct Compiler {
     locals: HashMap<String, LocalInfo>,
     /// Next available register
     next_reg: Reg,
+    /// High-water mark of next_reg for the current function. Register
+    /// recycling lowers next_reg when expression temps die, so the final
+    /// next_reg understates how many registers the code actually touches;
+    /// register_count must come from this mark.
+    max_reg: Reg,
     /// Set to true when register limit is exceeded (too many locals in a function)
     register_limit_exceeded: bool,
     /// Captured variables for the current closure: name -> capture index
@@ -1798,6 +1803,7 @@ impl Compiler {
             chunk: Chunk::new(),
             locals: HashMap::new(),
             next_reg: 0,
+            max_reg: 0,
             register_limit_exceeded: false,
             capture_indices: HashMap::new(),
             capture_cells: HashSet::new(),
@@ -2581,6 +2587,7 @@ impl Compiler {
             chunk: Chunk::new(),
             locals: HashMap::new(),
             next_reg: 0,
+            max_reg: 0,
             register_limit_exceeded: false,
             capture_indices: HashMap::new(),
             capture_cells: HashSet::new(),
@@ -12228,6 +12235,7 @@ impl Compiler {
         let locals = self.locals.clone();
         let outer_immutable_locals = self.outer_immutable_locals.clone();
         let next_reg = self.next_reg;
+        let max_reg = self.max_reg;
         let local_types = self.local_types.clone();
         let param_types = self.param_types.clone();
         let current_function_name = self.current_function_name.clone();
@@ -12252,6 +12260,7 @@ impl Compiler {
                 self.locals = locals;
                 self.outer_immutable_locals = outer_immutable_locals;
                 self.next_reg = next_reg;
+                self.max_reg = max_reg;
                 self.local_types = local_types;
                 self.param_types = param_types;
                 self.current_function_name = current_function_name;
@@ -12596,6 +12605,7 @@ impl Compiler {
         let saved_chunk = std::mem::take(&mut self.chunk);
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_next_reg = self.next_reg;
+        let saved_max_reg = self.max_reg;
         let saved_function_name = self.current_function_name.take();
         let saved_local_types = std::mem::take(&mut self.local_types);
 
@@ -12613,6 +12623,7 @@ impl Compiler {
             HashMap::new()
         };
         self.next_reg = 0;
+        self.max_reg = 0;
         self.register_limit_exceeded = false;
 
         // Use qualified name with type signature to support function overloading
@@ -12819,6 +12830,7 @@ impl Compiler {
 
         // Allocate registers for parameters (0..arity)
         self.next_reg = arity as Reg;
+        self.max_reg = self.next_reg;
 
         // Clear locals before analysis - this ensures we don't have stale entries from previous functions
         // that could interfere with mvar detection
@@ -12904,6 +12916,7 @@ impl Compiler {
                             self.locals = saved_locals;
                             self.local_types = saved_local_types;
                             self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                             self.current_function_name = saved_function_name;
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
@@ -12952,6 +12965,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                             self.locals = saved_locals;
                             self.local_types = saved_local_types;
                             self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                             self.current_function_name = saved_function_name;
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
@@ -13113,6 +13127,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                             self.locals = saved_locals;
                             self.local_types = saved_local_types;
                             self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                             self.current_function_name = saved_function_name;
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
@@ -13127,6 +13142,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                             self.locals = saved_locals;
                             self.local_types = saved_local_types;
                             self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                             self.current_function_name = saved_function_name;
                             self.param_types = saved_param_types;
                             self.current_fn_type_params = saved_fn_type_params;
@@ -13149,6 +13165,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                         self.locals = saved_locals;
                         self.local_types = saved_local_types;
                         self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                         self.current_function_name = saved_function_name;
                         self.param_types = saved_param_types;
                         self.current_fn_type_params = saved_fn_type_params;
@@ -13273,6 +13290,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                         self.locals = saved_locals;
                         self.local_types = saved_local_types;
                         self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                         self.current_function_name = saved_function_name;
                         self.param_types = saved_param_types;
                         self.current_fn_type_params = saved_fn_type_params;
@@ -13289,6 +13307,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                         self.locals = saved_locals;
                         self.local_types = saved_local_types;
                         self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                         self.current_function_name = saved_function_name;
                         self.param_types = saved_param_types;
                         self.current_fn_type_params = saved_fn_type_params;
@@ -13310,6 +13329,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                     self.locals = saved_locals;
                     self.local_types = saved_local_types;
                     self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                     self.current_function_name = saved_function_name;
                     self.param_types = saved_param_types;
                     self.current_fn_type_params = saved_fn_type_params;
@@ -13329,7 +13349,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
             self.chunk.emit(Instruction::Return(result_reg), body_line);
         }
 
-        self.chunk.register_count = self.next_reg as usize;
+        self.chunk.register_count = self.max_reg.max(self.next_reg) as usize;
 
         // Check if we exceeded the register limit during compilation
         if self.register_limit_exceeded {
@@ -13338,6 +13358,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
             self.locals = saved_locals;
             self.local_types = saved_local_types;
             self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
             self.current_function_name = saved_function_name;
             self.register_limit_exceeded = false;
             return Err(CompileError::DefinitionError {
@@ -13482,6 +13503,7 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
         self.locals = saved_locals;
         self.local_types = saved_local_types;
         self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
         self.current_function_name = saved_function_name;
         self.param_types = saved_param_types;
         self.current_fn_type_params = saved_fn_type_params;
@@ -19778,6 +19800,13 @@ return Err(CompileError::UnresolvedTraitMethod {
             _ => {}
         }
 
+        // Register recycling base: every register allocated at or above this
+        // mark belongs to this binop's subtree and is dead once the final
+        // instruction has read its operands. Without recycling, each term of
+        // a long operator chain held a register forever and ~150 chained
+        // terms exhausted the 255-register budget.
+        let temp_base = self.next_reg;
+
         // Constant folding: evaluate operations on literal operands at compile time
         if let Some(folded) = self.try_const_fold(op, left, right) {
             let dst = self.alloc_reg();
@@ -19869,7 +19898,14 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 // Compile as a function call to the trait method
                                 let left_reg = self.compile_expr_tail(left, false)?;
                                 let right_reg = self.compile_expr_tail(right, false)?;
-                                let dst = self.alloc_reg();
+                                // Recycle this subtree's operand temps (see temp_base above):
+                                // CallDirect copies args into the callee frame before writing dst.
+                                let dst = if left_reg >= temp_base || right_reg >= temp_base {
+                                    self.next_reg = temp_base + 1;
+                                    temp_base
+                                } else {
+                                    self.alloc_reg()
+                                };
 
                                 let func_idx = *self.function_indices.get(&resolved_method)
                                     .expect("Function should have been assigned an index");
@@ -20193,7 +20229,16 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         }
 
-        let dst = self.alloc_reg();
+        // If an operand lives in one of this subtree's temps, the lowest such
+        // slot becomes the result register and everything above it is freed
+        // (all instructions read their operands before writing dst, so
+        // dst == operand is safe; vm tests exercise Concat(2,2,0)).
+        let dst = if left_reg >= temp_base || right_reg >= temp_base {
+            self.next_reg = temp_base + 1;
+            temp_base
+        } else {
+            self.alloc_reg()
+        };
 
         let instr = match op {
             BinOp::Add => {
@@ -26971,6 +27016,7 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         }
         let saved_next_reg = self.next_reg;
+        let saved_max_reg = self.max_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
         let saved_capture_cells = std::mem::take(&mut self.capture_cells);
         let saved_local_types = std::mem::take(&mut self.local_types);
@@ -26987,12 +27033,14 @@ return Err(CompileError::UnresolvedTraitMethod {
         self.capture_cells = HashSet::new();
         self.local_types = HashMap::new();
         self.next_reg = 0;
+        self.max_reg = 0;
 
         let arity = params.len();
         let mut param_names = Vec::new();
 
         // Set next_reg to be after all parameters
         self.next_reg = arity as Reg;
+        self.max_reg = self.next_reg;
 
         // Allocate registers for parameters and handle pattern destructuring
         // Also add types to local_types from param_types
@@ -27061,6 +27109,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                 self.try_scopes = saved_try_scopes;
                 self.locals = saved_locals;
                 self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                 self.capture_indices = saved_capture_indices;
                 self.capture_cells = saved_capture_cells;
                 self.outer_immutable_locals = saved_outer_immutable;
@@ -27071,7 +27120,7 @@ return Err(CompileError::UnresolvedTraitMethod {
         };
         self.chunk.emit(Instruction::Return(result_reg), body_line);
 
-        self.chunk.register_count = self.next_reg as usize;
+        self.chunk.register_count = self.max_reg.max(self.next_reg) as usize;
 
         let lambda_chunk = std::mem::take(&mut self.chunk);
         let debug_symbols = std::mem::take(&mut self.current_fn_debug_symbols);
@@ -27082,6 +27131,7 @@ return Err(CompileError::UnresolvedTraitMethod {
         self.try_scopes = saved_try_scopes;
         self.locals = saved_locals;
         self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
         self.capture_indices = saved_capture_indices;
         self.capture_cells = saved_capture_cells;
         self.outer_immutable_locals = saved_outer_immutable;
@@ -30073,6 +30123,7 @@ scope_depth: self.block_depth,
             }
         }
         let saved_next_reg = self.next_reg;
+        let saved_max_reg = self.max_reg;
         let saved_capture_indices = std::mem::take(&mut self.capture_indices);
         let saved_capture_cells = std::mem::take(&mut self.capture_cells);
         let saved_local_types = std::mem::take(&mut self.local_types);
@@ -30088,6 +30139,7 @@ scope_depth: self.block_depth,
         self.capture_cells = HashSet::new();
         self.local_types = HashMap::new();
         self.next_reg = 0;
+        self.max_reg = 0;
         // Set to None - lambdas don't have a self-call target (they can't TailCallSelf)
 
         let arity = params.len();
@@ -30095,6 +30147,7 @@ scope_depth: self.block_depth,
 
         // Set next_reg to be after all parameters
         self.next_reg = arity as Reg;
+        self.max_reg = self.next_reg;
 
         // Allocate registers for parameters and handle pattern destructuring
         for (i, param) in params.iter().enumerate() {
@@ -30156,6 +30209,7 @@ scope_depth: self.block_depth,
                 self.try_scopes = saved_try_scopes;
                 self.locals = saved_locals;
                 self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
                 self.capture_indices = saved_capture_indices;
                 self.capture_cells = saved_capture_cells;
                 self.outer_immutable_locals = saved_outer_immutable;
@@ -30166,7 +30220,7 @@ scope_depth: self.block_depth,
         };
         self.chunk.emit(Instruction::Return(result_reg), body_line);
 
-        self.chunk.register_count = self.next_reg as usize;
+        self.chunk.register_count = self.max_reg.max(self.next_reg) as usize;
 
         let lambda_chunk = std::mem::take(&mut self.chunk);
 
@@ -30179,6 +30233,7 @@ scope_depth: self.block_depth,
         self.try_scopes = saved_try_scopes;
         self.locals = saved_locals;
         self.next_reg = saved_next_reg;
+        self.max_reg = saved_max_reg;
         self.capture_indices = saved_capture_indices;
         self.capture_cells = saved_capture_cells;
         self.outer_immutable_locals = saved_outer_immutable;
@@ -30674,6 +30729,9 @@ scope_depth: self.block_depth,
             return 254;
         }
         self.next_reg += 1;
+        if self.next_reg > self.max_reg {
+            self.max_reg = self.next_reg;
+        }
         reg
     }
 
