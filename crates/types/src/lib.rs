@@ -2480,4 +2480,26 @@ mod tests {
         let v2 = env.fresh_var();
         assert_ne!(v1, v2);
     }
+
+    #[test]
+    fn a_change_to_a_copy_leaves_the_functions_of_the_original() {
+        let returning = |ret| FunctionType {
+            type_params: vec![], params: vec![Type::Int], ret: Box::new(ret), required_params: None, var_bounds: vec![],
+        };
+        let mut original = TypeEnv::new();
+        original.insert_function("lib.f/Int".to_string(), returning(Type::Int));
+
+        let mut copy = original.clone();
+        copy.insert_function("lib.f/Int".to_string(), returning(Type::String));
+        copy.insert_function("lib.f/String".to_string(), returning(Type::Bool));
+        copy.index_function("f".to_string(), "lib.f/Int".to_string());
+        copy.index_function("f".to_string(), "lib.f/Int".to_string());
+
+        assert_eq!(*original.function("lib.f/Int").unwrap().ret, Type::Int);
+        assert_eq!(original.functions_by_base["lib.f"], ["lib.f/Int"]);
+        assert!(!original.functions_by_base.contains_key("f"));
+        assert_eq!(*copy.function("lib.f/Int").unwrap().ret, Type::String);
+        assert_eq!(copy.functions_by_base["lib.f"], ["lib.f/Int", "lib.f/String"]);
+        assert_eq!(copy.functions_by_base["f"], ["lib.f/Int"]);
+    }
 }

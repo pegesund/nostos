@@ -4230,3 +4230,32 @@ main() = 0
         assert!(Compiler::get_builtin_doc("Path.join").is_some(), "Path.join doc should exist");
         assert!(Compiler::get_builtin_doc("Regex.matches").is_some(), "Regex.matches doc should exist");
     }
+
+    /// The type of a function is looked up by its signature, which can be the
+    /// same text for different types in different modules.
+    #[test]
+    fn test_equal_signatures_in_different_modules() {
+        let source = "module First
+    pub type Box = Number(Int)
+    pub fill() -> Box = Number(1)
+    pub open(b: Box) -> Int = match b { Number(n) -> n }
+end
+
+module Second
+    pub type Box = Text(String)
+    pub fill() -> Box = Text(\"ab\")
+    pub open(b: Box) -> String = match b { Text(s) -> s }
+end
+
+main() = First.open(First.fill()) + Second.open(Second.fill()).length()";
+        assert_eq!(compile_and_run(source), Ok(Value::Int64(3)));
+        let mixed = source.replace("First.open(First.fill())", "First.open(Second.fill())");
+        assert!(compile_and_run(&mixed).is_err());
+        let (module, _) = parse(source);
+        let mut compiler = compile_module(&module.unwrap(), source).unwrap();
+        for name in ["First", "Second"] {
+            compiler.module_path = vec![name.to_string()];
+            let signature = compiler.signature_types().get("Box -> Int", None).unwrap();
+            assert_eq!(signature.params[0].display(), format!("{}.Box", name));
+        }
+    }
