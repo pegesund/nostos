@@ -1,0 +1,11 @@
+# expect: 3042
+# The valid version: both instantiations used correctly.
+type Tagged[T] = { tag: String, val: T }
+
+tagIt[T](t: String, v: T) -> Tagged[T] = Tagged(tag: t, val: v)
+
+main() = {
+    a = tagIt("num", 42)
+    b = tagIt("txt", "hei")
+    a.val + b.val.length() * 1000
+}

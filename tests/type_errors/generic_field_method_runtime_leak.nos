@@ -1,0 +1,12 @@
+# expect_error: has no method length
+# A method call on a generic record field (receiver type lands only in the
+# deferred HasField phase) used to fall through to runtime dispatch and
+# panic; it must fail to compile.
+type Tagged[T] = { tag: String, val: T }
+
+tagIt[T](t: String, v: T) -> Tagged[T] = Tagged(tag: t, val: v)
+
+main() = {
+    a = tagIt("num", 42)
+    a.val.length()
+}

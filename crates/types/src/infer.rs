@@ -4346,6 +4346,13 @@ impl<'a> InferCtx<'a> {
             self.deferred_has_field = still_deferred;
         } // end loop
 
+        // The HasField rechecks above may have resolved method-call receivers
+        // that check_pending_method_calls had to park on a Var (a.val.length()
+        // with a: Tagged[Int] - the field's type lands only here). Retry them
+        // now; without this the call silently fell through to runtime
+        // dispatch and panicked instead of failing to compile.
+        self.resolve_method_calls_unblocked_by_indexing()?;
+
         // Post-HasField: re-check deferred HasTrait constraints a third time.
         // The deferred_has_field loop above may have resolved type variables that
         // intermediate HasField results depend on. For example:
