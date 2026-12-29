@@ -1,0 +1,1 @@
+pub type Shape5 = Circle5(Int) | Square5(Int)

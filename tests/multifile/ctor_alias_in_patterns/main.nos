@@ -1,0 +1,9 @@
+# expect: 21
+use lib.{Shape5, Circle5 as C, Square5 as Sq}
+
+area(s: Shape5) = match s {
+    C(r) -> 3 * r * r
+    Sq(a) -> a * a
+}
+
+main() = area(C(2)) + area(Sq(3))

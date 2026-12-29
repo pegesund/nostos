@@ -356,6 +356,19 @@ impl Compiler {
                 }
             }
         }
+        // Import aliases (`use lib.{Circle5 as C}`) must resolve in PATTERN
+        // position too, not only in expressions: lookup_constructor resolves
+        // through env.type_aliases, so register capitalized import aliases
+        // (types and constructors) there as well.
+        for (local, qualified) in &self.imports {
+            if local != qualified
+                && local.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && local.rsplit('.').next() != qualified.rsplit('.').next()
+                && !env.type_aliases.contains_key(local)
+            {
+                env.add_type_alias(local.clone(), qualified.clone());
+            }
+        }
     }
 
     /// Parse comma-separated type arguments, handling nested brackets and parentheses.

@@ -503,6 +503,26 @@ impl Compiler {
             }
         }
 
+        // Import aliases are PER-MODULE state (`use lib.{Circle5 as C}`), so
+        // they can never live in the cached base env: register capitalized
+        // ones (types and constructors) here so pattern-position lookups
+        // (lookup_constructor) resolve them like expression positions do.
+        // Prefer the imports snapshot taken at the function's registration:
+        // late passes re-check with another module current.
+        let tryhm_base = self.qualify_name(&def.name.node);
+        let tryhm_imports = self.fn_asts_by_base.get(tryhm_base.as_str())
+            .and_then(|keys| keys.iter().next())
+            .and_then(|k| self.fn_ast_imports.get(k))
+            .unwrap_or(&self.imports);
+        for (local, qualified) in tryhm_imports {
+            if local != qualified
+                && local.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && local.rsplit('.').next() != qualified.rsplit('.').next()
+            {
+                env.add_type_alias(local.clone(), qualified.clone());
+            }
+        }
+
         // Register any type alias definitions that were added AFTER the cache was built.
         // This handles the case where stdlib is compiled first (building the cache), then
         // user type aliases are registered (e.g., `type Env = Map[String, Int]` in mymod),
@@ -2362,10 +2382,23 @@ impl Compiler {
         // Register type aliases from imports (e.g., "Option" -> "stdlib.list.Option")
         // This allows type annotations like "-> Option[Int]" to resolve correctly
         // Also handles constructor aliases (e.g., "JInt" -> "stdlib.json.Integer")
-        for (short_name, qualified_name) in &self.imports {
-            // Add alias if the qualified name is a known type or constructor
+        // self.imports is the CURRENT module's map; late passes re-check a
+        // function while another module (or none) is current, so prefer the
+        // imports snapshot taken when the function was registered.
+        let fn_base = qualified_name.split('/').next().unwrap_or(qualified_name);
+        let import_map = self.fn_asts_by_base.get(fn_base)
+            .and_then(|keys| keys.iter().next())
+            .and_then(|k| self.fn_ast_imports.get(k))
+            .unwrap_or(&self.imports);
+        for (short_name, qualified_name) in import_map {
+            // Add alias if the qualified name is a known type or constructor.
+            // known_constructors may key a ctor under its TYPE's module path
+            // ("lib.Shape5.Circle5") while the import maps to "lib.Circle5":
+            // any capitalized import names a type, constructor or constant,
+            // and registering the alias is harmless for constants.
             if self.types.contains_key(qualified_name) || self.type_alias_targets.contains_key(qualified_name)
-                || self.known_constructors.contains(qualified_name) {
+                || self.known_constructors.contains(qualified_name)
+                || qualified_name.rsplit('.').next().is_some_and(|last| last.chars().next().is_some_and(|c| c.is_ascii_uppercase())) {
                 env.add_type_alias(short_name.clone(), qualified_name.clone());
             }
         }
