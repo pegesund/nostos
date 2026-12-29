@@ -1,0 +1,5 @@
+pub type K7 = { id: Int }
+
+K7: Eq
+    eq(self, other) = true
+end

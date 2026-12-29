@@ -1,3 +1,3 @@
-# expect_error: does not implement Eq
+# expect_error: does not implement Hash
 # Lists are not hashable and cannot be Set elements
 main() = Set.fromList([[1, 2], [3, 4]])

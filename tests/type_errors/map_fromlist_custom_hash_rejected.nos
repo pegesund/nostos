@@ -1,0 +1,13 @@
+# expect_error: user-defined `Hash` impl
+# Map.fromList must enforce the same key contract as the %{} literal:
+# keys are hashed structurally, so a hand-written Hash impl is rejected.
+type K8 = { id: Int }
+
+K8: Hash
+    hash(self) = 1
+end
+
+main() = {
+    m = Map.fromList([(K8(id: 1), "x")])
+    m.size()
+}

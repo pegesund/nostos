@@ -382,7 +382,7 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "Regex.captures", signature: "String -> String -> Option[List[String]]", doc: "Get capture groups from first match" },
 
     // === Map Functions ===
-    BuiltinInfo { name: "Map.insert", signature: "Map k v -> k -> v -> Map k v", doc: "Insert key-value pair, returns new map" },
+    BuiltinInfo { name: "Map.insert", signature: "Hash k => Map k v -> k -> v -> Map k v", doc: "Insert key-value pair, returns new map" },
     BuiltinInfo { name: "Map.remove", signature: "Map k v -> k -> Map k v", doc: "Remove key from map, returns new map" },
     BuiltinInfo { name: "Map.get", signature: "Map k v -> k -> v", doc: "Get value for key, returns unit if not found" },
     BuiltinInfo { name: "Map.lookup", signature: "Map k v -> k -> Option v", doc: "Lookup key, returns Some(value) or None" },
@@ -398,10 +398,10 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "Map.intersection", signature: "Map k v -> Map k v -> Map k v", doc: "Intersection of two maps (keys in both)" },
     BuiltinInfo { name: "Map.difference", signature: "Map k v -> Map k v -> Map k v", doc: "Keys in first map but not second" },
     BuiltinInfo { name: "Map.toList", signature: "Map k v -> [(k, v)]", doc: "Convert map to list of key-value pairs" },
-    BuiltinInfo { name: "Map.fromList", signature: "[(k, v)] -> Map k v", doc: "Create map from list of key-value pairs" },
+    BuiltinInfo { name: "Map.fromList", signature: "Hash k => [(k, v)] -> Map k v", doc: "Create map from list of key-value pairs" },
 
     // === Set Functions ===
-    BuiltinInfo { name: "Set.insert", signature: "Set a -> a -> Set a", doc: "Insert element, returns new set" },
+    BuiltinInfo { name: "Set.insert", signature: "Hash a => Set a -> a -> Set a", doc: "Insert element, returns new set" },
     BuiltinInfo { name: "Set.remove", signature: "Set a -> a -> Set a", doc: "Remove element, returns new set" },
     BuiltinInfo { name: "Set.contains", signature: "Set a -> a -> Bool", doc: "Check if set contains element" },
     BuiltinInfo { name: "Set.size", signature: "Set a -> Int", doc: "Get number of elements in set" },
@@ -413,7 +413,7 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { name: "Set.symmetricDifference", signature: "Set a -> Set a -> Set a", doc: "Elements in either set but not both" },
     BuiltinInfo { name: "Set.isSubset", signature: "Set a -> Set a -> Bool", doc: "Check if first set is subset of second" },
     BuiltinInfo { name: "Set.isProperSubset", signature: "Set a -> Set a -> Bool", doc: "Check if first set is proper subset of second" },
-    BuiltinInfo { name: "Set.fromList", signature: "[a] -> Set a", doc: "Create set from list" },
+    BuiltinInfo { name: "Set.fromList", signature: "Hash a => [a] -> Set a", doc: "Create set from list" },
 
     // === PostgreSQL ===
     BuiltinInfo { name: "Pg.connect", signature: "String -> Int", doc: "Connect to PostgreSQL database, returns handle" },

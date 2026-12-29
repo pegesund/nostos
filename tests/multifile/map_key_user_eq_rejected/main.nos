@@ -1,0 +1,7 @@
+# expect_error: user-defined `Eq` impl
+use lib.{K7}
+
+main() = {
+    m = Map.fromList([(K7(id: 1), "x")])
+    m.size()
+}
