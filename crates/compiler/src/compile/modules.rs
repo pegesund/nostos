@@ -3662,7 +3662,7 @@ impl Compiler {
             // wrongly mark every sibling module as imported.
             let prefixes: std::collections::HashSet<String> = module.items.iter()
                 .filter_map(|item| match item {
-                    Item::Use(u) => Some(u.path.iter().map(|id| id.node.as_str()).collect::<Vec<_>>().join(".")),
+                    Item::Use(u) => Some(self.resolve_use_path(u)),
                     _ => None,
                 })
                 .collect();
@@ -3867,7 +3867,8 @@ impl Compiler {
 
         // Register nested module path as known
         let nested_path = self.module_path.join(".");
-        self.known_modules.insert(nested_path);
+        self.known_modules.insert(nested_path.clone());
+        self.local_modules.insert(nested_path);
 
         for inner_item in &module_def.items {
             if let Item::FnDef(fn_def) = inner_item {
@@ -4489,7 +4490,7 @@ impl Compiler {
             // wrongly mark every sibling module as imported.
             let prefixes: std::collections::HashSet<String> = module.items.iter()
                 .filter_map(|item| match item {
-                    Item::Use(u) => Some(u.path.iter().map(|id| id.node.as_str()).collect::<Vec<_>>().join(".")),
+                    Item::Use(u) => Some(self.resolve_use_path(u)),
                     _ => None,
                 })
                 .collect();

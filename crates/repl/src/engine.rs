@@ -6773,6 +6773,9 @@ impl ReplEngine {
                 self.clear_compile_status(&function);
             }
         }
+        for block in to_delete.iter().filter_map(|name| name.strip_prefix(MODULE_BLOCK)) {
+            self.compiler.remove_module_block(&format!("{}{}", prefix, block));
+        }
 
         // CRITICAL: Save old signatures BEFORE removing functions
         // This allows us to detect signature changes after recompilation

@@ -6844,9 +6844,12 @@ impl Compiler {
     /// Resolve a name with ambiguity checking.
     /// Returns the fully qualified name or an error if ambiguous.
     fn resolve_name_checked(&self, name: &str, _span: Span) -> Result<String, CompileError> {
-        // If the name already contains '.', it's already qualified
-        if name.contains('.') {
-            return Ok(name.to_string());
+        // A name with '.' is qualified, but `Sizes.Tall` can be of a module block here
+        if let Some((module, item)) = name.rsplit_once('.') {
+            return Ok(match self.find_local_module(module) {
+                Some(module) => format!("{}.{}", module, item),
+                None => name.to_string(),
+            });
         }
 
         // First check module-local declarations (these should NOT be shadowed by imports)
@@ -27860,6 +27863,26 @@ return Err(CompileError::UnresolvedTraitMethod {
         result
     }
 
+    /// The full name of the `module X ... end` that `path` means here. It is in the
+    /// current module or in a module around it, and the innermost one counts.
+    fn find_local_module(&self, path: &str) -> Option<String> {
+        (1..=self.module_path.len()).rev()
+            .map(|depth| format!("{}.{}", self.module_path[..depth].join("."), path))
+            .find(|candidate| self.local_modules.contains(candidate))
+    }
+
+    /// The full name of the module `name`. A name that functions start with (their
+    /// type) counts too, or one where `also` says so.
+    fn find_module(&self, name: &str, also: impl Fn(&str) -> bool) -> Option<String> {
+        self.find_local_module(name).or_else(|| {
+            let prefix = format!("{}.", name);
+            let is_known = self.known_modules.contains(name)
+                || self.function_prefixes.contains(&prefix)
+                || also(&prefix);
+            is_known.then(|| name.to_string())
+        })
+    }
+
     /// Extract a module path from an expression.
     /// Returns Some("module") or Some("outer.inner") if the expression is a module reference.
     /// Also returns Type.Trait prefixes for explicit trait method calls.
@@ -27869,53 +27892,18 @@ return Err(CompileError::UnresolvedTraitMethod {
                 // If the identifier is a local variable (parameter, let-binding, etc.),
                 // it is NOT a module reference, regardless of module names.
                 // Local variables shadow module names in UFCS dispatch.
-                if self.locals.contains_key(&ident.node) {
+                // So do the top-level bindings of the module.
+                if self.locals.contains_key(&ident.node)
+                    || self.top_level_bindings.contains_key(&self.qualify_name(&ident.node))
+                {
                     return None;
                 }
-                // Check if the identifier is a known module OR if there are functions/mvars with this prefix
-                // Use O(1) function_prefixes index instead of O(n) iteration
-                let prefix = format!("{}.", ident.node);
-                if self.known_modules.contains(&ident.node)
-                    || self.function_prefixes.contains(&prefix)
-                    || self.mvars.keys().any(|k| k.starts_with(&prefix)) {
-                    Some(ident.node.clone())
-                } else {
-                    // Also check if this is a sub-module relative to current module path
-                    // e.g., inside module Outer, "Inner" should resolve to "Outer.Inner"
-                    if !self.module_path.is_empty() {
-                        let qualified = format!("{}.{}", self.module_path.join("."), ident.node);
-                        let qprefix = format!("{}.", qualified);
-                        if self.known_modules.contains(&qualified)
-                            || self.function_prefixes.contains(&qprefix)
-                            || self.mvars.keys().any(|k| k.starts_with(&qprefix)) {
-                            return Some(qualified);
-                        }
-                    }
-                    None
-                }
+                self.find_module(&ident.node, |prefix| self.mvars.keys().any(|k| k.starts_with(prefix)))
             }
             // Handle empty Record expressions as module references (e.g., Math in Math.add)
             // or type references (e.g., Box in Box.Doubler.doubler)
             // The parser parses uppercase identifiers like `Math` as Record constructors
-            Expr::Record(type_name, fields, _) if fields.is_empty() => {
-                // Check if it's a known module OR if there are functions with this prefix
-                let prefix = format!("{}.", type_name.node);
-                if self.known_modules.contains(&type_name.node)
-                    || self.function_prefixes.contains(&prefix) {
-                    Some(type_name.node.clone())
-                } else {
-                    // Also check if this is a sub-module relative to current module path
-                    if !self.module_path.is_empty() {
-                        let qualified = format!("{}.{}", self.module_path.join("."), type_name.node);
-                        let qprefix = format!("{}.", qualified);
-                        if self.known_modules.contains(&qualified)
-                            || self.function_prefixes.contains(&qprefix) {
-                            return Some(qualified);
-                        }
-                    }
-                    None
-                }
-            }
+            Expr::Record(type_name, fields, _) if fields.is_empty() => self.find_module(&type_name.node, |_| false),
             Expr::FieldAccess(target, field, _) => {
                 // Check if we're building a nested module path like outer.inner
                 // or Type.Trait prefix like Box.Doubler
@@ -31986,6 +31974,7 @@ scope_depth: self.block_depth,
 
         // A directory is known as a module for as long as it has modules
         self.known_modules.retain(|m| !is_in(m, module) || below.iter().any(|b| m == b || is_in(m, b)));
+        self.local_modules.retain(|m| !is_in(m, module) || below.iter().any(|b| is_in(m, b)));
         if below.is_empty() {
             self.known_modules.remove(module);
         }
@@ -31998,6 +31987,19 @@ scope_depth: self.block_depth,
             self.known_modules.remove(directory);
             parent = directory;
         }
+        self.cached_hm_base_env = None;
+    }
+
+    /// Forget a `module X ... end` that is deleted from its file.
+    pub fn remove_module_block(&mut self, block: &str) {
+        let inside = format!("{}.", block);
+        let keep = |name: &String| name != block && !name.starts_with(&inside);
+        self.function_visibility.retain(|name, _| keep(name));
+        self.type_visibility.retain(|name, _| keep(name));
+        self.mvar_visibility.retain(|name, _| keep(name));
+        self.types.retain(|name, _| keep(name));
+        self.known_modules.retain(keep);
+        self.local_modules.retain(keep);
         self.cached_hm_base_env = None;
     }
 
@@ -35369,13 +35371,20 @@ impl Compiler {
         Ok(())
     }
 
-    /// Compile a use statement (import).
-    fn compile_use_stmt(&mut self, use_stmt: &UseStmt) -> Result<(), CompileError> {
-        // Build the module path from the use statement
-        let module_path: String = use_stmt.path.iter()
+    /// The full name of the module in a `use` statement. A `module X ... end` is
+    /// written as `X` in the module that has it, and in the modules inside that.
+    fn resolve_use_path(&self, use_stmt: &UseStmt) -> String {
+        let path = use_stmt.path.iter()
             .map(|ident| ident.node.as_str())
             .collect::<Vec<_>>()
             .join(".");
+        self.find_local_module(&path).unwrap_or(path)
+    }
+
+    /// Compile a use statement (import).
+    fn compile_use_stmt(&mut self, use_stmt: &UseStmt) -> Result<(), CompileError> {
+        // Build the module path from the use statement
+        let module_path = self.resolve_use_path(use_stmt);
 
         // Check that the module exists before proceeding
         if !self.known_modules.contains(&module_path) {
