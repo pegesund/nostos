@@ -1,0 +1,34 @@
+# expect: "box of 1, a fruit box, a fruit record, record of 1"
+# `Fruit` has no Label, but `Box[Fruit]` does. The caller of `inBox` decides.
+trait Label
+    label(self) -> String
+end
+
+type Fruit = Apple | Pear
+type Box[T] = Box(T)
+type Rec[T] = { value: T, n: Int }
+
+Int: Label
+    label(self) = show(self)
+end
+
+Box[T]: Label when T: Label
+    label(self) = match self { Box(x) -> "box of " ++ x.label() }
+end
+
+Box[Fruit]: Label
+    label(self) = "a fruit box"
+end
+
+Rec[T]: Label when T: Label
+    label(self) = "record of " ++ self.value.label()
+end
+
+Rec[Fruit]: Label
+    label(self) = "a fruit record"
+end
+
+inBox(x) = Box(x).label()
+both(x) = inBox(x) ++ ", " ++ inBox(Apple)
+
+main() = both(1) ++ ", " ++ label(Rec(value: Apple, n: 1)) ++ ", " ++ label(Rec(value: 1, n: 2))

@@ -1,0 +1,34 @@
+# expect: fruit crate, crate of int 1, crate of crate of int 2, fruit crate, crate of int 3, fruit crate!, crate of int 4!, fruit crate, crate of int 5, fruit crate, crate of int 6+crate of int 7
+# An impl for some type arguments goes before the generic impl, for these only.
+
+trait Label
+    label(self) -> String
+end
+
+Int: Label
+    label(self) = "int " ++ show(self)
+end
+
+type Crate[T] = Crate(T)
+type Fruit = Apple | Pear
+
+Crate[T]: Label when T: Label
+    label(self) = match self { Crate(x) -> "crate of " ++ x.label() }
+end
+
+Crate[Fruit]: Label
+    label(self) = "fruit crate"
+end
+
+twice(x) = x.label() ++ "!"
+bounded[T: Label](x: T) = x.label()
+annotated(crate: Crate[Fruit]) = crate.label()
+
+main() = [
+    Crate(Apple).label(), Crate(1).label(), Crate(Crate(2)).label(),
+    label(Crate(Pear)), label(Crate(3)),
+    twice(Crate(Apple)), twice(Crate(4)),
+    bounded(Crate(Pear)), bounded(Crate(5)),
+    annotated(Crate(Apple)),
+    [Crate(6), Crate(7)].map(c => c.label()).join("+")
+].join(", ")

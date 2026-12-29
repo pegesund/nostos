@@ -1,0 +1,24 @@
+# expect: crate of int;int
+
+# The impl can have names of its own for the type parameters, in any order.
+
+trait Label
+    label(self) -> String
+end
+
+type Crate[T] = Crate(T)
+type Two[A, B] = Two(A, B)
+
+Int: Label
+    label(self) = "int"
+end
+
+Crate[Q]: Label when Q: Label
+    label(self) = match self { Crate(x) -> "crate of " ++ x.label() }
+end
+
+Two[B, A]: Label when A: Label
+    label(self) = match self { Two(x, y) -> y.label() }
+end
+
+main() = Crate(1).label() ++ ";" ++ Two("no label", 1).label()

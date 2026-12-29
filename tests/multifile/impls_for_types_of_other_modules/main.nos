@@ -1,0 +1,9 @@
+# expect: fruit crate, crate of int, crate of str, crate of int, no crate
+use crates.*
+use fruits.*
+
+String: Label
+    label(self) = "str"
+end
+
+main() = [Crate(Apple).label(), Crate(1).label(), label(Crate("a")), numbered(1), Missing.label()].join(", ")

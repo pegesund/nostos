@@ -1,0 +1,23 @@
+# expect: "1=2, 3=4"
+# The bounds of an impl for maps are for the key and the value in their order.
+trait Desc
+    desc(self) -> String
+end
+
+type Box[T] = Box(T)
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+Map[Key, Item]: Desc when Item: Desc
+    desc(self) = self.toList().map(p => show(p.0) ++ "=" ++ p.1.desc()).join(";")
+end
+
+Box[T]: Desc when T: Desc
+    desc(self) = match self { Box(x) -> x.desc() }
+end
+
+describe[T: Desc](x: T) -> String = x.desc()
+
+main() = Box(%{1: 2}).desc() ++ ", " ++ describe(%{3: 4})

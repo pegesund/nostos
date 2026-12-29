@@ -1,0 +1,18 @@
+# expect: ["box int!", "fruit box!", "box fruit box!", "bag int!", "fruit bag!", "bag fruit bag!", "box int!", "fruit bag!", "fruit box!"]
+use shapes.*
+type Fruit = Apple | Pear
+type Box[T] = Box(T)
+Box[T]: Desc when T: Desc
+    name(self) = match self { Box(x) -> "box " ++ x.name() }
+end
+Box[Fruit]: Desc
+    name(self) = "fruit box"
+end
+Bag[T]: Desc when T: Desc
+    name(self) = match self { Bag(x) -> "bag " ++ x.name() }
+end
+Bag[Fruit]: Desc
+    name(self) = "fruit bag"
+end
+f(x) = x.loud()
+main() = [Box(1).loud(), Box(Apple).loud(), loud(Box(Box(Apple))), Bag(1).loud(), Bag(Apple).loud(), f(Bag(Bag(Pear))), f(Box(2)), f(Bag(Apple)), f(Box(Apple))]

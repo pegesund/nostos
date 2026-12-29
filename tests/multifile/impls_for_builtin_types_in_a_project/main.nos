@@ -1,0 +1,25 @@
+# expect: "list of 3, pair 3, set"
+# In a project these impls have a module, but the types that they are for do not.
+trait Desc
+    desc(self) -> String
+end
+
+List[Int]: Desc
+    desc(self) = "list of " ++ show(self.length())
+end
+
+(Int, Int): Desc
+    desc(self) = "pair " ++ show(self.0 + self.1)
+end
+
+Set[Item]: Desc when Item: Desc
+    desc(self) = "set"
+end
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+describe[T: Desc](x: T) -> String = x.desc()
+
+main() = [1, 2, 3].desc() ++ ", " ++ describe((1, 2)) ++ ", " ++ describe(#{1})

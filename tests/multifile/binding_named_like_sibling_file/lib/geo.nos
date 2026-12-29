@@ -1,0 +1,5 @@
+type Conf = { size: () -> Int }
+
+config = Conf(size: () => 5)
+
+pub size() = config.size()

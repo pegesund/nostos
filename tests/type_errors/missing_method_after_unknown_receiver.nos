@@ -1,0 +1,8 @@
+# expect_error: has no method nosuch
+# The type of x is not known, but the call on the list is wrong for every x.
+unused(x) = {
+    y = x.refresh()
+    [1, 2].nosuch()
+}
+
+main() = 1

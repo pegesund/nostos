@@ -1,0 +1,30 @@
+# expect: ["crate of int"];["fruit"];["crate of int"]
+
+# A trait method given as a function goes to the impl for the type arguments,
+# just as the call `c.label()` does.
+
+trait Label
+    label(self) -> String
+end
+
+type Fruit = Apple | Pear
+type Crate[T] = Crate(T)
+
+Int: Label
+    label(self) = "int"
+end
+
+Crate[Fruit]: Label
+    label(self) = "fruit"
+end
+
+Crate[T]: Label when T: Label
+    label(self) = match self { Crate(x) -> "crate of " ++ x.label() }
+end
+
+main() = {
+    a = [Crate(1)].map(label)
+    b = [Crate(Apple)].map(label)
+    c = [Crate(1)].map(c => c.label())
+    show(a) ++ ";" ++ show(b) ++ ";" ++ show(c)
+}

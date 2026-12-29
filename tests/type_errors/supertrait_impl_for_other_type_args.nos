@@ -1,0 +1,23 @@
+# expect_error: must implement supertrait `Label`
+
+trait Label
+    label(self) -> String
+    twice(self) -> String = self.label() ++ self.label()
+end
+
+type Fruit = Apple | Pear
+type Crate[T] = Crate(T)
+
+Crate[Fruit]: Label
+    label(self) = "fruit"
+end
+
+trait Fancy: Label
+    fancy(self) -> String
+end
+
+Crate[Int]: Fancy
+    fancy(self) = "fancy"
+end
+
+main() = Crate(1).fancy()

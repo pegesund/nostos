@@ -1,0 +1,9 @@
+type Point = { x: Int, y: Int }
+type Second = Named { k: Int, z: Int } | Nothing
+
+pub total() = {
+    p = Point(y: 4, x: 3)
+    p.x + p.y
+}
+
+pub named() = show(Named(z: 3, k: 4))

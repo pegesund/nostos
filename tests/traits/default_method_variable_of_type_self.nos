@@ -1,0 +1,30 @@
+# expect: "int! fruit! fruit box! box int! box fruit!"
+trait Desc
+    full(self) -> String
+    loud(self) -> String = {
+        me: Self = self
+        me.full() ++ "!"
+    }
+end
+
+type Fruit = Apple | Pear
+type Box[T] = Box(T)
+type Tin[T] = Tin(T)
+
+Int: Desc
+    full(self) = "int"
+end
+
+Fruit: Desc
+    full(self) = "fruit"
+end
+
+Box[Fruit]: Desc
+    full(self) = "fruit box"
+end
+
+Tin[T]: Desc when T: Desc
+    full(self) = match self { Tin(x) -> "box " ++ x.full() }
+end
+
+main() = [1.loud(), Apple.loud(), Box(Pear).loud(), Tin(1).loud(), Tin(Apple).loud()].join(" ")

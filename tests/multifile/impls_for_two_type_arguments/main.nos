@@ -1,0 +1,23 @@
+# expect: fruit crate, crate marked fragile, crate marked a+crate marked b
+# Two impls for different type arguments, and no generic one.
+
+trait Label
+    label(self) -> String
+end
+
+Int: Label
+    label(self) = "int " ++ show(self)
+end
+
+type Crate[T] = Crate(T)
+type Fruit = Apple | Pear
+
+Crate[Fruit]: Label
+    label(self) = "fruit crate"
+end
+
+Crate[String]: Label
+    label(self) = match self { Crate(s) -> "crate marked " ++ s }
+end
+
+main() = Crate(Apple).label() ++ ", " ++ label(Crate("fragile")) ++ ", " ++ [Crate("a"), Crate("b")].map(c => c.label()).join("+")

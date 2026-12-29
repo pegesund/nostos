@@ -1,0 +1,17 @@
+# expect: crate of int!;crate of int?;crate of int!
+
+trait Label
+    label(self, mark: String = "!") -> String
+end
+
+type Crate[T] = Crate(T)
+
+Int: Label
+    label(self, mark: String = "!") = "int" ++ mark
+end
+
+Crate[T]: Label when T: Label
+    label(self, mark: String = "!") = match self { Crate(x) -> "crate of " ++ x.label(mark) }
+end
+
+main() = label(Crate(1)) ++ ";" ++ label(Crate(1), "?") ++ ";" ++ Crate(1).label()

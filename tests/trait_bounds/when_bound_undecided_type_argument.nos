@@ -1,0 +1,24 @@
+# expect: "empty box int empty!"
+# Nothing decides what is in an empty box, so the bound cannot fail.
+trait Desc
+    name(self) -> String
+    loud(self) -> String = self.name() ++ "!"
+end
+
+type Box[T] = Box(T) | Empty
+
+Int: Desc
+    name(self) = "int"
+end
+
+Box[T]: Desc when T: Desc
+    name(self) = match self {
+        Box(x) -> "box " ++ x.name()
+        Empty -> "empty"
+    }
+end
+
+describe(x) = x.name()
+shout(x) = loud(x)
+
+main() = describe(Empty) ++ " " ++ describe(Box(1)) ++ " " ++ shout(Empty)

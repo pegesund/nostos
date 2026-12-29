@@ -1,0 +1,17 @@
+# expect_error: Crate[Int] does not implement Label
+
+trait Label
+    label(self) -> String
+    twice(self) -> String = self.label() ++ self.label()
+end
+
+type Fruit = Apple | Pear
+type Crate[T] = Crate(T)
+
+Crate[Fruit]: Label
+    label(self) = "fruit"
+end
+
+describe[T: Label](x: T) = "a label"
+
+main() = describe(Crate(1))

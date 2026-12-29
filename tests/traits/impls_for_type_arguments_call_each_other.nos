@@ -1,0 +1,26 @@
+# expect: "BoieBeio Boie So"
+# The methods of an impl call each other, both as methods and as functions, and a
+# type argument has an impl of its own without having the trait itself.
+trait Steps
+    even(self, n: Int) -> String
+    odd(self, n: Int) -> String
+end
+
+type Box[T] = Box(T)
+
+Int: Steps
+    even(self, n) = if n == 0 then "ie" else self.odd(n - 1)
+    odd(self, n) = if n == 0 then "io" else self.even(n - 1)
+end
+
+Box[T]: Steps when T: Steps
+    even(self, n: Int) = match self { Box(x) -> if n == 0 then "Be" ++ x.even(1) else self.odd(n - 1) }
+    odd(self, n: Int) = match self { Box(x) -> if n == 0 then "Bo" ++ x.odd(1) else odd(self, 0) ++ self.even(n - 1) }
+end
+
+Box[String]: Steps
+    even(self, n: Int) = if n == 0 then "Se" else self.odd(n - 1)
+    odd(self, n: Int) = if n == 0 then "So" else even(self, n - 1)
+end
+
+main() = Box(1).even(2) ++ " " ++ Box(1).odd(0) ++ " " ++ odd(Box("a"), 2)

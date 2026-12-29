@@ -1,0 +1,11 @@
+# expect: 12;12
+
+# The block `Sizes` is nearer than the file `Sizes.nos`.
+
+use Sizes.*
+
+module Sizes
+    pub width() = 12
+end
+
+main() = show(width()) ++ ";" ++ show(Sizes.width())

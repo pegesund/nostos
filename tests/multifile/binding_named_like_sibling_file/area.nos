@@ -1,0 +1,5 @@
+type Setup = { size: () -> Int }
+
+config = Setup(size: () => 7)
+
+pub areaSize() = config.size()

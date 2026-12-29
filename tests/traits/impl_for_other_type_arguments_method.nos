@@ -1,0 +1,19 @@
+# expect_error: Crate[Int] does not implement Label
+# The only impl is for crates of fruit.
+
+trait Label
+    label(self) -> String
+end
+
+Int: Label
+    label(self) = "int " ++ show(self)
+end
+
+type Crate[T] = Crate(T)
+type Fruit = Apple | Pear
+
+Crate[Fruit]: Label
+    label(self) = "fruit crate"
+end
+
+main() = Crate(1).label()
