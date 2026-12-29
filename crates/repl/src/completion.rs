@@ -193,4 +193,13 @@ mod tests {
         assert_eq!(member("\"${a} ${\"${ys.le"), Some(("ys", "le")));
         assert_eq!(member("\"å ${\"b\".le"), Some(("\"b\"", "le")));
     }
+
+    #[test]
+    fn every_keyword_is_one_to_the_lexer() {
+        for (keyword, _) in KEYWORDS {
+            let tokens: Vec<Token> = lex(keyword).map(|(token, _)| token).collect();
+            assert_eq!(tokens.len(), 1, "{}", keyword);
+            assert!(!matches!(tokens[0], Token::LowerIdent(_) | Token::UpperIdent(_)), "{}", keyword);
+        }
+    }
 }

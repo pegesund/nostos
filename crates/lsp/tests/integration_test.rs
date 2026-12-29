@@ -3180,7 +3180,7 @@ fn test_lsp_keyword_completions_if_while() {
     client.exit();
     cleanup_test_project(&project_path);
 
-    // Should include "if" and "in" keywords
+    // "in" is a name in the language, not a keyword
     let has_if = completions.iter().any(|c| c == "if");
     let has_in = completions.iter().any(|c| c == "in");
     assert!(
@@ -3189,8 +3189,8 @@ fn test_lsp_keyword_completions_if_while() {
         completions
     );
     assert!(
-        has_in,
-        "Expected 'in' keyword completion, got: {:?}",
+        !has_in,
+        "Expected no 'in' keyword completion, got: {:?}",
         completions
     );
 }
@@ -9149,6 +9149,29 @@ fn test_completion_looks_at_the_dot_before_the_name() {
     }
     for line in ["s.|", "\"abc\".|", "s.split(\",\")[0].|", "xs.map(x => s.|)", "1.show().|"] {
         assert!(at(line).iter().any(|label| label == "toUpper"), "{}: {:?}", line, at(line));
+    }
+    project.finish();
+}
+
+/// The words `with`, `and`, `or` and `in` are names in the language.
+#[test]
+fn test_completion_suggests_only_keywords_of_the_language() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_keywords", &[("main.nos", "main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    for (partial, keyword) in [("wi", None), ("an", None), ("o", None), ("i", Some("if")), ("whe", Some("when")), ("fin", Some("finally"))] {
+        let items = completions_at(&mut project, &format!("main() = {}|\n", partial));
+        let keywords: Vec<&Value> = items.iter().filter(|item| item["kind"] == 14).map(|item| &item["label"]).collect();
+        assert_eq!(keywords, keyword.map(|k| json!(k)).iter().collect::<Vec<_>>(), "{}", partial);
+        for (text, prefix) in [(partial.to_string(), ""), (format!("[1].map(x => {}", partial), "[1].map(x => ")] {
+            let result = project.client.send_request("workspace/executeCommand", json!({
+                "command": "nostos.replComplete", "arguments": [text, text.len()]
+            }))["result"].clone();
+            let items = result["completions"].as_array().unwrap_or_else(|| panic!("{}", result)).clone();
+            let keywords: Vec<&Value> = items.iter().filter(|item| item["kind"] == "keyword").map(|item| &item["label"]).collect();
+            assert_eq!(keywords, keyword.map(|k| json!(k)).iter().collect::<Vec<_>>(), "in the REPL, {}", text);
+            assert!(items.iter().all(|item| item["replaceStart"] == prefix.len()), "{:?}", items);
+        }
     }
     project.finish();
 }
