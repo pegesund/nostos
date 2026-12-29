@@ -2457,6 +2457,7 @@ dependencies = [
  "sha1",
  "sha2",
  "smallvec",
+ "stacker",
  "tempfile",
  "thirtyfour",
  "thiserror 2.0.17",
