@@ -1,0 +1,10 @@
+# expect_error: expected `Int`, found `String`
+# Assigning a String to an Int field must report the FIELD type as expected
+# and the value as found; it used to say the reverse.
+type R = { n: Int }
+
+main() = {
+    var r = R(n: 1)
+    r.n = "tekst"
+    r.n
+}

@@ -1,0 +1,9 @@
+# expect_error: expected `Int`, found `String`
+# Same direction for reactive field assignment.
+reactive R = { n: Int }
+
+main() = {
+    r = R(1)
+    r.n = "tekst"
+    r.n
+}

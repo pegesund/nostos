@@ -10652,7 +10652,15 @@ impl<'a> InferCtx<'a> {
                                 nostos_syntax::ast::AssignTarget::Field(obj, field) => {
                                     let obj_ty = self.infer_expr(obj)?;
                                     self.field_writes.push((obj_ty.clone(), field.node.clone(), Some(value_span)));
-                                    self.require_field_at(obj_ty, &field.node, expr_ty, Some(value_span));
+                                    // Route the value through a fresh var so the
+                                    // mismatch reads assignment-wise: the HasField
+                                    // constraint (pushed last, solved first) binds
+                                    // the var to the FIELD's declared type, and the
+                                    // Equal then reports expected <field type>,
+                                    // found <value type> - not the reverse.
+                                    let field_ty = self.fresh();
+                                    self.unify_at(field_ty.clone(), expr_ty, value_span);
+                                    self.require_field_at(obj_ty, &field.node, field_ty, Some(value_span));
                                 }
                                 nostos_syntax::ast::AssignTarget::Index(obj, idx) => {
                                     let obj_ty = self.infer_expr(obj)?;
