@@ -1,0 +1,18 @@
+# expect: 503
+# Each catch arm has its own exception type: a variant pattern in one
+# arm must not force a later bare binding to that type.
+type Ex6 = Num6(Int)
+
+pick(n: Int) -> Int = if n > 0 then throw(Num6(n)) else throw("neg")
+
+main() = {
+    a = try { pick(5) } catch {
+        Num6(n) -> n
+        _ -> 0 - 7
+    }
+    b = try { pick(0 - 1) } catch {
+        Num6(n) -> n
+        s -> s.length()
+    }
+    a * 100 + b
+}

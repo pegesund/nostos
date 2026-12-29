@@ -11161,14 +11161,16 @@ impl<'a> InferCtx<'a> {
             Expr::Try(body, catch_arms, finally, _) => {
                 let _body_ty = self.infer_expr(body)?;
 
-                // Exception type is a fresh variable since throw() can throw any type
-                let err_ty = self.fresh();
-
                 // try/catch is dynamically typed - branches can return different types
                 // (like Python). Do NOT unify try body with catch arm types.
+                // Each ARM also gets its own fresh exception type: throw() can
+                // throw any type, and runtime pattern tests route each value to
+                // the arm that matches it, so one arm's pattern (Num6(n)) must
+                // not force another arm's binding (s -> s.length()) to its type.
                 for arm in catch_arms {
+                    let arm_err_ty = self.fresh();
                     let catch_result_ty = self.fresh();
-                    self.infer_match_arm(arm, &err_ty, &catch_result_ty)?;
+                    self.infer_match_arm(arm, &arm_err_ty, &catch_result_ty)?;
                 }
 
                 if let Some(finally_expr) = finally {

@@ -442,6 +442,9 @@ pub enum CompileError {
     #[error("cannot resolve trait method `{method}` without type information")]
     UnresolvedTraitMethod { method: String, span: Span },
 
+    #[error("no implementation of trait `{trait_name}` provides `{method}`")]
+    TraitHasNoImpls { trait_name: String, method: String, span: Span },
+
     #[error("type `{type_name}` does not implement trait `{trait_name}`")]
     TraitBoundNotSatisfied { type_name: String, trait_name: String, span: Span },
 
@@ -616,6 +619,7 @@ impl CompileError {
             CompileError::TraitNotImplemented { span, .. } => *span,
             CompileError::ArityMismatch { span, .. } => *span,
             CompileError::UnresolvedTraitMethod { span, .. } => *span,
+            CompileError::TraitHasNoImpls { span, .. } => *span,
             CompileError::TraitBoundNotSatisfied { span, .. } => *span,
             CompileError::TypeError { span, .. } => *span,
             CompileError::ArgumentTypeMismatch { span, .. } => *span,
@@ -656,6 +660,7 @@ impl CompileError {
             | CompileError::TraitNotImplemented { span: s, .. }
             | CompileError::ArityMismatch { span: s, .. }
             | CompileError::UnresolvedTraitMethod { span: s, .. }
+            | CompileError::TraitHasNoImpls { span: s, .. }
             | CompileError::TraitBoundNotSatisfied { span: s, .. }
             | CompileError::TypeError { span: s, .. }
             | CompileError::ArgumentTypeMismatch { span: s, .. }
@@ -964,6 +969,12 @@ impl CompileError {
             CompileError::UnresolvedTraitMethod { method, .. } => {
                 SourceError::compile(
                     format!("cannot resolve trait method `{}` without type information", method),
+                    span,
+                )
+            }
+            CompileError::TraitHasNoImpls { trait_name, method, .. } => {
+                SourceError::compile(
+                    format!("no implementation of trait `{}` provides `{}`", trait_name, method),
                     span,
                 )
             }
@@ -12900,6 +12911,9 @@ impl Compiler {
                             self.current_fn_is_variant = saved_fn_is_variant;
                             return Ok(());
                         } else {
+if let Some(err) = self.trait_bound_violation_in_context(&method, span, true) {
+    return Err(err);
+}
 return Err(CompileError::UnresolvedTraitMethod { method, span });
                         }
                     }
@@ -12945,6 +12959,9 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                             self.current_fn_is_variant = saved_fn_is_variant;
                             return Ok(());
                         } else {
+if let Some(err) = self.trait_bound_violation_in_context(&method, span, true) {
+    return Err(err);
+}
 return Err(CompileError::UnresolvedTraitMethod { method, span });
                         }
                     }
@@ -13119,6 +13136,9 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                             self.current_fn_mvar_writes = saved_mvar_writes;
                             self.current_fn_calls = saved_fn_calls;
                             self.current_fn_has_blocking = saved_has_blocking;
+if let Some(err) = self.trait_bound_violation_in_context(&method, span, true) {
+    return Err(err);
+}
 return Err(CompileError::UnresolvedTraitMethod { method, span });
                         }
                     }
@@ -13278,6 +13298,9 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                         self.current_fn_mvar_writes = saved_mvar_writes;
                         self.current_fn_calls = saved_fn_calls;
                         self.current_fn_has_blocking = saved_has_blocking;
+if let Some(err) = self.trait_bound_violation_in_context(&method, span, true) {
+    return Err(err);
+}
 return Err(CompileError::UnresolvedTraitMethod { method, span });
                     }
                 }
@@ -14281,7 +14304,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                             || !self.current_fn_type_params.is_empty()
                             || !self.current_type_bindings.is_empty()
                         {
-if let Some(err) = self.trait_bound_violation_in_context(&name, ident.span) {
+if let Some(err) = self.trait_bound_violation_in_context(&name, ident.span, false) {
                                 return Err(err);
                             }
 return Err(CompileError::UnresolvedTraitMethod {
@@ -17659,7 +17682,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                             &type_name
                         };
                         if !self.is_type_concrete(base_type) {
-if let Some(err) = self.trait_bound_violation_in_context(&method.node, method.span) {
+if let Some(err) = self.trait_bound_violation_in_context(&method.node, method.span, false) {
                                 return Err(err);
                             }
 return Err(CompileError::UnresolvedTraitMethod {
@@ -29044,7 +29067,7 @@ scope_depth: self.block_depth,
     /// does not implement it, the real mistake is the unsatisfied bound.
     /// Gives "P does not implement Scale" instead of "cannot resolve trait
     /// method `scale` without type information".
-    fn trait_bound_violation_in_context(&self, method: &str, span: Span) -> Option<CompileError> {
+    fn trait_bound_violation_in_context(&self, method: &str, span: Span, no_impl_fallback: bool) -> Option<CompileError> {
         let declaring: Vec<&String> = self.trait_defs.iter()
             .filter(|(_, td)| td.methods.iter().any(|m| m.name == method))
             .map(|(name, _)| name)
@@ -29077,6 +29100,21 @@ scope_depth: self.block_depth,
                     span,
                 });
             }
+        }
+        // When the single declaring USER trait has NO implementation anywhere,
+        // the call can never dispatch, whatever the receiver turns out to be:
+        // say that instead of "without type information". Only at raise sites
+        // where deferral has already failed (no_impl_fallback): a deferrable
+        // generic context must keep deferring so monomorphization can report
+        // the precise receiver type.
+        if no_impl_fallback && !self.trait_impls.keys().any(|(_, tr)| {
+            tr == *trait_name || tr.rsplit('.').next() == Some(short_tr)
+        }) {
+            return Some(CompileError::TraitHasNoImpls {
+                trait_name: short_tr.to_string(),
+                method: method.to_string(),
+                span,
+            });
         }
         None
     }

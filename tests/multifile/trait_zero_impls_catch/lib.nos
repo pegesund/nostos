@@ -1,0 +1,7 @@
+pub trait Tag7
+    tag7(self) -> String
+end
+
+pub type E8 = Mk8(Int)
+
+pub boom8() -> Int = throw(Mk8(1))

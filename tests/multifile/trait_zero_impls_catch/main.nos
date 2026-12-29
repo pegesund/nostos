@@ -1,0 +1,4 @@
+# expect_error: no implementation of trait `Tag7` provides `tag7`
+use lib.*
+
+main() = try { boom8() } catch { e -> e.tag7() }
