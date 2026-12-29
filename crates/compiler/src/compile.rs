@@ -19524,14 +19524,29 @@ return Err(CompileError::UnresolvedTraitMethod {
         Ok(dst)
     }
 
+    /// A new register with the value of `reg`.
+    fn copy_register(&mut self, reg: Reg) -> Reg {
+        let copy = self.alloc_reg();
+        self.chunk.emit(Instruction::Move(copy, reg), 0);
+        copy
+    }
+
     /// Compile a for loop.
     fn compile_for(&mut self, var: &Ident, start: &Expr, end: &Expr, body: &Expr) -> Result<Reg, CompileError> {
         let dst = self.alloc_reg();
         self.chunk.emit(Instruction::LoadUnit(dst), 0);
 
         // Compile start and end values
-        let counter_reg = self.compile_expr_tail(start, false)?;
-        let end_reg = self.compile_expr_tail(end, false)?;
+        // For a local variable, compile_expr_tail gives the register of the variable
+        // itself. The loop changes its counter, and the body can change a `var`.
+        let mut counter_reg = self.compile_expr_tail(start, false)?;
+        if self.locals.values().any(|local| local.reg == counter_reg) {
+            counter_reg = self.copy_register(counter_reg);
+        }
+        let mut end_reg = self.compile_expr_tail(end, false)?;
+        if self.locals.values().any(|local| local.reg == end_reg && local.mutable) {
+            end_reg = self.copy_register(end_reg);
+        }
 
         // Bind loop variable to counter register (for loop counter is always int)
         let saved_var = self.locals.get(&var.node).cloned();
