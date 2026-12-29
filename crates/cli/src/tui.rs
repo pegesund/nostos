@@ -8,7 +8,7 @@ use cursive::view::Resizable;
 use cursive::utils::markup::StyledString;
 use cursive::event::{Event, EventResult, EventTrigger, Key};
 use nostos_repl::{ReplEngine, ReplConfig, BrowserItem, FileChildKind, CompileStatus, SearchResult, PanelInfo, NostletInfo};
-use nostos_repl::completion::NameAtCursor;
+use nostos_repl::completion::{NameAtCursor, KEYWORDS};
 use nostos_repl::inference;
 use crate::server::{ServerCommand, ServerResponse, ServerError, CompletionItem, start_server};
 use nostos_vm::PanelCommand;
@@ -1098,15 +1098,7 @@ fn get_identifier_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, partia
     let mut items = Vec::new();
     let partial_lower = partial.to_lowercase();
 
-    // Keywords (no type info or docs for these)
-    let keywords = [
-        "if", "then", "else", "match", "with", "end", "type", "trait",
-        "use", "var", "mvar", "while", "for", "true", "false", "and",
-        "or", "not", "in", "do", "return", "break", "continue", "spawn",
-        "receive", "after", "try", "catch", "finally", "pub", "println",
-    ];
-
-    for kw in &keywords {
+    for (kw, _) in KEYWORDS {
         if kw.starts_with(&partial_lower) {
             completions.push(kw.to_string());
             items.push(CompletionItem {

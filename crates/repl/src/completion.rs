@@ -4,6 +4,41 @@
 use nostos_syntax::lexer::{interpolation_end, lex};
 use nostos_syntax::Token;
 
+/// The keywords to suggest, each with a description.
+pub const KEYWORDS: &[(&str, &str)] = &[
+    ("if", "Conditional expression"),
+    ("then", "Then branch of conditional"),
+    ("else", "Else branch of conditional"),
+    ("match", "Pattern matching expression"),
+    ("when", "Condition of a match arm or an implementation"),
+    ("end", "End of block"),
+    ("type", "Type definition"),
+    ("trait", "Trait definition"),
+    ("reactive", "Reactive type definition"),
+    ("module", "Module definition"),
+    ("use", "Import module"),
+    ("pub", "Public definition"),
+    ("const", "Compile-time constant"),
+    ("var", "Mutable variable"),
+    ("mvar", "Module-level mutable variable"),
+    ("while", "While loop"),
+    ("for", "For loop"),
+    ("to", "End of the range of a for loop"),
+    ("break", "Break from loop"),
+    ("continue", "Continue to next iteration"),
+    ("return", "Return from function"),
+    ("do", "Do expression"),
+    ("try", "Handle exceptions"),
+    ("catch", "Handlers of a try expression"),
+    ("finally", "Code that runs after a try expression"),
+    ("spawn", "Start a process"),
+    ("receive", "Wait for a message"),
+    ("after", "Timeout of a receive expression"),
+    ("true", "Boolean true"),
+    ("false", "Boolean false"),
+    ("not", "Logical not"),
+];
+
 /// The name that is being written at a cursor. All offsets are in the text.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NameAtCursor {

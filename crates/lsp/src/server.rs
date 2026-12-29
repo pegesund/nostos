@@ -8,7 +8,7 @@ use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{CheckedTypes, ReplEngine, ReplConfig};
-use nostos_repl::completion::NameAtCursor;
+use nostos_repl::completion::{NameAtCursor, KEYWORDS};
 use nostos_repl::inference;
 use crate::references::Target;
 use crate::symbols::{Library, Project, SourceFile, Symbol};
@@ -2083,11 +2083,6 @@ impl LanguageServer for NostosLanguageServer {
         let position = params.text_document_position.position;
 
         debug!("Completion request at {:?}", position);
-
-        // Return immediately if engine isn't ready — don't block the completion popup
-        if self.engine.lock().unwrap().is_none() {
-            return Ok(None);
-        }
 
         // Get document content
         let content = match self.documents.get(uri) {
@@ -4401,34 +4396,7 @@ impl NostosLanguageServer {
         let partial_lower = partial.to_lowercase();
 
         // Add keywords first (always available, even without engine)
-        let keywords = [
-            ("if", "Conditional expression"),
-            ("then", "Then branch of conditional"),
-            ("else", "Else branch of conditional"),
-            ("match", "Pattern matching expression"),
-            ("with", "Match arm separator"),
-            ("end", "End of block"),
-            ("type", "Type definition"),
-            ("trait", "Trait definition"),
-            ("reactive", "Reactive type definition"),
-            ("use", "Import module"),
-            ("var", "Mutable variable"),
-            ("mvar", "Module-level mutable variable"),
-            ("while", "While loop"),
-            ("for", "For loop"),
-            ("true", "Boolean true"),
-            ("false", "Boolean false"),
-            ("and", "Logical and"),
-            ("or", "Logical or"),
-            ("not", "Logical not"),
-            ("in", "In expression (for loops)"),
-            ("do", "Do expression"),
-            ("return", "Return from function"),
-            ("break", "Break from loop"),
-            ("continue", "Continue to next iteration"),
-        ];
-
-        for (kw, doc) in keywords {
+        for (kw, doc) in KEYWORDS {
             if partial.is_empty() || kw.starts_with(&partial_lower) {
                 items.push(CompletionItem {
                     label: kw.to_string(),
@@ -4907,12 +4875,7 @@ impl NostosLanguageServer {
             trace!("REPL identifier completion: partial='{}'", partial);
 
             // Add keywords
-            let keywords = [
-                ("if", "Conditional"), ("then", "Then branch"), ("else", "Else branch"),
-                ("match", "Pattern matching"), ("type", "Type definition"), ("true", "Boolean"),
-                ("false", "Boolean"), ("and", "Logical and"), ("or", "Logical or"),
-            ];
-            for (kw, doc) in keywords {
+            for (kw, doc) in KEYWORDS {
                 if partial.is_empty() || kw.starts_with(&partial_lower) {
                     items.push(serde_json::json!({
                         "label": kw,
