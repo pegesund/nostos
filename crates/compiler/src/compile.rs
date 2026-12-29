@@ -1179,6 +1179,12 @@ pub struct Compiler {
     external_trait_reqs: HashMap<String, TraitInfo>,
     /// Types to their implemented traits: type_name -> [trait_name, ...]
     type_traits: HashMap<String, Vec<String>>,
+    /// The (type, trait) pairs in `type_traits` that are there only because of
+    /// impls for some type arguments: ("Box", "Show") after `Box[Int]: Show`.
+    partial_type_traits: HashSet<(String, String)>,
+    /// The keys in `trait_method_ufcs_signatures` that an impl has registered,
+    /// by the (type, trait) of the impl. Impls for one type share some of them.
+    impl_signatures: HashMap<(String, String), HashSet<String>>,
     /// Local variable type tracking: variable name -> concrete Type
     local_types: HashMap<String, nostos_types::Type>,
     /// Parameter types for specialized function variants (for monomorphization)
@@ -1822,6 +1828,8 @@ impl Compiler {
             pending_trait_completeness: HashMap::new(),
             external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),
+            partial_type_traits: HashSet::new(),
+            impl_signatures: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
             fn_asts: HashMap::new(),
@@ -2605,6 +2613,8 @@ impl Compiler {
             pending_trait_completeness: HashMap::new(),
             external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),
+            partial_type_traits: HashSet::new(),
+            impl_signatures: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
             fn_asts: HashMap::new(),
@@ -8836,6 +8846,16 @@ impl Compiler {
             .or_else(|| self.types.get(name))
     }
 
+    /// Whether `name` is a type in the current module, and not a type parameter.
+    fn names_a_type(&self, name: &str) -> bool {
+        name.contains('.')
+            || self.is_builtin_type_name(name)
+            || self.visible_type(name).is_some()
+            || self.imports.contains_key(name)
+            || self.type_alias_targets.contains_key(name)
+            || self.type_alias_targets.contains_key(&self.qualify_name(name))
+    }
+
     /// Give each type parameter with a longer name a letter of its own, which
     /// neither a one-letter name in `names` nor a type uses.
     fn add_type_param_letters(&self, letters: &mut HashMap<String, String>, names: &[String]) {
@@ -11648,8 +11668,23 @@ impl Compiler {
         Vec::new()
     }
 
-    fn type_implements_trait(&self, _type_name: &str, trait_name: &str) -> bool {
-        self.find_implemented_trait(_type_name, trait_name).is_some()
+    /// A trait that the compiler knows itself, also when the program declares it again.
+    pub(crate) fn is_builtin_trait(trait_name: &str) -> bool {
+        matches!(trait_name.rsplit('.').next(), Some("Eq" | "Ord" | "Num" | "Show" | "Hash" | "Copy" | "Concat"))
+            || trait_name.starts_with("HasMethod(")
+    }
+
+    fn type_implements_trait(&self, type_name: &str, trait_name: &str) -> bool {
+        let Some(found) = self.find_implemented_trait(type_name, trait_name) else { return false };
+        if !type_name.contains('[') || !self.is_type_concrete(type_name) || Self::is_builtin_trait(&found) {
+            return true;
+        }
+        // The impl can be for other type arguments, or have bounds for them.
+        let ty = self.type_name_to_type(type_name);
+        match &self.cached_hm_base_env {
+            Some(env) => env.implements(&ty, &found),
+            None => self.build_hm_base_env().implements(&ty, &found),
+        }
     }
 
     /// Check if a type implements a trait, considering supertrait relationships.
@@ -13771,10 +13806,17 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                     let prefix = format!("{}/", resolved);
 
                     // When there are multiple overloads, use HM-inferred type to select the right one
+                    // The names "label/Crate" can also be aliases for dispatch at
+                    // runtime, where the type arguments are not known. With the
+                    // type known here, the impl is found below.
+                    let is_method_of_known_type = !self.fn_asts_by_base.contains_key(&resolved)
+                        && self.is_known_trait_method(name)
+                        && matches!(self.inferred_expr_types.get(&ident.span), Some(nostos_types::Type::Function(ft))
+                            if ft.params.first().is_some_and(|receiver| receiver.is_concrete()));
                     let func_key = {
                         // Collect all matching overload keys
                         let matching_keys: Vec<String> = self.functions.keys()
-                            .filter(|k| k.starts_with(&prefix))
+                            .filter(|k| k.starts_with(&prefix) && !is_method_of_known_type)
                             .cloned()
                             .collect();
 
@@ -14217,6 +14259,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                                 .map(|t| Some(t.display()))
                                                 .collect();
                                             let mut call_name = self.resolve_function_call(&trait_fn, &arg_types)
+                                                .or_else(|| self.find_generic_impl_method(&trait_fn, ft.params.len()))
                                                 .unwrap_or(trait_fn);
                                             // Cross-module the overload resolution can miss
                                             // (module-qualified arg types vs unqualified
@@ -17711,7 +17754,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     }
                                 })
                                 .map(|k| (*k).clone());
-                            if let Some(found) = any_arity_match {
+                            if let Some(found) = self.find_generic_impl_method(&qualified_method, arity).or(any_arity_match) {
                                 found
                             } else {
                                 // Last resort: all wildcards
@@ -17720,134 +17763,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                             }
                         };
 
-                        // A generic impl's method is a polymorphic stub: calling
-                        // it directly would hit empty bytecode. With a concrete
-                        // receiver, compile the monomorphized variant instead.
-                        // polymorphic_fns is populated lazily when the stub's own
-                        // compile fails, so a FORWARD reference (fb calling fc
-                        // before fc compiled) must also look at the target's AST:
-                        // a bounded generic impl method (type params) is a stub
-                        // in its generic form regardless of compile order.
-                        let call_name = if self.polymorphic_fns.contains(&qualified_method)
-                            || self.polymorphic_fns.contains(&call_name)
-                            || self.fn_asts.get(&call_name)
-                                .is_some_and(|fd| !fd.type_params.is_empty())
-                        {
-                            let mono_args: Vec<String> = arg_types.iter()
-                                .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
-                                .collect();
-                            // Named args are positional in arg_types (receiver
-                            // first, then call order): reorder them to the
-                            // overload's parameter positions, with "_" for
-                            // defaulted params, so the monomorphized variant is
-                            // not inferred with a named arg's type in the wrong
-                            // parameter slot. The SAME padding is needed when
-                            // defaults leave the call shorter than the parameter
-                            // list even with no named args (w.pretty() on a
-                            // 2-param impl method): a mono_args of the caller's
-                            // arity monomorphizes nothing and the polymorphic
-                            // stub is called at runtime (empty bytecode panic).
-                            let mono_key_probe = if self.fn_asts.contains_key(&qualified_method) {
-                                qualified_method.as_str()
-                            } else {
-                                call_name.as_str()
-                            };
-                            let pnames_for_mono = self.get_param_names_for_key(mono_key_probe);
-                            let needs_placement = !named_names_method.is_empty()
-                                || (!pnames_for_mono.is_empty() && mono_args.len() < pnames_for_mono.len());
-                            let mono_args: Vec<String> = if needs_placement {
-                                let pnames = pnames_for_mono;
-                                if pnames.is_empty() {
-                                    mono_args
-                                } else {
-                                    let mut placed: Vec<Option<String>> = vec![None; pnames.len()];
-                                    if let Some(recv) = mono_args.first() {
-                                        placed[0] = Some(recv.clone());
-                                    }
-                                    let mut pos_idx = 1usize;
-                                    for (arg, ty) in args.iter().zip(mono_args.iter().skip(1)) {
-                                        match arg {
-                                            CallArg::Named(n, _) => {
-                                                if let Some(pi) = pnames.iter().position(|p| p == &n.node) {
-                                                    if pi < placed.len() { placed[pi] = Some(ty.clone()); }
-                                                }
-                                            }
-                                            _ => {
-                                                while pos_idx < placed.len() && placed[pos_idx].is_some() { pos_idx += 1; }
-                                                if pos_idx < placed.len() { placed[pos_idx] = Some(ty.clone()); pos_idx += 1; }
-                                            }
-                                        }
-                                    }
-                                    placed.into_iter().map(|o| o.unwrap_or_else(|| "_".to_string())).collect()
-                                }
-                            } else {
-                                mono_args
-                            };
-                            let poly_key = if self.fn_asts.contains_key(&qualified_method) {
-                                Some(qualified_method.clone())
-                            } else if self.fn_asts.contains_key(&call_name) {
-                                Some(call_name.clone())
-                            } else {
-                                None
-                            };
-                            match poly_key {
-                                Some(key) if mono_args.iter().any(|t| self.is_type_concrete(t)) => {
-                                    // Check the impl's when-bounds against the
-                                    // concrete type args HERE, so an unsatisfied
-                                    // bound is reported at the call site instead
-                                    // of as an unresolved method inside the impl.
-                                    if let Some(fd) = self.fn_asts.get(&key) {
-                                        if !fd.type_params.is_empty() {
-                                            let tps = fd.type_params.clone();
-                                            self.check_trait_bounds(&key, &tps, &arg_types, method.span)?;
-                                        }
-                                    }
-                                    let param_names_mono: Vec<String> = self.fn_asts.get(&key)
-                                        .map(|fd| fd.clauses[0].params.iter()
-                                            .filter_map(|p| self.pattern_binding_name(&p.pattern))
-                                            .collect())
-                                        .unwrap_or_default();
-                                    match self.compile_monomorphized_variant(&key, &mono_args, &param_names_mono) {
-                                        Ok(mangled) => mangled,
-                                        Err(e) => {
-                                            // Propagate (defer) only when the
-                                            // ENCLOSING function can itself be
-                                            // monomorphized later; a concrete
-                                            // caller (main) keeps the direct
-                                            // call and the runtime
-                                            // recompile-on-use machinery
-                                            // resolves it (the editor engine
-                                            // compiles without stdlib fn
-                                            // bodies, so its monos can fail
-                                            // here spuriously).
-                                            if !Self::is_mono_deferrable_error(&e) || self.enclosing_can_defer_trait_method() {
-                                                return Err(e);
-                                            }
-                                            call_name
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    // No concrete type args: a CallDirect to the
-                                    // polymorphic stub would panic with empty
-                                    // bytecode at runtime (a bounded generic
-                                    // impl calling another bounded impl's
-                                    // method on self). Defer when the enclosing
-                                    // function can be monomorphized later, so
-                                    // this call is re-dispatched with concrete
-                                    // types at that point.
-                                    if self.enclosing_can_defer_trait_method() {
-return Err(CompileError::UnresolvedTraitMethod {
-                                            method: method.node.clone(),
-                                            span: method.span,
-                                        });
-                                    }
-                                    call_name
-                                }
-                            }
-                        } else {
-                            call_name
-                        };
+                        // A generic impl's method is a polymorphic stub, see
+                        // specialize_impl_method.
+                        let call_name = self.specialize_impl_method(&qualified_method, call_name, &arg_types, args, method)?;
 
                         // Compile arguments, filling in defaults for missing parameters.
                         // Handle named arguments by reordering to match parameter positions.
@@ -22853,6 +22771,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 .map(|arg| self.expr_type_info(Self::call_arg_expr(arg)).display_name())
                                 .collect();
                             let call_name = self.resolve_function_call(&trait_fn_base, &trait_arg_types)
+                                .or_else(|| self.find_generic_impl_method(&trait_fn_base, args.len()))
                                 .unwrap_or_else(|| {
                                     self.find_function_by_arity(&trait_fn_base, args.len())
                                         .unwrap_or_else(|| {
@@ -22889,6 +22808,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     }
                                 }
                             }
+                            let method = Spanned::new(qualified_name.clone(), func.span());
+                            let call_name = self.specialize_impl_method(&trait_fn_base, call_name, &trait_arg_types, &args[1..], &method)?;
                             let dst = self.alloc_reg();
                             if let Some(&func_idx) = self.function_indices.get(&call_name) {
                                 if is_tail {
@@ -24302,18 +24223,7 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         };
 
-        // Extract the module path from the base_name (e.g., "json.jsonParse" -> ["json"])
-        // This is needed to compile the function in its original module context
-        let original_module_path: Vec<String> = if base_name.contains('.') {
-            let parts: Vec<&str> = base_name.rsplitn(2, '.').collect();
-            if parts.len() == 2 {
-                parts[1].split('.').map(|s| s.to_string()).collect()
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
+        let original_module_path = self.module_path_of_function(base_name);
 
         // Create a new FnDef with the mangled name (use local name, not fully qualified)
         // Clear type_params so the specialized version is not treated as polymorphic
@@ -24323,17 +24233,15 @@ return Err(CompileError::UnresolvedTraitMethod {
         // IMPORTANT: use the module prefix to strip (not rsplitn('.')) because the type suffix
         // may contain dots (e.g., "stdlib.db.toRecord$types.PgRow" — the last dot is in the type!)
         let name_without_sig = mangled_name.split('/').next().unwrap_or(&mangled_name);
-        let local_name = if !original_module_path.is_empty() {
-            let module_prefix = format!("{}.", original_module_path.join("."));
-            name_without_sig.strip_prefix(&module_prefix)
-                .unwrap_or(name_without_sig)
-                .to_string()
-        } else if name_without_sig.contains('.') {
-            name_without_sig.rsplitn(2, '.').next().unwrap_or(name_without_sig).to_string()
+        let module_prefix = if original_module_path.is_empty() {
+            String::new()
         } else {
-            name_without_sig.to_string()
+            format!("{}.", original_module_path.join("."))
         };
-        specialized_def.name = Spanned::new(local_name, fn_def.name.span);
+        let local_name = name_without_sig.strip_prefix(&module_prefix);
+        specialized_def.name = Spanned::new(local_name.unwrap_or(name_without_sig).to_string(), fn_def.name.span);
+        // The method of an impl for a type of another module has that module's name
+        let has_foreign_name = local_name.is_none();
         let type_param_names: Vec<String> = fn_def.type_params.iter().map(|p| p.name.node.clone()).collect();
         self.add_type_param_letters(&mut specialized_def.outer_type_params, &type_param_names);
         specialized_def.type_params.clear(); // No longer polymorphic
@@ -24543,6 +24451,7 @@ return Err(CompileError::UnresolvedTraitMethod {
         if arg_type_names.iter().any(|t| t == "_") {
             self.force_runtime_trait_dispatch = true;
         }
+        self.fn_name_already_qualified = has_foreign_name;
         let compile_result = self.compile_fn_def(&specialized_def);
         self.force_runtime_trait_dispatch = saved_force_unknown;
         if let Err(e) = compile_result {
@@ -24644,6 +24553,136 @@ return Err(CompileError::UnresolvedTraitMethod {
         Ok(mangled_name)
     }
 
+    /// The method of the generic impl for a type, when the type arguments of the
+    /// receiver are unknown (`Empty.show()`). An impl for some type arguments
+    /// only (`Box[Int]: Show`) may not be for this receiver.
+    fn find_generic_impl_method(&self, base_name: &str, arity: usize) -> Option<String> {
+        self.functions_by_base.get(base_name)?.iter()
+            .filter(|key| key.split_once('/').is_some_and(|(_, sig)| {
+                let params = Self::split_signature_types(sig);
+                params.len() == arity && params.first().is_some_and(|receiver| !self.is_type_concrete(receiver))
+            }))
+            .min()
+            .cloned()
+    }
+
+    /// The function to call for a method of an impl, chosen as `call_name`. A
+    /// generic impl's method is a polymorphic stub in its generic form, and a
+    /// direct call would hit empty bytecode. With a concrete receiver this is
+    /// the monomorphized variant instead. `arg_types` has the receiver first,
+    /// `args` holds only the other arguments.
+    ///
+    /// polymorphic_fns is populated lazily when the stub's own compile fails,
+    /// so a FORWARD reference (fb calling fc before fc compiled) must also look
+    /// at the target's AST. A bounded generic impl method (type params) is a
+    /// stub in its generic form regardless of compile order.
+    fn specialize_impl_method(
+        &mut self,
+        qualified_method: &str,
+        call_name: String,
+        arg_types: &[Option<String>],
+        args: &[CallArg],
+        method: &Ident,
+    ) -> Result<String, CompileError> {
+        // Inference checks the receiver's type for the methods that an impl
+        // writes, but it has no signatures for the ones from the trait.
+        if let Some(receiver) = arg_types.first().and_then(|t| t.as_deref()).filter(|t| t.contains('[')) {
+            let implemented = self.trait_defs.keys()
+                .find(|name| qualified_method.ends_with(&format!(".{}.{}", name, method.node)));
+            if let Some(trait_name) = implemented.filter(|name| !self.type_implements_trait(receiver, name)) {
+                return Err(CompileError::TraitBoundNotSatisfied {
+                    type_name: receiver.to_string(),
+                    trait_name: trait_name.clone(),
+                    span: method.span,
+                });
+            }
+        }
+        let is_stub = self.polymorphic_fns.contains(qualified_method)
+            || self.polymorphic_fns.contains(&call_name)
+            || self.fn_asts.get(&call_name).is_some_and(|fd| !fd.type_params.is_empty());
+        if !is_stub {
+            return Ok(call_name);
+        }
+        let poly_key = if self.fn_asts.contains_key(qualified_method) {
+            qualified_method.to_string()
+        } else {
+            call_name.clone()
+        };
+        let mut mono_args: Vec<String> = arg_types.iter()
+            .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
+            .collect();
+        // Named args are positional in arg_types (receiver first, then call
+        // order): move them to the overload's parameter positions, with "_"
+        // for defaulted params, so the variant is not inferred with a named
+        // arg's type in the wrong parameter slot. The same padding is needed
+        // when defaults leave the call shorter than the parameter list
+        // (w.pretty() on a 2-param impl method): with the caller's arity
+        // nothing is monomorphized and the stub is called at runtime.
+        let param_names = self.get_param_names_for_key(&poly_key);
+        let has_named = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
+        if !param_names.is_empty() && (has_named || mono_args.len() < param_names.len()) {
+            let mut placed: Vec<Option<String>> = vec![None; param_names.len()];
+            placed[0] = mono_args.first().cloned();
+            for (arg, ty) in args.iter().zip(&mono_args[1..]) {
+                let slot = match arg {
+                    CallArg::Named(name, _) => param_names.iter().position(|p| *p == name.node),
+                    CallArg::Positional(_) => placed.iter().position(|p| p.is_none()),
+                };
+                if let Some(slot) = slot {
+                    placed[slot] = Some(ty.clone());
+                }
+            }
+            mono_args = placed.into_iter().map(|t| t.unwrap_or_else(|| "_".to_string())).collect();
+        }
+
+        match self.fn_asts.get(&poly_key).map(|fn_def| fn_def.type_params.clone()) {
+            Some(type_params) if mono_args.iter().any(|t| self.is_type_concrete(t)) => {
+                // Check the impl's when-bounds against the concrete type args
+                // HERE, so an unsatisfied bound is reported at the call site
+                // instead of as an unresolved method inside the impl.
+                if !type_params.is_empty() {
+                    self.check_trait_bounds(&poly_key, &type_params, arg_types, method.span)?;
+                }
+                match self.compile_monomorphized_variant(&poly_key, &mono_args, &param_names) {
+                    Ok(mangled) => return Ok(mangled),
+                    // Propagate (defer) only when the ENCLOSING function can
+                    // itself be monomorphized later. The editor engine compiles
+                    // without stdlib fn bodies, so its monos can fail here
+                    // spuriously in a concrete caller (main).
+                    Err(e) if !Self::is_mono_deferrable_error(&e) || self.enclosing_can_defer_trait_method() => {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+            }
+            // No concrete type args (a bounded generic impl calling another
+            // bounded impl's method on self). Defer when the enclosing function
+            // can be monomorphized later, so this call is re-dispatched with
+            // concrete types at that point.
+            _ if self.enclosing_can_defer_trait_method() => {
+                return Err(CompileError::UnresolvedTraitMethod {
+                    method: method.node.clone(),
+                    span: method.span,
+                });
+            }
+            _ => {}
+        }
+        // The type arguments are never known here, as for a constructor without
+        // fields (`Empty.desc()`): find the methods they need at runtime.
+        Ok(self.dynamic_variant_for_polymorphic_fn(&call_name).unwrap_or(call_name))
+    }
+
+    /// The module that a function is compiled in. The name does not tell for an
+    /// impl's method, which also has the names of the type and the trait.
+    fn module_path_of_function(&self, name: &str) -> Vec<String> {
+        let base = name.split('/').next().unwrap_or(name);
+        let module = match self.functions.get(name) {
+            Some(function) => function.module.as_deref(),
+            None => base.rsplit_once('.').map(|(module, _)| module),
+        };
+        module.map_or_else(Vec::new, |m| m.split('.').map(str::to_string).collect())
+    }
+
     /// Compile a monomorphized variant of a polymorphic function using explicit type arguments.
     /// Used for functions like `getTypeName[Int]()` where type is specified explicitly.
     fn compile_monomorphized_variant_with_type_args(
@@ -24689,17 +24728,7 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         };
 
-        // Extract the module path from the base_name
-        let original_module_path: Vec<String> = if base_name.contains('.') {
-            let parts: Vec<&str> = base_name.rsplitn(2, '.').collect();
-            if parts.len() == 2 {
-                parts[1].split('.').map(|s| s.to_string()).collect()
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
+        let original_module_path = self.module_path_of_function(base_name);
 
         // Create specialized definition
         // IMPORTANT: use the module prefix to strip the local name (not rsplitn('.')) because
@@ -27128,8 +27157,9 @@ return Err(CompileError::UnresolvedTraitMethod {
         if self.current_fn_type_params.iter().any(|p| p.name.node == t) {
             return false;
         }
-        // Single uppercase letters that aren't known types are type parameters
-        if t.len() == 1 && t.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+        // Single letters that aren't known types are type parameters
+        // (lowercase in the signature of a function: "Box.label/Box[t]")
+        if t.len() == 1 && t.chars().all(|c| c.is_alphabetic()) {
             return false;
         }
         // Check tuple types like (Int, Int) or (T, T)
@@ -30985,6 +31015,26 @@ scope_depth: self.block_depth,
         &self.function_list
     }
 
+    /// The keys among the compiled functions that are only aliases for dispatch at runtime.
+    pub fn get_runtime_dispatch_aliases(&self) -> &HashSet<String> {
+        &self.runtime_dispatch_alias_keys
+    }
+
+    /// Mark functions registered from another compiler as aliases for dispatch at
+    /// runtime, which a call in the program does not mean.
+    pub fn register_runtime_dispatch_aliases(&mut self, aliases: &HashSet<String>) {
+        for alias in aliases {
+            let base = alias.split('/').next().unwrap_or(alias);
+            if let Some(keys) = self.functions_by_base.get_mut(base) {
+                keys.remove(alias);
+                if keys.is_empty() {
+                    self.functions_by_base.remove(base);
+                }
+            }
+        }
+        self.runtime_dispatch_alias_keys.extend(aliases.iter().cloned());
+    }
+
     /// Get all compiled functions.
     pub fn get_all_functions(&self) -> &HashMap<String, Arc<FunctionValue>> {
         &self.functions
@@ -32005,7 +32055,7 @@ scope_depth: self.block_depth,
         let tr_bare = trait_name.rsplit('.').next().unwrap_or(trait_name);
         let pairs: Vec<(String, String)> = self.trait_impls.keys()
             .filter(|(ty, tr)| {
-                ty.rsplit('.').next() == Some(ty_bare)
+                Self::impl_type_names(ty).1 == ty_bare
                     && tr.rsplit('.').next() == Some(tr_bare)
             })
             .cloned()
@@ -32017,10 +32067,34 @@ scope_depth: self.block_depth,
         removed
     }
 
+    /// The type of an impl without type arguments, and without its module too:
+    /// "shapes.Box[Int]" gives "shapes.Box" and "Box".
+    fn impl_type_names(ty: &str) -> (&str, &str) {
+        let base = ty.split('[').next().unwrap_or(ty);
+        (base, base.rsplit('.').next().unwrap_or(base))
+    }
+
     fn remove_trait_impl_exact(&mut self, ty: &str, tr: &str) -> Vec<String> {
         self.trait_impls.remove(&(ty.to_string(), tr.to_string()));
-        if let Some(traits) = self.type_traits.get_mut(ty) {
-            traits.retain(|t| t != tr);
+        let (base, short_base) = Self::impl_type_names(ty);
+        for name in [ty, base, short_base] {
+            let mut left = self.trait_impls.keys()
+                .filter(|(t, r)| r == tr && (t == name || Self::impl_type_names(t).0 == name || Self::impl_type_names(t).1 == name))
+                .peekable();
+            let pair = (name.to_string(), tr.to_string());
+            if left.peek().is_none() {
+                if let Some(traits) = self.type_traits.get_mut(name) {
+                    traits.retain(|t| t != tr);
+                }
+                self.partial_type_traits.remove(&pair);
+            } else if left.all(|(t, _)| t.contains('[')) {
+                self.partial_type_traits.insert(pair);
+            }
+        }
+        for key in self.impl_signatures.remove(&(ty.to_string(), tr.to_string())).unwrap_or_default() {
+            if !self.impl_signatures.values().any(|keys| keys.contains(&key)) {
+                self.trait_method_ufcs_signatures.remove(&key);
+            }
         }
         // Compiled impl methods live under keys containing "Type.Trait.".
         let needle = format!("{}.{}.", ty, tr);

@@ -6606,8 +6606,13 @@ impl ReplEngine {
             };
             if let Some(name) = name {
                 if span.end <= input.len() && span.start < span.end {
-                    let source = input[span.start..span.end].to_string();
-                    sources.entry(name).or_insert(source);
+                    let source = &input[span.start..span.end];
+                    if matches!(item, Item::TraitImpl(_)) {
+                        // `Box[T]: Show` and `Box[Int]: Show` have the same key
+                        sources.entry(name).or_default().push_str(source);
+                    } else {
+                        sources.entry(name).or_insert_with(|| source.to_string());
+                    }
                 }
             }
         }
@@ -8716,6 +8721,7 @@ impl ReplEngine {
         let all_funcs = self.compiler.get_all_functions();
         let func_list = self.compiler.get_function_list_names();
         check_compiler.register_external_functions_with_list(all_funcs, func_list);
+        check_compiler.register_runtime_dispatch_aliases(self.compiler.get_runtime_dispatch_aliases());
 
         // Mirror PROJECT function visibility, or `use module.*` imports nothing
         // in the scratch compiler and a local overload silently shadows the
@@ -10796,6 +10802,7 @@ impl ReplEngine {
             let all_funcs = self.compiler.get_all_functions();
             let func_list = self.compiler.get_function_list_names();
             eval_compiler.register_external_functions_with_list(all_funcs, func_list);
+            eval_compiler.register_runtime_dispatch_aliases(self.compiler.get_runtime_dispatch_aliases());
         }
 
         // Pre-populate with prelude imports

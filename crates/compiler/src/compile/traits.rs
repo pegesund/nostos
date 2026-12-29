@@ -6,26 +6,38 @@
 use super::*;
 
 
+/// `Self` in a type annotation replaced by the implementing type.
+fn subst_self_in_type_expr(te: &TypeExpr, self_type: &TypeExpr) -> TypeExpr {
+    let subst = |te: &TypeExpr| subst_self_in_type_expr(te, self_type);
+    match te {
+        TypeExpr::Name(ident) if ident.node == "Self" => self_type.clone(),
+        TypeExpr::Generic(ident, args) => TypeExpr::Generic(ident.clone(), args.iter().map(subst).collect()),
+        TypeExpr::Function(params, ret) =>
+            TypeExpr::Function(params.iter().map(subst).collect(), Box::new(subst(ret))),
+        TypeExpr::Tuple(elems) => TypeExpr::Tuple(elems.iter().map(subst).collect()),
+        other => other.clone(),
+    }
+}
+
 /// Substitute `Self` (as an expression receiver/constructor name) with the
-/// implementing type name throughout a trait default-method body. Type
-/// annotations are handled separately by subst_self_in_type_expr; this walks
-/// EXPRESSIONS, so `Self.mk(v)` and `Self(x)` in a default body resolve to
-/// the impl's type.
-fn subst_self_in_expr(e: &Expr, repl: &str) -> Expr {
+/// implementing type name throughout a trait default-method body, so
+/// `Self.mk(v)` and `Self(x)` in a default body resolve to the impl's type.
+/// The annotations of its variables get `self_type`.
+fn subst_self_in_expr(e: &Expr, repl: &str, self_type: &TypeExpr) -> Expr {
     use nostos_syntax::ast::{AssignTarget, Binding, CallArg, DoStmt, MatchArm, RecordField, Stmt, StringLit, StringPart};
     let id = |i: &nostos_syntax::ast::Ident| -> nostos_syntax::ast::Ident {
         if i.node == "Self" { Spanned::new(repl.to_string(), i.span) } else { i.clone() }
     };
-    let bx = |e: &Expr| Box::new(subst_self_in_expr(e, repl));
-    let vec_e = |es: &[Expr]| es.iter().map(|x| subst_self_in_expr(x, repl)).collect::<Vec<_>>();
+    let bx = |e: &Expr| Box::new(subst_self_in_expr(e, repl, self_type));
+    let vec_e = |es: &[Expr]| es.iter().map(|x| subst_self_in_expr(x, repl, self_type)).collect::<Vec<_>>();
     let args_f = |args: &[CallArg]| args.iter().map(|a| match a {
-        CallArg::Positional(x) => CallArg::Positional(subst_self_in_expr(x, repl)),
-        CallArg::Named(n, x) => CallArg::Named(n.clone(), subst_self_in_expr(x, repl)),
+        CallArg::Positional(x) => CallArg::Positional(subst_self_in_expr(x, repl, self_type)),
+        CallArg::Named(n, x) => CallArg::Named(n.clone(), subst_self_in_expr(x, repl, self_type)),
     }).collect::<Vec<_>>();
     let arms_f = |arms: &[MatchArm]| arms.iter().map(|a| MatchArm {
         pattern: a.pattern.clone(),
-        guard: a.guard.as_ref().map(|g| subst_self_in_expr(g, repl)),
-        body: subst_self_in_expr(&a.body, repl),
+        guard: a.guard.as_ref().map(|g| subst_self_in_expr(g, repl, self_type)),
+        body: subst_self_in_expr(&a.body, repl, self_type),
         span: a.span,
     }).collect::<Vec<_>>();
     match e {
@@ -41,37 +53,37 @@ fn subst_self_in_expr(e: &Expr, repl: &str) -> Expr {
         Expr::Match(x, arms, sp) => Expr::Match(bx(x), arms_f(arms), *sp),
         Expr::Tuple(es, sp) => Expr::Tuple(vec_e(es), *sp),
         Expr::List(es, rest, sp) => Expr::List(vec_e(es), rest.as_ref().map(|r| bx(r)), *sp),
-        Expr::Map(kvs, sp) => Expr::Map(kvs.iter().map(|(k, v)| (subst_self_in_expr(k, repl), subst_self_in_expr(v, repl))).collect(), *sp),
+        Expr::Map(kvs, sp) => Expr::Map(kvs.iter().map(|(k, v)| (subst_self_in_expr(k, repl, self_type), subst_self_in_expr(v, repl, self_type))).collect(), *sp),
         Expr::Set(es, sp) => Expr::Set(vec_e(es), *sp),
         Expr::Record(n, fs, sp) => Expr::Record(id(n), fs.iter().map(|f| match f {
-            RecordField::Positional(x) => RecordField::Positional(subst_self_in_expr(x, repl)),
-            RecordField::Named(fn_, x) => RecordField::Named(fn_.clone(), subst_self_in_expr(x, repl)),
+            RecordField::Positional(x) => RecordField::Positional(subst_self_in_expr(x, repl, self_type)),
+            RecordField::Named(fn_, x) => RecordField::Named(fn_.clone(), subst_self_in_expr(x, repl, self_type)),
         }).collect(), *sp),
         Expr::RecordUpdate(n, base, fs, sp) => Expr::RecordUpdate(id(n), bx(base), fs.iter().map(|f| match f {
-            RecordField::Positional(x) => RecordField::Positional(subst_self_in_expr(x, repl)),
-            RecordField::Named(fn_, x) => RecordField::Named(fn_.clone(), subst_self_in_expr(x, repl)),
+            RecordField::Positional(x) => RecordField::Positional(subst_self_in_expr(x, repl, self_type)),
+            RecordField::Named(fn_, x) => RecordField::Named(fn_.clone(), subst_self_in_expr(x, repl, self_type)),
         }).collect(), *sp),
         Expr::Block(stmts, sp) => Expr::Block(stmts.iter().map(|st| match st {
-            Stmt::Expr(x) => Stmt::Expr(subst_self_in_expr(x, repl)),
+            Stmt::Expr(x) => Stmt::Expr(subst_self_in_expr(x, repl, self_type)),
             Stmt::Let(b) => Stmt::Let(Binding {
                 visibility: b.visibility,
                 mutable: b.mutable,
                 pattern: b.pattern.clone(),
-                ty: b.ty.clone(),
-                value: subst_self_in_expr(&b.value, repl),
+                ty: b.ty.as_ref().map(|ty| subst_self_in_type_expr(ty, self_type)),
+                value: subst_self_in_expr(&b.value, repl, self_type),
                 span: b.span,
             }),
             Stmt::Assign(t, x, asp) => Stmt::Assign(match t {
                 AssignTarget::Var(i) => AssignTarget::Var(i.clone()),
-                AssignTarget::Field(o, f) => AssignTarget::Field(Box::new(subst_self_in_expr(o, repl)), f.clone()),
-                AssignTarget::Index(o, i) => AssignTarget::Index(Box::new(subst_self_in_expr(o, repl)), Box::new(subst_self_in_expr(i, repl))),
-            }, subst_self_in_expr(x, repl), *asp),
+                AssignTarget::Field(o, f) => AssignTarget::Field(Box::new(subst_self_in_expr(o, repl, self_type)), f.clone()),
+                AssignTarget::Index(o, i) => AssignTarget::Index(Box::new(subst_self_in_expr(o, repl, self_type)), Box::new(subst_self_in_expr(i, repl, self_type))),
+            }, subst_self_in_expr(x, repl, self_type), *asp),
             Stmt::LocalFnDef(d) => Stmt::LocalFnDef(d.clone()),
         }).collect(), *sp),
         Expr::Try(b, arms, fin, sp) => Expr::Try(bx(b), arms_f(arms), fin.as_ref().map(|f| bx(f)), *sp),
         Expr::Do(stmts, sp) => Expr::Do(stmts.iter().map(|st| match st {
-            DoStmt::Bind(pat, x) => DoStmt::Bind(pat.clone(), subst_self_in_expr(x, repl)),
-            DoStmt::Expr(x) => DoStmt::Expr(subst_self_in_expr(x, repl)),
+            DoStmt::Bind(pat, x) => DoStmt::Bind(pat.clone(), subst_self_in_expr(x, repl, self_type)),
+            DoStmt::Expr(x) => DoStmt::Expr(subst_self_in_expr(x, repl, self_type)),
         }).collect(), *sp),
         Expr::While(c, b, sp) => Expr::While(bx(c), bx(b), *sp),
         Expr::For(v, from, to, b, sp) => Expr::For(v.clone(), bx(from), bx(to), bx(b), *sp),
@@ -84,7 +96,7 @@ fn subst_self_in_expr(e: &Expr, repl: &str) -> Expr {
         Expr::TypeAscription(x, t, sp) => Expr::TypeAscription(bx(x), t.clone(), *sp),
         Expr::String(StringLit::Interpolated(parts), sp) => Expr::String(StringLit::Interpolated(parts.iter().map(|p| match p {
             StringPart::Lit(t) => StringPart::Lit(t.clone()),
-            StringPart::Expr(x) => StringPart::Expr(subst_self_in_expr(x, repl)),
+            StringPart::Expr(x) => StringPart::Expr(subst_self_in_expr(x, repl, self_type)),
         }).collect()), *sp),
         other => other.clone(),
     }
@@ -236,13 +248,16 @@ impl Compiler {
     /// Key variants registered:
     /// - `{BareType}.{method}/{arity}` (e.g., "Either.mapLeft/_,_")
     /// - `{Module.BareType}.{method}/{arity}` (e.g., "types.Either.mapLeft/_,_")
+    /// - `{Type}.{method}/{arity}` with the type arguments of an impl that is
+    ///   for these only (e.g., "types.Box[Int].label/_"). Inference prefers it.
     /// - fn_asts entry under bare UFCS key for named argument resolution
     pub(super) fn register_ufcs_method(
         &mut self,
         unqualified_type_name: &str,
         qualified_type_name: &str,
         method_name: &str,
-        fn_type: nostos_types::FunctionType,
+        trait_name: &str,
+        mut fn_type: nostos_types::FunctionType,
         method_def: Option<&FnDef>,
     ) {
         // Strip type args from type names (e.g., "Either[Int, String]" -> "Either")
@@ -265,13 +280,42 @@ impl Compiler {
             format!("/{}", vec!["_"; arity].join(","))
         };
 
+        // The bare keys are shared by all impls for the type. An impl for some
+        // type arguments must not replace the generic one there. Without a
+        // generic one, the receiver can have any type arguments that have an
+        // impl, which the trait bound checks.
+        let type_with_args = unqualified_type_name.contains('[')
+            .then(|| self.type_name_to_type(unqualified_type_name));
+        let has_generic_impl = type_with_args.is_some()
+            && self.trait_impls.contains_key(&(bare_qualified.to_string(), trait_name.to_string()));
+        let own_keys = self.impl_signatures
+            .entry((qualified_type_name.to_string(), trait_name.to_string()))
+            .or_default();
+        if let Some(self_type) = type_with_args {
+            let exact_key = format!("{}.{}{}", self_type.display(), method_name, ufcs_arity_suffix);
+            own_keys.insert(exact_key.clone());
+            self.trait_method_ufcs_signatures.insert(exact_key, fn_type.clone());
+            let self_var = fn_type.max_var_id().map_or(1, |id| id + 1);
+            for ty in fn_type.params.iter_mut().chain([&mut *fn_type.ret]) {
+                if *ty == self_type {
+                    *ty = nostos_types::Type::Var(self_var);
+                }
+            }
+            fn_type.var_bounds.push((self_var, trait_name.to_string()));
+        }
+        let mut register = |key: String, fn_type: nostos_types::FunctionType| {
+            own_keys.insert(key.clone());
+            if has_generic_impl {
+                self.trait_method_ufcs_signatures.entry(key).or_insert(fn_type);
+            } else {
+                self.trait_method_ufcs_signatures.insert(key, fn_type);
+            }
+        };
+
         // Register under bare (unqualified) type name
         let bare_ufcs_key = format!("{}.{}", bare_unqualified, method_name);
         let bare_ufcs_fn_name = format!("{}{}", bare_ufcs_key, ufcs_arity_suffix);
-        self.trait_method_ufcs_signatures.insert(
-            bare_ufcs_fn_name.clone(),
-            fn_type.clone(),
-        );
+        register(bare_ufcs_fn_name.clone(), fn_type.clone());
 
         // Register fn_asts entry under UFCS key for named argument resolution.
         // Without this, trait method calls with named args that skip defaults
@@ -288,10 +332,7 @@ impl Compiler {
         if bare_qualified != bare_unqualified {
             let qualified_ufcs_key = format!("{}.{}", bare_qualified, method_name);
             let qualified_ufcs_fn_name = format!("{}{}", qualified_ufcs_key, ufcs_arity_suffix);
-            self.trait_method_ufcs_signatures.insert(
-                qualified_ufcs_fn_name.clone(),
-                fn_type,
-            );
+            register(qualified_ufcs_fn_name.clone(), fn_type);
 
             // Also register fn_asts under qualified key for cross-module named arg resolution.
             // Without this, `app.configure(level: 3)` from another module fails because
@@ -426,6 +467,18 @@ impl Compiler {
         self.compile_trait_impl_inner(impl_def, false)
     }
 
+    /// The type arguments in the head of an impl that name no type.
+    fn unknown_names_in_head<'i>(&self, impl_def: &'i TraitImpl) -> impl Iterator<Item = &'i String> + use<'_, 'i> {
+        let args = match &impl_def.ty {
+            TypeExpr::Generic(_, args) => args.as_slice(),
+            _ => &[],
+        };
+        args.iter().filter_map(|arg| match arg {
+            TypeExpr::Name(name) if !self.names_a_type(&name.node) => Some(&name.node),
+            _ => None,
+        })
+    }
+
     /// The impl with letters for its longer type parameter names, and which
     /// letter each name got: only single letters are type variables in the
     /// signatures built from it. An impl with none is returned as it is.
@@ -442,6 +495,10 @@ impl Compiler {
             .map(|t| t.type_param_names.iter().filter(|n| self.visible_type(n).is_none()).cloned().collect())
             .unwrap_or_default();
         names.extend(impl_def.when_clause.iter().map(|(name, _)| name.node.clone()));
+        // With a when clause the head has parameters, also those without a bound.
+        if !impl_def.when_clause.is_empty() {
+            names.extend(self.unknown_names_in_head(impl_def).cloned());
+        }
         if names.iter().all(|n| n.len() == 1) {
             return (lettered, letters);
         }
@@ -563,7 +620,8 @@ impl Compiler {
         // Use qualified name for type_traits registration and param_types
         // BUT: builtin types should NOT be qualified (Int, String, etc. are global)
         let unqualified_type_name = self.type_expr_to_string(&impl_def.ty);
-        let qualified_type_name = if self.is_builtin_type_name(&unqualified_type_name) {
+        let base_type_name = unqualified_type_name.split('[').next().unwrap_or(&unqualified_type_name);
+        let qualified_type_name = if self.is_builtin_type_name(base_type_name) || base_type_name.starts_with('(') {
             unqualified_type_name.clone()
         } else {
             // First try to resolve through imports (e.g., "Box" -> "Containers.Box")
@@ -602,7 +660,7 @@ impl Compiler {
                 if let nostos_syntax::TypeExpr::Name(id) = a {
                     let n = &id.node;
                     impl_def.when_clause.iter().any(|(wn, _)| wn.node == *n)
-                        || (n.len() == 1 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                        || (self.visible_type(n).is_none() && n.len() == 1 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
                         || n.chars().all(|c| c.is_ascii_lowercase() || c == '_')
                 } else {
                     false
@@ -672,6 +730,55 @@ impl Compiler {
         } else {
             Vec::new()
         };
+
+        // The bounds in the when clause for each of these. An impl can have names
+        // of its own for them, as `Duo[Q, R]: Desc when R: Desc`.
+        let head_args: Vec<String> = match (&impl_def.ty, builtin_generic_params) {
+            (TypeExpr::Generic(_, args), _) => args.iter().map(|a| self.type_expr_to_string(a)).collect(),
+            // `List: Desc when T: Desc` names the parameters in the when clause only.
+            (_, Some(declared)) if impl_def.when_clause.iter().any(|(n, _)| !declared.contains(&n.node.as_str())) => {
+                let mut names: Vec<String> = impl_def.when_clause.iter().map(|(n, _)| n.node.clone()).collect();
+                names.dedup();
+                names
+            }
+            _ => Vec::new(),
+        };
+        let bounds_at = |index: usize, declared: &str| -> Vec<nostos_syntax::ast::Ident> {
+            let name = head_args.get(index).map_or(declared, |arg| arg.as_str());
+            impl_def.when_clause.iter()
+                .filter(|(n, _)| n.node.eq_ignore_ascii_case(name))
+                .flat_map(|(_, bounds)| bounds.clone())
+                .collect()
+        };
+        let param_bounds: Vec<Vec<nostos_syntax::ast::Ident>> = impl_type_param_names.iter().enumerate()
+            .map(|(i, param)| bounds_at(i, &param.node))
+            .collect();
+        // The same by the names that the type definition has
+        let bound_names = |bounds: &[nostos_syntax::ast::Ident]| -> Vec<String> {
+            bounds.iter().map(|b| b.node.clone()).collect()
+        };
+        let bounds_by_name: Vec<(String, Vec<String>)> = if impl_type_is_generic {
+            let declared_names = type_def_for_impl.map(|td| td.type_param_names())
+                .or_else(|| builtin_generic_params.map(|params| params.iter().map(|p| p.to_string()).collect()))
+                .unwrap_or_default();
+            declared_names.into_iter().enumerate()
+                .map(|(i, name)| { let bounds = bound_names(&bounds_at(i, &name)); (name, bounds) })
+                .filter(|(_, bounds)| !bounds.is_empty())
+                .collect()
+        } else {
+            source_impl.when_clause.iter().map(|(n, bounds)| (n.node.clone(), bound_names(bounds))).collect()
+        };
+
+        // The type params that a generic impl gives its methods.
+        // The injected self annotation writes the params in
+        // lowercase (Duo[a, b]); the type params must match it
+        // for call-site bound checks to map args to params.
+        let impl_type_params: Vec<nostos_syntax::ast::TypeParam> = impl_type_param_names.iter().zip(&param_bounds)
+            .map(|(p, bounds)| nostos_syntax::ast::TypeParam {
+                name: Spanned::new(p.node.to_lowercase(), p.span),
+                constraints: bounds.clone(),
+            })
+            .collect();
 
         let unqualified_trait_name = impl_def.trait_name.node.clone();
         // Qualify trait name for lookup (trait defined in same module)
@@ -826,28 +933,21 @@ impl Compiler {
         // Also register under base type names so find_trait_method can find the trait:
         // 1. Module-qualified without type args: "types.Either2" (for cross-module lookup)
         // 2. Short base without module prefix: "Either2" (for unqualified lookup)
-        let base_for_traits = if let Some(bracket_pos) = qualified_type_name.find('[') {
-            &qualified_type_name[..bracket_pos]
-        } else {
-            qualified_type_name.as_str()
-        };
-        // Register under module-qualified base (without type args)
-        if base_for_traits != qualified_type_name {
-            let traits_vec_base = self.type_traits
-                .entry(base_for_traits.to_string())
-                .or_insert_with(Vec::new);
-            if !traits_vec_base.contains(&trait_name) {
-                traits_vec_base.push(trait_name.clone());
+        // `Pack[Itm]: Desc` with no type Itm covers every pack, but in its methods
+        // the name does not stand for the type argument.
+        let has_unknown_names = self.unknown_names_in_head(source_impl).next().is_some();
+        let (base_for_traits, short_base) = Self::impl_type_names(&qualified_type_name);
+        for base in [base_for_traits, short_base] {
+            let pair = (base.to_string(), trait_name.clone());
+            if !impl_specifies_type_args && self.partial_type_traits.remove(&pair) {
+                self.cached_hm_base_env = None;
             }
-        }
-        // Register under short base (without module prefix or type args)
-        let short_base = base_for_traits.rsplit('.').next().unwrap_or(base_for_traits);
-        if short_base != qualified_type_name && short_base != base_for_traits {
-            let traits_vec2 = self.type_traits
-                .entry(short_base.to_string())
-                .or_insert_with(Vec::new);
-            if !traits_vec2.contains(&trait_name) {
-                traits_vec2.push(trait_name.clone());
+            let base_traits = self.type_traits.entry(pair.0.clone()).or_default();
+            if !base_traits.contains(&trait_name) {
+                base_traits.push(trait_name.clone());
+                if impl_specifies_type_args && !has_unknown_names {
+                    self.partial_type_traits.insert(pair);
+                }
             }
         }
 
@@ -857,6 +957,20 @@ impl Compiler {
                 .map(|m| (m.name.clone(), m.param_types.clone()))
                 .collect())
             .unwrap_or_default();
+
+        // when-clause bounds become var_bounds on the self type's
+        // arg vars, so HM emits HasTrait constraints at call sites
+        // (Pack[String].area() fails when the impl needs T: Area).
+        let when_var_bounds = |params: &[nostos_types::Type]| -> Vec<(u32, String)> {
+            let Some(nostos_types::Type::Named { args, .. }) = params.first() else { return Vec::new() };
+            args.iter().zip(&param_bounds)
+                .filter_map(|(arg, bounds)| match arg {
+                    nostos_types::Type::Var(id) => Some(bounds.iter().map(|b| (*id, b.node.clone()))),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
 
         // FORWARD DECLARATION PASS: Add all trait impl methods to function_indices AND functions
         // before compiling any of them, to enable recursive calls via resolve_function_call
@@ -1028,17 +1142,8 @@ impl Compiler {
             // emits a direct call to the empty placeholder.
             if !self.fn_asts.contains_key(&full_name) {
                 let mut fwd_def = method.clone();
-                if fwd_def.type_params.is_empty() && !impl_type_param_names.is_empty() {
-                    fwd_def.type_params = impl_type_param_names.iter().map(|p| {
-                        let constraints = impl_def.when_clause.iter()
-                            .find(|(n, _)| n.node.eq_ignore_ascii_case(&p.node))
-                            .map(|(_, cs)| cs.clone())
-                            .unwrap_or_default();
-                        nostos_syntax::ast::TypeParam {
-                            name: nostos_syntax::Spanned::new(p.node.to_lowercase(), p.span),
-                            constraints,
-                        }
-                    }).collect();
+                if fwd_def.type_params.is_empty() {
+                    fwd_def.type_params = impl_type_params.clone();
                 }
                 // Carry the same parameter annotations the compile phase
                 // injects (self as the implementing type, trait-declared
@@ -1083,31 +1188,10 @@ impl Compiler {
                 // Start counter high to avoid conflicts with a=1, b=2, etc.
                 let mut trait_var_counter = 100u32;
                 let hm_param_types: Vec<nostos_types::Type> = param_types.iter()
-                    .enumerate()
-                    .map(|(idx, pt)| {
+                    .map(|pt| {
                         if pt == "_" {
                             trait_var_counter += 1;
                             nostos_types::Type::Var(trait_var_counter)
-                        } else if idx == 0 && impl_specifies_type_args {
-                            // For concrete generic impls like Holder[Int]: Measurable,
-                            // generalize the self type to use fresh type variables
-                            // (e.g., Holder[?X] instead of Holder[Int]).
-                            // Without this, multiple impls (Holder[Int], Holder[String])
-                            // overwrite each other under the same key and the last wins.
-                            let base_ty = self.type_name_to_type(pt);
-                            if let nostos_types::Type::Named { ref name, ref args } = base_ty {
-                                if !args.is_empty() {
-                                    let generic_args: Vec<nostos_types::Type> = args.iter().map(|_| {
-                                        trait_var_counter += 1;
-                                        nostos_types::Type::Var(trait_var_counter)
-                                    }).collect();
-                                    nostos_types::Type::Named { name: name.clone(), args: generic_args }
-                                } else {
-                                    base_ty
-                                }
-                            } else {
-                                base_ty
-                            }
                         } else {
                             self.type_name_to_type(pt)
                         }
@@ -1153,25 +1237,7 @@ impl Compiler {
                     nostos_types::Type::Var(trait_var_counter)
                 };
 
-                // when-clause bounds become var_bounds on the self type's
-                // arg vars, so HM emits HasTrait constraints at call sites
-                // (Pack[String].area() fails when the impl needs T: Area).
-                let mut when_var_bounds: Vec<(u32, String)> = Vec::new();
-                if !impl_def.when_clause.is_empty() {
-                    if let Some(nostos_types::Type::Named { args, .. }) = hm_param_types.first() {
-                        for (pname, bounds) in &impl_def.when_clause {
-                            if let Some(idx) = impl_type_param_names.iter()
-                                .position(|p| p.node.eq_ignore_ascii_case(&pname.node))
-                            {
-                                if let Some(nostos_types::Type::Var(id)) = args.get(idx) {
-                                    for b in bounds {
-                                        when_var_bounds.push((*id, b.node.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let when_var_bounds = when_var_bounds(&hm_param_types);
 
                 let fn_type = nostos_types::FunctionType {
                     required_params: {
@@ -1193,6 +1259,7 @@ impl Compiler {
                     &unqualified_type_name,
                     &qualified_type_name,
                     &method_name,
+                    &trait_name,
                     fn_type,
                     Some(method),
                 );
@@ -1215,6 +1282,46 @@ impl Compiler {
                         }
                     }
                 }
+            }
+        }
+
+        // The default methods that the impl leaves out have signatures of their own
+        // too when the type has arguments: another impl for the type can have
+        // other bounds, and a call has to find the one for its receiver.
+        let self_type = generic_self_type.as_deref()
+            .or_else(|| impl_specifies_type_args.then_some(unqualified_type_name.as_str()));
+        if let (Some(self_type), Some(trait_info)) = (self_type, self.trait_defs.get(&trait_name).cloned()) {
+            let impl_key = (qualified_type_name.clone(), trait_name.clone());
+            let bare_name = unqualified_type_name.split('[').next().unwrap_or(&unqualified_type_name);
+            for trait_method in trait_info.methods.iter().filter(|m| m.has_default) {
+                // The method can be in another block for the same type and trait.
+                let ufcs_key = format!("{}.{}/{}", bare_name, trait_method.name, vec!["_"; trait_method.param_count].join(","));
+                if self.impl_signatures.get(&impl_key).is_some_and(|keys| keys.contains(&ufcs_key)) {
+                    continue;
+                }
+                let mut last_var = 100u32;
+                let mut to_type = |declared: &str| {
+                    if declared == "_" || declared.contains("->") || declared.starts_with(|c: char| c.is_lowercase()) {
+                        last_var += 1;
+                        nostos_types::Type::Var(last_var)
+                    } else {
+                        self.type_name_to_type(&declared.replace("Self", self_type))
+                    }
+                };
+                let params: Vec<_> = trait_method.param_types.iter()
+                    .map(|(name, declared)| to_type(if name == "self" { "Self" } else { declared }))
+                    .collect();
+                // Nothing declared is "()" here
+                let ret = to_type(if trait_method.return_type == "()" { "_" } else { &trait_method.return_type });
+                let fn_type = nostos_types::FunctionType {
+                    required_params: trait_method.required_params,
+                    type_params: vec![],
+                    var_bounds: when_var_bounds(&params),
+                    params,
+                    ret: Box::new(ret),
+                };
+                self.register_ufcs_method(
+                    &unqualified_type_name, &qualified_type_name, &trait_method.name, &trait_name, fn_type, None);
             }
         }
 
@@ -1297,20 +1404,8 @@ impl Compiler {
             // params (with the when-clause bounds) onto the method FnDef, so
             // compile_fn_def defers unresolved trait methods on bound params
             // to monomorphization instead of erroring, and HM sees the bounds.
-            if modified_def.type_params.is_empty() && !impl_type_param_names.is_empty() {
-                modified_def.type_params = impl_type_param_names.iter().map(|p| {
-                    let constraints = impl_def.when_clause.iter()
-                        .find(|(n, _)| n.node.eq_ignore_ascii_case(&p.node))
-                        .map(|(_, cs)| cs.clone())
-                        .unwrap_or_default();
-                    // The injected self annotation writes the params in
-                    // lowercase (Duo[a, b]); the type params must match it
-                    // for call-site bound checks to map args to params.
-                    nostos_syntax::ast::TypeParam {
-                        name: nostos_syntax::Spanned::new(p.node.to_lowercase(), p.span),
-                        constraints,
-                    }
-                }).collect();
+            if modified_def.type_params.is_empty() {
+                modified_def.type_params = impl_type_params.clone();
             }
 
             // Propagate return type from trait definition to implementation.
@@ -1612,17 +1707,20 @@ impl Compiler {
                 _ => None,
             }
         });
+        // As for the methods above, the type arguments of the impl are not in the
+        // names. The type of self tells the methods of different impls apart.
+        let bare_qualified_type_name = qualified_type_name.split('[').next().unwrap_or(&qualified_type_name);
         if let Some(trait_ast) = trait_ast_opt {
             for trait_method in &trait_ast.methods {
                 if let Some(ref default_body) = trait_method.default_impl {
                     if !impl_method_names_set.contains(&trait_method.name.node) {
                         // This default method was not overridden - compile it
                         let method_name = &trait_method.name.node;
-                        let local_method_name = format!("{}.{}.{}", unqualified_type_name, trait_name, method_name);
+                        let local_method_name = format!("{}.{}.{}", bare_unqualified_type_name, trait_name, method_name);
                         let compile_fn_def_default_name = self.qualify_name(&local_method_name);
                         // Use correct qualified type name for cross-module trait impls
                         let qualified_method_name = if qualified_type_name.contains('.') && qualified_type_name != self.qualify_name(&unqualified_type_name) {
-                            format!("{}.{}.{}", qualified_type_name, trait_name, method_name)
+                            format!("{}.{}.{}", bare_qualified_type_name, trait_name, method_name)
                         } else {
                             compile_fn_def_default_name.clone()
                         };
@@ -1660,38 +1758,7 @@ impl Compiler {
                         } else {
                             unqualified_type_name.clone()
                         };
-                        fn subst_self_in_type_expr(te: &TypeExpr, replacement: &str, span: Span) -> TypeExpr {
-                            match te {
-                                TypeExpr::Name(ident) if ident.node == "Self" => {
-                                    TypeExpr::Name(Spanned::new(replacement.to_string(), span))
-                                }
-                                TypeExpr::Generic(ident, args) => {
-                                    let new_ident = if ident.node == "Self" {
-                                        Spanned::new(replacement.to_string(), span)
-                                    } else {
-                                        ident.clone()
-                                    };
-                                    let new_args = args.iter()
-                                        .map(|a| subst_self_in_type_expr(a, replacement, span))
-                                        .collect();
-                                    TypeExpr::Generic(new_ident, new_args)
-                                }
-                                TypeExpr::Function(params, ret) => {
-                                    let new_params = params.iter()
-                                        .map(|p| subst_self_in_type_expr(p, replacement, span))
-                                        .collect();
-                                    let new_ret = Box::new(subst_self_in_type_expr(ret, replacement, span));
-                                    TypeExpr::Function(new_params, new_ret)
-                                }
-                                TypeExpr::Tuple(elems) => {
-                                    let new_elems = elems.iter()
-                                        .map(|e| subst_self_in_type_expr(e, replacement, span))
-                                        .collect();
-                                    TypeExpr::Tuple(new_elems)
-                                }
-                                other => other.clone(),
-                            }
-                        }
+                        let self_type_expr = Self::parse_type_string_to_type_expr(&self_type_name);
                         // A type mentioning one of the method's own type
                         // params (describe[T: Show](self, extra: T)) is
                         // polymorphic per call: drop the annotation so the
@@ -1703,18 +1770,33 @@ impl Compiler {
                             s.split(|c: char| !c.is_alphanumeric() && c != '_')
                                 .any(|seg| trait_method.type_params.iter().any(|tp| tp.node == seg))
                         };
+                        // As for the methods that the impl has written, self has the type
+                        // of the impl, and the body of a generic impl is compiled for the
+                        // type arguments of each call. The methods that it calls can be
+                        // from another impl for these.
+                        let self_type = generic_self_type.as_deref()
+                            .or_else(|| impl_specifies_type_args.then_some(unqualified_type_name.as_str()))
+                            .and_then(|ty| if is_cross_module_default || compile_in_trait_module {
+                                let type_args = &ty[bare_unqualified_type_name.len()..];
+                                self.parse_return_type_expr(&format!("{}{}", bare_qualified_type_name, type_args))
+                            } else {
+                                self.parse_return_type_expr(ty)
+                            });
+                        let type_of_self = |pattern: &Pattern|
+                            self_type.clone().filter(|_| matches!(pattern, Pattern::Var(id) if id.node == "self"));
                         let subst_params: Vec<FnParam> = trait_method.params.iter().map(|p| {
                             FnParam {
                                 pattern: p.pattern.clone(),
                                 ty: p.ty.as_ref()
                                     .filter(|t| !mentions_method_tp(&self.type_expr_to_string(t)))
-                                    .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span)),
+                                    .map(|t| subst_self_in_type_expr(t, &self_type_expr))
+                                    .or_else(|| type_of_self(&p.pattern)),
                                 default: p.default.clone(),
                             }
                         }).collect();
                         let subst_return_type = trait_method.return_type.as_ref()
                             .filter(|t| !mentions_method_tp(&self.type_expr_to_string(t)))
-                            .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span));
+                            .map(|t| subst_self_in_type_expr(t, &self_type_expr));
                         let clause = FnClause {
                             params: subst_params,
                             guard: None,
@@ -1726,7 +1808,7 @@ impl Compiler {
                                 &qualified_type_name
                             } else {
                                 &self_type_name
-                            }),
+                            }, self_type.as_ref().unwrap_or(&self_type_expr)),
                             span: trait_method.span,
                         };
                         let synthetic_def = FnDef {
@@ -1734,7 +1816,7 @@ impl Compiler {
                             doc: None,
                             decorators: vec![],
                             name: Spanned::new(fn_def_name.clone(), trait_method.name.span),
-                            type_params: vec![],
+                            type_params: impl_type_params.clone(),
                             outer_type_params: Default::default(),
                             clauses: vec![clause],
                             is_template: false,
@@ -1746,6 +1828,7 @@ impl Compiler {
                             .map(|p| p.ty.as_ref()
                                 .map(|t| self.type_expr_to_string(t))
                                 .filter(|t| !mentions_method_tp(t))
+                                .or_else(|| type_of_self(&p.pattern).map(|t| self.type_expr_to_string(&t)))
                                 .unwrap_or_else(|| "_".to_string()))
                             .collect();
                         let arity = param_types.len();
@@ -1826,7 +1909,10 @@ impl Compiler {
                             &mut self.allowed_self_type,
                             Some(qualified_type_name.clone()),
                         );
+                        // The body has the same spans for all impls, but not the same types.
+                        let saved_expr_types = std::mem::take(&mut self.inferred_expr_types);
                         let compile_result = self.compile_fn_def(&synthetic_def);
+                        self.inferred_expr_types = saved_expr_types;
                         self.allowed_self_type = saved_allowed_self;
 
                         if let Some((saved_path, saved_imports)) = saved_ctx {
@@ -1866,9 +1952,7 @@ impl Compiler {
                 type_name: qualified_type_name.clone(),
                 trait_name: trait_name.clone(),
                 method_names,
-                constraints: source_impl.when_clause.iter()
-                    .map(|(n, cs)| (n.node.clone(), cs.iter().map(|c| c.node.clone()).collect()))
-                    .collect(),
+                constraints: bounds_by_name,
             };
             self.trait_impls.insert(key, impl_info);
         }

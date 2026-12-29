@@ -3615,6 +3615,7 @@ impl<'a> InferCtx<'a> {
                             self.deferred_has_trait.push((ty, trait_name, span));
                             deferred_count = 0; // Made progress (recorded the bound)
                         }
+                        _ if resolved.is_undecided_name() => deferred_count = 0,
                         _ => {
                             if let Some(err) = self.key_user_impl_error(&resolved, &trait_name) {
                                 trait_impl_errors.push((err, span.or(self.current_constraint_span), Self::var_id(&ty)));
@@ -3962,8 +3963,7 @@ impl<'a> InferCtx<'a> {
                 // Named types with single lowercase letter and no args are type params
                 // leaked through apply_subst (which doesn't call resolve_type_params_with_depth).
                 // Treat them as polymorphic — don't reject, just skip.
-                Type::Named { name, args } if args.is_empty() && name.len() == 1
-                    && name.starts_with(|c: char| c.is_ascii_lowercase()) => {}
+                ty if ty.is_undecided_name() => {}
                 Type::Function(_) => {
                     // Function types NEVER implement standard traits (Eq, Ord, Num, etc.)
                     // regardless of their parameter/return types. So even with unresolved
@@ -4158,8 +4158,7 @@ impl<'a> InferCtx<'a> {
             match &resolved {
                 Type::Var(_) | Type::TypeParam(_) => {} // Still unresolved or polymorphic, skip
                 // Named type params leaked through apply_subst — skip
-                Type::Named { name, args } if args.is_empty() && name.len() == 1
-                    && name.starts_with(|c: char| c.is_ascii_lowercase()) => {}
+                ty if ty.is_undecided_name() => {}
                 Type::Function(_) => {
                     return Err(TypeError::MissingTraitImpl {
                         ty: resolved.display(),
@@ -4367,8 +4366,7 @@ impl<'a> InferCtx<'a> {
             match &resolved {
                 Type::Var(_) | Type::TypeParam(_) => {} // Still unresolved or polymorphic, skip
                 // Named type params leaked through apply_subst — skip
-                Type::Named { name, args } if args.is_empty() && name.len() == 1
-                    && name.starts_with(|c: char| c.is_ascii_lowercase()) => {}
+                ty if ty.is_undecided_name() => {}
                 Type::Function(_) => {
                     return Err(TypeError::MissingTraitImpl {
                         ty: resolved.display(),
@@ -6083,10 +6081,21 @@ impl<'a> InferCtx<'a> {
                     }
                     _ => None,
                 };
-                let fn_type_opt = full_qualified_name.as_ref().and_then(|q| {
+                // An impl for exactly these type arguments goes before all.
+                let for_type_args = match &resolved_receiver {
+                    Type::Named { args, .. } if args.is_empty() => None,
+                    Type::Named { .. } | Type::List(_) | Type::Map(..) | Type::Set(_) | Type::Array(_) => {
+                        let name = format!("{}.{}", resolved_receiver.display(), call.method_name);
+                        self.env.functions_by_base.contains_key(&name)
+                            .then(|| self.env.lookup_function_with_arity(&name, arity).cloned())
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                let fn_type_opt = for_type_args.or_else(|| full_qualified_name.as_ref().and_then(|q| {
                     self.env.functions.get(q).cloned()
                         .or_else(|| self.env.lookup_function_with_arity(q, arity).cloned())
-                });
+                }));
                 let fn_type_opt = if fn_type_opt.is_some() { fn_type_opt } else { self.env.functions.get(&qualified_name).cloned().or_else(|| {
                     // Try stdlib qualified name first (has real types from source),
                     // then fall back to BUILTINS unqualified name (generic types).
@@ -6302,6 +6311,11 @@ impl<'a> InferCtx<'a> {
                                     c == recv_base || self.env.lookup_type(c).is_none()
                                 })
                             })
+                            // `Box.Label.label/Box[Fruit]` is for a box of fruit only
+                            .filter(|k| {
+                                let first = self.env.functions.get(**k).and_then(|ft| ft.params.first());
+                                first.is_none_or(|first| self.types_compatible(first, &resolved_receiver).is_some())
+                            })
                             .copied()
                             .collect();
                         if !filtered.is_empty() {
@@ -6331,7 +6345,15 @@ impl<'a> InferCtx<'a> {
                     fn_type_opt
                 };
 
-                if let Some(fn_type) = fn_type_opt {
+                if let Some(mut fn_type) = fn_type_opt {
+                    // The bounds are those of the generic impl. With type arguments that
+                    // are not known yet it can still be an impl for some of them, as in
+                    // `wrap(x) = Box(x).label()`. The caller has the type of `x`.
+                    if self.env.methods_by_type_args.contains(&qualified_name)
+                        && has_unresolved_vars(&self.env.apply_subst(&call.receiver_ty))
+                    {
+                        fn_type.var_bounds.clear();
+                    }
                     let func_ty = self.instantiate_function(&fn_type);
                     if let Type::Function(ft) = func_ty {
                         // HasMethod-sourced calls (from signature constraints) don't include
@@ -11015,7 +11037,11 @@ impl<'a> InferCtx<'a> {
                     // cause eager unification for multi-param methods like map/fold,
                     // which breaks nested pattern inference in lambdas.
                     // Unregistered methods use deferred checking via pending_method_calls.
-                    if let Some(fn_type) = self.env.functions.get(&qualified_name).cloned() {
+                    // The same for a method whose type arguments may be unknown here
+                    // and decide which impl it is from.
+                    let fn_type = self.env.functions.get(&qualified_name)
+                        .filter(|_| !self.env.methods_by_type_args.contains(&qualified_name));
+                    if let Some(fn_type) = fn_type.cloned() {
                         // Found the function - instantiate and unify
                         let func_ty = self.instantiate_function(&fn_type);
                         if let Type::Function(ft) = func_ty {

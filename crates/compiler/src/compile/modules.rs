@@ -807,6 +807,9 @@ impl Compiler {
             // Skip functions that start with "stdlib." - they'll be registered from
             // pending_fn_signatures below with proper type_params preserved.
             for (fn_name, fn_val) in &self.functions {
+                if self.runtime_dispatch_alias_keys.contains(fn_name) {
+                    continue;
+                }
                 if fn_name.starts_with("stdlib.") {
                     continue; // Registered from pending_fn_signatures with correct type_params
                 }
@@ -1028,6 +1031,9 @@ impl Compiler {
             // so without this registration they would be missing from the batch env.
             // For non-stdlib functions: only register if they have a compiled signature.
             for (fn_name, fn_val) in &self.functions {
+                if self.runtime_dispatch_alias_keys.contains(fn_name) {
+                    continue;
+                }
                 if fn_val.signature.is_some() {
                     if let Some(ft) = self.typed_env_fn_type(
                         fn_name, fn_val.signature.as_deref(), fn_val.required_params)
@@ -1375,21 +1381,7 @@ impl Compiler {
                         });
                     }
                 }
-                for (type_name, traits) in &self.type_traits {
-                    let for_type = nostos_types::Type::Named {
-                        name: type_name.clone(),
-                        args: vec![],
-                    };
-                    for trait_name in traits {
-                        if !builtin_traits.contains(&trait_name.as_str()) {
-                            env.impls.push(nostos_types::TraitImpl {
-                                trait_name: trait_name.clone(),
-                                for_type: for_type.clone(),
-                                constraints: self.impl_when_constraints(type_name, trait_name),
-                            });
-                        }
-                    }
-                }
+                env.impls.extend(self.explicit_trait_impls(&builtin_traits));
             }
 
             // Infer ALL user functions to capture expression types for compilation.
