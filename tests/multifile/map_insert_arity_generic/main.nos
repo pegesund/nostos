@@ -1,0 +1,16 @@
+# expect_error: Wrong number of arguments for `insert`
+
+# put is generic (insert may be Reg's fn field), but the call with a Map
+# receiver can never work: Map.insert takes a key AND a value. This used
+# to pass inference and panic at runtime reading a missing register.
+
+use lib.*
+
+put(c, v) = c.insert(v)
+
+main() = {
+    r = lib.mkReg()
+    m = %{1: 10}
+    m2 = put(m, 2)
+    println("${put(r, 6)};${m2.size()}")
+}

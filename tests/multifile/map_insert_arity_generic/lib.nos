@@ -1,0 +1,2 @@
+pub type Reg = { insert: Int -> Int }
+pub mkReg() = Reg(insert: x => x * 7)

@@ -1,0 +1,16 @@
+# expect: 42;2
+
+# The same generic helper serves a record's fn field and the Map builtin
+# when each call site's arity fits its receiver.
+
+type Reg = { insert: Int -> Int }
+
+put(c, v) = c.insert(v)
+putKV(c, k, v) = c.insert(k, v)
+
+main() = {
+    r = Reg(insert: x => x * 7)
+    m = %{1: 10}
+    m2 = putKV(m, 2, 20)
+    println("${put(r, 6)};${m2.size()}")
+}

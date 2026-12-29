@@ -487,6 +487,10 @@ pub struct InferCtx<'a> {
     /// still a type variable. Kept so they can be resolved after all if a later
     /// step (deferred index checks) makes the receiver concrete.
     method_calls_stuck_on_var: Vec<PendingMethodCall>,
+    /// Wrong-arity container-method candidates seen on HasMethod-sourced
+    /// calls (no span). Checked LAST in solve: a span-carrying sibling of
+    /// the same mistake gets to report precisely first.
+    deferred_container_arity: Vec<(Type, String, usize)>,
     /// Deferred method existence checks from HasMethod constraints in instantiate_function.
     /// After solve() resolves the type var, we check if the resolved type supports the method.
     /// Format: (type_var, method_name, span).
@@ -664,6 +668,7 @@ impl<'a> InferCtx<'a> {
             deferred_default_param_checks: Vec::new(),
             deferred_method_on_var: Vec::new(),
             method_calls_stuck_on_var: Vec::new(),
+            deferred_container_arity: Vec::new(),
             deferred_method_existence_checks: Vec::new(),
             deferred_indirect_call_checks: Vec::new(),
             deferred_typed_binding_checks: Vec::new(),
@@ -4978,6 +4983,37 @@ impl<'a> InferCtx<'a> {
             return Err(first);
         }
 
+        // HasMethod-sourced calls on a CONCRETE container receiver whose
+        // method takes no overload at that arity (recorded without a span
+        // during pending-call checks). Nothing else ended solving, so the
+        // mistake was never reported precisely: report it now (a 2-arg
+        // m.insert(v) on a Map used to pass inference and panic at runtime).
+        let candidates = std::mem::take(&mut self.deferred_container_arity);
+        for (receiver_ty, method, provided) in candidates {
+            let resolved = self.env.apply_subst(&receiver_ty);
+            if matches!(&resolved, Type::Var(_)) {
+                continue;
+            }
+            let Some(type_name) = self.get_type_name(&resolved) else { continue };
+            if let Some(expected) = self.container_method_arity_error(&type_name, &method, provided) {
+                // The candidate came from a signature bound without a span;
+                // the method call it was encoded FROM kept its span in
+                // deferred_method_on_var. Point the error at that call.
+                let origin_span = self.deferred_method_on_var.iter()
+                    .find(|(_, name, args, _, span)| {
+                        name == &method && args.len() == provided && span.is_some()
+                    })
+                    .and_then(|(_, _, _, _, span)| *span)
+                    .or_else(|| self.method_calls_stuck_on_var.iter()
+                        .find(|c| c.method_name == method
+                            && c.arg_types.len() == provided
+                            && c.span.is_some())
+                        .and_then(|c| c.span));
+                self.mark_error_span(origin_span);
+                return Err(Self::method_arity_mismatch(&method, expected, provided));
+            }
+        }
+
         Ok(())
     }
 
@@ -5739,6 +5775,48 @@ impl<'a> InferCtx<'a> {
             .min_by_key(|arity| arity.abs_diff(provided))
     }
 
+    /// For a CONCRETE builtin container receiver: Some(expected) when the
+    /// method exists under the container's prefixes but NO overload accepts
+    /// `provided` arguments (receiver included); None when unknown there or
+    /// some overload accepts the call.
+    fn container_method_arity_error(&self, type_name: &str, method: &str, provided: usize) -> Option<usize> {
+        let container_bases: &[&str] = match type_name {
+            "List" => &["List", "stdlib.list"],
+            "Map" => &["Map", "stdlib.map"],
+            "Set" => &["Set", "stdlib.set"],
+            "String" => &["String", "stdlib.string"],
+            _ => return None,
+        };
+        let mut expected_other: Option<usize> = None;
+        for base in container_bases {
+            let qname = format!("{}.{}", base, method);
+            let mut fts: Vec<&FunctionType> = Vec::new();
+            if let Some(ft) = self.env.functions.get(&qname) {
+                fts.push(ft);
+            }
+            if let Some(keys) = self.env.functions_by_base.get(&qname) {
+                for key in keys {
+                    if let Some(ft) = self.env.functions.get(key) {
+                        fts.push(ft);
+                    }
+                }
+            }
+            for ft in fts {
+                let max = ft.params.len();
+                let min = ft.required_params.unwrap_or(max);
+                if provided >= min && provided <= max {
+                    return None;
+                }
+                let cand = if provided < min { min } else { max };
+                expected_other = Some(match expected_other {
+                    Some(b) if b.abs_diff(provided) <= cand.abs_diff(provided) => b,
+                    _ => cand,
+                });
+            }
+        }
+        expected_other
+    }
+
     /// The error for a method call with a wrong number of arguments. Both
     /// numbers are given with the receiver, which is not an argument there.
     fn method_arity_mismatch(method: &str, expected: usize, found: usize) -> TypeError {
@@ -6246,6 +6324,31 @@ impl<'a> InferCtx<'a> {
                         // e.g., hasItem(xs, item) = xs.contains(item) — the Eq bound from
                         // contains' element param must flow to hasItem's item param.
                         if call.span.is_none() {
+                            // HasMethod-sourced calls skip positional checks,
+                            // but a CONCRETE container receiver whose method
+                            // takes no overload at this arity is wrong at the
+                            // instantiating call site, whatever the paths
+                            // above picked (Map.insert found at 3 params let
+                            // a 2-arg call through to a runtime panic).
+                            let provided = call.arg_types.len();
+                            let receiver_concrete = !matches!(
+                                self.env.apply_subst(&call.receiver_ty), Type::Var(_));
+                            // Only when a same-name fn field exists: that is
+                            // precisely when the compiler defers the call to
+                            // runtime dispatch and succeeds generically, so no
+                            // monomorphization pass will ever re-check it.
+                            // Without the field the generic compile fails and
+                            // monomorphization reports at the exact call.
+                            if receiver_concrete
+                                && self.has_function_field_named(&call.method_name)
+                                && self.container_method_arity_error(&type_name, &call.method_name, provided).is_some()
+                            {
+                                self.deferred_container_arity.push((
+                                    call.receiver_ty.clone(),
+                                    call.method_name.clone(),
+                                    provided,
+                                ));
+                            }
                             // HasMethod-sourced calls from signature constraints.
                             // call.arg_types[0] is the receiver; normally we skip unifying it
                             // to avoid forcing an unresolved receiver to a specific collection type
@@ -7073,6 +7176,34 @@ impl<'a> InferCtx<'a> {
                     // A record field holding a function is called like a method,
                     // and may have the name of a List or String method.
                     let field_fn = self.record_function_field(&resolved_receiver, &call.method_name);
+
+                    // A builtin container's methods live under its type prefix
+                    // (and its stdlib module). The receiver is CONCRETE here,
+                    // so a method that exists only at other arities is a
+                    // wrong-arity call, whatever the name (m.insert(v) on a
+                    // Map used to pass inference and read a missing register
+                    // at runtime because the arity-filtered lookups all missed).
+                    if field_fn.is_none() {
+                        let provided = call.arg_types.len();
+                        if self.container_method_arity_error(&type_name, &call.method_name, provided).is_some()
+                            && self.in_scope_fn_for_method_call(call.method_span, provided).is_none()
+                        {
+                            // With a span this is reported right here; without
+                            // one it waits for solve's last pass, so a
+                            // span-carrying sibling reports precisely first.
+                            if call.span.is_some() {
+                                if let Some(expected) = self.container_method_arity_error(&type_name, &call.method_name, provided) {
+                                    self.mark_error_span(call.span);
+                                    break 'call Err(Self::method_arity_mismatch(&call.method_name, expected, provided));
+                                }
+                            }
+                            self.deferred_container_arity.push((
+                                call.receiver_ty.clone(),
+                                call.method_name.clone(),
+                                provided,
+                            ));
+                        }
+                    }
 
                     if (is_list_only || is_string_method) && !is_tuple_length && field_fn.is_none() {
                         // A variable in scope at the call holding a function
