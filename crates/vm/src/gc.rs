@@ -2153,6 +2153,13 @@ impl Heap {
     /// This is needed because heap-allocated values may have different pointers
     /// even if they contain the same data.
     pub fn gc_values_equal(&self, a: &GcValue, b: &GcValue) -> bool {
+        // See deep_copy: depth-proportional recursion, segmented stack.
+        stacker::maybe_grow(64 * 1024, 16 * 1024 * 1024, || {
+            self.gc_values_equal_inner(a, b)
+        })
+    }
+
+    fn gc_values_equal_inner(&self, a: &GcValue, b: &GcValue) -> bool {
         match (a, b) {
             // Immediate values - direct comparison
             (GcValue::Unit, GcValue::Unit) => true,
@@ -2493,6 +2500,13 @@ impl Heap {
     /// Format a GcValue as a show string (used by show() builtin).
     /// Strings are quoted, nested containers recursively use show_value.
     pub fn show_value(&self, value: &GcValue) -> String {
+        // See deep_copy: depth-proportional recursion, segmented stack.
+        stacker::maybe_grow(64 * 1024, 16 * 1024 * 1024, || {
+            self.show_value_inner(value)
+        })
+    }
+
+    fn show_value_inner(&self, value: &GcValue) -> String {
         match value {
             GcValue::String(ptr) => {
                 if let Some(s) = self.get_string(*ptr) {
@@ -2603,6 +2617,13 @@ impl Heap {
     /// Format a GcValue as a display string.
     /// This is used by native functions that need to print or format values.
     pub fn display_value(&self, value: &GcValue) -> String {
+        // See deep_copy: depth-proportional recursion, segmented stack.
+        stacker::maybe_grow(64 * 1024, 16 * 1024 * 1024, || {
+            self.display_value_inner(value)
+        })
+    }
+
+    fn display_value_inner(&self, value: &GcValue) -> String {
         match value {
             GcValue::Unit => "()".to_string(),
             GcValue::Bool(b) => format!("{}", b),
@@ -3153,6 +3174,14 @@ impl Heap {
     ///
     /// This is used for message passing between processes.
     pub fn deep_copy(&mut self, value: &GcValue, source: &Heap) -> GcValue {
+        // Depth-proportional recursion over user data: grow the stack in heap
+        // segments instead of overflowing on deeply nested values.
+        stacker::maybe_grow(64 * 1024, 16 * 1024 * 1024, || {
+            self.deep_copy_inner(value, source)
+        })
+    }
+
+    fn deep_copy_inner(&mut self, value: &GcValue, source: &Heap) -> GcValue {
         match value {
             // Immediate values are copied directly
             GcValue::Unit => GcValue::Unit,

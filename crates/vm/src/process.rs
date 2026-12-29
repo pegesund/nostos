@@ -756,6 +756,38 @@ impl ThreadSafeMapKey {
 }
 
 impl ThreadSafeValue {
+    /// Move every directly-owned child value into `out`, leaving `self` a leaf.
+    /// Used by the manual Drop below to flatten what would otherwise be
+    /// depth-proportional drop-glue recursion.
+    fn drain_children(&mut self, out: &mut Vec<ThreadSafeValue>) {
+        match self {
+            ThreadSafeValue::Array { items, .. }
+            | ThreadSafeValue::List(items)
+            | ThreadSafeValue::Tuple(items)
+            | ThreadSafeValue::Record { fields: items, .. }
+            | ThreadSafeValue::Closure { captures: items, .. }
+            | ThreadSafeValue::Variant { fields: items, .. } => out.append(items),
+            _ => {}
+        }
+    }
+}
+
+impl Drop for ThreadSafeValue {
+    fn drop(&mut self) {
+        // The generated drop glue recurses to the VALUE's depth, and values can
+        // be built iteratively (fold + constructors) far deeper than any thread
+        // stack: dropping a 200k-deep variant chain crashed a tokio worker.
+        // Drain children into an explicit worklist instead. Leaves pay only
+        // this match: Vec::new does not allocate until first push.
+        let mut stack: Vec<ThreadSafeValue> = Vec::new();
+        self.drain_children(&mut stack);
+        while let Some(mut v) = stack.pop() {
+            v.drain_children(&mut stack);
+        }
+    }
+}
+
+impl ThreadSafeValue {
     /// Convert a GcValue to a thread-safe value (deep copy).
     pub fn from_gc_value(value: &GcValue, heap: &Heap) -> Option<Self> {
         let mut seen_arrays: std::collections::HashMap<crate::gc::RawGcPtr, u32> =
@@ -768,6 +800,19 @@ impl ThreadSafeValue {
     /// recursion cell holding a closure that captures the cell) becomes an
     /// ArrayRef instead of infinite recursion.
     fn from_gc_value_rec(
+        value: &GcValue,
+        heap: &Heap,
+        seen_arrays: &mut std::collections::HashMap<crate::gc::RawGcPtr, u32>,
+    ) -> Option<Self> {
+        // Recursion depth is proportional to the VALUE's depth, and values can
+        // be built iteratively (fold + constructors) far deeper than any fixed
+        // thread stack. Grow the stack in heap segments instead of crashing.
+        stacker::maybe_grow(64 * 1024, 16 * 1024 * 1024, || {
+            Self::from_gc_value_rec_inner(value, heap, seen_arrays)
+        })
+    }
+
+    fn from_gc_value_rec_inner(
         value: &GcValue,
         heap: &Heap,
         seen_arrays: &mut std::collections::HashMap<crate::gc::RawGcPtr, u32>,
@@ -918,6 +963,17 @@ impl ThreadSafeValue {
     /// pointers allocated for them, so ArrayRef back-references resolve to
     /// the same array and cyclic captures are rebuilt faithfully.
     fn to_gc_value_rec(
+        &self,
+        heap: &mut Heap,
+        arrays: &mut std::collections::HashMap<u32, crate::gc::GcPtr<crate::gc::GcArray>>,
+    ) -> GcValue {
+        // See from_gc_value_rec: depth-proportional recursion, segmented stack.
+        stacker::maybe_grow(64 * 1024, 16 * 1024 * 1024, || {
+            self.to_gc_value_rec_inner(heap, arrays)
+        })
+    }
+
+    fn to_gc_value_rec_inner(
         &self,
         heap: &mut Heap,
         arrays: &mut std::collections::HashMap<u32, crate::gc::GcPtr<crate::gc::GcArray>>,

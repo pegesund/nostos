@@ -1,17 +1,20 @@
-# expect: 101
-# Sending a ~9000-deep variant chain to another process used to overflow
-# the 2 MiB tokio worker stack (recursive deep copy) and abort the VM.
+# expect: 1200000
+# Deeply nested values must survive the process boundary whatever their
+# depth: conversion to/from thread-safe form grows the stack in segments
+# (stacker), and ThreadSafeValue has an iterative Drop - the generated
+# drop glue recursed to the value's depth and crashed a tokio worker.
 type Chain = Link(Chain) | End
 
-build(n: Int) -> Chain = if n == 0 then End else Link(build(n - 1))
+countChain(c: Chain, acc: Int) -> Int = match c {
+    End -> acc
+    Link(rest) -> countChain(rest, acc + 1)
+}
 
 main() = {
-    a = build(9000)
-    b = build(9000)
-    e = if a == b then 1 else 0
+    a = [1..200000].fold(End, (acc, _) => Link(acc))
     me = self()
     spawn(() => send(me, a))
     c = receive { v -> v }
-    s = show(c)
-    e * 100 + (if s.length() > 9000 then 1 else 0)
+    eqv = if a == c then 1000000 else 0
+    eqv + countChain(c, 0)
 }
