@@ -3435,7 +3435,7 @@ impl ReplEngine {
             ]
         } else if base_type == "Buffer" {
             vec![
-                ("append", "(data) -> ()", "Append data to buffer"),
+                ("append", "(data) -> Buffer", "Append data to buffer"),
                 ("toString", "() -> String", "Convert buffer to string"),
                 ("show", "() -> String", "Convert to string"),
             ]
@@ -7965,7 +7965,7 @@ impl ReplEngine {
                 },
                 "Buffer" => match method {
                     "new" => Some("Buffer".to_string()),
-                    "append" => Some("()".to_string()),
+                    "append" => Some("Buffer".to_string()),
                     "toString" => Some("String".to_string()),
                     _ => None,
                 },
@@ -7990,7 +7990,7 @@ impl ReplEngine {
                 "abs", "sqrt", "sin", "cos", "tan", "floor", "ceil", "round",
                 "log", "log10", "exp", "pow", "min", "max",
             ];
-            if GENERIC_BUILTINS.contains(&method) {
+            if GENERIC_BUILTINS.contains(&method) || get_method_arity(base_type, method).is_some() {
                 return true;
             }
 
@@ -8464,6 +8464,7 @@ impl ReplEngine {
         }
 
         // Validate all calls
+        let mut unknown_methods = HashSet::new();
         for (call_name, name_span, arg_count, is_qualified_call) in all_calls {
             // Check for constructor references (marked with "C:")
             if let Some(name) = call_name.strip_prefix("C:") {
@@ -8499,6 +8500,7 @@ impl ReplEngine {
                             collected_errors.push(line.error(format!(
                                 "unknown method `{}`", method_name
                             )));
+                            unknown_methods.insert(name_span);
                             continue;
                         }
                     } else if !valid_arities.contains(&arg_count) {
@@ -8608,6 +8610,7 @@ impl ReplEngine {
                 // Convert "List[Int].xxx" to "List.xxx" for readability
                 let base_type = type_name.split('[').next().unwrap_or(type_name);
                 collected_errors.push(line.error(format!("unknown function `{}.{}`", base_type, method_name)));
+                unknown_methods.insert(name_span);
                 continue;
             }
 
@@ -8793,6 +8796,7 @@ impl ReplEngine {
         let mut compile_errors = Vec::new();
         compile_errors.extend(check_compiler.register_module_forward_declarations(&module, module_path.clone()).err());
         compile_errors.extend(check_compiler.add_module(&module, module_path, source.clone(), source_name).err());
+        let is_added = compile_errors.is_empty();
         // This runs full type checking
         let mut errors = check_compiler.compile_all_collecting_errors();
         nostos_compiler::Compiler::drop_errors_of_incomplete_variants(&mut errors);
@@ -8845,11 +8849,53 @@ impl ReplEngine {
                 _ => Some(error.to_string()),
             }
         };
-        // The checks above only know some of the functions and methods, so
-        // they have no say about code that the compiler accepts.
-        if compile_errors.is_empty() {
-            collected_errors.clear();
+        // The checks above guess the types of variables, so they have no say
+        // about a definition that the compiler accepts, or about a method that
+        // it knows for the type of the receiver.
+        let types = check_compiler.get_all_inferred_types();
+        let has_error = |item: &Item| compile_errors.iter().map(|error| error.span()).any(|span| {
+            span.start == span.end || (item.span().start <= span.start && span.end <= item.span().end)
+        });
+        // The clauses of a function are separate items, but the compiler stops
+        // at the first error in any of them.
+        let function_name = |item: &Item| match item {
+            Item::FnDef(def) => Some(def.name.node.clone()),
+            _ => None,
+        };
+        let functions_with_error: HashSet<String> = module.items.iter()
+            .filter(|item| has_error(item))
+            .filter_map(function_name)
+            .collect();
+        let mut accepted = Vec::new();
+        for item in &module.items {
+            let is_accepted = is_added && !has_error(item)
+                && !function_name(item).is_some_and(|name| functions_with_error.contains(&name));
+            if is_accepted {
+                accepted.extend(locate(item.span()).range);
+                continue;
+            }
+            let mut accept_methods = |expr: &Expr| {
+                expr.any(&mut |expr| {
+                    if let Expr::MethodCall(receiver, method, ..) = expr {
+                        let is_known = || types.get(&receiver.span()).is_some_and(|ty| check_compiler.has_method(ty, &method.node));
+                        if unknown_methods.contains(&method.span) && is_known() {
+                            accepted.extend(locate(method.span).range);
+                        }
+                    }
+                    false
+                });
+            };
+            match item {
+                Item::FnDef(def) => def.clauses.iter().for_each(|clause| accept_methods(&clause.body)),
+                Item::Binding(binding) => accept_methods(&binding.value),
+                // The calls in other items are not checked above
+                _ => {}
+            }
         }
+        collected_errors.retain(|finding| match finding.range {
+            Some((start, end)) => !accepted.iter().any(|&(from, to)| from <= start && end <= to),
+            None => !compile_errors.is_empty(),
+        });
         for error in &compile_errors {
             if let Some(message) = message_for(error) {
                 collected_errors.push(locate(error.span()).error(message));

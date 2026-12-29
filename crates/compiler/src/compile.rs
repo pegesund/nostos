@@ -11037,6 +11037,14 @@ impl Compiler {
         None
     }
 
+    /// Whether a type has a method of its own, from the language or a trait.
+    pub fn has_method(&self, receiver: &nostos_types::Type, method_name: &str) -> bool {
+        ExprTypeInfo::Resolved(receiver.clone()).base_name().is_some_and(|type_name| {
+            method_function_name(type_name, method_name).is_some()
+                || self.find_trait_method(type_name, method_name).is_some()
+        })
+    }
+
     pub fn find_trait_method(&self, type_name: &str, method_name: &str) -> Option<String> {
         // Look through all traits this type implements
         // Try both the exact type name, qualified version, and import-resolved version.
