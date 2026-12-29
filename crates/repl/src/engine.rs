@@ -3856,6 +3856,10 @@ impl ReplEngine {
             if method_name.is_empty() {
                 continue;
             }
+            // The type of an element is not known here
+            if method_call.trim_end().ends_with(']') {
+                return None;
+            }
 
             // Get the return type of this method called on current_type
             if let Some(ret_type) = self.get_method_return_type(&current_type, method_name) {

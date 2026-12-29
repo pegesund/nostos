@@ -8,6 +8,7 @@ use cursive::view::Resizable;
 use cursive::utils::markup::StyledString;
 use cursive::event::{Event, EventResult, EventTrigger, Key};
 use nostos_repl::{ReplEngine, ReplConfig, BrowserItem, FileChildKind, CompileStatus, SearchResult, PanelInfo, NostletInfo};
+use nostos_repl::completion::NameAtCursor;
 use nostos_repl::inference;
 use crate::server::{ServerCommand, ServerResponse, ServerError, CompletionItem, start_server};
 use nostos_vm::PanelCommand;
@@ -1078,21 +1079,16 @@ fn execute_server_command(cmd: &ServerCommand, engine: &Rc<RefCell<ReplEngine>>)
 /// Get completions with type info and documentation for the given code at the specified position.
 /// Returns both simple completions (for backward compatibility) and structured completion items.
 fn get_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, code: &str, pos: usize) -> (Vec<String>, Vec<CompletionItem>) {
-    let prefix = if pos <= code.len() { &code[..pos] } else { code };
-
-    // Check if we're doing dot completion (method completion on a type)
-    if let Some(dot_pos) = prefix.rfind('.') {
-        let before_dot = prefix[..dot_pos].trim();
-        let after_dot = &prefix[dot_pos + 1..]; // The partial method name typed after dot
-        return get_dot_completions_with_info(engine, before_dot, after_dot);
+    let prefix = code.get(..pos).unwrap_or(code);
+    let Some(name) = NameAtCursor::at_end_of(prefix) else {
+        return (Vec::new(), Vec::new());
+    };
+    let partial = &prefix[name.start..];
+    match name.dot {
+        // Method completion on a type
+        Some(dot) => get_dot_completions_with_info(engine, prefix[name.code_start..dot].trim(), partial),
+        None => get_identifier_completions_with_info(engine, partial),
     }
-
-    // Otherwise, do identifier completion
-    let partial = prefix.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .last()
-        .unwrap_or("");
-
-    get_identifier_completions_with_info(engine, partial)
 }
 
 /// Get completions for the given code at the specified position.

@@ -8,6 +8,7 @@ use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{CheckedTypes, ReplEngine, ReplConfig};
+use nostos_repl::completion::NameAtCursor;
 use nostos_repl::inference;
 use crate::references::Target;
 use crate::symbols::{Library, Project, SourceFile, Symbol};
@@ -1908,13 +1909,14 @@ impl LanguageServer for NostosLanguageServer {
                 let text = params.arguments.first()
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                // The panel counts in UTF-16 code units
                 let cursor_pos = params.arguments.get(1)
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(text.len() as u64) as usize;
+                    .map_or(text.len(), |units| position::byte_column(text, units as usize));
 
                 debug!("REPL complete: text='{}', cursor={}", text, cursor_pos);
 
-                let completions = {
+                let mut completions = {
                     let engine_guard = self.engine.lock().unwrap();
                     let Some(engine) = engine_guard.as_ref() else {
                         return Ok(Some(serde_json::json!({
@@ -1924,6 +1926,13 @@ impl LanguageServer for NostosLanguageServer {
 
                     self.get_repl_completions(engine, text, cursor_pos)
                 };
+                for item in &mut completions {
+                    for key in ["replaceStart", "replaceEnd"] {
+                        if let Some(byte) = item[key].as_u64() {
+                            item[key] = position::utf16_column(text, byte as usize).into();
+                        }
+                    }
+                }
 
                 Ok(Some(serde_json::json!({
                     "completions": completions
@@ -2086,15 +2095,16 @@ impl LanguageServer for NostosLanguageServer {
             None => return Ok(None),
         };
 
-        // Get the line up to cursor
-        let lines: Vec<&str> = content.lines().collect();
         let line_num = position.line as usize;
-        if line_num >= lines.len() {
+        let Some(cursor) = position::byte_offset(&content, position) else {
             return Ok(None);
-        }
-
-        let line = lines[line_num];
-        let prefix = &line[..position::byte_column(line, position.character as usize)];
+        };
+        let Some(name) = NameAtCursor::at_end_of(&content[..cursor]) else {
+            return Ok(None);
+        };
+        // The line up to the cursor, or the part of it that is in an interpolation
+        let line_start = content[..cursor].rfind('\n').map_or(0, |newline| newline + 1).max(name.code_start);
+        let prefix = &content[line_start..cursor];
 
         trace!("Line prefix: '{}'", prefix);
 
@@ -2113,9 +2123,10 @@ impl LanguageServer for NostosLanguageServer {
         trace!("Local vars after lambda params: {:?}", local_vars);
 
         // Determine completion context
-        let items = if let Some(dot_pos) = prefix.rfind('.') {
-            // After a dot - could be module or UFCS call
-            let before_dot = prefix[..dot_pos].trim();
+        let mut items = if let Some(dot) = name.dot {
+            // A function of a module or a method. The dot can be the first on
+            // its line, or on the line before.
+            let before_dot = content[line_start.min(dot)..dot].trim();
             trace!("After dot, before: '{}'", before_dot);
 
             // Check if we're inside a lambda - look for lambda parameter context
@@ -2125,13 +2136,9 @@ impl LanguageServer for NostosLanguageServer {
                 trace!("Detected lambda parameter with type: {}", lt);
             }
 
-            let line_start = Self::line_col_to_byte_offset(&content, line_num, 0);
-            self.get_dot_completions(before_dot, &local_vars, lambda_type.as_deref(), &content, uri, line_start + dot_pos)
+            self.get_dot_completions(before_dot, &local_vars, lambda_type.as_deref(), &content, uri, dot)
         } else {
-            // General identifier completion
-            let partial = prefix.split(|c: char| !c.is_alphanumeric() && c != '_')
-                .last()
-                .unwrap_or("");
+            let partial = &content[name.start..cursor];
             trace!("Identifier completion, partial: '{}'", partial);
             self.get_identifier_completions(partial)
         };
@@ -2170,12 +2177,12 @@ impl LanguageServer for NostosLanguageServer {
         trace!("Hover word: '{}' at {}..{}", word, word_start, word_end);
 
         // Compute byte offset for HM type lookup
-        let byte_offset = Self::line_col_to_byte_offset(&content, position.line as usize, word_start);
+        let line_start = position::byte_offset(&content, Position { character: 0, ..position }).unwrap_or(0);
+        let byte_offset = line_start + word_start;
 
         let target = self.project_sources(uri).and_then(|(sources, file)| {
             let names = sources.project.symbols(file);
-            let offset = Self::line_col_to_byte_offset(&content, line_num, cursor);
-            (sources.project.files[file].text == content).then(|| Target::at(names, file, offset))?
+            (sources.project.files[file].text == content).then(|| Target::at(names, file, line_start + cursor))?
         });
 
         // Get local bindings for type inference
@@ -2237,7 +2244,6 @@ impl LanguageServer for NostosLanguageServer {
                         let eq_col = name_pos + word.len() + (after_word.len() - after_ws.len());
                         let after_eq = &line[eq_col + 1..];
                         let rhs_col = eq_col + 1 + (after_eq.len() - after_eq.trim_start().len());
-                        let line_start = Self::line_col_to_byte_offset(&content, position.line as usize, 0);
                         let rhs_byte_offset = line_start + rhs_col;
                         let rhs_len = line.len().saturating_sub(rhs_col);
 
@@ -4103,23 +4109,8 @@ impl NostosLanguageServer {
             // Not a module - try to infer the type and show methods
             trace!("Not a module, trying to infer type of: '{}'", before_dot);
 
-            // Extract just the expression part if before_dot contains an assignment
-            // e.g., "x2 = g2[0][0]" -> "g2[0][0]"
-            let expr_to_infer = if let Some(eq_pos) = before_dot.rfind('=') {
-                // Make sure it's not == or !=
-                let before_eq = &before_dot[..eq_pos];
-                if !before_eq.ends_with('!') && !before_eq.ends_with('=') && !before_eq.ends_with('<') && !before_eq.ends_with('>') {
-                    before_dot[eq_pos + 1..].trim()
-                } else {
-                    before_dot
-                }
-            } else {
-                before_dot
-            };
-            trace!("Expression to infer: '{}'", expr_to_infer);
-
             // Extract the full receiver expression (handles literals like [1,2,3], "hello", etc.)
-            let receiver_expr = inference::extract_receiver_expression(expr_to_infer);
+            let receiver_expr = inference::extract_receiver_expression(before_dot);
             trace!("Receiver expression: '{}'", receiver_expr);
 
             // First check for literal types (string, list, etc.)
@@ -4141,22 +4132,22 @@ impl NostosLanguageServer {
                 // Check if this is a field access like self.age where self is in local_vars
                 trace!("Inferred field access type for '{}': {}", identifier, field_type);
                 Some(field_type)
-            } else if let Some(idx_literal_type) = inference::infer_indexed_list_literal_type(expr_to_infer) {
+            } else if let Some(idx_literal_type) = inference::infer_indexed_list_literal_type(receiver_expr) {
                 // Check if it's an indexed list literal like [["a","b"]][0][0]
                 trace!("Inferred indexed list literal type: {}", idx_literal_type);
                 Some(idx_literal_type)
-            } else if let Some(idx_type) = inference::infer_index_expr_type(expr_to_infer, local_vars) {
+            } else if let Some(idx_type) = inference::infer_index_expr_type(receiver_expr, local_vars) {
                 // Check if it's an index expression like g2[0] or g2[0][0]
                 trace!("Inferred index expression type: {}", idx_type);
                 Some(idx_type)
-            } else if let Some(func_ret_type) = inference::infer_rhs_type(expr_to_infer, Some(engine), local_vars) {
+            } else if let Some(func_ret_type) = inference::infer_rhs_type(receiver_expr, Some(engine), local_vars) {
                 // Check if it's a function call like good.addff(3,2)
                 trace!("Inferred function call return type: {}", func_ret_type);
                 Some(func_ret_type)
             } else {
                 // Use the engine's general expression type inference
                 // which handles method chains, index expressions, and local bindings
-                engine.infer_expression_type(expr_to_infer, &local_vars)
+                engine.infer_expression_type(receiver_expr, &local_vars)
             };
             // The compiler knows more, but takes longer
             if inferred_type.is_none() {
@@ -4614,11 +4605,7 @@ impl NostosLanguageServer {
         let mut items = Vec::new();
 
         // Get the text up to cursor
-        let text_to_cursor = if cursor_pos <= text.len() {
-            &text[..cursor_pos]
-        } else {
-            text
-        };
+        let text_to_cursor = text.get(..cursor_pos).unwrap_or(text);
 
         // Check if we're inside a type constructor call like "Person(" or "module.Person("
         // Look for pattern: (Module.)?TypeName( where cursor is after the paren
@@ -4684,9 +4671,12 @@ impl NostosLanguageServer {
         }
 
         // Check if we're completing after a dot
-        if let Some(dot_pos) = text_to_cursor.rfind('.') {
-            let before_dot = &text_to_cursor[..dot_pos];
-            let partial_after = &text_to_cursor[dot_pos + 1..];
+        let Some(name) = NameAtCursor::at_end_of(text_to_cursor) else {
+            return items;
+        };
+        if let Some(dot_pos) = name.dot {
+            let before_dot = &text_to_cursor[name.code_start..dot_pos];
+            let partial_after = &text_to_cursor[name.start..];
 
             trace!("REPL dot completion: before='{}', partial='{}'", before_dot, partial_after);
 
@@ -4708,7 +4698,7 @@ impl NostosLanguageServer {
             }
 
             // Try lambda parameter inference first
-            let lambda_type = inference::infer_lambda_param_type(text_to_cursor, before_dot, &local_vars);
+            let lambda_type = inference::infer_lambda_param_type(&text_to_cursor[name.code_start..], before_dot, &local_vars);
             if let Some(ref lt) = lambda_type {
                 trace!("REPL lambda param type: {}", lt);
             }
@@ -4747,7 +4737,7 @@ impl NostosLanguageServer {
                                 "kind": "function",
                                 "detail": signature,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4772,7 +4762,7 @@ impl NostosLanguageServer {
                                 "kind": "type",
                                 "detail": format!("type {}", type_name),
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4835,7 +4825,7 @@ impl NostosLanguageServer {
                                 "detail": signature,
                                 "documentation": doc,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4861,7 +4851,7 @@ impl NostosLanguageServer {
                                 "detail": signature,
                                 "documentation": doc,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4885,7 +4875,7 @@ impl NostosLanguageServer {
                                 "detail": signature,
                                 "documentation": doc,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4901,7 +4891,7 @@ impl NostosLanguageServer {
                                 "kind": "field",
                                 "detail": field_info,
                                 "insertText": field_name,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4910,10 +4900,7 @@ impl NostosLanguageServer {
             }
         } else {
             // Identifier completion (no dot)
-            let word_start = text_to_cursor
-                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-                .map(|i| i + 1)
-                .unwrap_or(0);
+            let word_start = name.start;
             let partial = &text_to_cursor[word_start..];
             let partial_lower = partial.to_lowercase();
 
@@ -5062,18 +5049,6 @@ impl NostosLanguageServer {
         }
 
         items
-    }
-
-    /// Convert line/column (0-based) to byte offset in content
-    fn line_col_to_byte_offset(content: &str, line: usize, col: usize) -> usize {
-        let mut offset = 0;
-        for (i, line_content) in content.lines().enumerate() {
-            if i == line {
-                return offset + col;
-            }
-            offset += line_content.len() + 1; // +1 for newline
-        }
-        offset
     }
 
     /// Determine if we should show an inlay hint for this type.

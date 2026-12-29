@@ -25,6 +25,7 @@
 #![cfg_attr(test, allow(unused_imports, unused_variables, unused_must_use))]
 
 pub mod callgraph;
+pub mod completion;
 pub mod session;
 pub mod engine;
 pub mod inference;

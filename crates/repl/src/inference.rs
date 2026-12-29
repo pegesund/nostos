@@ -9,6 +9,7 @@
 //! Do NOT duplicate this logic elsewhere.
 
 use std::collections::HashMap;
+use nostos_syntax::{lex, Token};
 use crate::ReplEngine;
 
 // ---------------------------------------------------------------------------
@@ -32,22 +33,8 @@ pub fn infer_dot_receiver_type(
     // Add lambda parameters visible at cursor position
     extract_lambda_params_to_local_vars(before_dot, &mut local_vars);
 
-    // Extract just the expression part if before_dot contains an assignment
-    let expr_to_infer = if let Some(eq_pos) = before_dot.rfind('=') {
-        let before_eq = &before_dot[..eq_pos];
-        if !before_eq.ends_with('!') && !before_eq.ends_with('=')
-            && !before_eq.ends_with('<') && !before_eq.ends_with('>')
-        {
-            before_dot[eq_pos + 1..].trim()
-        } else {
-            before_dot
-        }
-    } else {
-        before_dot
-    };
-
     // Extract the receiver expression (handles literals, brackets, etc.)
-    let receiver_expr = extract_receiver_expression(expr_to_infer);
+    let receiver_expr = extract_receiver_expression(before_dot);
 
     // Extract the last identifier for variable lookup
     let identifier = before_dot
@@ -73,23 +60,23 @@ pub fn infer_dot_receiver_type(
     }
 
     // Try indexed list literal (e.g., [["a","b"]][0][0])
-    if let Some(idx_literal_type) = infer_indexed_list_literal_type(expr_to_infer) {
+    if let Some(idx_literal_type) = infer_indexed_list_literal_type(receiver_expr) {
         return Some(idx_literal_type);
     }
 
     // Try index expression (e.g., arr[0])
-    if let Some(idx_type) = infer_index_expr_type(expr_to_infer, &local_vars) {
+    if let Some(idx_type) = infer_index_expr_type(receiver_expr, &local_vars) {
         return Some(idx_type);
     }
 
     // Try function call return type
-    if let Some(func_ret_type) = infer_rhs_type(expr_to_infer, engine, &local_vars) {
+    if let Some(func_ret_type) = infer_rhs_type(receiver_expr, engine, &local_vars) {
         return Some(func_ret_type);
     }
 
     // Fall back to engine's general expression type inference
     if let Some(engine) = engine {
-        return engine.infer_expression_type(expr_to_infer, &local_vars);
+        return engine.infer_expression_type(receiver_expr, &local_vars);
     }
 
     None
@@ -851,59 +838,43 @@ fn parse_tuple_element_types(type_str: &str) -> Vec<String> {
 // Literal type inference
 // ---------------------------------------------------------------------------
 
-/// Detect the type of a literal expression (string, list, map, set, int, float).
+/// Detect the type of an expression that is a literal (string, list, map, set
+/// or number). None when something follows the literal, as in `[1, 2].length()`.
 pub fn detect_literal_type(expr: &str) -> Option<&'static str> {
-    let trimmed = expr.trim();
-
-    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        return Some("String");
-    }
-
-    if trimmed.starts_with('[') {
-        // Check if this is an indexed list literal
-        let mut depth = 0;
-        let mut list_end = None;
-        for (i, c) in trimmed.char_indices() {
-            match c {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        list_end = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
+    let tokens: Vec<Token> = lex(expr).map(|(token, _)| token).collect();
+    let collection = match tokens.strip_prefix(&[Token::Minus]).unwrap_or(&tokens) {
+        [Token::String(_) | Token::SingleQuoteString(_)] => return Some("String"),
+        [Token::Char(_)] => return Some("Char"),
+        [Token::Int(_) | Token::HexInt(_) | Token::BinInt(_)] => return Some("Int"),
+        [Token::Int8(_)] => return Some("Int8"),
+        [Token::Int16(_)] => return Some("Int16"),
+        [Token::Int32(_)] => return Some("Int32"),
+        [Token::UInt8(_)] => return Some("UInt8"),
+        [Token::UInt16(_)] => return Some("UInt16"),
+        [Token::UInt32(_)] => return Some("UInt32"),
+        [Token::UInt64(_)] => return Some("UInt64"),
+        [Token::BigInt(_)] => return Some("BigInt"),
+        [Token::Float(_)] => return Some("Float"),
+        [Token::Float32(_)] => return Some("Float32"),
+        [Token::Decimal(_)] => return Some("Decimal"),
+        [Token::LBracket, ..] => "List",
+        [Token::Percent, Token::LBrace, ..] => "Map",
+        [Token::Hash, Token::LBrace, ..] => "Set",
+        _ => return None,
+    };
+    let mut depth = 0;
+    let end = tokens.iter().position(|token| {
+        match token {
+            Token::LBracket | Token::LBrace | Token::LParen => depth += 1,
+            Token::RBracket | Token::RBrace | Token::RParen => {
+                depth -= 1;
+                return depth == 0;
             }
+            _ => {}
         }
-
-        if let Some(end_idx) = list_end {
-            let after_list = &trimmed[end_idx + 1..];
-            if after_list.starts_with('[') {
-                return None; // Indexed list literal — handled elsewhere
-            }
-        }
-
-        return Some("List");
-    }
-
-    if trimmed.starts_with("%{") {
-        return Some("Map");
-    }
-
-    if trimmed.starts_with("#{") {
-        return Some("Set");
-    }
-
-    let num_part = trimmed.strip_prefix('-').unwrap_or(trimmed);
-    if !num_part.is_empty() && num_part.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-        if num_part.contains('.') {
-            return Some("Float");
-        }
-        return Some("Int");
-    }
-
-    None
+        false
+    });
+    (end == Some(tokens.len() - 1)).then_some(collection)
 }
 
 /// Infer the type of a list literal, handling nested lists.
@@ -1213,7 +1184,8 @@ pub fn infer_method_chain_type(
         remaining = &remaining[advance_to..];
     }
 
-    current_type
+    // What is left, such as an index, gives the value another type
+    current_type.filter(|_| remaining.trim().is_empty())
 }
 
 /// Infer the return type of a method call based on receiver type.
@@ -1806,10 +1778,15 @@ pub fn extract_receiver_expression(text: &str) -> &str {
                 if depth > 0 {
                     depth -= 1;
                 } else {
-                    return &text[at..];
+                    return &text[at + c.len_utf8()..];
                 }
             }
             _ if depth == 0 => {
+                // `%{` and `#{` start a map and a set
+                let is_collection = matches!(c, '%' | '#') && text[at + 1..].starts_with('{');
+                if is_collection {
+                    return &text[at..];
+                }
                 if !c.is_alphanumeric() && c != '_' && c != '.' {
                     return &text[at + c.len_utf8()..];
                 }
