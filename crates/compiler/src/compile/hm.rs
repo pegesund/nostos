@@ -5,6 +5,13 @@
 
 use super::*;
 
+/// The names in the sorted `names` that start with `prefix`.
+fn with_prefix<'a, 'n>(names: &'a [&'n String], prefix: &str) -> &'a [&'n String] {
+    let start = names.partition_point(|name| name.as_str() < prefix);
+    let end = start + names[start..].partition_point(|name| name.starts_with(prefix));
+    &names[start..end]
+}
+
 impl Compiler {
     /// Build the base TypeEnv for HM inference. Contains everything stable during Pass 2:
     /// standard_env, types, traits, impls, builtins, mvars, top_level_bindings,
@@ -686,6 +693,7 @@ impl Compiler {
         // E.g., user's `stringify(x) = show(x)` should shadow `stdlib.json.stringify`.
         let mut fn_names: Vec<&String> = self.functions.keys().collect();
         fn_names.sort();
+        let mut signature_types = self.signature_types();
         for pass in 0..2u8 {
         for fn_name_ref in &fn_names {
             let fn_name = *fn_name_ref;
@@ -725,11 +733,9 @@ impl Compiler {
             let func_type = if let Some(ft) = self.typed_env_fn_type(
                 fn_name, fn_val.signature.as_deref(), fn_val.required_params)
             {
-                ft
+                Arc::new(ft)
             } else if let Some(sig) = fn_val.signature.as_ref() {
-                if let Some(mut ft) = self.parse_signature_string(sig) {
-                    // Preserve required_params from FunctionValue
-                    ft.required_params = fn_val.required_params;
+                if let Some(ft) = signature_types.get(sig, fn_val.required_params) {
                     ft
                 } else {
                     // Fallback: construct from param_types if signature parsing fails
@@ -746,12 +752,12 @@ impl Compiler {
                     let ret_ty = fn_val.return_type.as_ref()
                         .map(|ty| self.type_name_to_type(ty))
                         .unwrap_or_else(|| env.fresh_var());
-                    nostos_types::FunctionType { required_params: fn_val.required_params,
+                    Arc::new(nostos_types::FunctionType { required_params: fn_val.required_params,
                         type_params: vec![],
                         params: param_types,
                         ret: Box::new(ret_ty),
                         var_bounds: vec![],
-                    }
+                    })
                 }
             } else {
                 continue; // No signature available
@@ -783,7 +789,7 @@ impl Compiler {
                         e.params.iter().zip(&func_type.params).any(|(p, own)| is_generic(p) && !is_generic(own))
                     })
                 };
-                if !accepts_more(env.functions.get(&wildcard_name)) {
+                if !accepts_more(env.function(&wildcard_name)) {
                     env.insert_function(wildcard_name, func_type.clone());
                 }
 
@@ -813,7 +819,7 @@ impl Compiler {
                         env.insert_function(short_qualified, func_type.clone());
                         // Also with wildcard suffix
                         let short_wildcard = format!("{}{}", short_name, wildcard_suffix);
-                        if !accepts_more(env.functions.get(&short_wildcard)) {
+                        if !accepts_more(env.function(&short_wildcard)) {
                             env.insert_function(short_wildcard, func_type.clone());
                         }
                         // Also insert bare name for simple lookups
@@ -835,16 +841,14 @@ impl Compiler {
                 // check_pending_method_calls uses get_type_name() which returns short names
                 // for Named types (e.g., "Num" not "M.Num"). Register under both forms.
                 if let Some(alias) = self.trait_method_type_aliases.get(base_name) {
-                    if let Some(fv) = self.functions.get(fn_name).cloned() {
-                        if let Some(ft) = fv.signature.as_deref().and_then(|sig| self.parse_signature_string(sig)) {
-                            // The signature string does not encode parameter
-                            // defaults: carry required_params from the compiled
-                            // impl, or a defaulted trailing param makes every
-                            // shorter call an arity error in inference.
-                            let ft = nostos_types::FunctionType {
-                                required_params: fv.required_params,
-                                ..ft
-                            };
+                    if let Some(fv) = self.functions.get(fn_name) {
+                        // The signature string does not encode parameter
+                        // defaults: carry required_params from the compiled
+                        // impl, or a defaulted trailing param makes every
+                        // shorter call an arity error in inference.
+                        if let Some(ft) = fv.signature.as_deref()
+                            .and_then(|sig| signature_types.get(sig, fv.required_params))
+                        {
                             // Register full alias: "M.Num.inc"
                             env.insert_function(alias.clone(), ft.clone());
                             // Also register short alias: "Num.inc" (what get_type_name returns)
@@ -865,6 +869,7 @@ impl Compiler {
             }
         }
         } // end for pass in 0..2
+        drop(signature_types);
 
         // Register pending function signatures for functions not yet compiled
         // Must come AFTER self.functions loop so compiled_base_names filter works correctly
@@ -917,29 +922,18 @@ impl Compiler {
         // E.g., `use stdlib.rhtml.*` sets imports["div"] = "stdlib.rhtml.div", so we
         // override env["div"] and env["div/_,..."] with rhtml's type.
         {
-            let imports_snapshot: Vec<(String, String)> = self.imports.iter()
-                .filter(|(_, v)| v.starts_with("stdlib."))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for (short_name, qualified_base) in &imports_snapshot {
+            for (short_name, qualified_base) in self.imports.iter().filter(|(_, v)| v.starts_with("stdlib.")) {
                 let prefix = format!("{}/", qualified_base);
-                // Find any wildcard entry for the imported qualified base, or fall back to any entry
-                let best_key: Option<String> = {
-                    let wildcard = env.functions.keys()
-                        .find(|k| k.starts_with(&prefix) && {
-                            let suffix = &k[prefix.len()..];
-                            suffix.is_empty() || suffix.chars().all(|c| c == '_' || c == ',')
+                // The wildcard entry for the imported qualified base, or else the shortest (simplest) one
+                let best_key = env.functions_by_base.get(qualified_base).and_then(|keys| {
+                    keys.iter()
+                        .filter_map(|key| Some((key, key.strip_prefix(&prefix)?)))
+                        .min_by_key(|(key, suffix)| {
+                            let is_wildcard = suffix.chars().all(|c| c == '_' || c == ',');
+                            (!is_wildcard, key.len())
                         })
-                        .cloned();
-                    if wildcard.is_some() { wildcard }
-                    else {
-                        // Fall back to any key with this prefix (shortest = simplest)
-                        env.functions.keys()
-                            .filter(|k| k.starts_with(&prefix))
-                            .min_by_key(|k| k.len())
-                            .cloned()
-                    }
-                };
+                        .map(|(key, _)| key.clone())
+                });
                 if let Some(bkey) = best_key {
                     if let Some(ft) = env.functions.get(&bkey).cloned() {
                         // Override bare short name with the explicitly imported module's type
@@ -2225,6 +2219,9 @@ impl Compiler {
         // in the solver needs these in EVERY env, including the editor's
         // live-check path, or "b".fmt(n: 9) picks the wrong overload here
         // while compiling fine in the batch paths.
+        if let Some(base) = &self.cached_hm_base_env {
+            env.function_param_names_by_key = base.function_param_names_by_key.clone();
+        }
         self.fill_param_names_by_key(&mut env);
 
         // Register every compile-time constant by qualified name up front:
@@ -2515,7 +2512,8 @@ impl Compiler {
         // 0-arity version gets registered as the base name "foo" first.
         let mut fn_names_sorted: Vec<&String> = self.functions.keys().collect();
         fn_names_sorted.sort();
-        for fn_name in fn_names_sorted {
+        let mut signature_types = self.signature_types();
+        for &fn_name in &fn_names_sorted {
             let fn_val = match self.functions.get(fn_name) {
                 Some(v) => v,
                 None => continue,
@@ -2530,11 +2528,9 @@ impl Compiler {
             let fn_type = if let Some(ft) = self.typed_env_fn_type(
                 fn_name, fn_val.signature.as_deref(), fn_val.required_params)
             {
-                ft
+                Arc::new(ft)
             } else if let Some(sig) = fn_val.signature.as_ref() {
-                if let Some(mut parsed) = self.parse_signature_string(sig) {
-                    // Use the required_params from FunctionValue (computed during compilation)
-                    parsed.required_params = fn_val.required_params;
+                if let Some(parsed) = signature_types.get(sig, fn_val.required_params) {
                     parsed
                 } else {
                     // Fallback to building from param_types
@@ -2545,12 +2541,12 @@ impl Compiler {
                     let ret_ty = fn_val.return_type.as_ref()
                         .map(|ty| self.type_name_to_type(ty))
                         .unwrap_or_else(|| env.fresh_var());
-                    nostos_types::FunctionType { required_params: fn_val.required_params,
+                    Arc::new(nostos_types::FunctionType { required_params: fn_val.required_params,
                         type_params: vec![],
                         params: param_types,
                         ret: Box::new(ret_ty),
                         var_bounds: vec![],
-                    }
+                    })
                 }
             } else {
                 // No signature - use param_types as fallback
@@ -2561,12 +2557,12 @@ impl Compiler {
                 let ret_ty = fn_val.return_type.as_ref()
                     .map(|ty| self.type_name_to_type(ty))
                     .unwrap_or_else(|| env.fresh_var());
-                nostos_types::FunctionType { required_params: fn_val.required_params,
+                Arc::new(nostos_types::FunctionType { required_params: fn_val.required_params,
                     type_params: vec![],
                     params: param_types,
                     ret: Box::new(ret_ty),
                     var_bounds: vec![],
-                }
+                })
             };
 
             // Register with full key (e.g., "bar2/")
@@ -2577,7 +2573,7 @@ impl Compiler {
             if !env.function_param_names_by_key.contains_key(fn_name.as_str()) {
                 let key_names = self.get_param_names_for_key(fn_name);
                 if !key_names.is_empty() {
-                    env.function_param_names_by_key.insert(fn_name.clone(), key_names);
+                    Arc::make_mut(&mut env.function_param_names_by_key).insert(fn_name.clone(), key_names);
                 }
             }
             // Register param names for named argument resolution in type inference.
@@ -2642,8 +2638,8 @@ impl Compiler {
                 let has_compiled_sig = has_compiled_sig || {
                     let base_name = fn_name.split('/').next().unwrap_or(fn_name);
                     let base_prefix = format!("{}/", base_name);
-                    let another_key_has_sig = self.functions.keys().any(|k| {
-                        k.starts_with(&base_prefix) && k != fn_name &&
+                    let another_key_has_sig = with_prefix(&fn_names_sorted, &base_prefix).iter().any(|&k| {
+                        k != fn_name &&
                         self.functions.get(k).and_then(|fv| fv.signature.as_ref()).is_some()
                     });
                     if another_key_has_sig {
@@ -2807,9 +2803,7 @@ impl Compiler {
                 || imports.get(local_name).is_some_and(|q| q == base_name)
         };
         // Sort to ensure "foo/" (0-arity) comes before "foo/_" (1-arity)
-        let mut fn_keys_sorted: Vec<_> = self.functions.keys().cloned().collect();
-        fn_keys_sorted.sort();
-        for fn_name in &fn_keys_sorted {
+        for &fn_name in &fn_names_sorted {
             let base_name = fn_name.split('/').next().unwrap_or(fn_name);
             let in_current_module = current_module_prefix.as_ref()
                 .map(|prefix| base_name.starts_with(prefix))
@@ -2855,9 +2849,7 @@ impl Compiler {
                     let has_user_defined = self.functions.contains_key(&local_name) || {
                         let base_local = local_name.split('/').next().unwrap_or(&local_name);
                         let base_prefix = format!("{}/", base_local);
-                        self.functions.keys().any(|k| {
-                            k.starts_with(&base_prefix) && !k.contains('.')
-                        })
+                        with_prefix(&fn_names_sorted, &base_prefix).iter().any(|k| !k.contains('.'))
                     };
                     if !has_user_defined
                         && foreign_visible(base_name, local_name_base, &self.imports)
@@ -2886,7 +2878,7 @@ impl Compiler {
         // over bare forward-declaration entries (without '/').
         // Example: "getNodes3" (bare, ret=Var(23)) sorted before "getNodes3/" (typed, ret=List[a]).
         // Processing in ascending order: bare first, then typed (last-wins = typed wins).
-        for fn_name in fn_keys_sorted.iter() {
+        for &fn_name in &fn_names_sorted {
             let base_name = fn_name.split('/').next().unwrap_or(fn_name);
             let in_current_module = current_module_prefix.as_ref()
                 .map(|prefix| base_name.starts_with(prefix))
@@ -2989,29 +2981,13 @@ impl Compiler {
                 // We need to register ALL overloads under the short name so that
                 // lookup_all_functions_with_arity can find the right one by arity.
                 let mut found_any = false;
-                let qualified_keys: Vec<_> = self.functions.keys()
-                    .filter(|k| k.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                // Collect signatures to parse (avoids borrow conflicts with self.functions)
-                // Also collect required_params from the compiled FunctionValue.
-                let sigs_to_parse: Vec<(String, String, Option<usize>)> = qualified_keys.iter()
-                    .filter_map(|qkey| {
-                        self.functions.get(qkey).and_then(|f| {
-                            f.signature.as_ref().map(|s| (qkey.clone(), s.clone(), f.required_params))
-                        })
-                    })
-                    .collect();
-                for (qkey, sig, required_params) in sigs_to_parse {
+                for &qkey in with_prefix(&fn_names_sorted, &prefix) {
+                    let Some(fn_val) = self.functions.get(qkey) else { continue };
+                    let Some(sig) = fn_val.signature.as_deref() else { continue };
+                    let required_params = fn_val.required_params;
                     // Prefer the typed inferred signature; fall back to parsing.
-                    let typed = self.typed_env_fn_type(&qkey, Some(&sig), required_params);
-                    if let Some(ft) = typed.or_else(|| {
-                        let mut ft = self.parse_signature_string(&sig)?;
-                        // Restore required_params from the compiled function
-                        // (parse_signature_string always returns None, losing this info)
-                        ft.required_params = required_params;
-                        Some(ft)
-                    }) {
+                    let typed = self.typed_env_fn_type(qkey, Some(sig), required_params);
+                    if let Some(ft) = typed.map(Arc::new).or_else(|| signature_types.get(sig, required_params)) {
                         // Register under short name (bare) on first occurrence
                         if !found_any {
                             env.insert_function(short_name.clone(), ft.clone());
@@ -3289,7 +3265,7 @@ impl Compiler {
         for (mvar_name, mvar_info) in &self.mvars {
             let mvar_type = self.type_name_to_type(&mvar_info.type_name);
             let local_name = mvar_name.rfind('.').map(|p| &mvar_name[p+1..]).unwrap_or(mvar_name);
-            env.functions.remove(local_name);
+            env.remove_function(local_name);
             // Skip bare collection types (Map, List, Set without type params)
             // They appear concrete but are actually unparameterized generics
             let is_bare_collection = matches!(&mvar_type,
@@ -3325,7 +3301,7 @@ impl Compiler {
                         if !env.bindings.contains_key(short.as_str()) {
                             let mvar_type = self.type_name_to_type(&mvar_info.type_name);
                             if mvar_type.is_concrete() {
-                                env.functions.remove(short.as_str());
+                                env.remove_function(short.as_str());
                                 env.bind(short.clone(), mvar_type, true);
                             }
                         }

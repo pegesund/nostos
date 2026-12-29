@@ -8,6 +8,7 @@ use cursive::view::Resizable;
 use cursive::utils::markup::StyledString;
 use cursive::event::{Event, EventResult, EventTrigger, Key};
 use nostos_repl::{ReplEngine, ReplConfig, BrowserItem, FileChildKind, CompileStatus, SearchResult, PanelInfo, NostletInfo};
+use nostos_repl::completion::{Imports, NameAtCursor, KEYWORDS};
 use nostos_repl::inference;
 use crate::server::{ServerCommand, ServerResponse, ServerError, CompletionItem, start_server};
 use nostos_vm::PanelCommand;
@@ -25,20 +26,6 @@ use crate::debug_panel::{DebugPanel, DebugPanelCommand};
 use crate::git_panel::{GitHistoryPanel, GitPanelCommand, HistoryTarget};
 use crate::tutorial;
 use crate::packages;
-
-/// Debug logging - writes to /tmp/nostos_debug.log (disabled by default)
-#[allow(unused)]
-fn debug_log(_msg: &str) {
-    // Uncomment to enable debug logging:
-    // if let Ok(mut f) = std::fs::OpenOptions::new()
-    //     .create(true)
-    //     .append(true)
-    //     .open("/tmp/nostos_debug.log")
-    // {
-    //     use std::io::Write;
-    //     let _ = writeln!(f, "{}", _msg);
-    // }
-}
 
 /// Apply syntax highlighting to source code, returning a StyledString
 fn syntax_highlight_code(source: &str) -> StyledString {
@@ -852,7 +839,6 @@ fn poll_debug_output(s: &mut Cursive) {
         return;
     }
 
-    debug_log(&format!("poll_debug_output: got {} lines", output.len()));
 
     // Send to all open REPLs (same pattern as poll_repl_evals which works)
     let repl_ids: Vec<usize> = s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
@@ -863,7 +849,6 @@ fn poll_debug_output(s: &mut Cursive) {
         let panel_id = format!("repl_panel_{}", repl_id);
         let output_clone = output.clone();
         s.call_on_name(&panel_id, |panel: &mut ReplPanel| {
-            debug_log(&format!("poll_debug_output: appending to repl {}", repl_id));
             panel.append_debug_output(&output_clone);
         });
     }
@@ -1094,21 +1079,16 @@ fn execute_server_command(cmd: &ServerCommand, engine: &Rc<RefCell<ReplEngine>>)
 /// Get completions with type info and documentation for the given code at the specified position.
 /// Returns both simple completions (for backward compatibility) and structured completion items.
 fn get_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, code: &str, pos: usize) -> (Vec<String>, Vec<CompletionItem>) {
-    let prefix = if pos <= code.len() { &code[..pos] } else { code };
-
-    // Check if we're doing dot completion (method completion on a type)
-    if let Some(dot_pos) = prefix.rfind('.') {
-        let before_dot = prefix[..dot_pos].trim();
-        let after_dot = &prefix[dot_pos + 1..]; // The partial method name typed after dot
-        return get_dot_completions_with_info(engine, before_dot, after_dot);
+    let prefix = code.get(..pos).unwrap_or(code);
+    let Some(name) = NameAtCursor::at_end_of(prefix) else {
+        return (Vec::new(), Vec::new());
+    };
+    let partial = &prefix[name.start..];
+    match name.dot {
+        // Method completion on a type
+        Some(dot) => get_dot_completions_with_info(engine, prefix[name.code_start..dot].trim(), partial),
+        None => get_identifier_completions_with_info(engine, partial),
     }
-
-    // Otherwise, do identifier completion
-    let partial = prefix.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .last()
-        .unwrap_or("");
-
-    get_identifier_completions_with_info(engine, partial)
 }
 
 /// Get completions for the given code at the specified position.
@@ -1118,15 +1098,7 @@ fn get_identifier_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, partia
     let mut items = Vec::new();
     let partial_lower = partial.to_lowercase();
 
-    // Keywords (no type info or docs for these)
-    let keywords = [
-        "if", "then", "else", "match", "with", "end", "type", "trait",
-        "use", "var", "mvar", "while", "for", "true", "false", "and",
-        "or", "not", "in", "do", "return", "break", "continue", "spawn",
-        "receive", "after", "try", "catch", "finally", "pub", "println",
-    ];
-
-    for kw in &keywords {
+    for (kw, _) in KEYWORDS {
         if kw.starts_with(&partial_lower) {
             completions.push(kw.to_string());
             items.push(CompletionItem {
@@ -1140,13 +1112,13 @@ fn get_identifier_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, partia
     let engine_ref = engine.borrow();
 
     // Functions - with signatures and docs
-    for func in engine_ref.get_functions() {
-        // Get just the base name (after last dot, before any / signature)
-        let full_name = func.clone();
-        let name = func.split('.').last().unwrap_or(&func);
+    for full_name in Imports::of("", "").accessible_functions(&engine_ref) {
         // Strip signature suffix (e.g., "li/List[Html],_,_,_,_" -> "li")
-        let name = name.split('/').next().unwrap_or(name);
-        if name.to_lowercase().starts_with(&partial_lower) {
+        let function = full_name.split('/').next().unwrap_or(&full_name);
+        let base_name = function.rsplit('.').next().unwrap_or(function);
+        // What is not imported needs its module
+        let name = engine_ref.get_repl_name(function).unwrap_or(function);
+        if base_name.to_lowercase().starts_with(&partial_lower) {
             completions.push(name.to_string());
 
             // Get signature and doc for this function
@@ -1216,7 +1188,7 @@ fn get_dot_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, before_dot: &
     };
 
     // Get functions and check if this is a module
-    let functions = engine_ref.get_functions();
+    let functions = Imports::of("", "").accessible_functions(&engine_ref);
     // Only extract module prefixes from functions that have a dot (are qualified)
     let known_modules: HashSet<String> = functions
         .iter()
@@ -1432,7 +1404,6 @@ fn poll_debug_panel_commands(s: &mut Cursive) {
     }).flatten();
 
     if let Some(cmd) = cmd {
-        debug_log(&format!("poll_debug_panel_commands: got command {:?}", cmd));
         let debug_cmd = match cmd {
             DebugPanelCommand::Continue => nostos_vm::shared_types::DebugCommand::Continue,
             DebugPanelCommand::StepOver => nostos_vm::shared_types::DebugCommand::StepOver,
@@ -1452,7 +1423,6 @@ fn poll_debug_panel_commands(s: &mut Cursive) {
     }).unwrap_or(false);
 
     if stack_request {
-        debug_log("poll_debug_panel_commands: requesting stack");
         send_stack_command(s);
     }
 
@@ -1462,7 +1432,6 @@ fn poll_debug_panel_commands(s: &mut Cursive) {
     }).flatten();
 
     if let Some(frame_index) = frame_request {
-        debug_log(&format!("poll_debug_panel_commands: requesting locals for frame {}", frame_index));
         send_locals_for_frame_command(s, frame_index);
     }
 }
@@ -1515,7 +1484,6 @@ fn send_locals_for_frame_command(s: &mut Cursive, frame_index: usize) {
 
 /// Send a debug command to the active debug session (if any).
 fn send_debug_command(s: &mut Cursive, command: nostos_vm::shared_types::DebugCommand) {
-    debug_log(&format!("send_debug_command: {:?}", command));
     let repl_ids: Vec<usize> = s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
         state.borrow().open_repls.clone()
     }).unwrap_or_default();
@@ -1525,14 +1493,12 @@ fn send_debug_command(s: &mut Cursive, command: nostos_vm::shared_types::DebugCo
         let panel_id = format!("repl_panel_{}", repl_id);
         let sent = s.call_on_name(&panel_id, |panel: &mut ReplPanel| {
             if let Some(session) = panel.get_debug_session() {
-                debug_log(&format!("send_debug_command: found session, sending {:?}", command));
                 let _ = session.send(command.clone());
                 // Also request stack and locals after the command
                 let _ = session.send(nostos_vm::shared_types::DebugCommand::PrintStack);
                 let _ = session.send(nostos_vm::shared_types::DebugCommand::PrintLocals);
                 true
             } else {
-                debug_log(&format!("send_debug_command: no session for repl {}", repl_id));
                 false
             }
         }).unwrap_or(false);
@@ -1541,7 +1507,6 @@ fn send_debug_command(s: &mut Cursive, command: nostos_vm::shared_types::DebugCo
             return;
         }
     }
-    debug_log("send_debug_command: no active debug session found");
 }
 
 /// Poll for debug events from REPL panels and update the debug panel.
@@ -1584,35 +1549,26 @@ fn poll_debug_events(s: &mut Cursive) {
     }
 
     // NOW update debug panel with events (panel exists now)
-    for event in &events {
-        debug_log(&format!("poll_debug_events: processing {:?}", event));
-    }
     for event in events {
         s.call_on_name("debug_panel", |panel: &mut DebugPanel| {
             match event {
                 DebugEvent::Paused { function, file, line, source, source_start_line, .. } => {
-                    debug_log(&format!("poll_debug_events: Paused in {} at line {}, source={:?}, source_start_line={}", function, line, source, source_start_line));
                     panel.on_paused(function, file, line, source, source_start_line);
                 }
                 DebugEvent::BreakpointHit { function, file, line, .. } => {
-                    debug_log(&format!("poll_debug_events: BreakpointHit in {} at line {}", function, line));
                     // BreakpointHit doesn't have source, pass None and default start line
                     panel.on_paused(function, file, line, None, 1);
                 }
                 DebugEvent::Exited { value, .. } => {
-                    debug_log(&format!("poll_debug_events: Exited with {:?}", value));
                     panel.on_finished(value);
                 }
                 DebugEvent::Stack { frames } => {
-                    debug_log(&format!("poll_debug_events: Stack with {} frames", frames.len()));
                     panel.set_stack(frames);
                 }
                 DebugEvent::Locals { variables } => {
-                    debug_log(&format!("poll_debug_events: Locals with {} variables", variables.len()));
                     panel.set_locals(variables);
                 }
                 DebugEvent::LocalsForFrame { frame_index, variables } => {
-                    debug_log(&format!("poll_debug_events: LocalsForFrame {} with {} variables", frame_index, variables.len()));
                     panel.set_locals_for_frame(frame_index, variables);
                 }
                 _ => {}
@@ -3435,43 +3391,33 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
              show_call_graph_dialog(s, engine, name);
         })
         .on_event(Event::CtrlChar('s'), move |s| {
-            debug_log(&format!("Ctrl+S pressed for: {}", name_for_save));
             let content = match s.call_on_name(&editor_id_save, |v: &mut CodeEditor| v.get_content()) {
                 Some(c) => c,
                 None => {
-                    debug_log(&format!("ERROR: Could not find editor {}", editor_id_save));
                     log_to_repl(s, &format!("Error: Could not find editor {}", editor_id_save));
                     return;
                 }
             };
-            debug_log(&format!("Content length: {} chars", content.len()));
 
             // Extract actual definition names from the content
             let actual_names = extract_definition_names(&content);
-            debug_log(&format!("Actual definition names in content: {:?}", actual_names));
 
             // Check if this is a rename (existing definition, expected name not in actual names)
             let was_renamed = !is_new_definition && !actual_names.contains(&expected_simple_name);
-            if was_renamed {
-                debug_log(&format!("Detected rename: expected '{}' not found in {:?}", expected_simple_name, actual_names));
-            }
 
             let mut engine = engine_save.borrow_mut();
 
             // Check if this is a file-mode editor (file:path)
             if name_for_save.starts_with("file:") {
                 let file_path = &name_for_save[5..]; // Strip "file:" prefix
-                debug_log(&format!("Saving as FILE: {}", file_path));
 
                 // First save the file to disk
                 if let Err(e) = engine.save_file_content(file_path, &content) {
-                    debug_log(&format!("File save ERROR: {}", e));
                     drop(engine);
                     s.add_layer(Dialog::info(format!("Save error: {}", e)));
                     return;
                 }
 
-                debug_log(&format!("File saved OK: {}", file_path));
 
                 // Mark editor as saved
                 let editor_id = format!("editor_{}", name_for_save);
@@ -3533,17 +3479,14 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
 
             // Check if this is a metadata file
             if engine.is_metadata(&name_for_save) {
-                debug_log(&format!("Saving as METADATA: {}", name_for_save));
                 // Metadata files only need to be saved, not evaluated
                 match engine.save_metadata(&name_for_save, &content) {
                     Ok(()) => {
-                        debug_log(&format!("Metadata saved OK: {}", name_for_save));
                         drop(engine);
                         log_to_repl(s, &format!("Saved {}", name_for_save));
                         close_editor(s, &name_for_save);
                     }
                     Err(e) => {
-                        debug_log(&format!("Metadata save ERROR: {}", e));
                         drop(engine);
                         s.add_layer(Dialog::info(format!("Error: {}", e)));
                     }
@@ -3551,18 +3494,15 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                 return;
             }
 
-            debug_log(&format!("Saving as DEFINITION: {}", name_for_save));
             // Strip together directives before eval (compiler doesn't understand them)
             let eval_content: String = content
                 .lines()
                 .filter(|line| !line.trim().starts_with("# together "))
                 .collect::<Vec<_>>()
                 .join("\n");
-            debug_log(&format!("Eval content (stripped together): {} chars", eval_content.len()));
 
             // Try to compile first, then decide whether to save
             if engine.has_source_manager() {
-                debug_log(&format!("Trying to compile: {}", name_for_save));
                 let compile_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     engine.eval_in_module(&eval_content, Some(&name_for_save))
                 }));
@@ -3577,7 +3517,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                         } else {
                             "Unknown panic".to_string()
                         };
-                        debug_log(&format!("eval_in_module PANIC: {}", panic_msg));
                         Err(format!("Internal error (panic): {}", panic_msg))
                     }
                 };
@@ -3585,7 +3524,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                 match compile_result {
                     Ok(_) => {
                         // Compilation succeeded - save to disk
-                        debug_log("Compilation OK, saving to disk");
                         let save_result = engine.save_group_source(&name_for_save, &content);
 
                         match save_result {
@@ -3607,7 +3545,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                                 };
                                 for name in &names_to_update {
                                     let qualified = format!("{}{}", module_prefix, name);
-                                    debug_log(&format!("Setting compile status to Compiled for: {}", qualified));
                                     engine.set_compile_status(&qualified, CompileStatus::Compiled);
                                 }
 
@@ -3649,7 +3586,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                     }
                     Err(compile_error) => {
                         // Compilation failed - offer to save anyway
-                        debug_log(&format!("Compilation failed: {}", compile_error));
                         drop(engine);
 
                         // Format error message for human readability
@@ -3734,7 +3670,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                 }
             } else {
                 // No source manager - compile and save to original file if in single-file mode
-                debug_log("No source manager, compiling for single-file mode");
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     engine.eval_in_module(&eval_content, Some(&name_for_save))
                 }));
@@ -3799,7 +3734,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
 
             // Check if this is file-mode (file:path)
             if let Some(file_path) = name_for_compile.strip_prefix("file:") {
-                debug_log(&format!("Ctrl+O file mode: {}", file_path));
 
                 // First save the file to disk
                 if let Err(e) = engine.save_file_content(file_path, &content) {
@@ -3829,10 +3763,8 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                 }));
 
                 let file_path_owned = file_path.to_string();
-                debug_log(&format!("Ctrl+O compile_result={:?}", compile_result.as_ref().map(|r| r.is_ok())));
                 match compile_result {
                     Ok(Ok(_)) => {
-                        debug_log("Ctrl+O: Compile OK");
                         engine.mark_file_compiled_ok(&file_path_owned);
                         // Recalculate all file statuses based on function dependencies
                         engine.recalculate_file_statuses();
@@ -3844,7 +3776,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                         refresh_browser_if_open(s);
                     }
                     Ok(Err(e)) => {
-                        debug_log(&format!("Ctrl+O: Compile error: {}", e));
                         engine.mark_file_compile_error(&file_path_owned);
                         // Recalculate all file statuses based on function dependencies
                         engine.recalculate_file_statuses();
@@ -3858,9 +3789,7 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                                 v.jump_to_line(line);
                             }
                         });
-                        debug_log("Ctrl+O: About to refresh browser");
                         refresh_browser_if_open(s);
-                        debug_log("Ctrl+O: Browser refresh done");
                     }
                     Err(panic_info) => {
                         let panic_msg = if let Some(s) = panic_info.downcast_ref::<&str>() {
@@ -3885,7 +3814,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
 
             // Check if this is a metadata file
             if engine.is_metadata(&name_for_compile) {
-                debug_log(&format!("Ctrl+O: Saving metadata: {}", name_for_compile));
                 match engine.save_metadata(&name_for_compile, &content) {
                     Ok(()) => {
                         drop(engine);
@@ -3928,7 +3856,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                         } else {
                             "Unknown panic".to_string()
                         };
-                        debug_log(&format!("Ctrl+O eval_in_module PANIC: {}", panic_msg));
                         Err(format!("Internal error (panic): {}", panic_msg))
                     }
                 };
@@ -3936,7 +3863,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
                 match compile_result {
                     Ok(_output) => {
                         // Compilation succeeded - save to disk
-                        debug_log("Ctrl+O: Compilation OK, saving to disk");
                         let save_result = engine.save_group_source(&name_for_compile, &content);
 
                         match save_result {
@@ -4093,7 +4019,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
 }
 
 fn open_editor(s: &mut Cursive, name: &str) {
-    debug_log(&format!("open_editor called for: {}", name));
     let name_owned = name.to_string();
 
     // Check limit and add to state
@@ -4212,11 +4137,9 @@ fn open_browser(s: &mut Cursive) {
 
 /// Refresh the browser dialog if it's open (to update compile status indicators)
 fn refresh_browser_if_open(s: &mut Cursive) {
-    debug_log("refresh_browser_if_open called");
     // Get browser state
     let browser_state = s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
         let state_ref = state.borrow();
-        debug_log(&format!("browser_open={}", state_ref.browser_open));
         if state_ref.browser_open {
             Some((state_ref.engine.clone(), state_ref.browser_path.clone()))
         } else {
@@ -4225,20 +4148,14 @@ fn refresh_browser_if_open(s: &mut Cursive) {
     }).flatten();
 
     if let Some((engine, path)) = browser_state {
-        debug_log(&format!("Refreshing browser at path {:?}", path));
         // Pop the current browser and recreate it
         s.pop_layer();
-        debug_log("Popped layer, recreating browser");
         show_browser_dialog(s, engine, path);
-        debug_log("Browser recreated");
-    } else {
-        debug_log("Browser not open, skipping refresh");
     }
 }
 
 /// Show the browser dialog at a given path
 fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: Vec<String>) {
-    debug_log(&format!("show_browser_dialog called with path {:?}", path));
     // Track browser state for refresh after compilation
     s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
         let mut state_ref = state.borrow_mut();
@@ -4247,9 +4164,7 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
     });
 
     // Get browser items with mutable borrow (syncs dynamic functions)
-    debug_log("Getting browser items");
     let items = engine.borrow_mut().get_browser_items(&path);
-    debug_log(&format!("Got {} browser items", items.len()));
 
     // Check if we're showing files at root level (file mode)
     let is_file_mode = items.iter().any(|item| matches!(item, BrowserItem::File { .. } | BrowserItem::FileChild { .. }));
@@ -4612,10 +4527,9 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
                 new_path.push("imports".to_string());
                 show_browser_dialog(s, engine, new_path);
             }
-            BrowserItem::Function { name, .. } => {
+            BrowserItem::Function { .. } => {
                 // Open the whole file and scroll to the function's line
                 let full_name = engine.borrow().get_full_name(&new_path, item);
-                debug_log(&format!("Browser: selected Function: {} -> full_name: {}", name, full_name));
                 s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
                     state.borrow_mut().browser_open = false;
                 });
@@ -4637,7 +4551,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
             BrowserItem::Type { name, .. } => {
                 // Open the whole file and scroll to the type's line
                 let full_name = engine.borrow().get_full_name(&new_path, item);
-                debug_log(&format!("Browser: selected Type: {} -> full_name: {}", name, full_name));
                 s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
                     state.borrow_mut().browser_open = false;
                 });
@@ -4660,7 +4573,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
             BrowserItem::Trait { name, .. } => {
                 // Open the whole file and scroll to the trait's line
                 let full_name = engine.borrow().get_full_name(&new_path, item);
-                debug_log(&format!("Browser: selected Trait: {} -> full_name: {}", name, full_name));
                 s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
                     state.borrow_mut().browser_open = false;
                 });
@@ -4710,7 +4622,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
             BrowserItem::Metadata { module } => {
                 // Open metadata editor
                 let full_name = format!("{}._meta", module);
-                debug_log(&format!("Browser: selected Metadata for module: {}", module));
                 s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
                     state.borrow_mut().browser_open = false;
                 });
@@ -4720,18 +4631,16 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
             BrowserItem::File { path, .. } => {
                 // Open file editor
                 let full_name = format!("file:{}", path);
-                debug_log(&format!("Browser: selected File: {}", path));
                 s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
                     state.borrow_mut().browser_open = false;
                 });
                 s.pop_layer();
                 open_editor(s, &full_name);
             }
-            BrowserItem::FileChild { file_path, name, line, .. } => {
+            BrowserItem::FileChild { file_path, line, .. } => {
                 // Open the whole file and scroll to the function's line
                 let full_name = format!("file:{}", file_path);
                 let target_line = *line;
-                debug_log(&format!("Browser: selected FileChild: {} in {} at line {}", name, file_path, target_line));
                 s.with_user_data(|state: &mut Rc<RefCell<TuiState>>| {
                     state.borrow_mut().browser_open = false;
                 });
@@ -4892,7 +4801,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
             if is_file_mode_for_new {
                 // File mode: create a new .nos file
                 let engine_for_create = engine_for_new.clone();
-                debug_log("New file dialog opened");
 
                 let edit_view = EditView::new()
                     .on_submit(move |s, name| {
@@ -4915,7 +4823,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
                             filename.clone()
                         };
 
-                        debug_log(&format!("Creating new file: '{}'", file_path));
                         s.pop_layer(); // Remove new file dialog
                         s.pop_layer(); // Remove browser dialog
 
@@ -4940,7 +4847,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
             } else {
                 // Function mode: create a new function
                 let path_for_create = path_for_new.clone();
-                debug_log(&format!("New function dialog opened, current path: {:?}", path_for_create));
 
                 let edit_view = EditView::new()
                     .on_submit(move |s, name| {
@@ -4954,7 +4860,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
                         } else {
                             format!("{}.{}", path_for_create.join("."), name)
                         };
-                        debug_log(&format!("Creating new function: name='{}', full_name='{}'", name, full_name));
                         s.pop_layer(); // Remove new function dialog
                         s.pop_layer(); // Remove browser dialog
                         open_editor(s, &full_name);
@@ -4983,7 +4888,6 @@ fn show_browser_dialog(s: &mut Cursive, engine: Rc<RefCell<ReplEngine>>, path: V
                 // Show dialog to enter new module name
                 let path_for_create = path.clone();
                 let engine_for_create = engine.clone();
-                debug_log(&format!("New module dialog opened, current path: {:?}", path_for_create));
 
                 let edit_view = EditView::new()
                     .on_submit(move |s, name| {

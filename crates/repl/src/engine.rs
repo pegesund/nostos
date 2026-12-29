@@ -9,6 +9,7 @@ use nostos_compiler::compile::{Compiler, MvarInitValue};
 use nostos_jit::{JitCompiler, JitConfig};
 use nostos_source::SourceManager;
 use crate::CallGraph;
+use crate::completion::Imports;
 use crate::session::{extract_dependencies_from_fn, extract_dependencies_from_type};
 use nostos_syntax::ast::{Item, Pattern};
 use nostos_syntax::{parse, parse_errors_to_source_errors};
@@ -379,8 +380,6 @@ impl ReplEngine {
     }
 
     pub fn new(config: ReplConfig) -> Self {
-        // Log at the very start to verify logging works
-        Self::output_log("[ReplEngine::new] STARTING");
         let mut compiler = Compiler::new_empty();
         compiler.set_repl_mode(true); // REPL can access private functions
         let vm_config = AsyncConfig {
@@ -395,18 +394,6 @@ impl ReplEngine {
         // This ensures the compiler uses the TUI versions of inspect/output/panel
         let inspect_receiver = Some(vm.setup_inspect());
         let output_receiver = Some(vm.setup_output());
-        // Log the receiver pointer for debugging
-        if let Some(ref r) = output_receiver {
-            let receiver_ptr = r as *const _ as usize;
-            Self::output_log(&format!("[ReplEngine::new] receiver_ptr={:#x}", receiver_ptr));
-            // Send a test message through the VM's sender
-            vm.test_output_channel("__TEST_MESSAGE__");
-            // Try to receive it
-            match r.try_recv() {
-                Ok(msg) => Self::output_log(&format!("[ReplEngine::new] Channel test PASSED: received '{}'", msg)),
-                Err(e) => Self::output_log(&format!("[ReplEngine::new] Channel test FAILED: {:?}", e)),
-            }
-        }
         let panel_receiver = Some(vm.setup_panel());
         vm.setup_eval();
 
@@ -3158,7 +3145,11 @@ impl ReplEngine {
 
     // Introspection methods returning String instead of printing
     pub fn get_functions(&self) -> Vec<String> {
-        let mut functions: Vec<_> = self.compiler.get_function_names().into_iter().map(String::from).collect();
+        // Variants of generic functions have names that cannot be written
+        let mut functions: Vec<_> = self.compiler.get_function_names().into_iter()
+            .filter(|name| !name.contains('$'))
+            .map(String::from)
+            .collect();
         // Add built-in functions (println, File.read, Dir.list, etc.)
         for builtin in Compiler::get_builtin_names() {
             functions.push(builtin.to_string());
@@ -3252,15 +3243,24 @@ impl ReplEngine {
         self.compiler.get_type_for_constructor(ctor_name)
     }
 
-    /// Get UFCS methods for a type (functions whose first parameter matches the type)
-    /// Returns (local_name, signature, doc) tuples
-    pub fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
-        self.compiler.get_ufcs_methods_for_type(type_name, "")
+    /// What a function with this qualified name is called in the REPL, if it
+    /// can be used there without its module.
+    pub fn get_repl_name<'a>(&self, function: &'a str) -> Option<&'a str> {
+        let name = function.rsplit('.').next()?;
+        let is_imported = || self.compiler.get_prelude_imports().get(name).is_some_and(|imported| imported == function);
+        (name == function || is_imported()).then_some(name)
     }
 
-    /// The same for code in `module`, which can call its own private functions.
-    pub fn get_ufcs_methods_in_module(&self, type_name: &str, module: &str) -> Vec<(String, String, Option<String>)> {
-        self.compiler.get_ufcs_methods_for_type(type_name, module)
+    /// Get UFCS methods for a type (functions whose first parameter matches the type)
+    /// that can be used in the REPL as they are.
+    /// Returns (local_name, signature, doc) tuples
+    pub fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
+        self.compiler.get_ufcs_methods_for_type(type_name, &|function| self.get_repl_name(function).map(String::from))
+    }
+
+    /// The same for a source text, by its own functions and its imports.
+    pub fn get_ufcs_methods_in_scope(&self, type_name: &str, imports: &Imports) -> Vec<(String, String, Option<String>)> {
+        self.compiler.get_ufcs_methods_for_type(type_name, &|function| imports.local_name(self, function))
     }
 
     /// The builtin or the function in the standard library that is called by a
@@ -3449,7 +3449,7 @@ impl ReplEngine {
             ]
         } else if base_type == "Buffer" {
             vec![
-                ("append", "(data) -> ()", "Append data to buffer"),
+                ("append", "(data) -> Buffer", "Append data to buffer"),
                 ("toString", "() -> String", "Convert buffer to string"),
                 ("show", "() -> String", "Convert to string"),
             ]
@@ -3870,6 +3870,10 @@ impl ReplEngine {
             if method_name.is_empty() {
                 continue;
             }
+            // The type of an element is not known here
+            if method_call.trim_end().ends_with(']') {
+                return None;
+            }
 
             // Get the return type of this method called on current_type
             if let Some(ret_type) = self.get_method_return_type(&current_type, method_name) {
@@ -4116,7 +4120,9 @@ impl ReplEngine {
         }
 
         // Check UFCS methods from stdlib
-        let ufcs_methods = self.get_ufcs_methods_for_type(type_name);
+        let ufcs_methods = self.compiler.get_ufcs_methods_for_type(type_name, &|function| {
+            self.is_function_public(function).then(|| function.rsplit('.').next().unwrap_or(function).to_string())
+        });
         for (name, sig, _) in ufcs_methods {
             if name == method_name {
                 if let Some(arrow_pos) = sig.rfind("->") {
@@ -4569,6 +4575,19 @@ impl ReplEngine {
     /// The module that was loaded from a file.
     pub fn module_loaded_from(&self, file: &std::path::Path) -> Option<&str> {
         self.module_sources.iter().find(|(_, path)| *path == file).map(|(name, _)| name.as_str())
+    }
+
+    /// The names of the public functions in a module.
+    pub fn get_public_functions(&self, module: &str) -> Vec<String> {
+        self.compiler.get_module_public_functions(module).into_iter()
+            .map(|(name, _)| name.split('/').next().unwrap_or(&name).to_string())
+            .filter(|name| !name.contains(['.', '$']))
+            .collect()
+    }
+
+    /// Whether there is a function with this qualified name.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.compiler.has_function_with_base(name)
     }
 
     /// Check if a function is public (exported)
@@ -5295,38 +5314,18 @@ impl ReplEngine {
         let path_buf = PathBuf::from(path);
 
         if !path_buf.is_dir() {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                use std::io::Write;
-                let _ = writeln!(f, "load_directory: NOT A DIR - returning early");
-            }
             return Err(format!("Not a directory: {}", path));
         }
 
         // Try to initialize SourceManager (non-fatal if it fails)
         let sm = SourceManager::new(path_buf.clone()).ok();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: SourceManager created: {}", sm.is_some());
-        }
 
         // Load dependencies from nostos.toml (if it exists)
         self.load_package_dependencies(&path_buf)?;
 
         // Load all .nos files from the main directory (excluding .nostos/)
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: calling visit_dirs");
-        }
         // Sorted, for deterministic compilation order across filesystems
         let source_files = crate::project::source_files(&path_buf)?;
-
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: found {} .nos files in {}", source_files.len(), path);
-            for fp in &source_files {
-                let _ = writeln!(f, "  - {:?}", fp);
-            }
-        }
 
         // Two-pass compilation for cross-module imports:
         // Pass 1: Parse all files and register forward declarations (function/type names)
@@ -5355,14 +5354,6 @@ impl ReplEngine {
 
             let (module_opt, errors) = parse(&source);
             if !errors.is_empty() {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                    use std::io::Write;
-                    let _ = writeln!(f, "load_directory: PARSE ERRORS in {:?}: {}", file_path, errors.len());
-                    for e in &errors {
-                        let _ = writeln!(f, "  parse error: {}", e);
-                    }
-                    let _ = writeln!(f, "  source content:\n{}", source);
-                }
                 unparsed_files.push(file_path);
                 continue; // Skip files with parse errors
             }
@@ -5379,12 +5370,8 @@ impl ReplEngine {
 
                 // Register forward declarations before any compilation
                 // This ensures all exports are known when use statements are processed
-                if let Err(e) = self.compiler.register_module_forward_declarations(&module, components.clone()) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: forward declaration error for {:?}: {}", file_path, e);
-                    }
-                }
+                // An error here is reported when the module itself is compiled below
+                let _ = self.compiler.register_module_forward_declarations(&module, components.clone());
 
                 // Store file_id mapping for LSP type lookups
                 let module_name = components.join(".");
@@ -5397,11 +5384,6 @@ impl ReplEngine {
                     file_path: file_path.clone(),
                 });
             }
-        }
-
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "load_directory: Pass 1 complete - registered {} modules", parsed_modules.len());
         }
 
         // Record the syntax errors, now that the other modules have their file ids
@@ -5445,10 +5427,6 @@ impl ReplEngine {
                 parsed.file_path.to_str().unwrap_or("unknown").to_string(),
             ) {
                 let error_msg = format!("{}", e);
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                    use std::io::Write;
-                    let _ = writeln!(f, "load_directory: pre_register_module_metadata error: {}", error_msg);
-                }
                 self.record_file_error(&path_buf, &parsed.file_path, &error_msg);
             }
         }
@@ -5599,11 +5577,6 @@ impl ReplEngine {
 
                 // Try to load from cache first (Feature #1: Cache loading)
                 let cache_hit = if let Some(cached_data) = self.module_cache.get(&module_name, &source_hash) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: CACHE HIT for {}", module_name);
-                    }
-
                     // Load cached bytecode into VM
                     for cached_fn in &cached_data.cached.functions {
                         let func_value = cached_to_function(cached_fn);
@@ -5618,18 +5591,8 @@ impl ReplEngine {
                         &cached_data.cached.exports
                     );
 
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "  Populated compiler state for {} ({} types, {} exports)",
-                            module_name, cached_data.cached.types.len(), cached_data.cached.exports.len());
-                    }
-
                     true // Cache loaded successfully
                 } else {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: CACHE MISS for {} (will compile)", module_name);
-                    }
                     false
                 };
 
@@ -5641,13 +5604,6 @@ impl ReplEngine {
                         Arc::new(source.clone()),
                         file_path.to_str().unwrap().to_string(),
                     );
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "load_directory: add_module for {:?} result: {:?}", components, result.is_ok());
-                        if result.is_err() {
-                            let _ = writeln!(f, "  error: {:?}", result.as_ref().err());
-                        }
-                    }
 
                     if result.is_ok() {
                         // Store compiled module in cache (Feature #1: Cache storing)
@@ -6355,6 +6311,10 @@ impl ReplEngine {
     /// Get set of imported local names (for autocomplete to know which functions are imported)
     pub fn get_imported_names(&self) -> std::collections::HashSet<String> {
         self.compiler.get_prelude_imports().keys().cloned().collect()
+    }
+
+    pub fn is_known_module(&self, name: &str) -> bool {
+        self.compiler.is_known_module(name)
     }
 
     /// Get known modules (for debugging)
@@ -8042,7 +8002,7 @@ impl ReplEngine {
                 },
                 "Buffer" => match method {
                     "new" => Some("Buffer".to_string()),
-                    "append" => Some("()".to_string()),
+                    "append" => Some("Buffer".to_string()),
                     "toString" => Some("String".to_string()),
                     _ => None,
                 },
@@ -8067,7 +8027,7 @@ impl ReplEngine {
                 "abs", "sqrt", "sin", "cos", "tan", "floor", "ceil", "round",
                 "log", "log10", "exp", "pow", "min", "max",
             ];
-            if GENERIC_BUILTINS.contains(&method) {
+            if GENERIC_BUILTINS.contains(&method) || get_method_arity(base_type, method).is_some() {
                 return true;
             }
 
@@ -8541,6 +8501,7 @@ impl ReplEngine {
         }
 
         // Validate all calls
+        let mut unknown_methods = HashSet::new();
         for (call_name, name_span, arg_count, is_qualified_call) in all_calls {
             // Check for constructor references (marked with "C:")
             if let Some(name) = call_name.strip_prefix("C:") {
@@ -8576,6 +8537,7 @@ impl ReplEngine {
                             collected_errors.push(line.error(format!(
                                 "unknown method `{}`", method_name
                             )));
+                            unknown_methods.insert(name_span);
                             continue;
                         }
                     } else if !valid_arities.contains(&arg_count) {
@@ -8685,6 +8647,7 @@ impl ReplEngine {
                 // Convert "List[Int].xxx" to "List.xxx" for readability
                 let base_type = type_name.split('[').next().unwrap_or(type_name);
                 collected_errors.push(line.error(format!("unknown function `{}.{}`", base_type, method_name)));
+                unknown_methods.insert(name_span);
                 continue;
             }
 
@@ -8766,9 +8729,28 @@ impl ReplEngine {
             check_compiler.register_template(name, def, def_module);
         }
 
-        // Register external types from the main compiler
-        for (name, type_val) in self.compiler.get_all_types() {
+        // Register external types from the main compiler. The last alias for a
+        // short name wins, and that must be a type of an imported module when
+        // there is one, and otherwise the same type each time.
+        let used_modules: std::collections::HashSet<String> = module.items.iter()
+            .filter_map(|item| match item {
+                nostos_syntax::Item::Use(stmt) => {
+                    Some(stmt.path.iter().map(|part| part.node.as_str()).collect::<Vec<_>>().join("."))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut external_types: Vec<_> = self.compiler.get_all_types().into_iter().collect();
+        external_types.sort_by_cached_key(|(name, _)| {
+            let is_used = name.rsplit_once('.').is_some_and(|(owner, _)| used_modules.contains(owner));
+            let is_public = self.compiler.get_type_visibility(name) != Some(nostos_syntax::ast::Visibility::Private);
+            (is_used, is_public, name.clone())
+        });
+        for (name, type_val) in external_types {
             check_compiler.register_external_type(&name, &type_val);
+            if let Some(visibility) = self.compiler.get_type_visibility(&name) {
+                check_compiler.register_type_visibility(&name, visibility);
+            }
             // Also add import alias for unqualified name so Person can be used instead of test_types.Person
             if let Some(dot_pos) = name.rfind('.') {
                 let short_name = &name[dot_pos + 1..];
@@ -8870,6 +8852,7 @@ impl ReplEngine {
         let mut compile_errors = Vec::new();
         compile_errors.extend(check_compiler.register_module_forward_declarations(&module, module_path.clone()).err());
         compile_errors.extend(check_compiler.add_module(&module, module_path, source.clone(), source_name).err());
+        let is_added = compile_errors.is_empty();
         // This runs full type checking
         let mut errors = check_compiler.compile_all_collecting_errors();
         nostos_compiler::Compiler::drop_errors_of_incomplete_variants(&mut errors);
@@ -8922,11 +8905,53 @@ impl ReplEngine {
                 _ => Some(error.to_string()),
             }
         };
-        // The checks above only know some of the functions and methods, so
-        // they have no say about code that the compiler accepts.
-        if compile_errors.is_empty() {
-            collected_errors.clear();
+        // The checks above guess the types of variables, so they have no say
+        // about a definition that the compiler accepts, or about a method that
+        // it knows for the type of the receiver.
+        let types = check_compiler.get_all_inferred_types();
+        let has_error = |item: &Item| compile_errors.iter().map(|error| error.span()).any(|span| {
+            span.start == span.end || (item.span().start <= span.start && span.end <= item.span().end)
+        });
+        // The clauses of a function are separate items, but the compiler stops
+        // at the first error in any of them.
+        let function_name = |item: &Item| match item {
+            Item::FnDef(def) => Some(def.name.node.clone()),
+            _ => None,
+        };
+        let functions_with_error: HashSet<String> = module.items.iter()
+            .filter(|item| has_error(item))
+            .filter_map(function_name)
+            .collect();
+        let mut accepted = Vec::new();
+        for item in &module.items {
+            let is_accepted = is_added && !has_error(item)
+                && !function_name(item).is_some_and(|name| functions_with_error.contains(&name));
+            if is_accepted {
+                accepted.extend(locate(item.span()).range);
+                continue;
+            }
+            let mut accept_methods = |expr: &Expr| {
+                expr.any(&mut |expr| {
+                    if let Expr::MethodCall(receiver, method, ..) = expr {
+                        let is_known = || types.get(&receiver.span()).is_some_and(|ty| check_compiler.has_method(ty, &method.node));
+                        if unknown_methods.contains(&method.span) && is_known() {
+                            accepted.extend(locate(method.span).range);
+                        }
+                    }
+                    false
+                });
+            };
+            match item {
+                Item::FnDef(def) => def.clauses.iter().for_each(|clause| accept_methods(&clause.body)),
+                Item::Binding(binding) => accept_methods(&binding.value),
+                // The calls in other items are not checked above
+                _ => {}
+            }
         }
+        collected_errors.retain(|finding| match finding.range {
+            Some((start, end)) => !accepted.iter().any(|&(from, to)| from <= start && end <= to),
+            None => !compile_errors.is_empty(),
+        });
         for error in &compile_errors {
             if let Some(message) = message_for(error) {
                 collected_errors.push(locate(error.span()).error(message));
@@ -10055,19 +10080,6 @@ impl ReplEngine {
         entries
     }
 
-    /// Debug logging disabled. Uncomment to enable file logging.
-    #[allow(unused)]
-    fn output_log(_msg: &str) {
-        // if let Ok(mut f) = std::fs::OpenOptions::new()
-        //     .create(true)
-        //     .append(true)
-        //     .open("/tmp/nostos_output_channel.log")
-        // {
-        //     use std::io::Write;
-        //     let _ = writeln!(f, "{}", _msg);
-        // }
-    }
-
     /// Drain all available output (println) from any VM process (non-blocking).
     /// Returns an empty vec if no output is available.
     pub fn drain_output(&self) -> Vec<String> {
@@ -11082,21 +11094,11 @@ Keyboard shortcuts (TUI):
                         Some(actual_sig) => {
                             // Compare signatures - if different, cache is stale
                             if actual_sig != expected_sig {
-                                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                                    use std::io::Write;
-                                    let _ = writeln!(f, "Cache INVALID: {}.{} signature changed", dep_module_name, fn_name);
-                                    let _ = writeln!(f, "  Expected: {:?}", expected_sig);
-                                    let _ = writeln!(f, "  Actual: {:?}", actual_sig);
-                                }
                                 return false;
                             }
                         }
                         None => {
                             // Expected function no longer exists - cache is stale
-                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_lsp_debug.log") {
-                                use std::io::Write;
-                                let _ = writeln!(f, "Cache INVALID: {}.{} no longer exists", dep_module_name, fn_name);
-                            }
                             return false;
                         }
                     }
@@ -22609,6 +22611,35 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_private_types_of_other_modules_stay_private() {
+        let dir = create_temp_dir("private_types");
+        std::fs::write(dir.join("a.nos"), "type Conf = { x: Int }\npub type Shared = { n: Int }\npub fa() = Conf(1).x\n").unwrap();
+        std::fs::write(dir.join("b.nos"), "type Conf = { y: String }\npub fb() = Conf(\"b\").y\n").unwrap();
+        std::fs::write(dir.join("c.nos"), "pub type Shared = { n: Int }\n").unwrap();
+        std::fs::write(dir.join("main.nos"), "main() = 1\n").unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+
+        // Neither `Conf` is imported, so they are not in conflict
+        let both = "use a.*\nuse b.*\nmain() = fa().show() ++ fb()\n";
+        assert_eq!(engine.check_module_compiles("main", both), Ok(()));
+        let own = "use a.*\nuse b.*\ntype Conf = { z: Bool }\nmain() = Conf(true).z\n";
+        assert_eq!(engine.check_module_compiles("main", own), Ok(()));
+        assert_eq!(engine.check_module_compiles("main", "use a.*\nmain() = Shared(1).n\n"), Ok(()));
+        // Public types with the same name are
+        let error = engine.check_module_compiles("main", "use a.*\nuse c.*\nmain() = 1\n").unwrap_err().join("\n");
+        assert!(error.contains("import conflict: `Shared`"), "{}", error);
+        // A private type cannot be used, and the one that the program means is
+        // the one in the imported module
+        for source in ["use a.*\nmain() = Conf(1).x\n", "use b.*\nmain() = Conf(\"b\").y\n"] {
+            let error = engine.check_module_compiles("main", source).unwrap_err().join("\n");
+            assert!(error.contains("type `Conf` is private"), "{}: {}", source, error);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_recompile_with_local_and_imported_overload_set() {
         // main defines tag(String) and imports lib's tag(Int): one overload
         // set. After an edit, the recompile path must still accept calls to
@@ -24289,7 +24320,7 @@ main() = {
         {
             let mut f = std::fs::File::create(temp_dir.join("test_types.nos")).unwrap();
             writeln!(f, "# Variant type for testing").unwrap();
-            writeln!(f, "type MyResult = Success(Int) | Failure(String)").unwrap();
+            writeln!(f, "pub type MyResult = Success(Int) | Failure(String)").unwrap();
             writeln!(f).unwrap();
             writeln!(f, "# Record type for testing").unwrap();
             writeln!(f, "pub type Person = {{ name: String, age: Int }}").unwrap();

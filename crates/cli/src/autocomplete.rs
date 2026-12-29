@@ -13,6 +13,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use nostos_repl::completion::Imports;
+
 /// Get file path completions for a partial path.
 ///
 /// Returns a list of completion items for files and directories that match the partial path.
@@ -116,46 +118,12 @@ pub fn get_file_completions(partial_path: &str) -> Vec<CompletionItem> {
     completions
 }
 
-/// Parse `use` statements from source code and extract imported names.
+/// The names that a source text imports, each with its module.
 ///
-/// Handles patterns like:
 /// - `use Math.add` -> ["Math.add"]
 /// - `use Math.{add, sub}` -> ["Math.add", "Math.sub"]
-/// - `use IO.{print, println}` -> ["IO.print", "IO.println"]
 pub fn parse_imports(source: &str) -> Vec<String> {
-    let mut imports = Vec::new();
-
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("use ") {
-            continue;
-        }
-
-        let rest = trimmed[4..].trim();
-
-        // Check for brace syntax: use Module.{a, b, c}
-        if let Some(brace_start) = rest.find(".{") {
-            let module = &rest[..brace_start];
-            if let Some(brace_end) = rest.find('}') {
-                let members = &rest[brace_start + 2..brace_end];
-                for member in members.split(',') {
-                    let member = member.trim();
-                    if !member.is_empty() {
-                        imports.push(format!("{}.{}", module, member));
-                    }
-                }
-            }
-        } else {
-            // Simple import: use Module.function
-            // Strip trailing comments or other text
-            let import_path = rest.split_whitespace().next().unwrap_or(rest);
-            if import_path.contains('.') {
-                imports.push(import_path.to_string());
-            }
-        }
-    }
-
-    imports
+    Imports::of(source, "").names()
 }
 
 /// Extract the module name from a qualified function name.

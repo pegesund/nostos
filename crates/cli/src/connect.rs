@@ -21,6 +21,7 @@ use reedline::{
     IdeMenu, ReedlineMenu, MenuBuilder, DescriptionMode, EditCommand,
 };
 use nu_ansi_term::{Color, Style};
+use nostos_repl::completion::NameAtCursor;
 use nostos_syntax::lexer::{Token, lex};
 
 /// Monotonically increasing command ID
@@ -281,28 +282,14 @@ impl Completer for ServerCompleter {
     }
 }
 
-/// Find where the current identifier/word starts
-fn find_word_start(line: &str, pos: usize) -> usize {
-    let prefix = if pos <= line.len() { &line[..pos] } else { line };
-
-    // Check if we're completing after a dot
-    if let Some(dot_pos) = prefix.rfind('.') {
-        return dot_pos + 1; // Start after the dot
-    }
-
-    // Find the start of the current identifier
-    prefix.rfind(|c: char| !c.is_alphanumeric() && c != '_')
-        .map(|i| i + 1)
-        .unwrap_or(0)
-}
-
 fn parse_completion_response(json: &str, line: &str, pos: usize) -> Vec<Suggestion> {
     // Parse completions from server response
     // New format includes completion_items with detail and documentation
     let mut suggestions = Vec::new();
     let mut inferred_type: Option<String> = None;
 
-    let word_start = find_word_start(line, pos);
+    // Where the server says that nothing can be completed, nothing is replaced
+    let word_start = NameAtCursor::at_end_of(line.get(..pos).unwrap_or(line)).map_or(pos, |name| name.start);
 
     // Try to parse structured completion_items first
     let items_pattern = r#""completion_items":["#;

@@ -8,6 +8,7 @@ use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{CheckedTypes, ReplEngine, ReplConfig};
+use nostos_repl::completion::{ImportAtCursor, Imports, NameAtCursor, KEYWORDS};
 use nostos_repl::inference;
 use crate::references::Target;
 use crate::symbols::{Library, Project, SourceFile, Symbol};
@@ -21,13 +22,6 @@ pub struct FileStatusNotification;
 impl Notification for FileStatusNotification {
     type Params = serde_json::Value;
     const METHOD: &'static str = "nostos/fileStatus";
-}
-
-/// Information about a binding extracted from a line (for inlay hints)
-struct BindingInfo {
-    name: String,
-    name_end: usize,   // Column where name ends (for hint placement)
-    rhs_start: usize,  // Column where RHS expression starts
 }
 
 /// How long `nostos.eval` lets an expression run
@@ -1915,13 +1909,14 @@ impl LanguageServer for NostosLanguageServer {
                 let text = params.arguments.first()
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                // The panel counts in UTF-16 code units
                 let cursor_pos = params.arguments.get(1)
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(text.len() as u64) as usize;
+                    .map_or(text.len(), |units| position::byte_column(text, units as usize));
 
                 debug!("REPL complete: text='{}', cursor={}", text, cursor_pos);
 
-                let completions = {
+                let mut completions = {
                     let engine_guard = self.engine.lock().unwrap();
                     let Some(engine) = engine_guard.as_ref() else {
                         return Ok(Some(serde_json::json!({
@@ -1931,6 +1926,13 @@ impl LanguageServer for NostosLanguageServer {
 
                     self.get_repl_completions(engine, text, cursor_pos)
                 };
+                for item in &mut completions {
+                    for key in ["replaceStart", "replaceEnd"] {
+                        if let Some(byte) = item[key].as_u64() {
+                            item[key] = position::utf16_column(text, byte as usize).into();
+                        }
+                    }
+                }
 
                 Ok(Some(serde_json::json!({
                     "completions": completions
@@ -2082,26 +2084,26 @@ impl LanguageServer for NostosLanguageServer {
 
         debug!("Completion request at {:?}", position);
 
-        // Return immediately if engine isn't ready — don't block the completion popup
-        if self.engine.lock().unwrap().is_none() {
-            return Ok(None);
-        }
-
         // Get document content
         let content = match self.documents.get(uri) {
             Some(c) => c.clone(),
             None => return Ok(None),
         };
 
-        // Get the line up to cursor
-        let lines: Vec<&str> = content.lines().collect();
         let line_num = position.line as usize;
-        if line_num >= lines.len() {
+        let Some(cursor) = position::byte_offset(&content, position) else {
             return Ok(None);
+        };
+        let Some(name) = NameAtCursor::at_end_of(&content[..cursor]) else {
+            return Ok(None);
+        };
+        let partial = &content[name.start..cursor];
+        if let Some(import) = ImportAtCursor::at_end_of(&content[..name.start]) {
+            return Ok(Some(CompletionResponse::Array(self.get_import_completions(&import, partial))));
         }
-
-        let line = lines[line_num];
-        let prefix = &line[..position::byte_column(line, position.character as usize)];
+        // The line up to the cursor, or the part of it that is in an interpolation
+        let line_start = content[..cursor].rfind('\n').map_or(0, |newline| newline + 1).max(name.code_start);
+        let prefix = &content[line_start..cursor];
 
         trace!("Line prefix: '{}'", prefix);
 
@@ -2120,9 +2122,10 @@ impl LanguageServer for NostosLanguageServer {
         trace!("Local vars after lambda params: {:?}", local_vars);
 
         // Determine completion context
-        let items = if let Some(dot_pos) = prefix.rfind('.') {
-            // After a dot - could be module or UFCS call
-            let before_dot = prefix[..dot_pos].trim();
+        let mut items = if let Some(dot) = name.dot {
+            // A function of a module or a method. The dot can be the first on
+            // its line, or on the line before.
+            let before_dot = content[line_start.min(dot)..dot].trim();
             trace!("After dot, before: '{}'", before_dot);
 
             // Check if we're inside a lambda - look for lambda parameter context
@@ -2132,18 +2135,21 @@ impl LanguageServer for NostosLanguageServer {
                 trace!("Detected lambda parameter with type: {}", lt);
             }
 
-            let line_start = Self::line_col_to_byte_offset(&content, line_num, 0);
-            self.get_dot_completions(before_dot, &local_vars, lambda_type.as_deref(), &content, uri, line_start + dot_pos)
+            self.get_dot_completions(before_dot, &local_vars, lambda_type.as_deref(), &content, uri, dot)
         } else {
-            // General identifier completion
-            let partial = prefix.split(|c: char| !c.is_alphanumeric() && c != '_')
-                .last()
-                .unwrap_or("");
             trace!("Identifier completion, partial: '{}'", partial);
-            self.get_identifier_completions(partial)
+            self.get_identifier_completions(partial, &content, uri, cursor)
         };
 
-        Ok(Some(CompletionResponse::Array(items)))
+        // What needs an import is the first to go when there are too many, and
+        // then what needs its module
+        items.sort_by_key(|item| (item.additional_text_edits.is_some(), item.label.contains('.')));
+        // The client asks again for the rest when more has been written
+        const LIMIT: usize = 200;
+        Ok(Some(CompletionResponse::List(CompletionList {
+            is_incomplete: items.len() > LIMIT,
+            items: items.into_iter().take(LIMIT).collect(),
+        })))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -2176,22 +2182,13 @@ impl LanguageServer for NostosLanguageServer {
 
         trace!("Hover word: '{}' at {}..{}", word, word_start, word_end);
 
-        // Debug: write hover details to file for debugging VS Code issues
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "--- HOVER ---");
-            let _ = writeln!(f, "line_num={}, cursor={}", line_num, cursor);
-            let _ = writeln!(f, "line='{}'", line);
-            let _ = writeln!(f, "word='{}', start={}, end={}", word, word_start, word_end);
-        }
-
         // Compute byte offset for HM type lookup
-        let byte_offset = Self::line_col_to_byte_offset(&content, position.line as usize, word_start);
+        let line_start = position::byte_offset(&content, Position { character: 0, ..position }).unwrap_or(0);
+        let byte_offset = line_start + word_start;
 
         let target = self.project_sources(uri).and_then(|(sources, file)| {
             let names = sources.project.symbols(file);
-            let offset = Self::line_col_to_byte_offset(&content, line_num, cursor);
-            (sources.project.files[file].text == content).then(|| Target::at(names, file, offset))?
+            (sources.project.files[file].text == content).then(|| Target::at(names, file, line_start + cursor))?
         });
 
         // Get local bindings for type inference
@@ -2221,18 +2218,8 @@ impl LanguageServer for NostosLanguageServer {
         // because it picks up the type of the first subexpression instead of the
         // whole expression (e.g., `server.accept()` → scans "server" first → Server,
         // but the actual type is HttpRequest).
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "is_lhs_binding={}, engine_available={}", is_lhs_binding, engine_ref.is_some());
-            let _ = writeln!(f, "local_vars={:?}", local_vars);
-        }
-
         if is_lhs_binding {
             if let Some(ty) = local_vars.get(&*word) {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-                    use std::io::Write;
-                    let _ = writeln!(f, "LHS binding fast path: {} = {}", word, ty);
-                }
                 let info = format!("```nostos\n{}: {}\n```\n*(inferred)*", word, Self::sanitize_signature_type_vars(ty));
                 drop(engine_guard);
                 return Ok(Some(Hover {
@@ -2263,7 +2250,6 @@ impl LanguageServer for NostosLanguageServer {
                         let eq_col = name_pos + word.len() + (after_word.len() - after_ws.len());
                         let after_eq = &line[eq_col + 1..];
                         let rhs_col = eq_col + 1 + (after_eq.len() - after_eq.trim_start().len());
-                        let line_start = Self::line_col_to_byte_offset(&content, position.line as usize, 0);
                         let rhs_byte_offset = line_start + rhs_col;
                         let rhs_len = line.len().saturating_sub(rhs_col);
 
@@ -2355,13 +2341,6 @@ impl LanguageServer for NostosLanguageServer {
             None
         };
 
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_hover_debug.log") {
-            use std::io::Write;
-            let _ = writeln!(f, "is_function_name={}, hm_type={:?}", is_function_name, hm_type);
-            let _ = writeln!(f, "hover_info={:?}", hover_info.as_ref().map(|s| &s[..s.len().min(100)]));
-            let _ = writeln!(f, "");
-        }
-
         drop(engine_guard);
 
         if let Some(info) = hover_info {
@@ -2405,60 +2384,30 @@ impl LanguageServer for NostosLanguageServer {
             };
             self.types_in(engine, uri, &content)
         };
-        let type_at = |offset: usize| -> Option<String> {
-            checked.expressions
-                .iter()
-                .filter(|(s, e, _)| *s <= offset && *e > offset)
-                .min_by_key(|(s, e, _)| e - s)
-                .map(|(_, _, ty)| ty.clone())
+        let Some((sources, file)) = self.project_sources(uri).filter(|(sources, file)| sources.project.files[*file].text == content) else {
+            return Ok(None);
         };
-
-        // Find all simple bindings in the visible range (lines with "name = value")
-        // and get their types from HM inference
+        let types: std::collections::HashMap<_, _> = checked.expressions.iter()
+            .map(|(start, end, ty)| ((*start, *end), ty))
+            .collect();
         let mut hints = Vec::new();
-        let mut seen_lines = std::collections::HashSet::new();
-
-        let start_line = range.start.line as usize;
-        let end_line = range.end.line as usize;
-
-        for (line_idx, line) in content.lines().enumerate() {
-            if line_idx < start_line || line_idx > end_line {
+        for (name, value) in &sources.project.symbols(file).untyped_bindings {
+            let position = position::position(&content, name.end);
+            if !(range.start.line..=range.end.line).contains(&position.line) {
                 continue;
             }
-
-            // Skip if already processed this line
-            if seen_lines.contains(&line_idx) {
-                continue;
-            }
-
-            // Look for simple binding pattern: "name = value" (not function def)
-            if let Some(binding) = Self::extract_binding_from_line(line) {
-                // Calculate byte offset for the binding's RHS
-                let line_start = Self::line_col_to_byte_offset(&content, line_idx, 0);
-                let rhs_start = line_start + binding.rhs_start;
-
-                // Get type at the RHS position
-                if let Some(ty) = type_at(rhs_start) {
-                    // Skip unresolved types (containing ?)
-                    if !ty.contains('?') && Self::should_show_type_hint(&ty) {
-                        let position = Position {
-                            line: line_idx as u32,
-                            character: position::utf16_column(line, binding.name_end),
-                        };
-                        hints.push(InlayHint {
-                            position,
-                            label: InlayHintLabel::String(format!(": {}", ty)),
-                            kind: Some(InlayHintKind::TYPE),
-                            text_edits: None,
-                            tooltip: None,
-                            padding_left: Some(false),
-                            padding_right: Some(true),
-                            data: None,
-                        });
-                        seen_lines.insert(line_idx);
-                        trace!("Inlay hint: {} : {} at line {}", binding.name, ty, line_idx);
-                    }
-                }
+            // A type of just a part of the value would be wrong
+            if let Some(ty) = types.get(&(value.start, value.end)).filter(|ty| Self::should_show_type_hint(ty)) {
+                hints.push(InlayHint {
+                    position,
+                    label: InlayHintLabel::String(format!(": {}", ty)),
+                    kind: Some(InlayHintKind::TYPE),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: Some(false),
+                    padding_right: Some(true),
+                    data: None,
+                });
             }
         }
 
@@ -3970,6 +3919,7 @@ impl NostosLanguageServer {
     /// Get completions after a dot (module functions or UFCS methods)
     fn get_dot_completions(&self, before_dot: &str, local_vars: &std::collections::HashMap<String, String>, lambda_param_type: Option<&str>, document_content: &str, uri: &Uri, dot: usize) -> Vec<CompletionItem> {
         let module_name = self.module_name_for_uri(uri);
+        let imports = Imports::at(document_content, &module_name, dot);
         let mut items = Vec::new();
 
         // Collect intermediate data under the lock, then build CompletionItems after dropping it.
@@ -4004,7 +3954,7 @@ impl NostosLanguageServer {
                 fields
             };
 
-            let ufcs_methods = engine.get_ufcs_methods_in_module(param_type, &module_name);
+            let ufcs_methods = engine.get_ufcs_methods_in_scope(param_type, &imports);
 
             // Add trait methods for lambda parameter types
             let trait_methods = engine.get_trait_methods_for_type(param_type);
@@ -4131,34 +4081,38 @@ impl NostosLanguageServer {
             trace!("Found module: {}", module_name);
 
             // --- Collect data under lock ---
-            let module_functions: Vec<(String, Option<String>, Option<String>)> = all_functions
+            let prefix = format!("{}.", module_name);
+            let mut seen = std::collections::HashSet::new();
+            let module_functions: Vec<(String, Option<String>, Option<String>, Vec<TextEdit>)> = all_functions
                 .iter()
-                .filter(|fn_name| fn_name.starts_with(&format!("{}.", module_name)))
-                .filter_map(|fn_name| {
-                    let short_name = fn_name.strip_prefix(&format!("{}.", module_name))
-                        .unwrap_or(fn_name);
-
+                .filter_map(|function| {
+                    let function = function.split('/').next().unwrap_or(function);
+                    let short_name = function.strip_prefix(&prefix)?;
                     // Skip internal functions (starting with underscore)
-                    if short_name.starts_with('_') {
+                    if short_name.starts_with('_') || !imports.is_accessible(engine, function) || !seen.insert(function) {
                         return None;
                     }
 
-                    let signature = engine.get_function_signature(fn_name);
-                    let doc = engine.get_function_doc(fn_name);
+                    let signature = engine.get_function_signature(function);
+                    let doc = engine.get_function_doc(function);
+                    // Builtins such as `File.read` belong to no module
+                    let owner = function.rsplit_once('.').filter(|_| engine.has_function(function));
+                    let edits = owner.map_or(Vec::new(), |(owner, _)| imports.make_known(owner));
 
-                    Some((short_name.to_string(), signature, doc))
+                    Some((short_name.to_string(), signature, doc, Self::text_edits(document_content, edits)))
                 })
                 .collect();
 
             // --- Drop the lock before building CompletionItems ---
             drop(engine_guard);
 
-            for (short_name, signature, doc) in module_functions {
+            for (short_name, signature, doc, edits) in module_functions {
                 items.push(CompletionItem {
                     label: short_name,
                     kind: Some(CompletionItemKind::FUNCTION),
                     detail: signature,
                     documentation: doc.map(|d| Documentation::String(d)),
+                    additional_text_edits: (!edits.is_empty()).then_some(edits),
                     ..Default::default()
                 });
             }
@@ -4166,23 +4120,8 @@ impl NostosLanguageServer {
             // Not a module - try to infer the type and show methods
             trace!("Not a module, trying to infer type of: '{}'", before_dot);
 
-            // Extract just the expression part if before_dot contains an assignment
-            // e.g., "x2 = g2[0][0]" -> "g2[0][0]"
-            let expr_to_infer = if let Some(eq_pos) = before_dot.rfind('=') {
-                // Make sure it's not == or !=
-                let before_eq = &before_dot[..eq_pos];
-                if !before_eq.ends_with('!') && !before_eq.ends_with('=') && !before_eq.ends_with('<') && !before_eq.ends_with('>') {
-                    before_dot[eq_pos + 1..].trim()
-                } else {
-                    before_dot
-                }
-            } else {
-                before_dot
-            };
-            trace!("Expression to infer: '{}'", expr_to_infer);
-
             // Extract the full receiver expression (handles literals like [1,2,3], "hello", etc.)
-            let receiver_expr = inference::extract_receiver_expression(expr_to_infer);
+            let receiver_expr = inference::extract_receiver_expression(before_dot);
             trace!("Receiver expression: '{}'", receiver_expr);
 
             // First check for literal types (string, list, etc.)
@@ -4204,22 +4143,22 @@ impl NostosLanguageServer {
                 // Check if this is a field access like self.age where self is in local_vars
                 trace!("Inferred field access type for '{}': {}", identifier, field_type);
                 Some(field_type)
-            } else if let Some(idx_literal_type) = inference::infer_indexed_list_literal_type(expr_to_infer) {
+            } else if let Some(idx_literal_type) = inference::infer_indexed_list_literal_type(receiver_expr) {
                 // Check if it's an indexed list literal like [["a","b"]][0][0]
                 trace!("Inferred indexed list literal type: {}", idx_literal_type);
                 Some(idx_literal_type)
-            } else if let Some(idx_type) = inference::infer_index_expr_type(expr_to_infer, local_vars) {
+            } else if let Some(idx_type) = inference::infer_index_expr_type(receiver_expr, local_vars) {
                 // Check if it's an index expression like g2[0] or g2[0][0]
                 trace!("Inferred index expression type: {}", idx_type);
                 Some(idx_type)
-            } else if let Some(func_ret_type) = inference::infer_rhs_type(expr_to_infer, Some(engine), local_vars) {
+            } else if let Some(func_ret_type) = inference::infer_rhs_type(receiver_expr, Some(engine), local_vars) {
                 // Check if it's a function call like good.addff(3,2)
                 trace!("Inferred function call return type: {}", func_ret_type);
                 Some(func_ret_type)
             } else {
                 // Use the engine's general expression type inference
                 // which handles method chains, index expressions, and local bindings
-                engine.infer_expression_type(expr_to_infer, &local_vars)
+                engine.infer_expression_type(receiver_expr, &local_vars)
             };
             // The compiler knows more, but takes longer
             if inferred_type.is_none() {
@@ -4346,7 +4285,7 @@ impl NostosLanguageServer {
             };
 
             let ufcs_methods = if let Some(ref type_name) = inferred_type {
-                engine.get_ufcs_methods_in_module(type_name, &module_name)
+                engine.get_ufcs_methods_in_scope(type_name, &imports)
             } else {
                 Vec::new()
             };
@@ -4466,91 +4405,123 @@ impl NostosLanguageServer {
         items
     }
 
-    /// Get completions for identifier at cursor position
-    fn get_identifier_completions(&self, partial: &str) -> Vec<CompletionItem> {
+    fn text_edits(content: &str, edits: Vec<(std::ops::Range<usize>, String)>) -> Vec<TextEdit> {
+        edits.into_iter()
+            .map(|(span, new_text)| TextEdit { range: position::range(content, &span), new_text })
+            .collect()
+    }
+
+    /// Get completions for a name in a `use` statement, which are the modules
+    /// and what they have to import
+    fn get_import_completions(&self, import: &ImportAtCursor, partial: &str) -> Vec<CompletionItem> {
+        let engine_guard = self.engine.lock().unwrap();
+        let Some(engine) = engine_guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut names = std::collections::BTreeMap::new();
+        if !import.is_in_braces {
+            for function in engine.get_functions() {
+                let Some((module, _)) = function.split('/').next().and_then(|function| function.rsplit_once('.')) else { continue };
+                let rest = match import.path.as_str() {
+                    "" => Some(module),
+                    path => module.strip_prefix(path).and_then(|rest| rest.strip_prefix('.')),
+                };
+                // Builtins such as `File.read` need no import
+                let is_module = || engine.has_function(function.split('/').next().unwrap_or(&function)) && engine.is_known_module(module);
+                if let Some(name) = rest.and_then(|rest| rest.split('.').next()).filter(|_| is_module()) {
+                    names.insert(name.to_string(), CompletionItemKind::MODULE);
+                }
+            }
+        }
+        if !import.path.is_empty() {
+            names.extend(engine.get_public_functions(&import.path).into_iter().map(|name| (name, CompletionItemKind::FUNCTION)));
+        }
+        let partial = partial.to_lowercase();
+        names.into_iter()
+            .filter(|(name, _)| name.to_lowercase().starts_with(&partial))
+            .map(|(name, kind)| CompletionItem {
+                detail: engine.get_function_signature(&format!("{}.{}", import.path, name)),
+                label: name,
+                kind: Some(kind),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Get completions for the identifier at the cursor
+    fn get_identifier_completions(&self, partial: &str, content: &str, uri: &Uri, cursor: usize) -> Vec<CompletionItem> {
         let mut items = Vec::new();
 
         let partial_lower = partial.to_lowercase();
+        let is_match = |name: &str| name.to_lowercase().starts_with(&partial_lower);
 
-        // Add keywords first (always available, even without engine)
-        let keywords = [
-            ("if", "Conditional expression"),
-            ("then", "Then branch of conditional"),
-            ("else", "Else branch of conditional"),
-            ("match", "Pattern matching expression"),
-            ("with", "Match arm separator"),
-            ("end", "End of block"),
-            ("type", "Type definition"),
-            ("trait", "Trait definition"),
-            ("reactive", "Reactive type definition"),
-            ("use", "Import module"),
-            ("var", "Mutable variable"),
-            ("mvar", "Module-level mutable variable"),
-            ("while", "While loop"),
-            ("for", "For loop"),
-            ("true", "Boolean true"),
-            ("false", "Boolean false"),
-            ("and", "Logical and"),
-            ("or", "Logical or"),
-            ("not", "Logical not"),
-            ("in", "In expression (for loops)"),
-            ("do", "Do expression"),
-            ("return", "Return from function"),
-            ("break", "Break from loop"),
-            ("continue", "Continue to next iteration"),
-        ];
-
-        for (kw, doc) in keywords {
-            if partial.is_empty() || kw.starts_with(&partial_lower) {
-                items.push(CompletionItem {
-                    label: kw.to_string(),
-                    kind: Some(CompletionItemKind::KEYWORD),
-                    detail: Some("keyword".to_string()),
-                    documentation: Some(Documentation::String(doc.to_string())),
-                    insert_text: Some(kw.to_string()),
-                    ..Default::default()
-                });
-            }
+        for (keyword, doc) in KEYWORDS.iter().filter(|(keyword, _)| is_match(keyword)) {
+            items.push(CompletionItem {
+                label: keyword.to_string(),
+                kind: Some(CompletionItemKind::KEYWORD),
+                detail: Some("keyword".to_string()),
+                documentation: Some(Documentation::String(doc.to_string())),
+                ..Default::default()
+            });
         }
 
+        // The keywords do not have to wait until the project is loaded
         let engine_guard = self.engine.lock().unwrap();
         let Some(engine) = engine_guard.as_ref() else {
             return items;
         };
 
         // Add functions
-        let mut seen_functions = std::collections::HashSet::new();
-        for fn_name in engine.get_functions() {
-            // Only show simple names (not module.function format) or match on full name
-            // Also strip /signature suffix used for overloaded functions
-            let display_name = fn_name.rsplit('.').next().unwrap_or(&fn_name);
-            let display_name = display_name.split('/').next().unwrap_or(display_name);
-
-            // Skip duplicates (from overloaded functions)
-            if !seen_functions.insert(display_name.to_string()) {
-                continue;
-            }
-
-            if partial.is_empty() || display_name.to_lowercase().starts_with(&partial_lower) {
-                let signature = engine.get_function_signature(&fn_name);
-                let doc = engine.get_function_doc(&fn_name);
-
-                // Use short name for label, full name in detail
-                let detail = if fn_name.contains('.') {
-                    Some(format!("{} ({})", signature.unwrap_or_default(), fn_name))
-                } else {
-                    signature
-                };
-
+        let module = self.module_name_for_uri(uri);
+        let imports = Imports::at(content, &module, cursor);
+        let mut functions = engine.get_functions();
+        // Overloads differ in what follows the slash
+        functions.iter_mut().for_each(|function| function.truncate(function.find('/').unwrap_or(function.len())));
+        functions.dedup();
+        // The first ones are kept when there are too many
+        functions.sort_by_key(|function| function.rsplit_once('.').is_none_or(|(owner, _)| owner != imports.module));
+        // The names that can be used without an import. That of a function in
+        // the prelude is in the list by itself too.
+        let mut known_names = std::collections::HashSet::new();
+        for name in imports.definitions.iter().filter(|name| name.starts_with(char::is_lowercase) && is_match(name)) {
+            // What has been written since the last time the file was compiled
+            if !engine.has_function(&format!("{}.{}", imports.module, name)) {
+                known_names.insert(name.clone());
                 items.push(CompletionItem {
-                    label: display_name.to_string(),
+                    label: name.clone(),
                     kind: Some(CompletionItemKind::FUNCTION),
-                    detail,
-                    documentation: doc.map(|d| Documentation::String(d)),
-                    insert_text: Some(display_name.to_string()),
                     ..Default::default()
                 });
             }
+        }
+        for function in &functions {
+            let name = function.rsplit('.').next().unwrap_or(function);
+            let Some(usage) = imports.usage(engine, function) else { continue };
+            if !(is_match(name) || is_match(&usage.name)) {
+                continue;
+            }
+            let is_new = !usage.edits.is_empty() || known_names.insert(usage.name.clone());
+            if !is_new {
+                continue;
+            }
+            let signature = engine.get_function_signature(function);
+            let edits = Self::text_edits(content, usage.edits);
+            items.push(CompletionItem {
+                kind: Some(CompletionItemKind::FUNCTION),
+                detail: if usage.name == *function {
+                    signature
+                } else {
+                    Some(format!("{} ({})", signature.unwrap_or_default(), function))
+                },
+                documentation: engine.get_function_doc(function).map(Documentation::String),
+                // A qualified name is found by its last part too
+                filter_text: (!is_match(&usage.name)).then(|| name.to_string()),
+                // Names that need no import come first
+                sort_text: (!edits.is_empty()).then(|| format!("~{}", usage.name)),
+                additional_text_edits: (!edits.is_empty()).then_some(edits),
+                label: usage.name,
+                ..Default::default()
+            });
         }
 
         // Add types and their constructors
@@ -4579,11 +4550,6 @@ impl NostosLanguageServer {
                     });
                 }
             }
-        }
-
-        // Limit results if too many
-        if items.len() > 200 {
-            items.truncate(200);
         }
 
         items
@@ -4677,11 +4643,7 @@ impl NostosLanguageServer {
         let mut items = Vec::new();
 
         // Get the text up to cursor
-        let text_to_cursor = if cursor_pos <= text.len() {
-            &text[..cursor_pos]
-        } else {
-            text
-        };
+        let text_to_cursor = text.get(..cursor_pos).unwrap_or(text);
 
         // Check if we're inside a type constructor call like "Person(" or "module.Person("
         // Look for pattern: (Module.)?TypeName( where cursor is after the paren
@@ -4747,30 +4709,18 @@ impl NostosLanguageServer {
         }
 
         // Check if we're completing after a dot
-        if let Some(dot_pos) = text_to_cursor.rfind('.') {
-            let before_dot = &text_to_cursor[..dot_pos];
-            let partial_after = &text_to_cursor[dot_pos + 1..];
+        let Some(name) = NameAtCursor::at_end_of(text_to_cursor) else {
+            return items;
+        };
+        if let Some(dot_pos) = name.dot {
+            let before_dot = &text_to_cursor[name.code_start..dot_pos];
+            let partial_after = &text_to_cursor[name.start..];
 
             trace!("REPL dot completion: before='{}', partial='{}'", before_dot, partial_after);
-            {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                    let _ = writeln!(f, "=== REPL DOT COMPLETION ===");
-                    let _ = writeln!(f, "text_to_cursor: '{}'", text_to_cursor);
-                    let _ = writeln!(f, "before_dot: '{}'", before_dot);
-                    let _ = writeln!(f, "partial_after: '{}'", partial_after);
-                }
-            }
 
             // Extract the full receiver expression (handles [1,2,3], "hello", etc.)
             let expr = inference::extract_receiver_expression(before_dot);
             trace!("REPL receiver expr: '{}'", expr);
-            {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                    let _ = writeln!(f, "expr (after extract_receiver_expression): '{}'", expr);
-                }
-            }
 
             // Check if it's a module name (uppercase identifier)
             let known_modules = engine.get_known_modules();
@@ -4786,7 +4736,7 @@ impl NostosLanguageServer {
             }
 
             // Try lambda parameter inference first
-            let lambda_type = inference::infer_lambda_param_type(text_to_cursor, before_dot, &local_vars);
+            let lambda_type = inference::infer_lambda_param_type(&text_to_cursor[name.code_start..], before_dot, &local_vars);
             if let Some(ref lt) = lambda_type {
                 trace!("REPL lambda param type: {}", lt);
             }
@@ -4801,7 +4751,7 @@ impl NostosLanguageServer {
                 let partial_lower = partial_after.to_lowercase();
 
                 // Add functions from the module
-                for fn_name in engine.get_functions() {
+                for fn_name in Imports::of("", "").accessible_functions(engine) {
                     if fn_name.starts_with(&format!("{}.", module_name)) {
                         let short_name = fn_name.strip_prefix(&format!("{}.", module_name))
                             .unwrap_or(&fn_name);
@@ -4825,7 +4775,7 @@ impl NostosLanguageServer {
                                 "kind": "function",
                                 "detail": signature,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4850,7 +4800,7 @@ impl NostosLanguageServer {
                                 "kind": "type",
                                 "detail": format!("type {}", type_name),
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4863,13 +4813,6 @@ impl NostosLanguageServer {
                 // 2. Check for literal types ([1,2], "hello", etc.)
                 // 3. Use engine's expression type inference
                 let is_simple_ident = expr.chars().all(|c| c.is_alphanumeric() || c == '_');
-                {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                        let _ = writeln!(f, "is_simple_ident: {}", is_simple_ident);
-                        let _ = writeln!(f, "lambda_type: {:?}", lambda_type);
-                    }
-                }
 
                 let type_name = lambda_type.or_else(|| {
                     if is_simple_ident {
@@ -4886,12 +4829,6 @@ impl NostosLanguageServer {
                 }).or_else(|| {
                     // Check for literal types
                     let literal_type = inference::detect_literal_type(expr);
-                    {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                            let _ = writeln!(f, "detect_literal_type('{}') = {:?}", expr, literal_type);
-                        }
-                    }
                     literal_type.map(|s| {
                         trace!("REPL detected literal type: {}", s);
                         s.to_string()
@@ -4903,17 +4840,6 @@ impl NostosLanguageServer {
 
                 if let Some(ref type_name) = type_name {
                     trace!("REPL inferred type: {}", type_name);
-                    {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                            let _ = writeln!(f, "FINAL type_name: {}", type_name);
-                            let methods = nostos_repl::ReplEngine::get_builtin_methods_for_type(type_name);
-                            let _ = writeln!(f, "get_builtin_methods_for_type returned {} methods", methods.len());
-                            for (m, s, d) in methods.iter().take(3) {
-                                let _ = writeln!(f, "  - {} : {} -> {}", m, s, d);
-                            }
-                        }
-                    }
                 }
 
                 if let Some(type_name) = type_name {
@@ -4937,7 +4863,7 @@ impl NostosLanguageServer {
                                 "detail": signature,
                                 "documentation": doc,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4963,7 +4889,7 @@ impl NostosLanguageServer {
                                 "detail": signature,
                                 "documentation": doc,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -4987,7 +4913,7 @@ impl NostosLanguageServer {
                                 "detail": signature,
                                 "documentation": doc,
                                 "insertText": insert_text,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -5003,7 +4929,7 @@ impl NostosLanguageServer {
                                 "kind": "field",
                                 "detail": field_info,
                                 "insertText": field_name,
-                                "replaceStart": dot_pos + 1,
+                                "replaceStart": name.start,
                                 "replaceEnd": cursor_pos
                             }));
                         }
@@ -5012,22 +4938,14 @@ impl NostosLanguageServer {
             }
         } else {
             // Identifier completion (no dot)
-            let word_start = text_to_cursor
-                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-                .map(|i| i + 1)
-                .unwrap_or(0);
+            let word_start = name.start;
             let partial = &text_to_cursor[word_start..];
             let partial_lower = partial.to_lowercase();
 
             trace!("REPL identifier completion: partial='{}'", partial);
 
             // Add keywords
-            let keywords = [
-                ("if", "Conditional"), ("then", "Then branch"), ("else", "Else branch"),
-                ("match", "Pattern matching"), ("type", "Type definition"), ("true", "Boolean"),
-                ("false", "Boolean"), ("and", "Logical and"), ("or", "Logical or"),
-            ];
-            for (kw, doc) in keywords {
+            for (kw, doc) in KEYWORDS {
                 if partial.is_empty() || kw.starts_with(&partial_lower) {
                     items.push(serde_json::json!({
                         "label": kw,
@@ -5163,97 +5081,7 @@ impl NostosLanguageServer {
             items.truncate(100);
         }
 
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/nostos_repl_complete.log") {
-                let _ = writeln!(f, "RETURNING {} completion items", items.len());
-                if !items.is_empty() {
-                    let _ = writeln!(f, "First item: {}", serde_json::to_string(&items[0]).unwrap_or_default());
-                }
-                let _ = writeln!(f, "=== END ===\n");
-            }
-        }
-
         items
-    }
-
-    /// Convert line/column (0-based) to byte offset in content
-    fn line_col_to_byte_offset(content: &str, line: usize, col: usize) -> usize {
-        let mut offset = 0;
-        for (i, line_content) in content.lines().enumerate() {
-            if i == line {
-                return offset + col;
-            }
-            offset += line_content.len() + 1; // +1 for newline
-        }
-        offset
-    }
-
-    /// Extract binding information from a line if it's a simple binding.
-    /// Returns None for function definitions, comments, etc.
-    fn extract_binding_from_line(line: &str) -> Option<BindingInfo> {
-        let trimmed = line.trim();
-
-        // Skip empty lines and comments
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            return None;
-        }
-
-        // Skip function definitions (they have parentheses before =)
-        // Pattern: name(...) = or name[...](...) =
-        if let Some(eq_pos) = trimmed.find('=') {
-            let before_eq = &trimmed[..eq_pos];
-            if before_eq.contains('(') {
-                return None;
-            }
-        }
-
-        // Find the '=' in the original line (not trimmed)
-        let eq_pos = line.find('=')?;
-
-        // Check this isn't == or != or <= or >=
-        if eq_pos > 0 {
-            let prev = line.as_bytes().get(eq_pos - 1);
-            if prev == Some(&b'!') || prev == Some(&b'<') || prev == Some(&b'>') {
-                return None;
-            }
-        }
-        if line.as_bytes().get(eq_pos + 1) == Some(&b'=') {
-            return None;
-        }
-
-        // Extract the identifier before =
-        let before_eq = line[..eq_pos].trim();
-
-        // Should be a simple identifier (alphanumeric + underscore, possibly with type annotation)
-        // Handle "name" or "name: Type"
-        let name = if let Some(colon_pos) = before_eq.find(':') {
-            before_eq[..colon_pos].trim()
-        } else {
-            before_eq
-        };
-
-        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return None;
-        }
-
-        // If there's already a type annotation, don't add a hint
-        if before_eq.contains(':') {
-            return None;
-        }
-
-        // Calculate positions
-        let leading_spaces = line.len() - line.trim_start().len();
-        let name_end = leading_spaces + name.len();
-        let rhs_start = eq_pos + 1;
-        // Skip whitespace after =
-        let rhs_start = rhs_start + line[rhs_start..].len() - line[rhs_start..].trim_start().len();
-
-        Some(BindingInfo {
-            name: name.to_string(),
-            name_end,
-            rhs_start,
-        })
     }
 
     /// Determine if we should show an inlay hint for this type.

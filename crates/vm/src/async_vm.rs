@@ -1179,13 +1179,6 @@ impl AsyncProcess {
         self.frames.last().and_then(|f| f.function.source_file.clone())
     }
 
-    /// Get the first line number of the current function.
-    fn debug_function_first_line(&self) -> usize {
-        self.frames.last()
-            .and_then(|f| f.function.code.lines.first().copied())
-            .unwrap_or(0)
-    }
-
     /// Get the first non-zero line number of the current function.
     /// This is used when the current instruction has no line info (line 0).
     fn debug_function_first_nonzero_line(&self) -> usize {
@@ -1218,19 +1211,6 @@ impl AsyncProcess {
             }
         } else {
             false
-        }
-    }
-
-    #[allow(unused)]
-    fn debug_log(msg: &str) {
-        // Debug logging enabled for troubleshooting
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/nostos_vm_debug.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{}", msg);
         }
     }
 
@@ -1276,38 +1256,27 @@ impl AsyncProcess {
             return false;
         }
 
-        let fn_name = self.debug_current_function();
-        Self::debug_log(&format!("debug_should_pause: fn={}, step_mode={:?}, breakpoints={:?}",
-            fn_name, self.step_mode, self.breakpoints));
-
         // Check for Paused mode FIRST - this is the initial state and should always pause
         // regardless of line info availability
         if self.step_mode == StepMode::Paused {
-            Self::debug_log("  -> Paused mode, returning true");
             return true;
         }
 
         // Skip breakpoint check once after Continue (to avoid re-hitting same breakpoint)
         if self.skip_next_breakpoint_check {
             self.skip_next_breakpoint_check = false;
-            Self::debug_log("  -> skipping breakpoint check");
             return false;
         }
 
         let current_line = match self.debug_current_line() {
             Some(line) => line,
-            None => {
-                Self::debug_log("  -> no current line, returning false");
-                return false;
-            }
+            None => return false,
         };
-        Self::debug_log(&format!("  current_line={}, first_line={}", current_line, self.debug_function_first_line()));
 
         match self.step_mode {
             StepMode::Run => {
                 // Check function breakpoints
                 let fn_name = self.debug_current_function();
-                Self::debug_log(&format!("  Run mode: checking breakpoints for fn={}", fn_name));
                 if fn_name != "<unknown>" {
                     // Check if any breakpoint matches this function
                     // Handles: exact match, without arity suffix, with normalized separators (: vs .)
@@ -1318,13 +1287,10 @@ impl AsyncProcess {
                             false
                         }
                     });
-                    Self::debug_log(&format!("  breakpoint_match={}", matches_breakpoint));
                     if matches_breakpoint {
                         // Only break on function entry (IP=0, first instruction)
                         let ip = self.frames.last().map(|f| f.ip).unwrap_or(0);
-                        Self::debug_log(&format!("  checking function entry: ip={}", ip));
                         if ip == 0 {
-                            Self::debug_log("  -> BREAKPOINT HIT");
                             self.step_mode = StepMode::Paused;
                             return true;
                         }
@@ -1358,14 +1324,11 @@ impl AsyncProcess {
             StepMode::StepLine => {
                 // Pause when line changes (skip line 0 which means "no line info")
                 // Also pause before Return to show return value
-                Self::debug_log(&format!("  StepLine: current_line={}, last_line={}", current_line, self.debug_last_line));
                 if self.debug_is_return_instruction() {
-                    Self::debug_log("  -> Return instruction, pausing");
                     self.step_mode = StepMode::Paused;
                     return true;
                 }
                 if current_line > 0 && current_line != self.debug_last_line {
-                    Self::debug_log("  -> line changed, pausing");
                     self.debug_last_line = current_line;
                     self.step_mode = StepMode::Paused;
                     return true;
@@ -1375,21 +1338,14 @@ impl AsyncProcess {
             StepMode::StepOver => {
                 // Pause when line changes at same or lower call depth (skip line 0)
                 // Also pause before Return to show return value
-                Self::debug_log(&format!("  StepOver: current_line={}, last_line={}, frames={}, step_depth={}",
-                    current_line, self.debug_last_line, self.frames.len(), self.debug_step_frame_depth));
                 if self.debug_is_return_instruction() && self.frames.len() <= self.debug_step_frame_depth {
-                    Self::debug_log("  -> Return instruction, pausing");
                     self.step_mode = StepMode::Paused;
                     return true;
                 }
-                if current_line == 0 {
-                    Self::debug_log("  -> skip: line=0");
-                } else if self.frames.len() > self.debug_step_frame_depth {
-                    Self::debug_log(&format!("  -> skip: frame depth {} > {}", self.frames.len(), self.debug_step_frame_depth));
-                } else if current_line == self.debug_last_line {
-                    Self::debug_log(&format!("  -> skip: same line {}", current_line));
-                } else {
-                    Self::debug_log("  -> line changed, pausing");
+                if current_line != 0
+                    && self.frames.len() <= self.debug_step_frame_depth
+                    && current_line != self.debug_last_line
+                {
                     self.debug_last_line = current_line;
                     self.step_mode = StepMode::Paused;
                     return true;
@@ -1434,12 +1390,6 @@ impl AsyncProcess {
         let source = self.debug_current_source();
         let source_start_line = self.debug_source_start_line();
 
-        // Dump bytecode line info for debugging
-        if let Some(frame) = self.frames.last() {
-            let lines: Vec<usize> = frame.function.code.lines.clone();
-            Self::debug_log(&format!("[Paused] fn={}, ip={}, bytecode_lines={:?}", function, frame.ip, lines));
-        }
-
         self.debug_send_event(DebugEvent::Paused { pid: self.pid.0, file: file.clone(), line, function: function.clone(), source, source_start_line });
 
         // Process commands until we get a continue/step command
@@ -1447,7 +1397,6 @@ impl AsyncProcess {
             match receiver.recv() {
                 Ok(cmd) => match cmd {
                     DebugCommand::Continue => {
-                        Self::debug_log(&format!("[Continue cmd] breakpoints={:?}", self.breakpoints));
                         self.step_mode = StepMode::Run;
                         // Skip next breakpoint check to avoid re-hitting the same breakpoint
                         self.skip_next_breakpoint_check = true;
@@ -1460,7 +1409,6 @@ impl AsyncProcess {
                         self.step_mode = StepMode::StepLine;
                     }
                     DebugCommand::StepOver => {
-                        Self::debug_log(&format!("[StepOver cmd] setting debug_last_line={}, step_depth={}", line, self.frames.len()));
                         self.debug_last_line = line;
                         self.debug_step_frame_depth = self.frames.len();
                         self.step_mode = StepMode::StepOver;
@@ -1470,7 +1418,6 @@ impl AsyncProcess {
                         self.step_mode = StepMode::StepOut;
                     }
                     DebugCommand::AddBreakpoint(bp) => {
-                        Self::debug_log(&format!("[AddBreakpoint cmd] bp={:?}", bp));
                         self.breakpoints.insert(bp);
                     }
                     DebugCommand::RemoveBreakpoint(bp) => {
@@ -1894,12 +1841,8 @@ impl AsyncProcess {
         }
 
         // Check for debugger breakpoints/stepping
-        if self.debug_event_sender.is_some() {
-            Self::debug_log(&format!("[step] checking debug, step_mode={:?}", self.step_mode));
-        }
         if self.debug_should_pause() {
             self.debug_handle_commands();
-            Self::debug_log(&format!("[step] after debug_handle_commands, step_mode={:?}", self.step_mode));
         }
 
         // Cache frame index once - avoid repeated len() calls
@@ -3848,14 +3791,8 @@ impl AsyncProcess {
                     // Output was captured, don't also send to stdout/channel
                 } else if let Some(ref sender) = self.shared.output_sender {
                     // Send to output channel if available (for REPL/TUI)
-                    let sender_ptr = sender as *const _ as usize;
-                    Self::debug_log(&format!("[Println] sender_ptr={:#x}, sending: {}", sender_ptr, s));
-                    match sender.send(s.clone()) {
-                        Ok(()) => Self::debug_log("[Println] send OK"),
-                        Err(e) => Self::debug_log(&format!("[Println] send FAILED: {:?}", e)),
-                    }
+                    let _ = sender.send(s.clone());
                 } else {
-                    Self::debug_log(&format!("[Println] no output_sender, using stdout: {}", s));
                     // Lock stdout for synchronized, atomic line output
                     use std::io::Write;
                     let stdout = std::io::stdout();
@@ -14691,25 +14628,7 @@ impl AsyncVM {
             .expect("Cannot setup output after execution started");
         shared.output_sender = Some(sender);
 
-        // Log AFTER the sender is stored
-        let shared_ptr = &*shared as *const _ as usize;
-        if let Some(ref s) = shared.output_sender {
-            let sender_ptr = s as *const _ as usize;
-            AsyncProcess::debug_log(&format!("[setup_output] shared_ptr={:#x}, sender_ptr={:#x}", shared_ptr, sender_ptr));
-        }
-
         receiver
-    }
-
-    /// Test the output channel by sending a message through the sender.
-    pub fn test_output_channel(&self, msg: &str) {
-        if let Some(ref sender) = self.shared.output_sender {
-            let sender_ptr = sender as *const _ as usize;
-            AsyncProcess::debug_log(&format!("[test_output_channel] sender_ptr={:#x}, sending: {}", sender_ptr, msg));
-            let _ = sender.send(msg.to_string());
-        } else {
-            AsyncProcess::debug_log("[test_output_channel] NO sender!");
-        }
     }
 
     /// Setup panel channel and register Panel.* native functions.
@@ -19269,15 +19188,6 @@ impl AsyncVM {
     pub fn run_debug(&self, main_fn_name: &str) -> Result<DebugSession, String> {
         use crate::shared_types::{DebugCommand, DebugEvent, StepMode};
 
-        // Log shared state info
-        let shared_ptr = Arc::as_ptr(&self.shared) as usize;
-        let has_output = self.shared.output_sender.is_some();
-        AsyncProcess::debug_log(&format!("[run_debug] shared_ptr={:#x}, has_output_sender={}", shared_ptr, has_output));
-        if let Some(ref sender) = self.shared.output_sender {
-            let sender_ptr = sender as *const _ as usize;
-            AsyncProcess::debug_log(&format!("[run_debug] output_sender_ptr={:#x}", sender_ptr));
-        }
-
         // Create debug channels
         let (cmd_tx, cmd_rx) = crossbeam::channel::unbounded::<DebugCommand>();
         let (event_tx, event_rx) = crossbeam::channel::unbounded::<DebugEvent>();
@@ -19302,14 +19212,6 @@ impl AsyncVM {
                 // Create main process with debug channels
                 let pid = shared.alloc_pid();
                 let mut process = AsyncProcess::new(pid, Arc::clone(&shared));
-
-                // Log output_sender status after process creation
-                if process.shared.output_sender.is_some() {
-                    let sender_ptr = process.shared.output_sender.as_ref().unwrap() as *const _ as usize;
-                    AsyncProcess::debug_log(&format!("[run_debug spawned] output_sender_ptr={:#x}", sender_ptr));
-                } else {
-                    AsyncProcess::debug_log("[run_debug spawned] NO output_sender!");
-                }
 
                 process.debug_command_receiver = Some(cmd_rx);
                 process.debug_event_sender = Some(event_tx.clone());

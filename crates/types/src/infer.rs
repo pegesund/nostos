@@ -5436,7 +5436,7 @@ impl<'a> InferCtx<'a> {
 
         for prefix in &prefixes {
             let qualified = format!("{}.{}", prefix, method_name);
-            if let Some(ft) = self.env.functions.get(&qualified) {
+            if let Some(ft) = self.env.function(&qualified) {
                 let ret = &*ft.ret;
                 if !ret.has_any_type_var() {
                     source_count += 1;
@@ -5448,7 +5448,7 @@ impl<'a> InferCtx<'a> {
         }
 
         // Also check unqualified entry (generic BUILTINS)
-        if let Some(ft) = self.env.functions.get(method_name) {
+        if let Some(ft) = self.env.function(method_name) {
             let ret = &*ft.ret;
             if !ret.has_any_type_var() {
                 source_count += 1;
@@ -5545,19 +5545,19 @@ impl<'a> InferCtx<'a> {
     /// `arg_types` includes the receiver first, matching how overloaded
     /// functions declare the receiver as their first parameter. With several
     /// same-arity overloads the best-scoring one is chosen (issue #50: a bare
-    /// `env.functions.get(name)` returned an arbitrary overload, so
+    /// `env.function(name)` returned an arbitrary overload, so
     /// `m.g(2.5)` could unify against `g(m, v: String)` and report a false
     /// type error). Falls back to the bare entry when nothing matches.
     fn choose_unqualified_overload(&self, name: &str, arg_types: &[Type]) -> Option<FunctionType> {
         let overloads = self.env.lookup_all_functions_with_arity(name, arg_types.len());
         match overloads.len() {
-            0 => self.env.functions.get(name).cloned(),
+            0 => self.env.function(name).cloned(),
             1 => Some(overloads[0].clone()),
             _ => {
                 let (best_idx, _ambiguous) = self.find_best_overload_idx(&overloads, arg_types);
                 best_idx
                     .map(|i| overloads[i].clone())
-                    .or_else(|| self.env.functions.get(name).cloned())
+                    .or_else(|| self.env.function(name).cloned())
             }
         }
     }
@@ -5744,7 +5744,7 @@ impl<'a> InferCtx<'a> {
             .flatten()
             .collect();
         let mut arities: Vec<(usize, usize)> = Vec::new();
-        for (base, keys) in &self.env.functions_by_base {
+        for (base, keys) in self.env.functions_by_base.iter() {
             let (prefix, local) = match base.rsplit_once('.') {
                 Some((prefix, local)) => (prefix, local),
                 None => ("", base.as_str()),
@@ -5756,7 +5756,7 @@ impl<'a> InferCtx<'a> {
                 && !prefix.contains('.')
                 && prefix.chars().next().is_some_and(|c| c.is_uppercase());
             for key in keys {
-                if let Some(ft) = self.env.functions.get(key) {
+                if let Some(ft) = self.env.function(key) {
                     if type_prefix && !Self::is_method_of_type_prefix(prefix, ft) {
                         continue;
                     }
@@ -6063,10 +6063,10 @@ impl<'a> InferCtx<'a> {
                     _ => None,
                 };
                 let fn_type_opt = full_qualified_name.as_ref().and_then(|q| {
-                    self.env.functions.get(q).cloned()
+                    self.env.function(q).cloned()
                         .or_else(|| self.env.lookup_function_with_arity(q, arity).cloned())
                 });
-                let fn_type_opt = if fn_type_opt.is_some() { fn_type_opt } else { self.env.functions.get(&qualified_name).cloned().or_else(|| {
+                let fn_type_opt = if fn_type_opt.is_some() { fn_type_opt } else { self.env.function(&qualified_name).cloned().or_else(|| {
                     // Try stdlib qualified name first (has real types from source),
                     // then fall back to BUILTINS unqualified name (generic types).
                     let stdlib_module = match type_name.as_str() {
@@ -6093,12 +6093,12 @@ impl<'a> InferCtx<'a> {
                                 matches!(ft.params.first(), Some(Type::List(_)) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("List.{}", call.method_name);
-                                self.env.functions.get(&qualified).cloned()
+                                self.env.function(&qualified).cloned()
                             }).or_else(|| {
                                 // Special case: "join" on a List dispatches to String.join
                                 // String.join has signature [a] -> String -> String (list first)
                                 if call.method_name == "join" {
-                                    self.env.functions.get("String.join").cloned()
+                                    self.env.function("String.join").cloned()
                                 } else {
                                     None
                                 }
@@ -6110,7 +6110,7 @@ impl<'a> InferCtx<'a> {
                                 matches!(ft.params.first(), Some(Type::Map(_, _)) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("Map.{}", call.method_name);
-                                self.env.functions.get(&qualified).cloned()
+                                self.env.function(&qualified).cloned()
                             })
                         }
                         "Set" => {
@@ -6119,7 +6119,7 @@ impl<'a> InferCtx<'a> {
                                 matches!(ft.params.first(), Some(Type::Set(_)) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("Set.{}", call.method_name);
-                                self.env.functions.get(&qualified).cloned()
+                                self.env.function(&qualified).cloned()
                             })
                         }
                         "String" => {
@@ -6128,18 +6128,18 @@ impl<'a> InferCtx<'a> {
                                 matches!(ft.params.first(), Some(Type::String) | Some(Type::Var(_)))
                             }).or_else(|| {
                                 let qualified = format!("String.{}", call.method_name);
-                                self.env.functions.get(&qualified).cloned()
+                                self.env.function(&qualified).cloned()
                             })
                         }
                         "Option" => {
                             // Option methods are registered as optXxx in stdlib
                             resolve_option_method_alias(&call.method_name)
-                                .and_then(|name| self.env.functions.get(name).cloned())
+                                .and_then(|name| self.env.function(name).cloned())
                         }
                         "Result" => {
                             // Result methods are registered as resXxx in stdlib
                             resolve_result_method_alias(&call.method_name)
-                                .and_then(|name| self.env.functions.get(name).cloned())
+                                .and_then(|name| self.env.function(name).cloned())
                         }
                         // For numeric types (Float, Int, etc.), fall back to generic builtins.
                         // E.g., Float.toInt() should resolve to generic `toInt: a -> Int` (returns Int),
@@ -6173,7 +6173,7 @@ impl<'a> InferCtx<'a> {
                                 // ensures the builtin's RETURN type is unified too, so
                                 // `x: Float = 3.14.floor()` is caught as a mismatch.
                                 let recv = self.env.apply_subst(&call.receiver_ty);
-                                self.env.functions.get(&call.method_name).cloned().filter(|ft| {
+                                self.env.function(&call.method_name).cloned().filter(|ft| {
                                     match ft.params.first() {
                                         Some(Type::Var(_)) => true,
                                         Some(p) => std::mem::discriminant(p) == std::mem::discriminant(&recv),
@@ -6208,7 +6208,7 @@ impl<'a> InferCtx<'a> {
                     for prefix in &cross_prefixes {
                         if *prefix == type_name.as_str() { continue; }
                         let cross_name = format!("{}.{}", prefix, call.method_name);
-                        if let Some(ft) = self.env.functions.get(&cross_name) {
+                        if let Some(ft) = self.env.function(&cross_name) {
                             // Check if first param structurally matches receiver type
                             if let Some(first_param) = ft.params.first() {
                                 let compatible = matches!((&resolved_receiver, first_param),
@@ -6290,7 +6290,7 @@ impl<'a> InferCtx<'a> {
                     candidate_keys.sort();
                     let fits = |k: &str| -> Option<usize> {
                         let names = self.env.function_param_names_by_key.get(k)?;
-                        let ft = self.env.functions.get(k)?;
+                        let ft = self.env.function(k)?;
                         let all_named = call.named_args.iter()
                             .all(|(n, _)| names.iter().any(|p| p == n));
                         (all_named && ft.params.len() >= arity).then_some(ft.params.len())
@@ -6300,7 +6300,7 @@ impl<'a> InferCtx<'a> {
                         .or_else(|| candidate_keys.iter().find(|k| fits(k).is_some()))
                         .map(|k| (*k).clone());
                     if let Some(key) = chosen {
-                        let ft = self.env.functions.get(&key).cloned();
+                        let ft = self.env.function(&key).cloned();
                         selected_overload_key = Some(key);
                         ft.or(fn_type_opt)
                     } else {
@@ -7263,7 +7263,7 @@ impl<'a> InferCtx<'a> {
                     let overloads = self.env.lookup_all_functions_with_arity(
                         &call.method_name, call.arg_types.len());
                     let fallback_fn = if overloads.is_empty() {
-                        self.env.functions.get(&call.method_name).cloned()
+                        self.env.function(&call.method_name).cloned()
                     } else {
                         self.choose_unqualified_overload(&call.method_name, &call.arg_types)
                     };
@@ -7502,13 +7502,13 @@ impl<'a> InferCtx<'a> {
                     // Now look up the method with the inferred List type
                     let qualified_name = format!("List.{}", call.method_name);
                     let arity = call.arg_types.len();
-                    let fn_type_opt = self.env.functions.get(&qualified_name).cloned()
+                    let fn_type_opt = self.env.function(&qualified_name).cloned()
                         .or_else(|| {
                             let stdlib_name = format!("stdlib.list.{}", call.method_name);
                             self.env.lookup_function_with_arity(&stdlib_name, arity).cloned()
                         })
                         .or_else(|| {
-                            self.env.functions.get(&call.method_name).cloned().filter(|ft| {
+                            self.env.function(&call.method_name).cloned().filter(|ft| {
                                 matches!(ft.params.first(), Some(Type::List(_)) | Some(Type::Var(_)))
                             })
                         });
@@ -7756,7 +7756,7 @@ impl<'a> InferCtx<'a> {
                     // like `toFloat: a -> Float` work on ANY type, so the existence
                     // of `String.toFloat` doesn't mean the receiver must be String.
                     if !multiple && candidate_type.is_some() {
-                        if let Some(generic_fn) = self.env.functions.get(&call.method_name) {
+                        if let Some(generic_fn) = self.env.function(&call.method_name) {
                             match generic_fn.params.first() {
                                 Some(Type::Var(_) | Type::TypeParam(_)) => {
                                     // Generic version exists — don't infer receiver type
@@ -7849,10 +7849,10 @@ impl<'a> InferCtx<'a> {
                                 _ => None,
                             };
                             let fn_type_opt = full_qualified_name.as_ref().and_then(|q| {
-                                self.env.functions.get(q).cloned()
+                                self.env.function(q).cloned()
                                     .or_else(|| self.env.lookup_function_with_arity(q, arity).cloned())
                             });
-                            let fn_type_opt = fn_type_opt.or_else(|| self.env.functions.get(&qualified_name).cloned())
+                            let fn_type_opt = fn_type_opt.or_else(|| self.env.function(&qualified_name).cloned())
                                 .or_else(|| self.env.lookup_function_with_arity(&qualified_name, arity).cloned());
                             if let Some(fn_type) = fn_type_opt {
                                 let func_ty = self.instantiate_function(&fn_type);
@@ -9102,10 +9102,10 @@ impl<'a> InferCtx<'a> {
                     } else {
                         name.as_str()
                     };
-                if let Some(sig) = self.env.functions.get(lookup_name).cloned()
+                if let Some(sig) = self.env.function(lookup_name).cloned()
                     .or_else(|| {
                         // If no exact match on resolved name, try the bare name
-                        if lookup_name != name.as_str() { self.env.functions.get(name.as_str()).cloned() } else { None }
+                        if lookup_name != name.as_str() { self.env.function(name.as_str()).cloned() } else { None }
                     })
                 {
                     // Check if there are multiple typed overloads for this function name.
@@ -9134,7 +9134,7 @@ impl<'a> InferCtx<'a> {
                         .get(lookup_name)
                         .map(|keys| {
                             keys.iter()
-                                .filter_map(|k| self.env.functions.get(k))
+                                .filter_map(|k| self.env.function(k))
                                 .map(|f| f.params.len())
                                 .collect()
                         })
@@ -10315,7 +10315,7 @@ impl<'a> InferCtx<'a> {
                 // In this case, look up "Panel.show" in the functions environment
                 if let Some(ref base) = base_name {
                     let qualified_name = format!("{}.{}", base, field.node);
-                    if let Some(fn_type) = self.env.functions.get(&qualified_name).cloned() {
+                    if let Some(fn_type) = self.env.function(&qualified_name).cloned() {
                         // Return the function type, instantiated with fresh type variables
                         return Ok(self.instantiate_function(&fn_type));
                     }
@@ -10332,7 +10332,7 @@ impl<'a> InferCtx<'a> {
                         let prefix = format!("{}/", qualified_name);
                         let mut matches: Vec<&FunctionType> = self.env.functions.iter()
                             .filter(|(k, _)| k.starts_with(&prefix))
-                            .map(|(_, v)| v)
+                            .map(|(_, v)| v.as_ref())
                             .collect();
                         if matches.len() == 1 {
                             let fn_type = matches.pop().expect("len checked").clone();
@@ -10723,7 +10723,7 @@ impl<'a> InferCtx<'a> {
                         let qualified_name = format!("{}.{}", type_ident.node, method.node);
                         // Use arity-aware lookup to find functions registered with arity suffixes
                         // (e.g., "EqCheck.hasDup/_" for a module function with 1 param).
-                        // Direct self.env.functions.get() misses these because module function
+                        // Direct self.env.function() misses these because module function
                         // keys always include the arity suffix.
                         let overloads: Vec<FunctionType> = self.env.lookup_all_functions_with_arity(&qualified_name, args.len())
                             .into_iter().cloned().collect();
@@ -10977,7 +10977,7 @@ impl<'a> InferCtx<'a> {
                     // cause eager unification for multi-param methods like map/fold,
                     // which breaks nested pattern inference in lambdas.
                     // Unregistered methods use deferred checking via pending_method_calls.
-                    if let Some(fn_type) = self.env.functions.get(&qualified_name).cloned() {
+                    if let Some(fn_type) = self.env.function(&qualified_name).cloned() {
                         // Found the function - instantiate and unify
                         let func_ty = self.instantiate_function(&fn_type);
                         if let Type::Function(ft) = func_ty {
@@ -13346,16 +13346,16 @@ impl<'a> InferCtx<'a> {
         let pre_registered = if let Some(ref tqn) = typed_qualified_name {
             // Try typed qualified name first (e.g., "inc/String") to avoid cross-contamination
             // with other overloads (e.g., "inc/_" which may have Num constraints).
-            self.env.functions.get(tqn.as_str()).cloned()
+            self.env.function(tqn.as_str()).cloned()
                 .filter(|ft| check_param_compat(ft))
-                .or_else(|| self.env.functions.get(&qualified_name).cloned()
+                .or_else(|| self.env.function(&qualified_name).cloned()
                     .filter(|ft| check_param_compat(ft)))
-                .or_else(|| self.env.functions.get(name).cloned()
+                .or_else(|| self.env.function(name).cloned()
                     .filter(|ft| check_param_compat(ft)))
         } else {
-            self.env.functions.get(name).cloned()
+            self.env.function(name).cloned()
                 .filter(|ft| check_param_compat(ft))
-                .or_else(|| self.env.functions.get(&qualified_name).cloned()
+                .or_else(|| self.env.function(&qualified_name).cloned()
                     .filter(|ft| check_param_compat(ft)))
         }
             .or_else(|| {
@@ -13445,7 +13445,7 @@ impl<'a> InferCtx<'a> {
                         // Update the environment entry so recursive calls see Var types
                         self.env.insert_function(name.clone(), sub_sig);
                         if self.env.functions.contains_key(&qualified_name) {
-                            if let Some(updated) = self.env.functions.get(name).cloned() {
+                            if let Some(updated) = self.env.function(name).cloned() {
                                 self.env.insert_function(qualified_name.clone(), updated);
                             }
                         }
@@ -13858,7 +13858,7 @@ impl<'a> InferCtx<'a> {
         let qualified_name = format!("{}{}", name, arity_suffix);
         // Not when that entry is another overload, one that takes any type
         // where this function declares one.
-        let is_this_function = self.env.functions.get(&qualified_name)
+        let is_this_function = self.env.function(&qualified_name)
             .is_some_and(|entry| !entry.params.iter().zip(&declared_param_types).any(|(param, declared)| {
                 matches!(param, Type::Var(_) | Type::TypeParam(_))
                     && declared.as_ref().is_some_and(|d| !matches!(d, Type::Var(_) | Type::TypeParam(_)))
@@ -14153,7 +14153,7 @@ pub fn check_module(env: &mut TypeEnv, module: &Module) -> Result<(), TypeError>
     // to replace type variables with their resolved concrete types
     let function_names: Vec<String> = ctx.env.functions.keys().cloned().collect();
     for name in function_names {
-        if let Some(ft) = ctx.env.functions.get(&name).cloned() {
+        if let Some(ft) = ctx.env.function(&name).cloned() {
             let resolved_params: Vec<Type> = ft.params.iter()
                 .map(|p| ctx.env.apply_subst(p))
                 .collect();

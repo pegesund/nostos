@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use nostos_repl::definitions::{defined_name, module_block, split_definitions};
 use nostos_syntax::ast::*;
 use nostos_syntax::Token;
 
@@ -77,6 +78,9 @@ pub struct FileSymbols {
     pub implicit_types: HashSet<usize>,
     /// Names that the compiler looks for, by the same offset
     pub fixed: HashSet<usize>,
+    /// Where a variable that cannot change is defined without a written type, as
+    /// the spans of the name and of the value
+    pub untyped_bindings: Vec<(Span, Span)>,
 }
 
 /// A source file and its syntax tree.
@@ -220,77 +224,6 @@ fn parse_definitions(text: &str, range: Range<usize>, blocks: &[String], broken:
         }
     }
     items
-}
-
-/// Splits a part of a file where a line has the indentation of the first one.
-fn split_definitions(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
-    let indentation = |line: &str| line.len() - line.trim_start().len();
-    let is_code = |line: &str| !line.trim().is_empty() && !line.trim_start().starts_with('#');
-    let mut lines = Vec::new();
-    let mut at = range.start;
-    for line in text[range.clone()].split_inclusive('\n') {
-        lines.push((at, line));
-        at += line.len();
-    }
-    let outer = lines.iter().find(|(_, line)| is_code(line)).map_or(0, |(_, line)| indentation(line));
-    let mut starts = Vec::new();
-    // The blocks that are open when the body of a `module` is not indented
-    let mut open = 0;
-    for (i, &(start, line)) in lines.iter().enumerate() {
-        let code = line.trim();
-        if !is_code(line) || indentation(line) != outer {
-            continue;
-        }
-        if code == "end" {
-            open = usize::max(open, 1) - 1;
-            continue;
-        }
-        if open == 0 && code.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '@') {
-            starts.push(start);
-        }
-        let is_module = code.starts_with("module ") || code.starts_with("pub module ");
-        let next = lines[i + 1..].iter().find(|(_, line)| is_code(line));
-        let is_flat = next.is_some_and(|(_, line)| indentation(line) == outer && line.trim() != "end");
-        let is_impl = code.starts_with("trait ") || (code.contains(": ") && !code.contains(['(', '=']));
-        if (is_module && is_flat) || (open > 0 && (is_module || is_impl)) {
-            open += 1;
-        }
-    }
-    let ends = starts.iter().skip(1).copied().chain([range.end]);
-    starts.iter().zip(ends).map(|(&start, end)| start..end).collect()
-}
-
-/// The name and the body of a `module` block.
-fn module_block(text: &str, range: &Range<usize>) -> Option<(Ident, Visibility, Range<usize>)> {
-    let mut tokens = nostos_syntax::lex(&text[range.clone()]);
-    let (mut token, _) = tokens.next()?;
-    let mut visibility = Visibility::Private;
-    if token == Token::Pub {
-        visibility = Visibility::Public;
-        token = tokens.next()?.0;
-    }
-    let (Token::Module, (Token::UpperIdent(name), span)) = (token, tokens.next()?) else { return None };
-    let start = range.start + span.start;
-    let body = range.start + span.end;
-    let end = body + text[body..range.end].trim_end().strip_suffix("end").map_or(range.end - body, str::len);
-    Some((Ident::new(name.clone(), Span::new(start, start + name.len())), visibility, body..end))
-}
-
-fn defined_name(text: &str, range: &Range<usize>) -> Option<(Ident, Visibility)> {
-    let mut tokens = nostos_syntax::lex(&text[range.clone()]).peekable();
-    let is_public = tokens.next_if(|(token, _)| *token == Token::Pub).is_some();
-    let is_type = tokens.next_if(|(token, _)| matches!(token, Token::Type | Token::Trait)).is_some();
-    let (name, span) = match tokens.next()? {
-        (Token::UpperIdent(name), span) if is_type => (name, span),
-        (Token::LowerIdent(name), span) => {
-            let (next, _) = tokens.next()?;
-            matches!(next, Token::LParen | Token::LBracket | Token::Eq).then_some((name, span))?
-        }
-        _ => return None,
-    };
-    let start = range.start + span.start;
-    let visibility = if is_public { Visibility::Public } else { Visibility::Private };
-    Some((Ident::new(name.clone(), Span::new(start, start + name.len())), visibility))
 }
 
 #[derive(Debug, Default)]
@@ -558,6 +491,7 @@ impl Project {
             wildcards: Vec::new(),
             scopes: Vec::new(),
             type_scopes: Vec::new(),
+            mutable: HashSet::new(),
             later_functions: Vec::new(),
             local_parameters: HashMap::new(),
             clause: None,
@@ -680,6 +614,8 @@ struct Resolver<'a> {
     wildcards: Vec<(String, String)>,
     scopes: Vec<Vec<(String, usize)>>,
     type_scopes: Vec<Vec<(String, usize)>>,
+    /// The local variables declared with `var`, by where they start
+    mutable: HashSet<usize>,
     /// The functions defined in the blocks around, which other functions there
     /// can call before the definition
     later_functions: Vec<Vec<(String, usize)>>,
@@ -1096,6 +1032,9 @@ impl<'a> Resolver<'a> {
                 }
                 self.optional_type(&binding.ty);
                 self.expr(&binding.value);
+                if let Some(name) = variable(&binding.pattern).filter(|_| !binding.mutable) {
+                    self.add_untyped(name, binding);
+                }
             }
             Item::TypeDef(def) => self.type_def(def),
             Item::TraitDef(def) => {
@@ -1670,6 +1609,25 @@ impl<'a> Resolver<'a> {
     }
 
     fn local_binding(&mut self, binding: &Binding) {
+        self.bind_local(binding);
+        // An mvar is not local, and gets a new value here
+        let Some((name, start)) = variable(&binding.pattern).and_then(|name| Some((name, self.local(&name.node)?))) else {
+            return;
+        };
+        if binding.mutable {
+            self.mutable.insert(start);
+        } else if !self.mutable.contains(&start) {
+            self.add_untyped(name, binding);
+        }
+    }
+
+    fn add_untyped(&mut self, name: &Ident, binding: &Binding) {
+        if binding.ty.is_none() && matches!(binding.pattern, Pattern::Var(_)) {
+            self.found.untyped_bindings.push((name.span, binding.value.span()));
+        }
+    }
+
+    fn bind_local(&mut self, binding: &Binding) {
         self.optional_type(&binding.ty);
         let binds = if binding.mutable { Binds::New } else { Binds::Visible };
         let name = variable(&binding.pattern).filter(|name| binding.mutable || !self.is_mvar(name));

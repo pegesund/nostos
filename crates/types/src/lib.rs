@@ -8,6 +8,7 @@
 //! - Type errors (TypeError)
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use thiserror::Error;
 
 pub mod infer;
@@ -817,10 +818,12 @@ pub struct TypeEnv {
     /// compared and hashed structurally and the impl would be silently
     /// ignored there. Value: the impl's trait name, for the error message.
     pub user_eq_or_hash_impls: HashMap<String, String>,
-    /// Function signatures: name -> FunctionType
-    pub functions: HashMap<String, FunctionType>,
+    /// Function signatures: name -> FunctionType. The types are shared, since
+    /// one function is known under several names and in every environment. The
+    /// table itself is shared too, until one of the copies changes it.
+    pub functions: Arc<HashMap<String, Arc<FunctionType>>>,
     /// Index: base function name -> all function keys with that base (for O(1) lookups)
-    pub functions_by_base: HashMap<String, std::collections::HashSet<String>>,
+    pub functions_by_base: Arc<HashMap<String, Vec<String>>>,
     /// Function aliases: short name -> qualified name (e.g., "query" -> "stdlib.pool.query")
     /// Used to resolve imports during type inference
     pub function_aliases: HashMap<String, String>,
@@ -837,7 +840,7 @@ pub struct TypeEnv {
     /// function_param_names holds one arbitrary overload's names per base
     /// name, which is not enough to pick the right overload for a call with
     /// named arguments.
-    pub function_param_names_by_key: HashMap<String, Vec<String>>,
+    pub function_param_names_by_key: Arc<HashMap<String, Vec<String>>>,
     /// Current module name
     pub current_module: Option<String>,
     /// Compile-time constant types, keyed by QUALIFIED name (zc.LIMIT). Filled
@@ -956,14 +959,35 @@ impl TypeEnv {
     }
 
     /// Insert a function and update the index for O(1) base name lookups.
-    pub fn insert_function(&mut self, name: String, func_type: FunctionType) {
-        // Extract base name (before the /) for indexing
-        let base_name = name.split('/').next().unwrap_or(&name).to_string();
-        self.functions_by_base
-            .entry(base_name)
-            .or_default()
-            .insert(name.clone());
-        self.functions.insert(name, func_type);
+    pub fn insert_function(&mut self, name: String, func_type: impl Into<Arc<FunctionType>>) {
+        let functions = Arc::make_mut(&mut self.functions);
+        if let Some(known) = functions.get_mut(&name) {
+            *known = func_type.into();
+            return;
+        }
+        functions.insert(name.clone(), func_type.into());
+        let base_end = name.find('/').unwrap_or(name.len());
+        let base = name[..base_end].to_string();
+        self.index_function(base, name);
+    }
+
+    /// Make a function key one of those that are found by `base`.
+    pub fn index_function(&mut self, base: String, key: String) {
+        let keys = Arc::make_mut(&mut self.functions_by_base).entry(base).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    /// Removes a function. Its key stays in `functions_by_base`, so a key from
+    /// there can be without a function.
+    pub fn remove_function(&mut self, name: &str) {
+        Arc::make_mut(&mut self.functions).remove(name);
+    }
+
+    /// The function registered under exactly this name.
+    pub fn function(&self, name: &str) -> Option<&FunctionType> {
+        self.functions.get(name).map(Arc::as_ref)
     }
 
     /// Look up a function by name with arity-aware resolution.
@@ -981,7 +1005,7 @@ impl TypeEnv {
                 format!("/{}", vec!["_"; arity].join(","))
             };
             let qualified_name = format!("{}{}", name, arity_suffix);
-            if let Some(ft) = self.functions.get(&qualified_name) {
+            if let Some(ft) = self.function(&qualified_name) {
                 return Some(ft);
             }
 
@@ -991,7 +1015,7 @@ impl TypeEnv {
                 let total_arity = arity + extra;
                 let arity_suffix = format!("/{}", vec!["_"; total_arity].join(","));
                 let qualified_name = format!("{}{}", name, arity_suffix);
-                if let Some(ft) = self.functions.get(&qualified_name) {
+                if let Some(ft) = self.function(&qualified_name) {
                     // Check if this function accepts our arity (has enough defaults)
                     let min_required = ft.required_params.unwrap_or(ft.params.len());
                     if arity >= min_required && arity <= ft.params.len() {
@@ -1006,7 +1030,7 @@ impl TypeEnv {
             let prefix = format!("{}/", name);
             if let Some(keys) = self.functions_by_base.get(name) {
                 for fn_name in keys {
-                    if let Some(ft) = self.functions.get(fn_name) {
+                    if let Some(ft) = self.function(fn_name) {
                         if fn_name.starts_with(&prefix) {
                             let min_required = ft.required_params.unwrap_or(ft.params.len());
                             let arity_compatible = arity >= min_required && arity <= ft.params.len();
@@ -1024,7 +1048,7 @@ impl TypeEnv {
             }
         }
         // Fall back to exact match
-        self.functions.get(name)
+        self.function(name)
     }
 
     /// Look up ALL functions matching name and arity (for overload resolution).
@@ -1100,7 +1124,7 @@ impl TypeEnv {
                     format!("/{}", vec!["_"; arity].join(","))
                 };
                 let qualified_name = format!("{}{}", check_name, arity_suffix);
-                if let Some(ft) = self.functions.get(&qualified_name) {
+                if let Some(ft) = self.function(&qualified_name) {
                     if !results.contains(&ft) {
                         results.push(ft);
                     }
@@ -1111,7 +1135,7 @@ impl TypeEnv {
                     let total_arity = arity + extra;
                     let arity_suffix = format!("/{}", vec!["_"; total_arity].join(","));
                     let qualified_name = format!("{}{}", check_name, arity_suffix);
-                    if let Some(ft) = self.functions.get(&qualified_name) {
+                    if let Some(ft) = self.function(&qualified_name) {
                         let min_required = ft.required_params.unwrap_or(ft.params.len());
                         if arity >= min_required && arity <= ft.params.len()
                             && !results.contains(&ft)
@@ -1129,7 +1153,7 @@ impl TypeEnv {
                 let prefix = format!("{}/", check_name);
                 if let Some(keys) = self.functions_by_base.get(*check_name) {
                     for fn_name in keys {
-                        if let Some(ft) = self.functions.get(fn_name) {
+                        if let Some(ft) = self.function(fn_name) {
                             if fn_name.starts_with(&prefix) {
                                 let min_required = ft.required_params.unwrap_or(ft.params.len());
                                 let arity_compatible = arity >= min_required && arity <= ft.params.len();
@@ -1143,7 +1167,7 @@ impl TypeEnv {
             }
 
             // Check exact match - but only if arity is compatible
-            if let Some(ft) = self.functions.get(*check_name) {
+            if let Some(ft) = self.function(check_name) {
                 if !results.contains(&ft) {
                     let min_required = ft.required_params.unwrap_or(ft.params.len());
                     if arity >= min_required && arity <= ft.params.len() {
@@ -1163,7 +1187,7 @@ impl TypeEnv {
             let prefix = format!("{}/", name);
             if let Some(keys) = self.functions_by_base.get(name) {
                 for fn_name in keys {
-                    if let Some(ft) = self.functions.get(fn_name) {
+                    if let Some(ft) = self.function(fn_name) {
                         if fn_name.starts_with(&prefix) {
                             let min_required = ft.required_params.unwrap_or(ft.params.len());
                             let arity_compatible = arity >= min_required && arity <= ft.params.len();
@@ -1177,7 +1201,7 @@ impl TypeEnv {
         }
 
         // Sort results by param signature for deterministic overload resolution order.
-        // Without sorting, HashSet iteration order causes non-deterministic tiebreaking.
+        // Without sorting, the order of registration decides ties.
         results.sort_by(|a, b| {
             let a_sig: Vec<String> = a.params.iter().map(|p| p.display()).collect();
             let b_sig: Vec<String> = b.params.iter().map(|p| p.display()).collect();
@@ -1247,14 +1271,14 @@ impl TypeEnv {
             if !check_name.contains('/') {
                 if let Some(keys) = self.functions_by_base.get(*check_name) {
                     for fn_name in keys {
-                        if let Some(ft) = self.functions.get(fn_name) {
+                        if let Some(ft) = self.function(fn_name) {
                             return Some(ft);
                         }
                     }
                 }
             }
             // Try exact match
-            if let Some(ft) = self.functions.get(*check_name) {
+            if let Some(ft) = self.function(check_name) {
                 return Some(ft);
             }
         }
@@ -2506,5 +2530,27 @@ mod tests {
         let v1 = env.fresh_var();
         let v2 = env.fresh_var();
         assert_ne!(v1, v2);
+    }
+
+    #[test]
+    fn a_change_to_a_copy_leaves_the_functions_of_the_original() {
+        let returning = |ret| FunctionType {
+            type_params: vec![], params: vec![Type::Int], ret: Box::new(ret), required_params: None, var_bounds: vec![],
+        };
+        let mut original = TypeEnv::new();
+        original.insert_function("lib.f/Int".to_string(), returning(Type::Int));
+
+        let mut copy = original.clone();
+        copy.insert_function("lib.f/Int".to_string(), returning(Type::String));
+        copy.insert_function("lib.f/String".to_string(), returning(Type::Bool));
+        copy.index_function("f".to_string(), "lib.f/Int".to_string());
+        copy.index_function("f".to_string(), "lib.f/Int".to_string());
+
+        assert_eq!(*original.function("lib.f/Int").unwrap().ret, Type::Int);
+        assert_eq!(original.functions_by_base["lib.f"], ["lib.f/Int"]);
+        assert!(!original.functions_by_base.contains_key("f"));
+        assert_eq!(*copy.function("lib.f/Int").unwrap().ret, Type::String);
+        assert_eq!(copy.functions_by_base["lib.f"], ["lib.f/Int", "lib.f/String"]);
+        assert_eq!(copy.functions_by_base["f"], ["lib.f/Int"]);
     }
 }

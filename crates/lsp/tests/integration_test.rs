@@ -81,31 +81,31 @@ impl LspClient {
         self.read_message()
     }
 
-    /// Wait for the LSP engine to be fully initialized after sending `initialized`.
-    /// Buffers any other messages (like diagnostics) received while waiting.
-    /// Automatically responds to server-initiated requests (e.g. window/workDoneProgress/create).
+    /// Send `initialized` and wait for the engine to be ready.
     fn initialized_and_wait(&mut self) {
-        self.send_notification("initialized", json!({}));
-        let timeout = Duration::from_secs(30);
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if let Some(msg) = self.read_message() {
-                let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("none");
-                if method == "nostos/fileStatus" {
-                    return;
-                }
-                // Auto-respond to server-initiated requests (they have an id + method)
-                if msg.get("id").is_some() && msg.get("method").is_some() {
-                    self.respond_to_server_request(&msg);
-                    continue;
-                }
-                // Buffer other messages (e.g. diagnostics, progress) for later consumption
-                self.buffered_messages.push(msg);
-            } else {
-                std::thread::sleep(Duration::from_millis(50));
+        self.initialized();
+        self.wait_for_ready();
+    }
+
+    /// Wait for the message that tells that the project is loaded, however long
+    /// that takes on a busy machine. Only a server that exits, or that has not
+    /// answered for many minutes, fails the test.
+    /// Buffers other messages (like diagnostics) and responds to requests from
+    /// the server (e.g. window/workDoneProgress/create).
+    fn wait_for_ready(&mut self) {
+        let _guard = self.kill_server_after(Duration::from_secs(600));
+        while let Some(msg) = self.read_message() {
+            let method = msg.get("method").and_then(|m| m.as_str());
+            if method == Some("nostos/fileStatus") {
+                return;
             }
+            if msg.get("id").is_some() && method.is_some() {
+                self.respond_to_server_request(&msg);
+                continue;
+            }
+            self.buffered_messages.push(msg);
         }
-        panic!("LSP server did not become ready within 30s");
+        panic!("LSP server exited before it was ready:\n{}", self.get_stderr());
     }
 
     /// Respond to a server-initiated request with a null result (success).
@@ -260,31 +260,6 @@ impl LspClient {
         }
 
         vec![]
-    }
-
-    /// Wait for the server to be ready (indicated by nostos/fileStatus notification)
-    /// This ensures engine initialization is complete before sending requests.
-    /// Automatically responds to server-initiated requests.
-    fn wait_for_ready(&mut self, timeout: Duration) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if let Some(msg) = self.next_message() {
-                let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("none");
-                if method == "nostos/fileStatus" {
-                    return true;
-                }
-                // Auto-respond to server-initiated requests
-                if msg.get("id").is_some() && msg.get("method").is_some() {
-                    self.respond_to_server_request(&msg);
-                    continue;
-                }
-                // Buffer other messages for later consumption
-                self.buffered_messages.push(msg);
-            } else {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        false
     }
 
     fn initialize(&mut self, root_path: &str) -> Value {
@@ -3205,7 +3180,7 @@ fn test_lsp_keyword_completions_if_while() {
     client.exit();
     cleanup_test_project(&project_path);
 
-    // Should include "if" and "in" keywords
+    // "in" is a name in the language, not a keyword
     let has_if = completions.iter().any(|c| c == "if");
     let has_in = completions.iter().any(|c| c == "in");
     assert!(
@@ -3214,8 +3189,8 @@ fn test_lsp_keyword_completions_if_while() {
         completions
     );
     assert!(
-        has_in,
-        "Expected 'in' keyword completion, got: {:?}",
+        !has_in,
+        "Expected no 'in' keyword completion, got: {:?}",
         completions
     );
 }
@@ -3527,13 +3502,15 @@ impl WatchedProject {
         }
         let mut client = LspClient::new(lsp_binary);
         let _ = client.initialize(path.to_str().unwrap());
-        let _guard = client.kill_server_after(Duration::from_secs(90));
+        // Loading the project can take minutes on a busy machine
+        let _guard = client.kill_server_after(Duration::from_secs(600));
         Self { client, path, _guard }
     }
 
     fn new(lsp_binary: &str, name: &str, files: &[(&str, &str)]) -> Self {
         let mut project = Self::start(lsp_binary, name, files);
         project.client.initialized_and_wait();
+        project._guard = project.client.kill_server_after(Duration::from_secs(90));
         project
     }
 
@@ -5157,8 +5134,8 @@ fn test_lsp_autocomplete_nested_list_lambda() {
 
     // Request completions after "row." (line 3, 0-based: 2)
     // "    matrix.map(row => row.)"
-    //                           ^^ position 26
-    let completions = client.completion(&main_uri, 2, 27);
+    //                           ^ position 26
+    let completions = client.completion(&main_uri, 2, 26);
 
     println!("=== Completions for nested list lambda (row in map) ===");
     for c in &completions {
@@ -5228,8 +5205,8 @@ fn test_lsp_autocomplete_doubly_nested_lambda() {
 
     // Request completions after "x." in the inner map (line 3, 0-based: 2)
     // "    matrix.map(row => row.map(x => x.))"
-    //                                      ^^ position 38
-    let completions = client.completion(&main_uri, 2, 39);
+    //                                      ^ position 37
+    let completions = client.completion(&main_uri, 2, 37);
 
     println!("=== Completions for doubly nested lambda (x in inner map) ===");
     for c in &completions {
@@ -8981,4 +8958,357 @@ fn test_lsp_exits_when_client_process_dies() {
         "server kept running after its client process died"
     );
     cleanup_test_project(&project_path);
+}
+
+/// The hints of a file with the names they stand after.
+fn inlay_hints_by_name(project: &mut WatchedProject, text: &str) -> Vec<(String, String)> {
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, text);
+    let lines: Vec<&str> = text.lines().collect();
+    project.client.inlay_hints(&uri, 0, lines.len() as u32).into_iter()
+        .map(|(line, character, label)| {
+            let before = &lines[line as usize][..character as usize];
+            (before.split_whitespace().last().unwrap().to_string(), label)
+        })
+        .collect()
+}
+
+/// The hint of a variable is the type of its whole value, not of what the
+/// value starts with.
+#[test]
+fn test_inlay_hints_show_the_type_of_the_whole_value() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "inlay_hints_whole", &[("main.nos", "main() = 1\n")]);
+    let text = "main() = {
+    line = \"a:b\"
+    parts = line.split(\":\")
+    size = line.length() + 1
+    is_long = line.length() > 2
+    first = parts[0].trim().length()
+    chain = parts
+        .map(p => p.length())
+        .filter(n => n > 1)
+    choice = if is_long then \"x\" else \"y\"
+    sum = (1 + 2) * 3
+    outer = {
+        inner = parts.length()
+        inner.show()
+    }
+    typed: Int = 5
+    var count = 1
+    count = 2
+    println(size + first + chain.length() + sum + typed + count)
+    println(choice ++ outer)
+}
+";
+    let hints = inlay_hints_by_name(&mut project, text);
+    let expected = [
+        ("line", ": String"), ("parts", ": List[String]"), ("size", ": Int"), ("is_long", ": Bool"),
+        ("first", ": Int"), ("chain", ": List[Int]"), ("choice", ": String"), ("sum", ": Int"),
+        ("outer", ": String"), ("inner", ": Int"),
+    ];
+    for (name, label) in expected {
+        let labels: Vec<&str> = hints.iter().filter(|(n, _)| n == name).map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, [label], "the hint of {}, among {:?}", name, hints);
+    }
+    assert_eq!(hints.len(), expected.len(), "{:?}", hints);
+    project.finish();
+}
+
+/// `x = 1` is only a definition when there is no mutable `x` in scope.
+#[test]
+fn test_inlay_hints_know_what_is_mutable() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "inlay_hints_mutable", &[
+        ("state.nos", "pub mvar total: Int = 0\n"),
+        ("main.nos", "main() = 1\n"),
+    ]);
+    let text = "use state.*
+mvar counter: Int = 0
+bump() = {
+    counter = counter + 1
+    total = total + 1
+    counter
+}
+main() = {
+    f = () => {
+        var n = 0
+        n = 1
+        m = () => { n = 2
+            n }
+        m()
+    }
+    g = () => {
+        n = \"s\"
+        n
+    }
+    inner = {
+        z = 3
+        z + 1
+    }
+    var z = 2
+    z = 4
+    println(f() + g().length() + inner + z + bump())
+}
+";
+    let mut hints = inlay_hints_by_name(&mut project, text);
+    hints.sort();
+    let names: Vec<&str> = hints.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["f", "g", "inner", "m", "n", "z"], "{:?}", hints);
+    assert_eq!(hints[4].1, ": String");
+    project.finish();
+}
+
+/// A method that the compiler accepts is no error because there is one
+/// somewhere else in the file.
+#[test]
+fn test_lsp_accepts_known_methods_beside_another_error() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "methods_beside_error", &[("main.nos", "main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    let errors_of = |project: &mut WatchedProject, text: &str| -> Vec<u32> {
+        project.client.did_change(&uri, text, 2);
+        let mut lines: Vec<u32> = project.client.read_diagnostics(&uri, Duration::from_secs(60)).iter().map(|d| d.line).collect();
+        lines.sort();
+        lines.dedup();
+        lines
+    };
+    project.client.did_open(&uri, "main() = nosuch()\n");
+    project.wait_for_errors("main.nos", "nosuch");
+
+    let build = "build() = {\n    b = Buffer.new()\n    b.append(\"a\")\n    b.append(\"b\").append(\"c\")\n    b.toString()\n}\n";
+    // In another function
+    assert_eq!(errors_of(&mut project, &format!("{}main() = nosuch()\n", build)), [6]);
+    // In the same one
+    let same = build.replace("    b.toString()", "    nosuch(1)\n    b.toString()");
+    assert_eq!(errors_of(&mut project, &same), [4]);
+    // An unknown method is still one
+    let unknown = build.replace("    b.toString()", "    b.shorten()\n    b.toString()");
+    assert_eq!(errors_of(&mut project, &unknown), [4]);
+    // Also where the rest of the expression gives the call a type
+    let typed = "main() = {
+    e = zork
+    a = 1 + \"x\".foo()
+    b: String = \"y\".bar()
+    d = if \"w\".isq() then 1 else 2
+    [1, 2].map(x => 1 + x.foo())
+}
+";
+    assert_eq!(errors_of(&mut project, typed), [1, 2, 3, 4, 5]);
+    // And in every clause
+    let clauses = "kind(0) = zerro\nkind(1) = \"one\".toUper()\nkind(n) = \"many\".foo()\nmain() = println(kind(2))\n";
+    assert_eq!(errors_of(&mut project, clauses), [0, 1, 2]);
+
+    // A type mismatch in the function
+    let mismatch = build.replace("    b.toString()", "    n = 1 + \"a\"\n    b.toString()");
+    assert_eq!(errors_of(&mut project, &mismatch), [4]);
+    // Errors that keep the module from being compiled
+    assert_eq!(errors_of(&mut project, &format!("use nosuch.foo\n{}", build)), [0]);
+    let implementation = "trait Named\n    named(self) -> String\nend\ntype Q = { a: Int }\nQ: Named\n    named(self) = undefinedThing\nend\n";
+    assert_eq!(errors_of(&mut project, &format!("{}{}", implementation, build)), [5]);
+    // A variable that hides one of another type
+    let hidden = "main() = {\n    s = 1\n    println([\"a\"].map(s => s.toUpper()))\n    s + nosuch\n}\n";
+    assert_eq!(errors_of(&mut project, hidden), [3]);
+    project.finish();
+}
+
+/// The completions where `|` is in a text, without the line with the type.
+fn completions_at(project: &mut WatchedProject, text: &str) -> Vec<Value> {
+    let (before, after) = text.split_once('|').unwrap();
+    let uri = project.uri("main.nos");
+    project.client.did_change(&uri, &format!("{}{}", before, after), 2);
+    let line = before.matches('\n').count() as u32;
+    let character = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+    let mut items = project.client.completion_items(&uri, line, character);
+    items.retain(|item| !item["label"].as_str().unwrap().starts_with(':'));
+    items
+}
+
+fn labels(items: &[Value]) -> Vec<&str> {
+    items.iter().map(|item| item["label"].as_str().unwrap()).collect()
+}
+
+/// Only a dot right before the name makes it a member. Otherwise the functions
+/// and keywords are suggested, and nothing in strings and comments.
+#[test]
+fn test_completion_looks_at_the_dot_before_the_name() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_dot", &[("main.nos", "main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    let mut at = |line: &str| {
+        let items = completions_at(&mut project, &format!("main() = {{\n    xs = [1, 2]\n    s = \"a,b\"\n    {}\n}}\n", line));
+        labels(&items).into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    for line in ["xs.map(x => print|)", "y = 1.5 + print|", "println(xs.length()) print|", "[1..print|", "s.length() + print|"] {
+        assert!(at(line).iter().any(|label| label == "println"), "{}: {:?}", line, at(line));
+    }
+    for line in ["\"xs.|\"", "\"print|\"", "# xs.|", "x = 1 # print|", "\"${s} xs.|\"", "x = 1|", "x = 1.5|"] {
+        assert_eq!(at(line), Vec::<String>::new(), "{}", line);
+    }
+    let on_list = ["xs.|", "s.split(\",\").|", "xs.map(x => x + 1).|", "println(xs.|)", "\"${xs.|}\"", "(1 + xs.|", "xs\n        .|"];
+    for line in on_list {
+        assert!(at(line).iter().any(|label| label == "filter"), "{}: {:?}", line, at(line));
+        assert!(!at(line).iter().any(|label| label == "toUpper"), "{}: {:?}", line, at(line));
+    }
+    for line in ["s.|", "\"abc\".|", "s.split(\",\")[0].|", "xs.map(x => s.|)", "1.show().|"] {
+        assert!(at(line).iter().any(|label| label == "toUpper"), "{}: {:?}", line, at(line));
+    }
+    project.finish();
+}
+
+/// The words `with`, `and`, `or` and `in` are names in the language.
+#[test]
+fn test_completion_suggests_only_keywords_of_the_language() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_keywords", &[("main.nos", "main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    for (partial, keyword) in [("wi", None), ("an", None), ("o", None), ("i", Some("if")), ("whe", Some("when")), ("fin", Some("finally"))] {
+        let items = completions_at(&mut project, &format!("main() = {}|\n", partial));
+        let keywords: Vec<&Value> = items.iter().filter(|item| item["kind"] == 14).map(|item| &item["label"]).collect();
+        assert_eq!(keywords, keyword.map(|k| json!(k)).iter().collect::<Vec<_>>(), "{}", partial);
+        for (text, prefix) in [(partial.to_string(), ""), (format!("[1].map(x => {}", partial), "[1].map(x => ")] {
+            let result = project.client.send_request("workspace/executeCommand", json!({
+                "command": "nostos.replComplete", "arguments": [text, text.len()]
+            }))["result"].clone();
+            let items = result["completions"].as_array().unwrap_or_else(|| panic!("{}", result)).clone();
+            let keywords: Vec<&Value> = items.iter().filter(|item| item["kind"] == "keyword").map(|item| &item["label"]).collect();
+            assert_eq!(keywords, keyword.map(|k| json!(k)).iter().collect::<Vec<_>>(), "in the REPL, {}", text);
+            assert!(items.iter().all(|item| item["replaceStart"] == prefix.len()), "{:?}", items);
+        }
+    }
+    project.finish();
+}
+
+/// The REPL gets the part of the text to replace in the units that the client
+/// counts in, and no private functions of the project.
+#[test]
+fn test_repl_completion_replaces_the_name() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_repl", &[
+        ("helpers.nos", "pub shout(s: String) -> String = s\nshoutPrivately(s: String) -> String = s\n"),
+        ("main.nos", "main() = 1\n"),
+    ]);
+    let mut complete = |text: &str| -> Vec<(String, u64, u64)> {
+        let result = project.client.send_request("workspace/executeCommand", json!({
+            "command": "nostos.replComplete", "arguments": [text, text.encode_utf16().count()]
+        }))["result"].clone();
+        result["completions"].as_array().unwrap_or_else(|| panic!("{}", result)).iter()
+            .map(|item| (item["label"].as_str().unwrap().to_string(), item["replaceStart"].as_u64().unwrap(), item["replaceEnd"].as_u64().unwrap()))
+            .collect()
+    };
+    assert_eq!(complete("helpers."), [("shout".to_string(), 8, 8)]);
+    for (text, start, end) in [("\"a\".", 4, 4), ("\"å😀\".toUp", 6, 10)] {
+        let items = complete(text);
+        assert!(items.contains(&("toUpper".to_string(), start, end)), "{}: {:?}", text, items);
+    }
+    project.finish();
+}
+
+/// Lines can end with a carriage return, and have characters of several bytes.
+#[test]
+fn test_completion_finds_the_line_in_any_text() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_lines", &[("main.nos", "pub main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    let items = completions_at(&mut project, "# a\r\n# b\r\n# blå\r\npri|\r\n");
+    assert!(labels(&items).contains(&"println"), "{:?}", labels(&items));
+    let items = completions_at(&mut project, "# a\r\n# b\r\n# c\r\nuse main.{ma|\r\n");
+    assert_eq!(labels(&items), ["main"]);
+    project.finish();
+}
+
+/// What is suggested must be possible to use, with an import when it needs one.
+#[test]
+fn test_completion_suggests_functions_that_can_be_used() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_usable", &[
+        ("helpers.nos", "pub shout(s: String) -> String = s\npub shorten(s: String) -> String = s\nshoutPrivately(s: String) -> String = s\n"),
+        ("other.nos", "pub shout(n: Int) -> Int = n\n"),
+        ("sub/deep.nos", "pub deepFn() = 1\n"),
+        ("main.nos", "main() = 1\n"),
+    ]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    let details = |items: &[Value]| -> Vec<(String, String, String)> {
+        let mut found: Vec<_> = items.iter().map(|item| (
+            item["label"].as_str().unwrap().to_string(),
+            item["detail"].as_str().unwrap_or_default().to_string(),
+            item["additionalTextEdits"][0]["newText"].as_str().unwrap_or_default().to_string(),
+        )).collect();
+        found.sort();
+        found
+    };
+    let entry = |label: &str, detail: &str, edit: &str| (label.to_string(), detail.to_string(), edit.to_string());
+
+    // Nothing is imported
+    assert_eq!(details(&completions_at(&mut project, "main() = shou|\n")), [
+        entry("shout", "Int -> Int (other.shout)", "use other.{shout}\n\n"),
+        entry("shout", "String -> String (helpers.shout)", "use helpers.{shout}\n\n"),
+    ]);
+    // One of them is imported, so the other needs its module
+    assert_eq!(details(&completions_at(&mut project, "use helpers.{shout}\nmain() = shou|\n")), [
+        entry("other.shout", "Int -> Int", "\nuse other.{}"),
+        entry("shout", "String -> String (helpers.shout)", ""),
+    ]);
+    // The import is extended
+    let items = completions_at(&mut project, "use helpers.{shorten}\nmain() = shou|\n");
+    let extended = items.iter().find(|item| item["detail"].as_str().unwrap().contains("helpers")).unwrap();
+    assert_eq!(extended["additionalTextEdits"], json!([{
+        "range": { "start": { "line": 0, "character": 20 }, "end": { "line": 0, "character": 20 } }, "newText": ", shout"
+    }]));
+
+    // After the name of the module
+    assert_eq!(labels(&completions_at(&mut project, "use helpers.{shorten}\nmain() = helpers.|\n")), ["shorten", "shout"]);
+    assert_eq!(details(&completions_at(&mut project, "main() = other.|\n")), [entry("shout", "Int -> Int", "use other.{}\n\n")]);
+    // Of the module that has the function
+    let deep = details(&completions_at(&mut project, "main() = sub.|\n"));
+    assert_eq!(deep, [entry("deep.deepFn", deep[0].1.as_str(), "use sub.deep.{}\n\n")]);
+    // Builtins need no import
+    for text in ["main() = File.|\n", "main() = String.|\n", "main() = stdlib.json.|\n"] {
+        let items = completions_at(&mut project, text);
+        assert!(!items.is_empty() && items.iter().all(|item| item["additionalTextEdits"].is_null()), "{}: {:?}", text, items);
+    }
+    // What the file defines, but is not compiled yet
+    let own = details(&completions_at(&mut project, "shoutNow() = 1\nmain() = shoutN|\n"));
+    assert_eq!(own, [entry("shoutNow", "", "")]);
+    // In an import
+    assert_eq!(details(&completions_at(&mut project, "use helpers.{sho|}\nmain() = 1\n")), [entry("shorten", "String -> String", ""), entry("shout", "String -> String", "")]);
+    let lines = ["use helpers.{\n    sho|\n}\nmain() = 1\n", "use helpers.{shorten,\n    sho|}\nmain() = 1\n", "use helpers.{\n    sho|\nmain() = 1\n"];
+    for text in lines {
+        assert_eq!(details(&completions_at(&mut project, text)), [entry("shorten", "String -> String", ""), entry("shout", "String -> String", "")], "{}", text);
+    }
+    assert_eq!(details(&completions_at(&mut project, "use |\nmain() = 1\n")).iter().filter(|(name, ..)| name == "other" || name == "sub" || name == "println").count(), 2);
+    assert_eq!(details(&completions_at(&mut project, "use oth|\nmain() = 1\n")), [entry("other", "", "")]);
+    assert_eq!(details(&completions_at(&mut project, "use sub.|\nmain() = 1\n")), [entry("deep", "", "")]);
+    assert_eq!(details(&completions_at(&mut project, "use other.|\nmain() = 1\n")), [entry("shout", "Int -> Int", "")]);
+
+    // As methods
+    let methods = |project: &mut WatchedProject, text: &str| details(&completions_at(project, text)).into_iter().map(|(label, ..)| label).collect::<Vec<_>>();
+    let unimported = methods(&mut project, "main() = \"a\".|\n");
+    let imported = methods(&mut project, "use helpers.{shout}\nown(s: String) = s\nmain() = \"a\".|\n");
+    assert!(unimported.contains(&"toUpper".to_string()), "{:?}", unimported);
+    for name in ["shout", "shorten", "shoutPrivately", "div", "h1"] {
+        assert!(!unimported.contains(&name.to_string()), "{}: {:?}", name, unimported);
+        assert_eq!(imported.contains(&name.to_string()), name == "shout", "{}: {:?}", name, imported);
+    }
+
+    // The rest is left out when there are too many, and first what needs an import
+    let uri = project.uri("main.nos");
+    let all = project.client.send_request("textDocument/completion", json!({
+        "textDocument": { "uri": uri }, "position": { "line": 0, "character": 0 }
+    }))["result"].clone();
+    assert_eq!(all["isIncomplete"], json!(true));
+    let names = labels(all["items"].as_array().unwrap());
+    assert_eq!(names.len(), 200);
+    assert!(names.contains(&"println"), "{:?}", names);
+    assert!(names.contains(&"own"), "{:?}", names);
+    // Names that only match by their module do not take the place of others
+    let items = completions_at(&mut project, "stepUp() = 1\nmain() = st|\n");
+    assert!(labels(&items).contains(&"stepUp"), "{:?}", labels(&items));
+    assert!(items.iter().all(|item| {
+        let name = item["filterText"].as_str().unwrap_or(item["label"].as_str().unwrap());
+        name.to_lowercase().starts_with("st")
+    }), "{:?}", items);
+
+    // No names that the compiler has made
+    for text in ["main() = |\n", "main() = row|\n", "main() = \"a\".|\n", "main() = [1].|\n", "main() = stdlib.|\n"] {
+        let items = completions_at(&mut project, text);
+        assert!(!labels(&items).iter().any(|label| label.contains('$')), "{}: {:?}", text, labels(&items));
+    }
+    project.finish();
 }

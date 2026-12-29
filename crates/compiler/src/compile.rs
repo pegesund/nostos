@@ -7,7 +7,7 @@
 //! - Pattern match compilation
 //! - Type-directed code generation
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::sync::atomic::AtomicU32;
 
@@ -1186,7 +1186,8 @@ pub struct Compiler {
     param_types: HashMap<String, nostos_types::Type>,
     /// Function ASTs for monomorphization: function name -> FnDef
     /// Used to recompile functions with different type contexts
-    fn_asts: HashMap<String, FnDef>,
+    /// Sorted, so that the overloads of a function are found by their common prefix.
+    fn_asts: BTreeMap<String, FnDef>,
     /// Guard against recursive dynamic-variant compilation: bases whose
     /// all-unknown variant is being compiled right now.
     dyn_variant_in_progress: std::collections::HashSet<String>,
@@ -1512,6 +1513,8 @@ pub struct Compiler {
     /// mvars, top_level_bindings, pending_fn_signatures. Excludes volatile parts: self.functions,
     /// import-based aliases, and per-function registrations. Invalidated at start of compile_all.
     cached_hm_base_env: Option<nostos_types::TypeEnv>,
+    /// The types of the signatures that every inference environment registers.
+    parsed_signatures: std::cell::RefCell<type_utils::ParsedSignatures>,
 }
 
 /// Information about a module-level mutable variable (mvar).
@@ -1824,7 +1827,7 @@ impl Compiler {
             type_traits: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
-            fn_asts: HashMap::new(),
+            fn_asts: BTreeMap::new(),
             dyn_variant_in_progress: std::collections::HashSet::new(),
             hm_inference_errors: Vec::new(),
             fn_ast_imports: HashMap::new(),
@@ -1921,6 +1924,7 @@ impl Compiler {
             gensym_counter: std::cell::Cell::new(0),
             template_eval_error: std::cell::RefCell::new(None),
             cached_hm_base_env: None,
+            parsed_signatures: Default::default(),
         };
 
         // Register builtin types for autocomplete
@@ -2607,7 +2611,7 @@ impl Compiler {
             type_traits: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
-            fn_asts: HashMap::new(),
+            fn_asts: BTreeMap::new(),
             dyn_variant_in_progress: std::collections::HashSet::new(),
             hm_inference_errors: Vec::new(),
             fn_ast_imports: HashMap::new(),
@@ -2704,6 +2708,7 @@ impl Compiler {
             gensym_counter: std::cell::Cell::new(0),
             template_eval_error: std::cell::RefCell::new(None),
             cached_hm_base_env: None,
+            parsed_signatures: Default::default(),
         };
 
         // Pre-parse all BUILTINS signatures (avoids re-parsing per function)
@@ -6919,7 +6924,7 @@ impl Compiler {
     }
 
     /// Check if there's any function with the given base name (ignoring signature suffix).
-    fn has_function_with_base(&self, base_name: &str) -> bool {
+    pub fn has_function_with_base(&self, base_name: &str) -> bool {
         // Check compiled functions using O(1) index lookup
         if self.functions_by_base.contains_key(base_name) {
             return true;
@@ -10865,29 +10870,16 @@ impl Compiler {
         }
 
         // Check fn_asts - also consider functions with optional params.
-        // fn_asts is a hash map: same deterministic-pick rule as above.
-        let mut ast_matches: Vec<&String> = Vec::new();
-        for (key, def) in &self.fn_asts {
-            if let Some(suffix) = key.strip_prefix(&prefix) {
-                let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
-                if param_count == arity {
-                    ast_matches.push(key);
-                    continue;
-                }
-                // Check if this function accepts our arity via optional params
-                if param_count > arity && !def.clauses.is_empty() {
-                    let required_count = def.clauses[0].params.iter()
-                        .filter(|p| p.default.is_none())
-                        .count();
-                    if arity >= required_count && arity <= param_count {
-                        ast_matches.push(key);
-                    }
-                }
-            }
-        }
-        if !ast_matches.is_empty() {
-            ast_matches.sort();
-            return Some(ast_matches[0].clone());
+        let ast_match = self.fn_ast_overloads(base_name).find(|(key, def)| {
+            let suffix = &key[prefix.len()..];
+            let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
+            // A default value takes the place of an argument that is left out
+            let required_count = def.clauses.first()
+                .map_or(param_count, |clause| clause.params.iter().filter(|p| p.default.is_none()).count());
+            param_count == arity || (required_count..=param_count).contains(&arity)
+        });
+        if let Some((key, _)) = ast_match {
+            return Some(key.clone());
         }
 
         // Check current function
@@ -11054,6 +11046,14 @@ impl Compiler {
             }
         }
         None
+    }
+
+    /// Whether a type has a method of its own, from the language or a trait.
+    pub fn has_method(&self, receiver: &nostos_types::Type, method_name: &str) -> bool {
+        ExprTypeInfo::Resolved(receiver.clone()).base_name().is_some_and(|type_name| {
+            method_function_name(type_name, method_name).is_some()
+                || self.find_trait_method(type_name, method_name).is_some()
+        })
     }
 
     pub fn find_trait_method(&self, type_name: &str, method_name: &str) -> Option<String> {
@@ -25335,8 +25335,11 @@ return Err(CompileError::UnresolvedTraitMethod {
     /// full function key, so inference can pick overloads by named-argument
     /// names. Idempotent; only reads fn_asts.
     pub(crate) fn fill_param_names_by_key(&self, env: &mut nostos_types::TypeEnv) {
+        let known = &env.function_param_names_by_key;
+        let is_missing = |key: &str| key.contains('/') && !known.contains_key(key);
+        let mut missing: HashMap<String, Vec<String>> = HashMap::new();
         for (key, def) in &self.fn_asts {
-            if !key.contains('/') || env.function_param_names_by_key.contains_key(key) {
+            if !is_missing(key) {
                 continue;
             }
             if let Some(clause) = def.clauses.first() {
@@ -25344,7 +25347,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                     .filter_map(|p| self.pattern_binding_name(&p.pattern))
                     .collect();
                 if !names.is_empty() {
-                    env.function_param_names_by_key.insert(key.clone(), names);
+                    missing.insert(key.clone(), names);
                 }
             }
         }
@@ -25354,14 +25357,20 @@ return Err(CompileError::UnresolvedTraitMethod {
         // names: without them the named-argument overload selection is blind
         // in the live-check path.
         for (key, func) in &self.functions {
-            if !key.contains('/')
-                || env.function_param_names_by_key.contains_key(key)
-                || func.param_names.is_empty()
-            {
-                continue;
+            if is_missing(key) && !missing.contains_key(key) && !func.param_names.is_empty() {
+                missing.insert(key.clone(), func.param_names.clone());
             }
-            env.function_param_names_by_key.insert(key.clone(), func.param_names.clone());
         }
+        // The table is shared between environments, so it is only copied when needed
+        if !missing.is_empty() {
+            Arc::make_mut(&mut env.function_param_names_by_key).extend(missing);
+        }
+    }
+
+    /// The definitions stored under `base` with a signature suffix, by sorted key.
+    fn fn_ast_overloads(&self, base: &str) -> impl Iterator<Item = (&String, &FnDef)> {
+        let prefix = format!("{}/", base);
+        self.fn_asts.range(prefix.clone()..).take_while(move |(key, _)| key.starts_with(&prefix))
     }
 
     /// Parameter names of the overload stored under this EXACT key, or empty.
@@ -25391,11 +25400,10 @@ return Err(CompileError::UnresolvedTraitMethod {
     /// selected to fit THIS call: every named argument must name one of the
     /// candidate's parameters, and a candidate with exactly `total_args`
     /// parameters is preferred over one with room to spare (defaults).
-    /// Candidates are scanned in sorted-key order; fn_asts is a HashMap, and
-    /// picking the first iterated overload made named-argument calls to an
-    /// overloaded function fail or succeed depending on hash order. Names and
-    /// defaults come from the same candidate so they can never pair up a
-    /// different overload's defaults with the chosen parameter order.
+    /// Candidates are scanned in the order of their keys, so that the choice is
+    /// the same in every run. Names and defaults come from the same candidate so
+    /// they can never pair up a different overload's defaults with the chosen
+    /// parameter order.
     /// Does the overload stored under `key` accept a call with these named
     /// argument names and this many provided args? Uses the fn_asts clause's
     /// parameter names; a key without an AST only passes when no named
@@ -25440,22 +25448,21 @@ return Err(CompileError::UnresolvedTraitMethod {
         // another overload can never be mapped.
         let base_name = fn_name.split('/').next().unwrap_or(fn_name);
         let resolved = self.resolve_name(base_name);
-        let prefix = format!("{}/", resolved);
 
         type Cand = (Vec<Option<String>>, Vec<Option<Expr>>);
-        let mut candidates: Vec<(&String, Cand)> = self.fn_asts.iter()
-            .filter(|(key, def)| (key.starts_with(&prefix) || key.as_str() == fn_name || key.as_str() == base_name)
-                && !def.clauses.is_empty())
-            .map(|(key, def)| {
-                let names: Vec<Option<String>> = def.clauses[0].params.iter()
-                    .map(|p| self.pattern_binding_name(&p.pattern))
-                    .collect();
-                let defaults: Vec<Option<Expr>> = def.clauses[0].params.iter()
-                    .map(|p| p.default.clone())
-                    .collect();
-                (key, (names, defaults))
-            })
+        let params_of = |def: &FnDef| -> Cand {
+            def.clauses[0].params.iter()
+                .map(|p| (self.pattern_binding_name(&p.pattern), p.default.clone()))
+                .unzip()
+        };
+        let mut candidates: Vec<(&String, Cand)> = self.fn_ast_overloads(&resolved)
+            .chain(self.fn_asts.get_key_value(fn_name))
+            .chain(self.fn_asts.get_key_value(base_name))
+            .filter(|(_, def)| !def.clauses.is_empty())
+            .map(|(key, def)| (key, params_of(def)))
             .collect();
+        candidates.sort_by_key(|(key, _)| *key);
+        candidates.dedup_by_key(|(key, _)| *key);
         // A local function and an imported one with the same bare name form
         // ONE overload set (same rule as resolve_function_call_named): include
         // the imported bases' overloads, otherwise a named argument that only
@@ -25469,9 +25476,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                 {
                     continue;
                 }
-                let import_prefix = format!("{}/", imported_base);
-                for (key, def) in &self.fn_asts {
-                    if !key.starts_with(&import_prefix) || def.clauses.is_empty() {
+                for (key, def) in self.fn_ast_overloads(&imported_base) {
+                    if def.clauses.is_empty() {
                         continue;
                     }
                     if candidates.iter().any(|(k, _)| *k == key) {
@@ -25486,13 +25492,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                     {
                         continue;
                     }
-                    let names: Vec<Option<String>> = def.clauses[0].params.iter()
-                        .map(|p| self.pattern_binding_name(&p.pattern))
-                        .collect();
-                    let defaults: Vec<Option<Expr>> = def.clauses[0].params.iter()
-                        .map(|p| p.default.clone())
-                        .collect();
-                    candidates.push((key, (names, defaults)));
+                    candidates.push((key, params_of(def)));
                 }
             }
         }
@@ -30937,6 +30937,16 @@ scope_depth: self.block_depth,
         self.mvar_visibility.insert(name.to_string(), visibility);
     }
 
+    /// Registers whether a type is public. `register_external_type` makes every
+    /// type public.
+    pub fn register_type_visibility(&mut self, name: &str, visibility: Visibility) {
+        self.type_visibility.insert(name.to_string(), visibility);
+    }
+
+    pub fn get_type_visibility(&self, name: &str) -> Option<Visibility> {
+        self.type_visibility.get(name).copied()
+    }
+
     /// All known mvar visibilities, for mirroring into a scratch compiler.
     pub fn get_all_mvar_visibility(&self) -> impl Iterator<Item = (&str, Visibility)> {
         self.mvar_visibility.iter().map(|(n, v)| (n.as_str(), *v))
@@ -32339,6 +32349,10 @@ scope_depth: self.block_depth,
         }
     }
 
+    pub fn is_known_module(&self, name: &str) -> bool {
+        self.known_modules.contains(name)
+    }
+
     /// Get all known module prefixes.
     pub fn get_known_modules(&self) -> impl Iterator<Item = &str> {
         self.known_modules.iter().map(|s| s.as_str())
@@ -32412,6 +32426,9 @@ scope_depth: self.block_depth,
         let base_name = name.split('/').next().unwrap_or(name);
         if let Some(vis) = self.function_visibility.get(base_name) {
             return *vis == Visibility::Public;
+        }
+        if let Some(overloads) = self.functions_by_base.get(base_name) {
+            return overloads.iter().any(|key| self.function_visibility.get(key) == Some(&Visibility::Public));
         }
         // Search for any function with this base name (handles qualified names)
         // e.g., "htmlParse" should match "stdlib.html_parser.htmlParse/String"
@@ -33006,9 +33023,9 @@ scope_depth: self.block_depth,
         }
     }
 
-    /// The functions that can be called as methods on a type, from code in
-    /// `module`. The private functions of other modules are left out.
-    pub fn get_ufcs_methods_for_type(&self, type_name: &str, module: &str) -> Vec<(String, String, Option<String>)> {
+    /// The functions that can be called as methods on a type, among those that
+    /// `local_name` has a name for when it gets their qualified name.
+    pub fn get_ufcs_methods_for_type(&self, type_name: &str, local_name: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String, Option<String>)> {
         let mut methods = Vec::new();
         let mut seen_names = std::collections::HashSet::new();
 
@@ -33025,6 +33042,9 @@ scope_depth: self.block_depth,
             }
         }
 
+        // Variants of generic functions have names that cannot be written
+        candidate_fn_names.retain(|name| !name.contains('$'));
+
         // Deduplicate candidates
         candidate_fn_names.sort();
         candidate_fn_names.dedup();
@@ -33032,23 +33052,8 @@ scope_depth: self.block_depth,
         for fn_name in &candidate_fn_names {
             let Some(func) = self.functions.get(*fn_name) else { continue };
 
-            let is_private = self.function_visibility.get(*fn_name) == Some(&Visibility::Private);
             let base = fn_name.split('/').next().unwrap_or(fn_name);
-            let defined_in = base.rsplit_once('.').map_or("", |(module, _)| module);
-            if is_private && defined_in != module && !self.prelude_functions.contains(*fn_name) {
-                continue;
-            }
-
-            // Extract local function name (remove module prefix and signature suffix)
-            let local_name = fn_name
-                .rsplit('.')
-                .next()
-                .unwrap_or(fn_name)
-                .split('/')
-                .next()
-                .unwrap_or(fn_name)
-                .to_string();
-
+            let Some(local_name) = local_name(base) else { continue };
             if !seen_names.insert(local_name.clone()) {
                 continue;
             }
