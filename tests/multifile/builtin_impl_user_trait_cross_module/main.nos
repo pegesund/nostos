@@ -1,0 +1,14 @@
+# expect: 26
+use lib.{Halve, shrink}
+
+type W = { v: Int }
+
+W: Halve
+    halve(self) = self.v / 2
+end
+
+Int: Halve
+    halve(self) = self / 2
+end
+
+main() = shrink(W(v: 40)) + shrink(8)

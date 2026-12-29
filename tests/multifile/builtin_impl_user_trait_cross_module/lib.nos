@@ -1,0 +1,5 @@
+pub trait Halve
+    halve(self) -> Int
+end
+
+pub shrink[T: Halve](x: T) = x.halve() + 1

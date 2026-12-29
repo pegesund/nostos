@@ -1772,6 +1772,13 @@ impl TypeEnv {
         if a == b {
             return true;
         }
+        // types_match knows primitive canonical equivalence
+        // (Named{"Int"} vs Type::Int) and generic-impl coverage; flexible
+        // matching must not lose those when only the TRAIT name needed
+        // the flexible (module-qualified) comparison.
+        if self.types_match(a, b) {
+            return true;
+        }
         match (a, b) {
             (Type::Named { name: a_name, args: a_args }, Type::Named { name: b_name, args: b_args }) => {
                 // Extract unqualified names and compare
