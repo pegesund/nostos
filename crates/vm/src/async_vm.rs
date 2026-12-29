@@ -4744,6 +4744,46 @@ impl AsyncProcess {
                                     return Ok(StepResult::Continue);
                                 }
                             }
+                            // Last resort: a module function called UFCS-style
+                            // (x.f(y) = f(x, y)). The receiver had no builtin,
+                            // trait or field method, so an unambiguous module
+                            // function with this bare name and arity takes the
+                            // call, matching static UFCS resolution.
+                            let suffix = format!(".{}", m);
+                            let mut ufcs: Option<Arc<FunctionValue>> = None;
+                            let mut ambiguous = false;
+                            {
+                                let funcs = self.shared.functions.read().unwrap();
+                                for (key, f) in funcs.iter() {
+                                    let base = key.split('/').next().unwrap_or(key);
+                                    if (base == m.as_str() || base.ends_with(&suffix))
+                                        && f.arity == args.len()
+                                        && !f.code.code.is_empty()
+                                    {
+                                        match &ufcs {
+                                            Some(prev) if !Arc::ptr_eq(prev, f) => { ambiguous = true; break; }
+                                            Some(_) => {}
+                                            None => ufcs = Some(f.clone()),
+                                        }
+                                    }
+                                }
+                            }
+                            if let (Some(func), false) = (ufcs, ambiguous) {
+                                let mut registers = self.alloc_registers(func.code.register_count);
+                                for (i, r) in args.iter().enumerate() {
+                                    if i < registers.len() {
+                                        registers[i] = reg!(*r);
+                                    }
+                                }
+                                self.frames.push(crate::process::CallFrame {
+                                    function: func,
+                                    ip: 0,
+                                    registers,
+                                    captures: Arc::from([] as [GcValue; 0]),
+                                    return_reg: Some(*dst),
+                                });
+                                return Ok(StepResult::Continue);
+                            }
                             return Err(RuntimeError::Panic(format!(
                                 "no method `{}` for runtime type `{}`", m, family_full
                             )));

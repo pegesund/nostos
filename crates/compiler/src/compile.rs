@@ -18556,12 +18556,16 @@ return Err(CompileError::UnresolvedTraitMethod {
                 // their existing paths (the VM fallback still covers their
                 // record receivers).
                 if self.expr_type_info(obj).display_name().is_none()
-                    && !self.enclosing_can_defer_trait_method()
                     && !self.is_known_trait_method(&method.node)
                     && (!self.is_ambiguous_builtin_method(&method.node)
                         || !self.some_builtin_method_accepts(&method.node, args.len() + 1))
                     && !Self::is_generic_builtin_method(&method.node)
                     && self.any_type_has_fn_field(&method.node, args.len())
+                    // A local value with the method's name that may hold the
+                    // callee takes precedence: leave the call to the
+                    // variable-vs-method machinery below.
+                    && (self.function_name_past_value(method).is_none()
+                        || self.inferred_method_named_like_value.get(&method.span) == Some(&true))
                 {
                     let obj_reg = self.compile_expr_tail(obj, false)?;
                     let mut arg_regs = vec![obj_reg];

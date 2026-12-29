@@ -1,0 +1,11 @@
+# expect: "field:7;ufcs:7"
+
+# A fn-typed field and a same-name UFCS module function must resolve the
+# same way whether the receiver type is known or not: the field wins for a
+# value that carries it, the module function takes any other receiver.
+
+use u.*
+
+run(h) = h.fmt(7)
+
+main() = "${run(u.mkH())};${run(99)}"
