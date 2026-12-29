@@ -22595,6 +22595,32 @@ mod lsp_integration_tests {
     }
 
     #[test]
+    fn test_private_types_of_other_modules_stay_private() {
+        let dir = create_temp_dir("private_types");
+        std::fs::write(dir.join("a.nos"), "type Conf = { x: Int }\npub type Shared = { n: Int }\npub fa() = Conf(1).x\n").unwrap();
+        std::fs::write(dir.join("b.nos"), "type Conf = { y: String }\npub fb() = Conf(\"b\").y\n").unwrap();
+        std::fs::write(dir.join("c.nos"), "pub type Shared = { n: Int }\n").unwrap();
+        std::fs::write(dir.join("main.nos"), "main() = 1\n").unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.to_str().unwrap()).unwrap();
+
+        // Neither `Conf` is imported, so they are not in conflict
+        let both = "use a.*\nuse b.*\nmain() = fa().show() ++ fb()\n";
+        assert_eq!(engine.check_module_compiles("main", both), Ok(()));
+        let own = "use a.*\nuse b.*\ntype Conf = { z: Bool }\nmain() = Conf(true).z\n";
+        assert_eq!(engine.check_module_compiles("main", own), Ok(()));
+        assert_eq!(engine.check_module_compiles("main", "use a.*\nmain() = Shared(1).n\n"), Ok(()));
+        // Public types with the same name are
+        let error = engine.check_module_compiles("main", "use a.*\nuse c.*\nmain() = 1\n").unwrap_err().join("\n");
+        assert!(error.contains("import conflict: `Shared`"), "{}", error);
+        // A private type cannot be used
+        let error = engine.check_module_compiles("main", "use a.*\nmain() = Conf(1).x\n").unwrap_err().join("\n");
+        assert!(error.contains("type `Conf` is private"), "{}", error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_recompile_with_local_and_imported_overload_set() {
         // main defines tag(String) and imports lib's tag(Int): one overload
         // set. After an edit, the recompile path must still accept calls to
@@ -24275,7 +24301,7 @@ main() = {
         {
             let mut f = std::fs::File::create(temp_dir.join("test_types.nos")).unwrap();
             writeln!(f, "# Variant type for testing").unwrap();
-            writeln!(f, "type MyResult = Success(Int) | Failure(String)").unwrap();
+            writeln!(f, "pub type MyResult = Success(Int) | Failure(String)").unwrap();
             writeln!(f).unwrap();
             writeln!(f, "# Record type for testing").unwrap();
             writeln!(f, "pub type Person = {{ name: String, age: Int }}").unwrap();
