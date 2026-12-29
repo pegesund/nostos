@@ -1,0 +1,17 @@
+# expect: 101
+# Sending a ~9000-deep variant chain to another process used to overflow
+# the 2 MiB tokio worker stack (recursive deep copy) and abort the VM.
+type Chain = Link(Chain) | End
+
+build(n: Int) -> Chain = if n == 0 then End else Link(build(n - 1))
+
+main() = {
+    a = build(9000)
+    b = build(9000)
+    e = if a == b then 1 else 0
+    me = self()
+    spawn(() => send(me, a))
+    c = receive { v -> v }
+    s = show(c)
+    e * 100 + (if s.length() > 9000 then 1 else 0)
+}

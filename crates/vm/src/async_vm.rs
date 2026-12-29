@@ -19061,6 +19061,11 @@ impl AsyncVM {
         // Create multi-threaded tokio runtime for parallel execution
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
+            // Deep values (nested lists, long variant chains) are copied and
+            // dropped recursively; the 2 MiB tokio default stack overflows
+            // around depth ~9000. Virtual memory is cheap: only touched
+            // pages cost anything.
+            .thread_stack_size(256 * 1024 * 1024)
             .build()
             .map_err(|e| format!("Failed to create tokio runtime: {}", e))?;
 
@@ -19100,6 +19105,11 @@ impl AsyncVM {
         // is runtime-agnostic and works across different runtime instances
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
+            // Deep values (nested lists, long variant chains) are copied and
+            // dropped recursively; the 2 MiB tokio default stack overflows
+            // around depth ~9000. Virtual memory is cheap: only touched
+            // pages cost anything.
+            .thread_stack_size(256 * 1024 * 1024)
             .build()
             .expect("Failed to create tokio runtime");
         rt.block_on(Self::run_async_inner(shared, main_fn_name, interrupt))
@@ -19290,6 +19300,7 @@ impl AsyncVM {
         let handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
+                .thread_stack_size(256 * 1024 * 1024)
                 .build()
                 .expect("Failed to create tokio runtime");
 
