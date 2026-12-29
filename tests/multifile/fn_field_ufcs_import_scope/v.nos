@@ -1,0 +1,1 @@
+pub fmt(h, n: Int) = "v:${n}"

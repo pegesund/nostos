@@ -18573,7 +18573,18 @@ return Err(CompileError::UnresolvedTraitMethod {
                         let reg = self.compile_expr_tail(Self::call_arg_expr(arg), false)?;
                         arg_regs.push(reg);
                     }
-                    let dispatch = format!("__dispatch_method:{}", method.node);
+                    // When an import-visible module function also takes this
+                    // call UFCS-style, encode it as the dispatch fallback so
+                    // a receiver without the field keeps static UFCS
+                    // semantics (import-scoped, not a global name scan).
+                    let resolved = self.resolve_name(&method.node);
+                    let ufcs_fallback = self.find_all_function_arities(&resolved)
+                        .is_some_and(|arities| arities.contains(&(args.len() + 1)));
+                    let dispatch = if ufcs_fallback {
+                        format!("__dispatch_method:{}|{}", method.node, resolved)
+                    } else {
+                        format!("__dispatch_method:{}", method.node)
+                    };
                     let dst = self.alloc_reg();
                     self.emit_call_native(dst, &dispatch, arg_regs.into(), line);
                     return Ok(dst);

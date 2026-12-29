@@ -1,0 +1,11 @@
+# expect: "field:7;u:7"
+
+# The runtime UFCS fallback of __dispatch_method must honor the call
+# site's imports: v.fmt exists in the program but is not imported here,
+# so a non-field receiver goes to u.fmt, never to a global name scan.
+
+use u.*
+
+run(h) = h.fmt(7)
+
+main() = "${run(u.mkH())};${run(99)}"

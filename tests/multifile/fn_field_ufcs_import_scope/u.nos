@@ -1,0 +1,3 @@
+pub type H = { fmt: Int -> String }
+pub mkH() = H(fmt: n => "field:${n}")
+pub fmt(h, n: Int) = "u:${n}"

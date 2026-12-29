@@ -4517,6 +4517,10 @@ impl AsyncProcess {
                 // the receiver's actual type, then stdlib list functions, then
                 // trait overload dispatch.
                 if let Some(m) = name.strip_prefix("__dispatch_method:") {
+                    let (m, ufcs_fallback) = match m.split_once('|') {
+                        Some((m, f)) => (m, Some(f.to_string())),
+                        None => (m, None),
+                    };
                     let m = m.to_string();
                     if args.is_empty() {
                         return Err(RuntimeError::Panic(format!("__dispatch_method:{} without receiver", m)));
@@ -4744,31 +4748,26 @@ impl AsyncProcess {
                                     return Ok(StepResult::Continue);
                                 }
                             }
-                            // Last resort: a module function called UFCS-style
-                            // (x.f(y) = f(x, y)). The receiver had no builtin,
-                            // trait or field method, so an unambiguous module
-                            // function with this bare name and arity takes the
-                            // call, matching static UFCS resolution.
-                            let suffix = format!(".{}", m);
-                            let mut ufcs: Option<Arc<FunctionValue>> = None;
-                            let mut ambiguous = false;
-                            {
+                            // Last resort: the compiler resolved a module
+                            // function that takes this call UFCS-style
+                            // (x.f(y) = f(x, y)) under the call site's imports
+                            // and encoded it after `|`. The receiver had no
+                            // builtin, trait or field method, so that function
+                            // takes the call, matching static UFCS resolution.
+                            let ufcs: Option<Arc<FunctionValue>> = ufcs_fallback.and_then(|target| {
                                 let funcs = self.shared.functions.read().unwrap();
-                                for (key, f) in funcs.iter() {
-                                    let base = key.split('/').next().unwrap_or(key);
-                                    if (base == m.as_str() || base.ends_with(&suffix))
-                                        && f.arity == args.len()
-                                        && !f.code.code.is_empty()
-                                    {
-                                        match &ufcs {
-                                            Some(prev) if !Arc::ptr_eq(prev, f) => { ambiguous = true; break; }
-                                            Some(_) => {}
-                                            None => ufcs = Some(f.clone()),
-                                        }
-                                    }
-                                }
-                            }
-                            if let (Some(func), false) = (ufcs, ambiguous) {
+                                funcs.get(&target).cloned()
+                                    .or_else(|| {
+                                        let prefix = format!("{}/", target);
+                                        funcs.iter()
+                                            .find(|(k, f)| k.starts_with(&prefix)
+                                                && f.arity == args.len()
+                                                && !f.code.code.is_empty())
+                                            .map(|(_, f)| f.clone())
+                                    })
+                                    .filter(|f| f.arity == args.len() && !f.code.code.is_empty())
+                            });
+                            if let Some(func) = ufcs {
                                 let mut registers = self.alloc_registers(func.code.register_count);
                                 for (i, r) in args.iter().enumerate() {
                                     if i < registers.len() {
