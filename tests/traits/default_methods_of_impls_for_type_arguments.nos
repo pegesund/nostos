@@ -1,0 +1,32 @@
+# expect: "<box int>! {fruit box}! <box fruit box>? <box int>?"
+# A default method calls the methods of the impl for the type arguments of the value.
+trait Desc
+    name(self) -> String
+    full(self) -> String
+    loud(self, mark: String = "!") -> String = {
+        me: Self = self
+        me.full() ++ mark
+    }
+end
+
+type Fruit = Apple | Pear
+type Box[T] = Box(T)
+
+Int: Desc
+    name(self) = "int"
+    full(self) = "<int>"
+end
+
+Box[T]: Desc when T: Desc
+    name(self) = match self { Box(x) -> "box " ++ x.name() }
+    full(self) = "<" ++ self.name() ++ ">"
+end
+
+Box[Fruit]: Desc
+    name(self) = "fruit box"
+    full(self) = "{" ++ self.name() ++ "}"
+end
+
+shout(x) = x.loud("?")
+
+main() = Box(1).loud() ++ " " ++ loud(Box(Apple)) ++ " " ++ shout(Box(Box(Pear))) ++ " " ++ Box(1).loud(mark: "?")

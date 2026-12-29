@@ -1,0 +1,7 @@
+use alphabet.{Label}
+
+pub type Tree = Empty | Full(Int)
+
+pub Tree: Label
+    label(self) = "b"
+end

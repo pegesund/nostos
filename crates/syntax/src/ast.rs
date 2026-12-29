@@ -241,9 +241,9 @@ pub struct FnDef {
     /// Type parameters with optional trait bounds: `[T: Hash, U]`
     pub type_params: Vec<TypeParam>,
     /// Type parameters that annotations can use although `type_params` does
-    /// not list them, with the letter that stands for each: those of the impl
-    /// around a method, and those that a specialised copy no longer declares.
-    pub outer_type_params: std::collections::HashMap<String, String>,
+    /// not list them: those of the impl around a method, and those that a
+    /// specialised copy no longer declares.
+    pub outer_type_params: std::collections::HashSet<String>,
     pub clauses: Vec<FnClause>,
     /// Whether this is a template (compile-time) function
     pub is_template: bool,
@@ -961,6 +961,24 @@ pub enum ExternKind {
 // =============================================================================
 
 impl TypeExpr {
+    /// Call `f` with each type name in the expression.
+    pub fn for_each_name<'t>(&'t self, f: &mut dyn FnMut(&'t str)) {
+        match self {
+            TypeExpr::Name(name) => f(&name.node),
+            TypeExpr::Generic(name, args) => {
+                f(&name.node);
+                args.iter().for_each(|arg| arg.for_each_name(f));
+            }
+            TypeExpr::Function(params, ret) => {
+                params.iter().for_each(|param| param.for_each_name(f));
+                ret.for_each_name(f);
+            }
+            TypeExpr::Record(fields) => fields.iter().for_each(|(_, ty)| ty.for_each_name(f)),
+            TypeExpr::Tuple(elems) => elems.iter().for_each(|elem| elem.for_each_name(f)),
+            TypeExpr::Unit => {}
+        }
+    }
+
     /// Convert a type expression to a displayable string.
     ///
     /// Examples:
@@ -1013,6 +1031,12 @@ impl TypeExpr {
 }
 
 impl FnDef {
+    /// The names of the type parameters that the types in this function can
+    /// mention: its own, and those of the impl or function around it.
+    pub fn type_param_names(&self) -> impl Iterator<Item = &String> {
+        self.type_params.iter().map(|p| &p.name.node).chain(&self.outer_type_params)
+    }
+
     /// A local function with default parameters (`f(a, b = 2) = body` in a
     /// block) as the lambda it is compiled and type checked as. Default
     /// values are filled in at the call site, so the lambda takes every

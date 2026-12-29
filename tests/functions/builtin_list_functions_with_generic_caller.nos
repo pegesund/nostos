@@ -1,0 +1,33 @@
+# expect: 11;2;6;1
+
+# The call `q.size2()` waits for the type of `q`. The builtin functions beside it
+# exist, and are no unknown methods.
+
+type P = { x: Int }
+
+size2(p: P) = p.x
+
+total(q) = {
+    a = q.size2()
+    a + [1, 2].listSum()
+}
+
+most(q) = {
+    a = q.size2()
+    [1, 2].listMax()
+}
+
+times(q) = {
+    a = q.size2()
+    [1, 2, 3].listProduct()
+}
+
+least(q) = {
+    a = q.size2()
+    [1, 2].listMin()
+}
+
+main() = {
+    p = P(x: 8)
+    show(total(p)) ++ ";" ++ show(most(p)) ++ ";" ++ show(times(p)) ++ ";" ++ show(least(p))
+}

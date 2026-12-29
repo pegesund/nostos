@@ -516,7 +516,7 @@ impl TypeError {
                 } else {
                     // Fallback string checks when resolved_type not available
                     let is_bare_var = |s: &str| s.starts_with('?') && s[1..].chars().all(|c| c.is_ascii_digit());
-                    let is_type_param = |s: &str| s.len() == 1 && s.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false);
+                    let is_type_param = |s: &str| type_var_index(s).is_some() || (s.len() == 1 && s.starts_with(char::is_alphabetic));
                     if is_bare_var(ty) || is_type_param(ty) {
                         return true;
                     }
@@ -576,10 +576,8 @@ impl TypeError {
                 // Mismatch are noise from annotated generic functions like swapPair(p: Pair[A, B]).
                 // When cross-module generic types are used in annotations, A and B become
                 // Named types that the solver may try to unify, producing false Mismatch errors.
-                let is_single_letter_type_param = |s: &str| {
-                    s.len() == 1 && s.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false)
-                };
-                if is_single_letter_type_param(expected) || is_single_letter_type_param(found) {
+                let is_type_param = |s: &str| type_var_index(s).is_some() || (s.len() == 1 && s.starts_with(char::is_alphabetic));
+                if is_type_param(expected) || is_type_param(found) {
                     return true;
                 }
                 false
@@ -827,6 +825,9 @@ pub struct TypeEnv {
     pub functions: HashMap<String, FunctionType>,
     /// Index: base function name -> all function keys with that base (for O(1) lookups)
     pub functions_by_base: HashMap<String, std::collections::HashSet<String>>,
+    /// Methods with an impl for some type arguments only ("Box.label" after
+    /// `Box[Int]: Label`), so the type arguments decide which signature is right.
+    pub methods_by_type_args: std::collections::HashSet<String>,
     /// Function aliases: short name -> qualified name (e.g., "query" -> "stdlib.pool.query")
     /// Used to resolve imports during type inference
     pub function_aliases: HashMap<String, String>,
@@ -965,6 +966,12 @@ impl TypeEnv {
     pub fn insert_function(&mut self, name: String, func_type: FunctionType) {
         // Extract base name (before the /) for indexing
         let base_name = name.split('/').next().unwrap_or(&name).to_string();
+        if let Some((type_name, (_, method))) = base_name.split_once('[')
+            .and_then(|(type_name, rest)| Some((type_name, rest.rsplit_once("].")?)))
+        {
+            let short_name = type_name.rsplit('.').next().unwrap_or(type_name);
+            self.methods_by_type_args.insert(format!("{}.{}", short_name, method));
+        }
         self.functions_by_base
             .entry(base_name)
             .or_default()
@@ -1470,53 +1477,30 @@ impl TypeEnv {
             if i.constraints.is_empty() {
                 return true;
             }
-            // Builtin containers are their own enum variants with no TypeDef:
-            // check their when-bounds against the element args directly.
-            // A single-arg container (List/Array/Set) is unambiguous: every
-            // when-constraint names its one element. For Map, constraint
-            // names map positionally in declaration order (key, value).
-            let container_args: Option<Vec<&Type>> = match ty {
-                Type::List(t) | Type::Array(t) | Type::Set(t) => Some(vec![t.as_ref()]),
-                Type::Map(k, v) => Some(vec![k.as_ref(), v.as_ref()]),
-                _ => None,
-            };
-            if let Some(args) = container_args {
-                let mut seen: Vec<&str> = Vec::new();
-                return i.constraints.iter().all(|(pname, bounds)| {
-                    let idx = if args.len() == 1 {
-                        0
-                    } else {
-                        let pos = seen.iter().position(|n| *n == pname.as_str());
-                        match pos {
-                            Some(p) => p,
-                            None => {
-                                seen.push(pname);
-                                seen.len() - 1
-                            }
-                        }
-                    };
-                    match args.get(idx) {
-                        Some(arg) => bounds.iter().all(|b| self.implements(arg, b)),
-                        None => true,
+            let mut bindings = Vec::new();
+            Self::bind_type_params(&i.for_type, ty, &mut bindings);
+            if let Type::Named { name, args } = ty {
+                // A generic impl is registered under the bare name of its type.
+                let resolved = self.resolve_type_name(name);
+                if let Some(TypeDef::Record { params, .. } | TypeDef::Variant { params, .. }) =
+                    self.types.get(&resolved).or_else(|| self.types.get(name))
+                {
+                    if matches!(&i.for_type, Type::Named { args, .. } if args.is_empty()) {
+                        bindings.extend(params.iter().map(|p| p.name.as_str()).zip(args));
                     }
-                });
-            }
-            let Type::Named { name, args } = ty else { return true };
-            if args.is_empty() {
-                return true;
-            }
-            let resolved = self.resolve_type_name(name);
-            let params: &[TypeParam] = match self.types.get(&resolved).or_else(|| self.types.get(name)) {
-                Some(TypeDef::Record { params, .. }) | Some(TypeDef::Variant { params, .. }) => params,
-                _ => return true,
-            };
-            i.constraints.iter().all(|(pname, bounds)| {
-                match params.iter().position(|p| p.name.eq_ignore_ascii_case(pname)) {
-                    Some(idx) if idx < args.len() => {
-                        bounds.iter().all(|b| self.implements(&args[idx], b))
-                    }
-                    _ => true,
                 }
+            }
+            if matches!(&i.for_type, Type::Named { args, .. } if args.is_empty()) {
+                match ty {
+                    Type::List(elem) | Type::Set(elem) | Type::Array(elem) => bindings.push(("a", &**elem)),
+                    Type::Map(key, value) => bindings.extend([("k", &**key), ("v", &**value)]),
+                    _ => {}
+                }
+            }
+            i.constraints.iter().all(|(pname, bounds)| {
+                bindings.iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(pname))
+                    .all(|(_, arg)| arg.is_undecided_name() || bounds.iter().all(|b| self.implements(arg, b)))
             })
         };
 
@@ -1830,7 +1814,35 @@ impl TypeEnv {
                     matches!(x, Type::TypeParam(_)) || matches!(y, Type::TypeParam(_)) || self.types_match(x, y)
                 })
             }
-            _ => false,
+            _ => Self::type_parts(a, b).is_some_and(|parts| parts.into_iter().all(|(x, y)| {
+                matches!(x, Type::TypeParam(_)) || matches!(y, Type::TypeParam(_)) || self.types_match(x, y)
+            })),
+        }
+    }
+
+    /// The types inside two types of the same shape, in pairs. None when the
+    /// shapes differ, or when there is nothing inside.
+    fn type_parts<'t>(a: &'t Type, b: &'t Type) -> Option<Vec<(&'t Type, &'t Type)>> {
+        match (a, b) {
+            (Type::Named { args: a_args, .. }, Type::Named { args: b_args, .. })
+            | (Type::Tuple(a_args), Type::Tuple(b_args)) if a_args.len() == b_args.len() =>
+                Some(a_args.iter().zip(b_args).collect()),
+            (Type::List(x), Type::List(y)) | (Type::Set(x), Type::Set(y)) | (Type::Array(x), Type::Array(y)) =>
+                Some(vec![(x, y)]),
+            (Type::Map(ak, av), Type::Map(bk, bv)) => Some(vec![(ak, bk), (av, bv)]),
+            (Type::Function(f), Type::Function(g)) if f.params.len() == g.params.len() =>
+                Some(f.params.iter().zip(&g.params).chain([(&*f.ret, &*g.ret)]).collect()),
+            _ => None,
+        }
+    }
+
+    /// What the type parameters in the type of an impl stand for in `ty`.
+    fn bind_type_params<'t>(for_type: &'t Type, ty: &'t Type, bindings: &mut Vec<(&'t str, &'t Type)>) {
+        if let Type::TypeParam(name) = for_type {
+            bindings.push((name, ty));
+        }
+        for (x, y) in Self::type_parts(for_type, ty).into_iter().flatten() {
+            Self::bind_type_params(x, y, bindings);
         }
     }
 
@@ -1883,8 +1895,10 @@ impl TypeEnv {
                         || self.types_match_flexible(x, y)
                 })
             }
-            // For other type variants, use exact matching
-            _ => false,
+            // An impl for a builtin type is registered under its name.
+            _ => self.types_match(a, b) || Self::type_parts(a, b).is_some_and(|parts| parts.into_iter().all(|(x, y)| {
+                matches!(x, Type::TypeParam(_)) || matches!(y, Type::TypeParam(_)) || self.types_match_flexible(x, y)
+            })),
         }
     }
 
@@ -1985,6 +1999,35 @@ impl Type {
             Type::Named { args, .. } => args.iter().any(|t| t.contains_var(var_id)),
             _ => false,
         }
+    }
+
+    /// The type with other types for some of its variables.
+    pub fn replace_vars(&self, types: &HashMap<u32, Type>) -> Type {
+        let replace = |ty: &Type| ty.replace_vars(types);
+        let boxed = |ty: &Type| Box::new(ty.replace_vars(types));
+        match self {
+            Type::Var(id) => types.get(id).unwrap_or(self).clone(),
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(replace).collect()),
+            Type::List(elem) => Type::List(boxed(elem)),
+            Type::Array(elem) => Type::Array(boxed(elem)),
+            Type::Set(elem) => Type::Set(boxed(elem)),
+            Type::IO(elem) => Type::IO(boxed(elem)),
+            Type::Map(key, value) => Type::Map(boxed(key), boxed(value)),
+            Type::Named { name, args } => Type::Named { name: name.clone(), args: args.iter().map(replace).collect() },
+            Type::Function(f) => Type::Function(FunctionType {
+                params: f.params.iter().map(replace).collect(),
+                ret: boxed(&f.ret),
+                ..f.clone()
+            }),
+            _ => self.clone(),
+        }
+    }
+
+    /// Whether this is the name of a type that nothing has decided, as in `Box[a]` or
+    /// `Box[?7]` for an empty box. Such a type does not fail any trait bound.
+    pub fn is_undecided_name(&self) -> bool {
+        matches!(self, Type::Named { name, args } if args.is_empty()
+            && (name.starts_with('?') || type_var_index(name).is_some()))
     }
 
     /// Check if this type contains any type variable (resolved or not).
@@ -2149,6 +2192,35 @@ impl Type {
             Type::Ref => "Ref".to_string(),
         }
     }
+}
+
+/// The name that a signature or message shows for its type variable number
+/// `index`: `a` to `z`, then `a1` to `z1` and so on.
+pub fn type_var_name(index: usize) -> String {
+    let letter = char::from(b'a' + (index % 26) as u8);
+    match index / 26 {
+        0 => letter.to_string(),
+        round => format!("{letter}{round}"),
+    }
+}
+
+/// The number of the type variable with this name, the inverse of `type_var_name`.
+/// None for all other names. No type of a program has such a name, since they
+/// start with an uppercase letter.
+pub fn type_var_index(name: &str) -> Option<usize> {
+    let letter = name.bytes().next().filter(u8::is_ascii_lowercase)?;
+    let round = match &name[1..] {
+        "" => 0,
+        round if !round.starts_with('0') && round.bytes().all(|b| b.is_ascii_digit()) => round.parse::<usize>().ok()?,
+        _ => return None,
+    };
+    round.checked_mul(26)?.checked_add((letter - b'a') as usize)
+}
+
+/// The variable that a type variable's name stands for in a signature in text:
+/// 1 for `a`, 2 for `b` and so on.
+pub fn type_var_id(name: &str) -> Option<u32> {
+    u32::try_from(type_var_index(name)?).ok()?.checked_add(1)
 }
 
 impl std::fmt::Display for Type {
@@ -2481,6 +2553,17 @@ pub fn standard_env() -> TypeEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_type_var_names() {
+        for index in [0, 25, 26, 51, 52, 700] {
+            assert_eq!(type_var_index(&type_var_name(index)), Some(index));
+        }
+        assert_eq!((type_var_name(26), type_var_id("a1")), ("a1".to_string(), Some(27)));
+        for name in ["", "A", "A1", "ab", "a0", "a01", "a1b", "a+1", "?1", "æ", "a99999999999999999999"] {
+            assert_eq!(type_var_index(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn test_type_display() {

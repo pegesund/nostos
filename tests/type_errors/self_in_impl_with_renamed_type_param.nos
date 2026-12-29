@@ -1,0 +1,19 @@
+# expect_error: expected `String`, found `Pack[Content]`
+# The message has the name in the head of the impl.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "i" ++ show(self)
+end
+String: Desc
+  desc(self) = "s" ++ self
+end
+
+type Pack[Item] = { item: Item }
+
+Pack[Content]: Desc when Content: Desc
+  desc(self) = self
+end
+
+main() = Pack(1).desc()

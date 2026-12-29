@@ -1,0 +1,38 @@
+# expect: list 3;pair of int;map;option;list of lists
+
+# The type parameter of an impl can be inside another type in its head.
+
+trait Label
+    label(self) -> String
+end
+
+type Crate[T] = Crate(T)
+type Two[A, B] = Two(A, B)
+
+Crate[List[T]]: Label
+    label(self) = match self { Crate(xs) -> "list " ++ show(xs.length()) }
+end
+
+Crate[(Int, T)]: Label
+    label(self) = "pair of int"
+end
+
+Crate[Map[String, T]]: Label
+    label(self) = "map"
+end
+
+Option[List[T]]: Label
+    label(self) = "option"
+end
+
+Two[Int, List[T]]: Label
+    label(self) = "list of lists"
+end
+
+main() = [
+    Crate([1, 2, 3]).label(),
+    Crate((1, "a")).label(),
+    Crate(%{"a": 1}).label(),
+    Some(["a"]).label(),
+    Two(1, [[2]]).label()
+].join(";")

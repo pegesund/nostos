@@ -740,7 +740,7 @@ impl Compiler {
                     TypeInfoKind::Record { fields, mutable } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -755,7 +755,7 @@ impl Compiler {
                     TypeInfoKind::Reactive { fields } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -779,13 +779,13 @@ impl Compiler {
                                     VariantFieldsInfo::Positional(field_types) => {
                                         nostos_types::Constructor::Positional(
                                             ctor_name.clone(),
-                                            field_types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                            field_types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                         )
                                     }
                                     VariantFieldsInfo::Named(fields) => {
                                         nostos_types::Constructor::Named(
                                             ctor_name.clone(),
-                                            fields.iter().map(|(name, ty)| (name.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                            fields.iter().map(|(name, ty)| (name.clone(), self.field_type(ty, &type_params))).collect(),
                                         )
                                     }
                                 }
@@ -807,6 +807,9 @@ impl Compiler {
             // Skip functions that start with "stdlib." - they'll be registered from
             // pending_fn_signatures below with proper type_params preserved.
             for (fn_name, fn_val) in &self.functions {
+                if self.runtime_dispatch_alias_keys.contains(fn_name) {
+                    continue;
+                }
                 if fn_name.starts_with("stdlib.") {
                     continue; // Registered from pending_fn_signatures with correct type_params
                 }
@@ -942,7 +945,7 @@ impl Compiler {
                     TypeInfoKind::Record { fields, mutable } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -957,7 +960,7 @@ impl Compiler {
                     TypeInfoKind::Reactive { fields } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -981,13 +984,13 @@ impl Compiler {
                                     VariantFieldsInfo::Positional(field_types) => {
                                         nostos_types::Constructor::Positional(
                                             ctor_name.clone(),
-                                            field_types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                            field_types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                         )
                                     }
                                     VariantFieldsInfo::Named(fields) => {
                                         nostos_types::Constructor::Named(
                                             ctor_name.clone(),
-                                            fields.iter().map(|(name, ty)| (name.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                            fields.iter().map(|(name, ty)| (name.clone(), self.field_type(ty, &type_params))).collect(),
                                         )
                                     }
                                 }
@@ -1028,6 +1031,9 @@ impl Compiler {
             // so without this registration they would be missing from the batch env.
             // For non-stdlib functions: only register if they have a compiled signature.
             for (fn_name, fn_val) in &self.functions {
+                if self.runtime_dispatch_alias_keys.contains(fn_name) {
+                    continue;
+                }
                 if fn_val.signature.is_some() {
                     if let Some(ft) = self.typed_env_fn_type(
                         fn_name, fn_val.signature.as_deref(), fn_val.required_params)
@@ -1375,21 +1381,7 @@ impl Compiler {
                         });
                     }
                 }
-                for (type_name, traits) in &self.type_traits {
-                    let for_type = nostos_types::Type::Named {
-                        name: type_name.clone(),
-                        args: vec![],
-                    };
-                    for trait_name in traits {
-                        if !builtin_traits.contains(&trait_name.as_str()) {
-                            env.impls.push(nostos_types::TraitImpl {
-                                trait_name: trait_name.clone(),
-                                for_type: for_type.clone(),
-                                constraints: self.impl_when_constraints(type_name, trait_name),
-                            });
-                        }
-                    }
-                }
+                env.impls.extend(self.explicit_trait_impls(&builtin_traits));
             }
 
             // Infer ALL user functions to capture expression types for compilation.
@@ -3642,30 +3634,10 @@ impl Compiler {
             } else {
                 self.module_path.join(".")
             };
-            let fn_imports: std::collections::HashMap<String, String> = self.imports.iter()
-                .filter(|(_, v)| {
-                    // Function imports have qualified names where last segment starts lowercase
-                    v.split('.').last()
-                        .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
-                        .unwrap_or(false)
-                        // Imported constants (uppercase) must survive too, so
-                        // batch inference and type_check_fn can resolve them.
-                        || self.constants.contains_key(v.as_str())
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let (fn_imports, prefixes) = self.imports_for_inference(&module.items);
             if !fn_imports.is_empty() {
                 self.module_imports.insert(module_key.clone(), fn_imports);
             }
-            // Derive prefixes from the module's actual `use` statements:
-            // self.imports also carries auto-registered names, which would
-            // wrongly mark every sibling module as imported.
-            let prefixes: std::collections::HashSet<String> = module.items.iter()
-                .filter_map(|item| match item {
-                    Item::Use(u) => Some(u.path.iter().map(|id| id.node.as_str()).collect::<Vec<_>>().join(".")),
-                    _ => None,
-                })
-                .collect();
             if !prefixes.is_empty() {
                 self.module_import_prefixes.insert(module_key, prefixes);
             }
@@ -3867,7 +3839,8 @@ impl Compiler {
 
         // Register nested module path as known
         let nested_path = self.module_path.join(".");
-        self.known_modules.insert(nested_path);
+        self.known_modules.insert(nested_path.clone());
+        self.local_modules.insert(nested_path);
 
         for inner_item in &module_def.items {
             if let Item::FnDef(fn_def) = inner_item {
@@ -4470,29 +4443,8 @@ impl Compiler {
         // This allows batch inference to set up correct function_aliases per module.
         if !self.module_path.is_empty() {
             let module_key = self.module_path.join(".");
-            // Only store function imports (not type imports)
-            let fn_imports: HashMap<String, String> = self.imports.iter()
-                .filter(|(_, v)| {
-                    // Function imports have qualified names where last segment starts lowercase
-                    v.split('.').last()
-                        .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
-                        .unwrap_or(false)
-                        // Imported constants (uppercase) must survive too, so
-                        // batch inference and type_check_fn can resolve them.
-                        || self.constants.contains_key(v.as_str())
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let (fn_imports, prefixes) = self.imports_for_inference(&module.items);
             self.module_imports.insert(module_key.clone(), fn_imports);
-            // Derive prefixes from the module's actual `use` statements:
-            // self.imports also carries auto-registered names, which would
-            // wrongly mark every sibling module as imported.
-            let prefixes: std::collections::HashSet<String> = module.items.iter()
-                .filter_map(|item| match item {
-                    Item::Use(u) => Some(u.path.iter().map(|id| id.node.as_str()).collect::<Vec<_>>().join(".")),
-                    _ => None,
-                })
-                .collect();
             if !prefixes.is_empty() {
                 self.module_import_prefixes.insert(module_key, prefixes);
             }

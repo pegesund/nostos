@@ -1,0 +1,9 @@
+pub trait Desc
+    name(self) -> String
+    loud(self) -> String = deco(self.name())
+end
+deco(s) = s ++ "!"
+pub type Bag[T] = Bag(T)
+Int: Desc
+    name(self) = "int"
+end

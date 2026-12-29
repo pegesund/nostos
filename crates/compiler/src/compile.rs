@@ -108,26 +108,35 @@ pub fn is_builtin_method_name(method_name: &str) -> bool {
 /// Clean type variable names in error messages for user display.
 /// Replaces `?47`, `?123` etc. with sequential letters `a`, `b`, `c`.
 fn clean_type_vars(s: &str) -> String {
-    let mut var_map: Vec<(String, char)> = Vec::new();
-    let mut next = b'a';
-    let mut i = 0;
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'?' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
-            let var = s[start..i].to_string();
-            if !var_map.iter().any(|(v, _)| v == &var) {
-                var_map.push((var, next as char));
-                next = std::cmp::min(next + 1, b'z');
+    // Not a name that the message has for something else already
+    let used: HashSet<&str> = s.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '?').collect();
+    let mut free_names = (0..).map(nostos_types::type_var_name).filter(|name| !used.contains(name.as_str()));
+    let mut names: HashMap<u32, String> = HashMap::new();
+    rename_type_vars(s, |id| {
+        if let Some(name) = names.get(&id) {
+            return Some(name.clone());
+        }
+        let name = free_names.next()?;
+        names.insert(id, name.clone());
+        Some(name)
+    })
+}
+
+/// Replaces the type variables (`?47`) in a message with the names that `name_of`
+/// has for them.
+fn rename_type_vars(s: &str, mut name_of: impl FnMut(u32) -> Option<String>) -> String {
+    let mut parts = s.split('?');
+    let mut result = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        match part[..digits].parse().ok().and_then(&mut name_of) {
+            Some(name) => result.push_str(&name),
+            None => {
+                result.push('?');
+                result.push_str(&part[..digits]);
             }
-        } else { i += 1; }
-    }
-    if var_map.is_empty() { return s.to_string(); }
-    let mut result = s.to_string();
-    for (var, letter) in &var_map {
-        result = result.replace(var, &letter.to_string());
+        }
+        result.push_str(&part[digits..]);
     }
     result
 }
@@ -681,6 +690,20 @@ impl CompileError {
         self
     }
 
+    /// The error with the names that the source has for its type variables.
+    fn with_type_var_names(mut self, names: &HashMap<u32, String>) -> Self {
+        let rename = |text: &mut String| *text = rename_type_vars(text, |id| names.get(&id).cloned());
+        match &mut self {
+            CompileError::TypeError { message, .. } => rename(message),
+            CompileError::ArgumentTypeMismatch { expected, found, .. } => {
+                rename(expected);
+                rename(found);
+            }
+            _ => {}
+        }
+        self
+    }
+
     /// Improve type error messages by parsing the generic message and creating
     /// contextual, user-friendly errors.
     fn improve_type_error(raw_message: &str, span: Span) -> nostos_syntax::SourceError {
@@ -1179,6 +1202,15 @@ pub struct Compiler {
     external_trait_reqs: HashMap<String, TraitInfo>,
     /// Types to their implemented traits: type_name -> [trait_name, ...]
     type_traits: HashMap<String, Vec<String>>,
+    /// The (type, trait) pairs in `type_traits` that are there only because of
+    /// impls for some type arguments: ("Box", "Show") after `Box[Int]: Show`.
+    partial_type_traits: HashSet<(String, String)>,
+    /// The names of the type parameters in the types with arguments that have impls:
+    /// "Duo[Item, Int]" -> ["Item"]
+    impl_type_params: HashMap<String, Vec<String>>,
+    /// The keys in `trait_method_ufcs_signatures` that an impl has registered,
+    /// by the (type, trait) of the impl. Impls for one type share some of them.
+    impl_signatures: HashMap<(String, String), HashSet<String>>,
     /// Local variable type tracking: variable name -> concrete Type
     local_types: HashMap<String, nostos_types::Type>,
     /// Parameter types for specialized function variants (for monomorphization)
@@ -1293,10 +1325,8 @@ pub struct Compiler {
     /// Type parameter bindings for current monomorphization: T -> Sum
     /// Used to substitute type parameters with concrete types in expressions
     current_type_bindings: HashMap<String, nostos_types::Type>,
-    /// The `outer_type_params` of the function being compiled. In the methods
-    /// of `Pack[Elem]: Desc when Elem: Desc`, the type of `self` is written
-    /// `Pack[z]`, so an annotation `y: Elem` has to mean `Z`.
-    outer_type_params: HashMap<String, String>,
+    /// The `outer_type_params` of the function being compiled.
+    outer_type_params: HashSet<String>,
     /// Loop context stack for break/continue
     loop_stack: Vec<LoopContext>,
     /// Enclosing try scopes in the CURRENT function being compiled (see TryScopeInfo).
@@ -1717,6 +1747,8 @@ pub struct TraitImplInfo {
     pub method_names: Vec<String>,  // Maps to qualified function names like "Point.Show.show"
     /// when-clause bounds: type param name -> required traits
     pub constraints: Vec<(String, Vec<String>)>,
+    /// The names of the type parameters in `type_name`
+    pub type_params: Vec<String>,
 }
 
 /// Result of classifying a ++ chain for the compile-time type heuristics.
@@ -1822,6 +1854,9 @@ impl Compiler {
             pending_trait_completeness: HashMap::new(),
             external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),
+            partial_type_traits: HashSet::new(),
+            impl_type_params: HashMap::new(),
+            impl_signatures: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
             fn_asts: HashMap::new(),
@@ -1853,7 +1888,7 @@ impl Compiler {
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
-            outer_type_params: HashMap::new(),
+            outer_type_params: HashSet::new(),
             loop_stack: Vec::new(),
             try_scopes: Vec::new(),
             block_depth: 0,
@@ -2605,6 +2640,9 @@ impl Compiler {
             pending_trait_completeness: HashMap::new(),
             external_trait_reqs: HashMap::new(),
             type_traits: HashMap::new(),
+            partial_type_traits: HashSet::new(),
+            impl_type_params: HashMap::new(),
+            impl_signatures: HashMap::new(),
             local_types: HashMap::new(),
             param_types: HashMap::new(),
             fn_asts: HashMap::new(),
@@ -2636,7 +2674,7 @@ impl Compiler {
             local_var_fn_refs: HashMap::new(),
             local_arity_overloads: HashMap::new(),
             current_type_bindings: HashMap::new(),
-            outer_type_params: HashMap::new(),
+            outer_type_params: HashSet::new(),
             loop_stack: Vec::new(),
             try_scopes: Vec::new(),
             block_depth: 0,
@@ -6844,9 +6882,12 @@ impl Compiler {
     /// Resolve a name with ambiguity checking.
     /// Returns the fully qualified name or an error if ambiguous.
     fn resolve_name_checked(&self, name: &str, _span: Span) -> Result<String, CompileError> {
-        // If the name already contains '.', it's already qualified
-        if name.contains('.') {
-            return Ok(name.to_string());
+        // A name with '.' is qualified, but `Sizes.Tall` can be of a module block here
+        if let Some((module, item)) = name.rsplit_once('.') {
+            return Ok(match self.find_local_module(module) {
+                Some(module) => format!("{}.{}", module, item),
+                None => name.to_string(),
+            });
         }
 
         // First check module-local declarations (these should NOT be shadowed by imports)
@@ -7043,19 +7084,22 @@ impl Compiler {
                 let inner_types: Vec<nostos_types::Type> = args.iter()
                     .map(|a| self.type_expr_to_type_with_params(a, type_param_vars))
                     .collect();
+                // A type of the program can have the name of a known container type
+                let resolved_name = self.resolve_user_type_name(&name.node);
                 // Use proper container wrappers for known container types
-                match name.node.as_str() {
+                match resolved_name.as_str() {
                     "List" if inner_types.len() == 1 => nostos_types::Type::List(Box::new(inner_types[0].clone())),
                     "Set" if inner_types.len() == 1 => nostos_types::Type::Set(Box::new(inner_types[0].clone())),
                     "Map" if inner_types.len() == 2 => nostos_types::Type::Map(Box::new(inner_types[0].clone()), Box::new(inner_types[1].clone())),
                     "IO" if inner_types.len() == 1 => nostos_types::Type::IO(Box::new(inner_types[0].clone())),
                     "Array" if inner_types.len() == 1 => nostos_types::Type::Array(Box::new(inner_types[0].clone())),
                     _ => nostos_types::Type::Named {
-                        name: name.node.clone(),
+                        name: resolved_name,
                         args: inner_types,
                     }
                 }
             }
+            TypeExpr::Tuple(types) if types.is_empty() => nostos_types::Type::Unit,
             TypeExpr::Tuple(types) => {
                 let inner: Vec<nostos_types::Type> = types.iter()
                     .map(|t| self.type_expr_to_type_with_params(t, type_param_vars))
@@ -7075,7 +7119,7 @@ impl Compiler {
                     required_params: None,
                 })
             }
-            TypeExpr::Unit => nostos_types::Type::Named { name: "()".to_string(), args: vec![] },
+            TypeExpr::Unit => nostos_types::Type::Unit,
             _ => {
                 // Fallback: use string-based conversion
                 self.type_name_to_type(&self.type_expr_to_string(ty))
@@ -7598,9 +7642,10 @@ impl Compiler {
         }
 
         // Type parameter (single letter, either case) is compatible with anything
-        fn is_type_param(s: &str) -> bool {
+        let is_type_param = |s: &str| {
             s.len() == 1 && s.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
-        }
+                || self.outer_type_params.contains(s)
+        };
 
         // Check if a type string contains unresolved type parameters
         // e.g., "List[a]", "(k, v)", "Map[k, v]"
@@ -8489,100 +8534,64 @@ impl Compiler {
         Ok(())
     }
 
-    /// Look up field types for a variant constructor.
-    fn get_constructor_field_types(&self, ctor_name: &str) -> Vec<String> {
-        // Sort type names for deterministic constructor lookup when multiple types
-        // have constructors with the same name
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for type_name in type_names {
-            if let Some(info) = self.types.get(type_name) {
-                // Check Record types: for `type Point = { x: Int, y: Int }`,
-                // the constructor name is the type name itself.
-                if let TypeInfoKind::Record { fields, .. } = &info.kind {
-                    if type_name == ctor_name || type_name.ends_with(&format!(".{}", ctor_name)) {
-                        return fields.iter().map(|(_, ty)| ty.clone()).collect();
-                    }
-                }
-                if let TypeInfoKind::Variant { constructors } = &info.kind {
-                    for (name, fields_info) in constructors {
-                        if name == ctor_name {
-                            return match fields_info {
-                                VariantFieldsInfo::Unit => vec![],
-                                VariantFieldsInfo::Positional(types) => types.clone(),
-                                VariantFieldsInfo::Named(fields) => fields.iter().map(|(_, ty)| ty.clone()).collect(),
-                            };
-                        }
-                    }
-                }
-            }
+    /// The type that a constructor is of. For `type Point = { x: Int, y: Int }`,
+    /// the constructor name is the type name itself.
+    fn constructor_type_info(&self, ctor_name: &str) -> Option<&TypeInfo> {
+        let record = |type_name: &str| self.types.get(type_name)
+            .filter(|info| matches!(info.kind, TypeInfoKind::Record { .. }));
+        record(ctor_name)
+            .or_else(|| self.types.get(&self.find_type_for_constructor(ctor_name)?))
+            .or_else(|| {
+                let suffix = format!(".{}", ctor_name);
+                self.types.keys()
+                    .filter(|type_name| type_name.ends_with(&suffix))
+                    .min()
+                    .and_then(|type_name| record(type_name))
+            })
+    }
+
+    /// The variant type that a constructor is of, and its number there.
+    pub(crate) fn variant_of_constructor(&self, ctor_name: &str) -> Option<(String, u16)> {
+        let local_ctor = ctor_name.rsplit('.').next().unwrap_or(ctor_name);
+        let type_name = self.find_type_for_constructor(ctor_name)?;
+        let TypeInfoKind::Variant { constructors } = &self.types[&type_name].kind else { return None };
+        let index = constructors.iter().position(|(name, _)| name == local_ctor)?;
+        Some((type_name, index as u16))
+    }
+
+    /// The fields of a constructor in the order of the type definition.
+    fn constructor_fields(&self, ctor_name: &str) -> Option<VariantFieldsInfo> {
+        let local_ctor = ctor_name.rsplit('.').next().unwrap_or(ctor_name);
+        match &self.constructor_type_info(ctor_name)?.kind {
+            TypeInfoKind::Record { fields, .. } => Some(VariantFieldsInfo::Named(fields.clone())),
+            TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors } =>
+                constructors.iter().find(|(name, _)| name == local_ctor).map(|(_, fields)| fields.clone()),
+            _ => None,
         }
-        vec![]
+    }
+
+    /// Look up field types for a constructor.
+    fn get_constructor_field_types(&self, ctor_name: &str) -> Vec<String> {
+        match self.constructor_fields(ctor_name) {
+            Some(VariantFieldsInfo::Positional(types)) => types,
+            Some(VariantFieldsInfo::Named(fields)) => fields.into_iter().map(|(_, ty)| ty).collect(),
+            Some(VariantFieldsInfo::Unit) | None => vec![],
+        }
     }
 
     /// Get the number of type parameters for the type that contains a given constructor.
     /// Returns None if the constructor's parent type is not found.
     fn get_constructor_type_param_count(&self, ctor_name: &str) -> Option<usize> {
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for type_name in type_names {
-            if let Some(info) = self.types.get(type_name) {
-                if let TypeInfoKind::Record { .. } = &info.kind {
-                    if type_name == ctor_name || type_name.ends_with(&format!(".{}", ctor_name)) {
-                        // Use type_param_names from TypeInfo (works for stdlib and user types)
-                        return Some(info.type_param_names.len());
-                    }
-                }
-                if let TypeInfoKind::Variant { constructors } = &info.kind {
-                    for (name, _) in constructors {
-                        if name == ctor_name {
-                            // Use type_param_names from TypeInfo (works for stdlib and user types)
-                            return Some(info.type_param_names.len());
-                        }
-                    }
-                }
-            }
-        }
-        None
+        self.constructor_type_info(ctor_name).map(|info| info.type_param_names.len())
     }
 
-    /// Get the field names for a variant constructor (from the original type definition).
+    /// Get the field names for a constructor.
     /// Returns an empty Vec if the constructor is not found or doesn't have named fields.
     fn get_constructor_field_names(&self, ctor_name: &str) -> Vec<String> {
-        // First, find which type contains this constructor
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for type_name in type_names {
-            if let Some(info) = self.types.get(type_name) {
-                // Check Record types: for `type Point = { x: Int, y: Int }`,
-                // the constructor name is the type name itself.
-                if let TypeInfoKind::Record { fields, .. } = &info.kind {
-                    if type_name == ctor_name || type_name.ends_with(&format!(".{}", ctor_name)) {
-                        return fields.iter().map(|(name, _)| name.clone()).collect();
-                    }
-                }
-                if let TypeInfoKind::Variant { constructors } = &info.kind {
-                    for (name, _) in constructors {
-                        if name == ctor_name {
-                            // Found the type, now get field names from type_defs
-                            if let Some(type_def) = self.type_defs.get(type_name) {
-                                if let nostos_syntax::ast::TypeBody::Variant(variants) = &type_def.body {
-                                    for v in variants {
-                                        if v.name.node == ctor_name {
-                                            if let nostos_syntax::ast::VariantFields::Named(fields) = &v.fields {
-                                                return fields.iter().map(|f| f.name.node.clone()).collect();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            return vec![];
-                        }
-                    }
-                }
-            }
+        match self.constructor_fields(ctor_name) {
+            Some(VariantFieldsInfo::Named(fields)) => fields.into_iter().map(|(name, _)| name).collect(),
+            _ => vec![],
         }
-        vec![]
     }
 
     /// Get the full name of a type expression including type parameters.
@@ -8869,27 +8878,22 @@ impl Compiler {
             .or_else(|| self.types.get(name))
     }
 
-    /// Give each type parameter with a longer name a letter of its own, which
-    /// neither a one-letter name in `names` nor a type uses.
-    fn add_type_param_letters(&self, letters: &mut HashMap<String, String>, names: &[String]) {
-        for name in names.iter().filter(|n| n.len() > 1) {
-            let free = ('A'..='Z').rev().map(|c| c.to_string()).find(|c| {
-                !letters.values().any(|l| l == c)
-                    && !names.iter().any(|n| n.eq_ignore_ascii_case(c))
-                    && self.visible_type(c).is_none()
-            });
-            if let (false, Some(letter)) = (letters.contains_key(name), free) {
-                letters.insert(name.clone(), letter);
-            }
-        }
+    /// Whether `name` is a type in the current module, and not a type parameter.
+    fn names_a_type(&self, name: &str) -> bool {
+        name.contains('.')
+            || self.is_builtin_type_name(name)
+            || self.visible_type(name).is_some()
+            || self.imports.contains_key(name)
+            || self.type_alias_targets.contains_key(name)
+            || self.type_alias_targets.contains_key(&self.qualify_name(name))
     }
 
     fn type_expr_name(&self, ty: &nostos_syntax::TypeExpr) -> String {
         match ty {
             nostos_syntax::TypeExpr::Name(ident) => {
                 let name = &ident.node;
-                if let Some(letter) = self.outer_type_params.get(name) {
-                    return letter.clone();
+                if self.outer_type_params.contains(name) {
+                    return name.clone();
                 }
                 // Skip built-in types and type params.
                 // Type params include:
@@ -9574,18 +9578,7 @@ impl Compiler {
                 // is known, so every consumer (codegen, HM, mvar init, cache)
                 // sees the correct shape.
                 let local_ctor = type_name.node.rsplit('.').next().unwrap_or(&type_name.node).to_string();
-                let mut ty_names: Vec<_> = self.types.keys().collect();
-                ty_names.sort();
-                let variant_parent = ty_names.iter().find_map(|ty| {
-                    let info = self.types.get(*ty)?;
-                    let ctors = match &info.kind {
-                        TypeInfoKind::Variant { constructors } => constructors,
-                        _ => return None,
-                    };
-                    let idx = ctors.iter().position(|(c, _)| c == &type_name.node || c == &local_ctor)?;
-                    Some(((*ty).clone(), idx as u16))
-                });
-                if let Some((parent, tag_index)) = variant_parent {
+                if let Some((parent, tag_index)) = self.variant_of_constructor(&type_name.node) {
                     Some(MvarInitValue::Variant {
                         type_name: parent,
                         constructor: local_ctor,
@@ -9645,6 +9638,14 @@ impl Compiler {
     #[allow(dead_code)]
     /// Compile a type definition.
     fn compile_type_def(&mut self, def: &TypeDef) -> Result<(), CompileError> {
+        // Its parameters hide types with the same names
+        let saved = std::mem::replace(&mut self.outer_type_params, def.type_param_names().into_iter().collect());
+        let result = self.compile_type_def_with_params_in_scope(def);
+        self.outer_type_params = saved;
+        result
+    }
+
+    fn compile_type_def_with_params_in_scope(&mut self, def: &TypeDef) -> Result<(), CompileError> {
         Self::check_duplicate_type_params(
             def.type_params.iter().map(|tp| (tp.name.node.clone(), tp.name.span)),
             &format!("type `{}`", def.name.node),
@@ -9837,7 +9838,7 @@ impl Compiler {
     }
 
     // compile_trait_def, is_builtin_derivable_trait, register_ufcs_method,
-    // is_numeric_type, is_orderable_type, parse_return_type_expr,
+    // is_numeric_type, is_orderable_type,
     // split_type_string_at_commas, pre_register_trait_impl,
     // compile_trait_impl, compile_trait_impl_inner, check_trait_impl_completeness
     // → moved to compile/traits.rs
@@ -9944,48 +9945,47 @@ impl Compiler {
     fn infer_return_type_from_method_body(
         &self,
         method: &FnDef,
-        unqualified_type_name: &str,
-        generic_self_type: &Option<String>,
+        self_type: &nostos_types::Type,
+        fresh_var: &mut impl FnMut() -> nostos_types::Type,
     ) -> Option<nostos_types::Type> {
         let clause = method.clauses.first()?;
         let tail = self.get_tail_expr(&clause.body);
-        self.infer_type_from_tail_expr(tail, unqualified_type_name, generic_self_type)
+        self.infer_type_from_tail_expr(tail, self_type, fresh_var)
     }
 
     /// Infer the return type from a tail expression by looking for constructor calls.
     fn infer_type_from_tail_expr(
         &self,
         expr: &Expr,
-        unqualified_type_name: &str,
-        generic_self_type: &Option<String>,
+        self_type: &nostos_types::Type,
+        fresh_var: &mut impl FnMut() -> nostos_types::Type,
     ) -> Option<nostos_types::Type> {
+        use nostos_types::Type;
         match expr {
             // Direct constructor call: Foo(args) or Foo { fields }
             Expr::Record(type_name, _, _) => {
-                let ctor_name = &type_name.node;
-                self.find_type_for_constructor(ctor_name)
-                    .map(|found_type_name| {
-                        // For generic types (e.g., Wrap[a]), append type params
-                        // so the return type is Named("Wrap", [Var(1)]) not Named("Wrap", [])
-                        let qualified = self.qualify_name(&found_type_name);
-                        let type_def = self.type_defs.get(&qualified)
-                            .or_else(|| self.type_defs.get(&found_type_name));
-                        if let Some(td) = type_def {
-                            if !td.type_params.is_empty() && !found_type_name.contains('[') {
-                                let vars: Vec<String> = td.type_params.iter()
-                                    .map(|p| p.name.node.to_lowercase())
-                                    .collect();
-                                let with_params = format!("{}[{}]", found_type_name, vars.join(", "));
-                                return self.type_name_to_type(&with_params);
-                            }
-                        }
-                        self.type_name_to_type(&found_type_name)
-                    })
+                let found_type_name = self.find_type_for_constructor(&type_name.node)?;
+                let ty = self.type_name_to_type(&found_type_name);
+                match (&ty, self_type) {
+                    (Type::Named { name, args }, Type::Named { name: self_name, .. }) if args.is_empty() && name == self_name => {
+                        Some(self_type.clone())
+                    }
+                    // A generic type gets an argument for each parameter
+                    (Type::Named { name, args }, _) if args.is_empty() => {
+                        let type_info = self.types.get(&self.qualify_name(&found_type_name))
+                            .or_else(|| self.types.get(&found_type_name));
+                        Some(Type::Named {
+                            name: name.clone(),
+                            args: type_info.map_or_else(Vec::new, |info| info.type_param_names.iter().map(|_| fresh_var()).collect()),
+                        })
+                    }
+                    _ => Some(ty),
+                }
             }
             // Match expression: look at the first arm's body
             Expr::Match(_, arms, _) => {
                 for arm in arms {
-                    if let Some(ty) = self.infer_type_from_tail_expr(&arm.body, unqualified_type_name, generic_self_type) {
+                    if let Some(ty) = self.infer_type_from_tail_expr(&arm.body, self_type, fresh_var) {
                         return Some(ty);
                     }
                 }
@@ -9994,23 +9994,21 @@ impl Compiler {
             // If-else: check the 'then' branch
             Expr::If(_, then_branch, else_branch, _) => {
                 let then_tail = self.get_tail_expr(then_branch);
-                if let Some(ty) = self.infer_type_from_tail_expr(then_tail, unqualified_type_name, generic_self_type) {
+                if let Some(ty) = self.infer_type_from_tail_expr(then_tail, self_type, fresh_var) {
                     return Some(ty);
                 }
                 let else_tail = self.get_tail_expr(else_branch);
-                self.infer_type_from_tail_expr(else_tail, unqualified_type_name, generic_self_type)
+                self.infer_type_from_tail_expr(else_tail, self_type, fresh_var)
             }
             // Variable "self" → return type is the implementing type
             Expr::Var(ident) if ident.node == "self" => {
-                let type_str = generic_self_type.as_deref()
-                    .unwrap_or(unqualified_type_name);
-                Some(self.type_name_to_type(type_str))
+                Some(self_type.clone())
             }
             // Block: check the tail expression of the block
             Expr::Block(stmts, _) => {
                 if let Some(last) = stmts.last() {
                     if let nostos_syntax::Stmt::Expr(e) = last {
-                        return self.infer_type_from_tail_expr(e, unqualified_type_name, generic_self_type);
+                        return self.infer_type_from_tail_expr(e, self_type, fresh_var);
                     }
                 }
                 None
@@ -10306,9 +10304,7 @@ impl Compiler {
                     && !self.imports.get(cand_type.as_str())
                         .map(|q| self.types.contains_key(q))
                         .unwrap_or(false)
-                    || self.fn_asts.get(candidate).is_some_and(|def| {
-                        def.type_params.iter().any(|p| p.name.node == *cand_type)
-                    });
+                    || self.fn_asts.get(candidate).is_some_and(|def| def.type_param_names().any(|p| p == cand_type));
 
                 if *cand_type == "_" || is_type_param {
                     // Wildcard or type parameter accepts anything
@@ -10475,7 +10471,7 @@ impl Compiler {
             return None;
         }
         let type_params: Vec<Type> = self.fn_asts.get(function)
-            .map(|def| def.type_params.iter().map(|p| self.type_name_to_type(&p.name.node)).collect())
+            .map(|def| def.type_param_names().map(|p| self.type_name_to_type(p)).collect())
             .unwrap_or_default();
         let mut generic = false;
         let depth = fit(
@@ -10495,23 +10491,38 @@ impl Compiler {
         // Extract the module prefix if any
         let module_prefix = constructor.rsplit_once('.').map(|(prefix, _)| prefix);
 
-        for (type_name, info) in &self.types {
-            if let TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors } = &info.kind {
-                for (ctor_name, _) in constructors {
-                    if ctor_name == local_ctor {
-                        // If the constructor was module-qualified, prefer matching module
-                        if let Some(prefix) = module_prefix {
-                            if type_name.starts_with(prefix) {
-                                return Some(type_name.clone());
-                            }
-                        }
-                        // Return the type name (could be qualified like "Trees.Tree")
-                        return Some(type_name.clone());
-                    }
-                }
-            }
-        }
-        None
+        // Several types can have a constructor of this name
+        let current_module = self.module_path.join(".");
+        let is_imported = |module: &str| self.imports.get(constructor)
+            .and_then(|full| full.rsplit_once('.'))
+            .is_some_and(|(source, _)| source == module);
+        // Not from `imports`, where an editor has the types of all modules
+        let has_use_of = |module: &str| ["", &current_module].iter()
+            .filter_map(|user| self.module_import_prefixes.get(*user))
+            .any(|used| used.contains(module));
+        self.types.iter()
+            .filter(|(_, info)| matches!(&info.kind,
+                TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors }
+                    if constructors.iter().any(|(name, _)| name == local_ctor)))
+            .map(|(type_name, _)| type_name)
+            .min_by_key(|type_name| {
+                let module = type_name.rsplit_once('.').map_or("", |(module, _)| module);
+                let rank = if module_prefix == Some(module) {
+                    0
+                } else if module == current_module {
+                    1
+                } else if is_imported(module) {
+                    2
+                } else if has_use_of(module) {
+                    3
+                } else if !module.starts_with("stdlib.") {
+                    4
+                } else {
+                    5
+                };
+                (rank, type_name.as_str())
+            })
+            .cloned()
     }
 
     /// Count parameters in a signature, handling nested brackets correctly.
@@ -11336,12 +11347,18 @@ impl Compiler {
         false
     }
 
+    /// Whether the function being compiled, or the impl or function around it,
+    /// declares a type parameter with this name.
+    fn is_declared_type_param(&self, name: &str) -> bool {
+        self.current_fn_type_params.iter().any(|tp| tp.name.node == name) || self.outer_type_params.contains(name)
+    }
+
     /// Check if a type name is a type parameter in the current function.
     fn is_current_type_param(&self, type_name: &str) -> bool {
         // Strip the " (type parameter)" suffix if present (added by expr_type_name for error messages)
         let type_name_clean = type_name.strip_suffix(" (type parameter)").unwrap_or(type_name);
         // Check if it's an explicit type param of the current function
-        if self.current_fn_type_params.iter().any(|tp| tp.name.node == type_name_clean) {
+        if self.is_declared_type_param(type_name_clean) {
             return true;
         }
         // Also check for single letters (upper or lowercase) that aren't known types.
@@ -11677,8 +11694,23 @@ impl Compiler {
         Vec::new()
     }
 
-    fn type_implements_trait(&self, _type_name: &str, trait_name: &str) -> bool {
-        self.find_implemented_trait(_type_name, trait_name).is_some()
+    /// A trait that the compiler knows itself, also when the program declares it again.
+    pub(crate) fn is_builtin_trait(trait_name: &str) -> bool {
+        matches!(trait_name.rsplit('.').next(), Some("Eq" | "Ord" | "Num" | "Show" | "Hash" | "Copy" | "Concat"))
+            || trait_name.starts_with("HasMethod(")
+    }
+
+    fn type_implements_trait(&self, type_name: &str, trait_name: &str) -> bool {
+        let Some(found) = self.find_implemented_trait(type_name, trait_name) else { return false };
+        if !type_name.contains('[') || !self.is_type_concrete(type_name) || Self::is_builtin_trait(&found) {
+            return true;
+        }
+        // The impl can be for other type arguments, or have bounds for them.
+        let ty = self.type_name_to_type(type_name);
+        match &self.cached_hm_base_env {
+            Some(env) => env.implements(&ty, &found),
+            None => self.build_hm_base_env().implements(&ty, &found),
+        }
     }
 
     /// Check if a type implements a trait, considering supertrait relationships.
@@ -12157,7 +12189,7 @@ impl Compiler {
             // outer[U](y: U) = inner(y) binds inner's T to the abstract "U".
             // The bound is enforced when outer is monomorphized with a concrete
             // type and inner's check runs against it.
-            if self.current_fn_type_params.iter().any(|tp| &tp.name.node == concrete_type) {
+            if self.is_declared_type_param(concrete_type) {
                 continue;
             }
 
@@ -13800,10 +13832,17 @@ return Err(CompileError::UnresolvedTraitMethod { method, span });
                     let prefix = format!("{}/", resolved);
 
                     // When there are multiple overloads, use HM-inferred type to select the right one
+                    // The names "label/Crate" can also be aliases for dispatch at
+                    // runtime, where the type arguments are not known. With the
+                    // type known here, the impl is found below.
+                    let is_method_of_known_type = !self.fn_asts_by_base.contains_key(&resolved)
+                        && self.is_known_trait_method(name)
+                        && matches!(self.inferred_expr_types.get(&ident.span), Some(nostos_types::Type::Function(ft))
+                            if ft.params.first().is_some_and(|receiver| receiver.is_concrete()));
                     let func_key = {
                         // Collect all matching overload keys
                         let matching_keys: Vec<String> = self.functions.keys()
-                            .filter(|k| k.starts_with(&prefix))
+                            .filter(|k| k.starts_with(&prefix) && !is_method_of_known_type)
                             .cloned()
                             .collect();
 
@@ -14246,6 +14285,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                                 .map(|t| Some(t.display()))
                                                 .collect();
                                             let mut call_name = self.resolve_function_call(&trait_fn, &arg_types)
+                                                .or_else(|| self.find_generic_impl_method(&trait_fn, ft.params.len()))
                                                 .unwrap_or(trait_fn);
                                             // Cross-module the overload resolution can miss
                                             // (module-qualified arg types vs unqualified
@@ -17740,7 +17780,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     }
                                 })
                                 .map(|k| (*k).clone());
-                            if let Some(found) = any_arity_match {
+                            if let Some(found) = self.find_generic_impl_method(&qualified_method, arity).or(any_arity_match) {
                                 found
                             } else {
                                 // Last resort: all wildcards
@@ -17749,134 +17789,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                             }
                         };
 
-                        // A generic impl's method is a polymorphic stub: calling
-                        // it directly would hit empty bytecode. With a concrete
-                        // receiver, compile the monomorphized variant instead.
-                        // polymorphic_fns is populated lazily when the stub's own
-                        // compile fails, so a FORWARD reference (fb calling fc
-                        // before fc compiled) must also look at the target's AST:
-                        // a bounded generic impl method (type params) is a stub
-                        // in its generic form regardless of compile order.
-                        let call_name = if self.polymorphic_fns.contains(&qualified_method)
-                            || self.polymorphic_fns.contains(&call_name)
-                            || self.fn_asts.get(&call_name)
-                                .is_some_and(|fd| !fd.type_params.is_empty())
-                        {
-                            let mono_args: Vec<String> = arg_types.iter()
-                                .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
-                                .collect();
-                            // Named args are positional in arg_types (receiver
-                            // first, then call order): reorder them to the
-                            // overload's parameter positions, with "_" for
-                            // defaulted params, so the monomorphized variant is
-                            // not inferred with a named arg's type in the wrong
-                            // parameter slot. The SAME padding is needed when
-                            // defaults leave the call shorter than the parameter
-                            // list even with no named args (w.pretty() on a
-                            // 2-param impl method): a mono_args of the caller's
-                            // arity monomorphizes nothing and the polymorphic
-                            // stub is called at runtime (empty bytecode panic).
-                            let mono_key_probe = if self.fn_asts.contains_key(&qualified_method) {
-                                qualified_method.as_str()
-                            } else {
-                                call_name.as_str()
-                            };
-                            let pnames_for_mono = self.get_param_names_for_key(mono_key_probe);
-                            let needs_placement = !named_names_method.is_empty()
-                                || (!pnames_for_mono.is_empty() && mono_args.len() < pnames_for_mono.len());
-                            let mono_args: Vec<String> = if needs_placement {
-                                let pnames = pnames_for_mono;
-                                if pnames.is_empty() {
-                                    mono_args
-                                } else {
-                                    let mut placed: Vec<Option<String>> = vec![None; pnames.len()];
-                                    if let Some(recv) = mono_args.first() {
-                                        placed[0] = Some(recv.clone());
-                                    }
-                                    let mut pos_idx = 1usize;
-                                    for (arg, ty) in args.iter().zip(mono_args.iter().skip(1)) {
-                                        match arg {
-                                            CallArg::Named(n, _) => {
-                                                if let Some(pi) = pnames.iter().position(|p| p == &n.node) {
-                                                    if pi < placed.len() { placed[pi] = Some(ty.clone()); }
-                                                }
-                                            }
-                                            _ => {
-                                                while pos_idx < placed.len() && placed[pos_idx].is_some() { pos_idx += 1; }
-                                                if pos_idx < placed.len() { placed[pos_idx] = Some(ty.clone()); pos_idx += 1; }
-                                            }
-                                        }
-                                    }
-                                    placed.into_iter().map(|o| o.unwrap_or_else(|| "_".to_string())).collect()
-                                }
-                            } else {
-                                mono_args
-                            };
-                            let poly_key = if self.fn_asts.contains_key(&qualified_method) {
-                                Some(qualified_method.clone())
-                            } else if self.fn_asts.contains_key(&call_name) {
-                                Some(call_name.clone())
-                            } else {
-                                None
-                            };
-                            match poly_key {
-                                Some(key) if mono_args.iter().any(|t| self.is_type_concrete(t)) => {
-                                    // Check the impl's when-bounds against the
-                                    // concrete type args HERE, so an unsatisfied
-                                    // bound is reported at the call site instead
-                                    // of as an unresolved method inside the impl.
-                                    if let Some(fd) = self.fn_asts.get(&key) {
-                                        if !fd.type_params.is_empty() {
-                                            let tps = fd.type_params.clone();
-                                            self.check_trait_bounds(&key, &tps, &arg_types, method.span)?;
-                                        }
-                                    }
-                                    let param_names_mono: Vec<String> = self.fn_asts.get(&key)
-                                        .map(|fd| fd.clauses[0].params.iter()
-                                            .filter_map(|p| self.pattern_binding_name(&p.pattern))
-                                            .collect())
-                                        .unwrap_or_default();
-                                    match self.compile_monomorphized_variant(&key, &mono_args, &param_names_mono) {
-                                        Ok(mangled) => mangled,
-                                        Err(e) => {
-                                            // Propagate (defer) only when the
-                                            // ENCLOSING function can itself be
-                                            // monomorphized later; a concrete
-                                            // caller (main) keeps the direct
-                                            // call and the runtime
-                                            // recompile-on-use machinery
-                                            // resolves it (the editor engine
-                                            // compiles without stdlib fn
-                                            // bodies, so its monos can fail
-                                            // here spuriously).
-                                            if !Self::is_mono_deferrable_error(&e) || self.enclosing_can_defer_trait_method() {
-                                                return Err(e);
-                                            }
-                                            call_name
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    // No concrete type args: a CallDirect to the
-                                    // polymorphic stub would panic with empty
-                                    // bytecode at runtime (a bounded generic
-                                    // impl calling another bounded impl's
-                                    // method on self). Defer when the enclosing
-                                    // function can be monomorphized later, so
-                                    // this call is re-dispatched with concrete
-                                    // types at that point.
-                                    if self.enclosing_can_defer_trait_method() {
-return Err(CompileError::UnresolvedTraitMethod {
-                                            method: method.node.clone(),
-                                            span: method.span,
-                                        });
-                                    }
-                                    call_name
-                                }
-                            }
-                        } else {
-                            call_name
-                        };
+                        // A generic impl's method is a polymorphic stub, see
+                        // specialize_impl_method.
+                        let call_name = self.specialize_impl_method(&qualified_method, call_name, &arg_types, args, method)?;
 
                         // Compile arguments, filling in defaults for missing parameters.
                         // Handle named arguments by reordering to match parameter positions.
@@ -18918,8 +18833,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                         // Check if receiver is a type parameter (e.g., "T" from current function
                         // or enclosing function's type params). This happens when a trait method
                         // is called on a type-parameterized lambda argument.
-                        let is_type_param = !is_polymorphic && self.current_fn_type_params.iter()
-                            .any(|tp| tp.name.node == receiver_type);
+                        let is_type_param = !is_polymorphic && self.is_declared_type_param(&receiver_type);
 
                         // Also check current_type_bindings keys (type params being substituted)
                         let is_type_param = is_type_param || (!is_polymorphic && self.current_type_bindings.contains_key(&receiver_type));
@@ -19091,7 +19005,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                         nostos_types::Type::Named { name, args } if args.is_empty() => {
                                             name.starts_with('?')
                                                 || (name.len() == 1 && name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
-                                                || self.current_fn_type_params.iter().any(|tp| &tp.name.node == name)
+                                                || self.is_declared_type_param(name)
                                         }
                                         _ => false,
                                     };
@@ -19524,14 +19438,29 @@ return Err(CompileError::UnresolvedTraitMethod {
         Ok(dst)
     }
 
+    /// A new register with the value of `reg`.
+    fn copy_register(&mut self, reg: Reg) -> Reg {
+        let copy = self.alloc_reg();
+        self.chunk.emit(Instruction::Move(copy, reg), 0);
+        copy
+    }
+
     /// Compile a for loop.
     fn compile_for(&mut self, var: &Ident, start: &Expr, end: &Expr, body: &Expr) -> Result<Reg, CompileError> {
         let dst = self.alloc_reg();
         self.chunk.emit(Instruction::LoadUnit(dst), 0);
 
         // Compile start and end values
-        let counter_reg = self.compile_expr_tail(start, false)?;
-        let end_reg = self.compile_expr_tail(end, false)?;
+        // For a local variable, compile_expr_tail gives the register of the variable
+        // itself. The loop changes its counter, and the body can change a `var`.
+        let mut counter_reg = self.compile_expr_tail(start, false)?;
+        if self.locals.values().any(|local| local.reg == counter_reg) {
+            counter_reg = self.copy_register(counter_reg);
+        }
+        let mut end_reg = self.compile_expr_tail(end, false)?;
+        if self.locals.values().any(|local| local.reg == end_reg && local.mutable) {
+            end_reg = self.copy_register(end_reg);
+        }
 
         // Bind loop variable to counter register (for loop counter is always int)
         let saved_var = self.locals.get(&var.node).cloned();
@@ -22867,6 +22796,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 .map(|arg| self.expr_type_info(Self::call_arg_expr(arg)).display_name())
                                 .collect();
                             let call_name = self.resolve_function_call(&trait_fn_base, &trait_arg_types)
+                                .or_else(|| self.find_generic_impl_method(&trait_fn_base, args.len()))
                                 .unwrap_or_else(|| {
                                     self.find_function_by_arity(&trait_fn_base, args.len())
                                         .unwrap_or_else(|| {
@@ -22903,6 +22833,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     }
                                 }
                             }
+                            let method = Spanned::new(qualified_name.clone(), func.span());
+                            let call_name = self.specialize_impl_method(&trait_fn_base, call_name, &trait_arg_types, &args[1..], &method)?;
                             let dst = self.alloc_reg();
                             if let Some(&func_idx) = self.function_indices.get(&call_name) {
                                 if is_tail {
@@ -23447,11 +23379,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                 }
 
                 // Otherwise check if it's a variant constructor (different from type name)
-                // Sort type names alphabetically for deterministic lookup
-                let mut type_names: Vec<_> = self.types.keys().collect();
-                type_names.sort();
-                for ty_name in type_names {
-                    if let Some(info) = self.types.get(ty_name) {
+                if let Some(ty_name) = self.find_type_for_constructor(name) {
+                    if let Some(info) = self.types.get(&ty_name) {
                         if let TypeInfoKind::Variant { constructors } = &info.kind {
                             if let Some((_, ctor_fields)) = constructors.iter().find(|(ctor_name, _)| ctor_name == name) {
                                 // Check if the constructor has type parameter fields
@@ -24319,18 +24248,7 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         };
 
-        // Extract the module path from the base_name (e.g., "json.jsonParse" -> ["json"])
-        // This is needed to compile the function in its original module context
-        let original_module_path: Vec<String> = if base_name.contains('.') {
-            let parts: Vec<&str> = base_name.rsplitn(2, '.').collect();
-            if parts.len() == 2 {
-                parts[1].split('.').map(|s| s.to_string()).collect()
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
+        let original_module_path = self.module_path_of_function(base_name);
 
         // Create a new FnDef with the mangled name (use local name, not fully qualified)
         // Clear type_params so the specialized version is not treated as polymorphic
@@ -24340,19 +24258,16 @@ return Err(CompileError::UnresolvedTraitMethod {
         // IMPORTANT: use the module prefix to strip (not rsplitn('.')) because the type suffix
         // may contain dots (e.g., "stdlib.db.toRecord$types.PgRow" — the last dot is in the type!)
         let name_without_sig = mangled_name.split('/').next().unwrap_or(&mangled_name);
-        let local_name = if !original_module_path.is_empty() {
-            let module_prefix = format!("{}.", original_module_path.join("."));
-            name_without_sig.strip_prefix(&module_prefix)
-                .unwrap_or(name_without_sig)
-                .to_string()
-        } else if name_without_sig.contains('.') {
-            name_without_sig.rsplitn(2, '.').next().unwrap_or(name_without_sig).to_string()
+        let module_prefix = if original_module_path.is_empty() {
+            String::new()
         } else {
-            name_without_sig.to_string()
+            format!("{}.", original_module_path.join("."))
         };
-        specialized_def.name = Spanned::new(local_name, fn_def.name.span);
-        let type_param_names: Vec<String> = fn_def.type_params.iter().map(|p| p.name.node.clone()).collect();
-        self.add_type_param_letters(&mut specialized_def.outer_type_params, &type_param_names);
+        let local_name = name_without_sig.strip_prefix(&module_prefix);
+        specialized_def.name = Spanned::new(local_name.unwrap_or(name_without_sig).to_string(), fn_def.name.span);
+        // The method of an impl for a type of another module has that module's name
+        let has_foreign_name = local_name.is_none();
+        specialized_def.outer_type_params = fn_def.type_param_names().cloned().collect();
         specialized_def.type_params.clear(); // No longer polymorphic
 
         // Build type param substitution map by recursively matching parameter annotations
@@ -24560,6 +24475,7 @@ return Err(CompileError::UnresolvedTraitMethod {
         if arg_type_names.iter().any(|t| t == "_") {
             self.force_runtime_trait_dispatch = true;
         }
+        self.fn_name_already_qualified = has_foreign_name;
         let compile_result = self.compile_fn_def(&specialized_def);
         self.force_runtime_trait_dispatch = saved_force_unknown;
         if let Err(e) = compile_result {
@@ -24661,6 +24577,136 @@ return Err(CompileError::UnresolvedTraitMethod {
         Ok(mangled_name)
     }
 
+    /// The method of the generic impl for a type, when the type arguments of the
+    /// receiver are unknown (`Empty.show()`). An impl for some type arguments
+    /// only (`Box[Int]: Show`) may not be for this receiver.
+    fn find_generic_impl_method(&self, base_name: &str, arity: usize) -> Option<String> {
+        self.functions_by_base.get(base_name)?.iter()
+            .filter(|key| key.split_once('/').is_some_and(|(_, sig)| {
+                let params = Self::split_signature_types(sig);
+                params.len() == arity && params.first().is_some_and(|receiver| !self.is_type_concrete(receiver))
+            }))
+            .min()
+            .cloned()
+    }
+
+    /// The function to call for a method of an impl, chosen as `call_name`. A
+    /// generic impl's method is a polymorphic stub in its generic form, and a
+    /// direct call would hit empty bytecode. With a concrete receiver this is
+    /// the monomorphized variant instead. `arg_types` has the receiver first,
+    /// `args` holds only the other arguments.
+    ///
+    /// polymorphic_fns is populated lazily when the stub's own compile fails,
+    /// so a FORWARD reference (fb calling fc before fc compiled) must also look
+    /// at the target's AST. A bounded generic impl method (type params) is a
+    /// stub in its generic form regardless of compile order.
+    fn specialize_impl_method(
+        &mut self,
+        qualified_method: &str,
+        call_name: String,
+        arg_types: &[Option<String>],
+        args: &[CallArg],
+        method: &Ident,
+    ) -> Result<String, CompileError> {
+        // Inference checks the receiver's type for the methods that an impl
+        // writes, but it has no signatures for the ones from the trait.
+        if let Some(receiver) = arg_types.first().and_then(|t| t.as_deref()).filter(|t| t.contains('[')) {
+            let implemented = self.trait_defs.keys()
+                .find(|name| qualified_method.ends_with(&format!(".{}.{}", name, method.node)));
+            if let Some(trait_name) = implemented.filter(|name| !self.type_implements_trait(receiver, name)) {
+                return Err(CompileError::TraitBoundNotSatisfied {
+                    type_name: receiver.to_string(),
+                    trait_name: trait_name.clone(),
+                    span: method.span,
+                });
+            }
+        }
+        let is_stub = self.polymorphic_fns.contains(qualified_method)
+            || self.polymorphic_fns.contains(&call_name)
+            || self.fn_asts.get(&call_name).is_some_and(|fd| !fd.type_params.is_empty());
+        if !is_stub {
+            return Ok(call_name);
+        }
+        let poly_key = if self.fn_asts.contains_key(qualified_method) {
+            qualified_method.to_string()
+        } else {
+            call_name.clone()
+        };
+        let mut mono_args: Vec<String> = arg_types.iter()
+            .map(|t| t.clone().unwrap_or_else(|| "_".to_string()))
+            .collect();
+        // Named args are positional in arg_types (receiver first, then call
+        // order): move them to the overload's parameter positions, with "_"
+        // for defaulted params, so the variant is not inferred with a named
+        // arg's type in the wrong parameter slot. The same padding is needed
+        // when defaults leave the call shorter than the parameter list
+        // (w.pretty() on a 2-param impl method): with the caller's arity
+        // nothing is monomorphized and the stub is called at runtime.
+        let param_names = self.get_param_names_for_key(&poly_key);
+        let has_named = args.iter().any(|a| matches!(a, CallArg::Named(_, _)));
+        if !param_names.is_empty() && (has_named || mono_args.len() < param_names.len()) {
+            let mut placed: Vec<Option<String>> = vec![None; param_names.len()];
+            placed[0] = mono_args.first().cloned();
+            for (arg, ty) in args.iter().zip(&mono_args[1..]) {
+                let slot = match arg {
+                    CallArg::Named(name, _) => param_names.iter().position(|p| *p == name.node),
+                    CallArg::Positional(_) => placed.iter().position(|p| p.is_none()),
+                };
+                if let Some(slot) = slot {
+                    placed[slot] = Some(ty.clone());
+                }
+            }
+            mono_args = placed.into_iter().map(|t| t.unwrap_or_else(|| "_".to_string())).collect();
+        }
+
+        match self.fn_asts.get(&poly_key).map(|fn_def| fn_def.type_params.clone()) {
+            Some(type_params) if mono_args.iter().any(|t| self.is_type_concrete(t)) => {
+                // Check the impl's when-bounds against the concrete type args
+                // HERE, so an unsatisfied bound is reported at the call site
+                // instead of as an unresolved method inside the impl.
+                if !type_params.is_empty() {
+                    self.check_trait_bounds(&poly_key, &type_params, arg_types, method.span)?;
+                }
+                match self.compile_monomorphized_variant(&poly_key, &mono_args, &param_names) {
+                    Ok(mangled) => return Ok(mangled),
+                    // Propagate (defer) only when the ENCLOSING function can
+                    // itself be monomorphized later. The editor engine compiles
+                    // without stdlib fn bodies, so its monos can fail here
+                    // spuriously in a concrete caller (main).
+                    Err(e) if !Self::is_mono_deferrable_error(&e) || self.enclosing_can_defer_trait_method() => {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+            }
+            // No concrete type args (a bounded generic impl calling another
+            // bounded impl's method on self). Defer when the enclosing function
+            // can be monomorphized later, so this call is re-dispatched with
+            // concrete types at that point.
+            _ if self.enclosing_can_defer_trait_method() => {
+                return Err(CompileError::UnresolvedTraitMethod {
+                    method: method.node.clone(),
+                    span: method.span,
+                });
+            }
+            _ => {}
+        }
+        // The type arguments are never known here, as for a constructor without
+        // fields (`Empty.desc()`): find the methods they need at runtime.
+        Ok(self.dynamic_variant_for_polymorphic_fn(&call_name).unwrap_or(call_name))
+    }
+
+    /// The module that a function is compiled in. The name does not tell for an
+    /// impl's method, which also has the names of the type and the trait.
+    fn module_path_of_function(&self, name: &str) -> Vec<String> {
+        let base = name.split('/').next().unwrap_or(name);
+        let module = match self.functions.get(name) {
+            Some(function) => function.module.as_deref(),
+            None => base.rsplit_once('.').map(|(module, _)| module),
+        };
+        module.map_or_else(Vec::new, |m| m.split('.').map(str::to_string).collect())
+    }
+
     /// Compile a monomorphized variant of a polymorphic function using explicit type arguments.
     /// Used for functions like `getTypeName[Int]()` where type is specified explicitly.
     fn compile_monomorphized_variant_with_type_args(
@@ -24706,17 +24752,7 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         };
 
-        // Extract the module path from the base_name
-        let original_module_path: Vec<String> = if base_name.contains('.') {
-            let parts: Vec<&str> = base_name.rsplitn(2, '.').collect();
-            if parts.len() == 2 {
-                parts[1].split('.').map(|s| s.to_string()).collect()
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
+        let original_module_path = self.module_path_of_function(base_name);
 
         // Create specialized definition
         // IMPORTANT: use the module prefix to strip the local name (not rsplitn('.')) because
@@ -24735,8 +24771,7 @@ return Err(CompileError::UnresolvedTraitMethod {
             name_without_sig.to_string()
         };
         specialized_def.name = Spanned::new(local_name, fn_def.name.span);
-        let type_param_names: Vec<String> = fn_def.type_params.iter().map(|p| p.name.node.clone()).collect();
-        self.add_type_param_letters(&mut specialized_def.outer_type_params, &type_param_names);
+        specialized_def.outer_type_params = fn_def.type_param_names().cloned().collect();
         specialized_def.type_params.clear(); // No longer polymorphic
 
         // Build type param substitution map from declared type params and explicit type args
@@ -27145,8 +27180,9 @@ return Err(CompileError::UnresolvedTraitMethod {
         if self.current_fn_type_params.iter().any(|p| p.name.node == t) {
             return false;
         }
-        // Single uppercase letters that aren't known types are type parameters
-        if t.len() == 1 && t.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+        // Single letters that aren't known types are type parameters
+        // (lowercase in the signature of a function: "Box.label/Box[t]")
+        if t.len() == 1 && t.chars().all(|c| c.is_alphabetic()) {
             return false;
         }
         // Check tuple types like (Int, Int) or (T, T)
@@ -27708,7 +27744,7 @@ return Err(CompileError::UnresolvedTraitMethod {
                     required_params: None,
                 })
             }
-            TypeExpr::Unit => nostos_types::Type::Named { name: "()".to_string(), args: vec![] },
+            TypeExpr::Unit => nostos_types::Type::Unit,
             _ => env.fresh_var(),
         }
     }
@@ -27845,6 +27881,26 @@ return Err(CompileError::UnresolvedTraitMethod {
         result
     }
 
+    /// The full name of the `module X ... end` that `path` means here. It is in the
+    /// current module or in a module around it, and the innermost one counts.
+    fn find_local_module(&self, path: &str) -> Option<String> {
+        (1..=self.module_path.len()).rev()
+            .map(|depth| format!("{}.{}", self.module_path[..depth].join("."), path))
+            .find(|candidate| self.local_modules.contains(candidate))
+    }
+
+    /// The full name of the module `name`. A name that functions start with (their
+    /// type) counts too, or one where `also` says so.
+    fn find_module(&self, name: &str, also: impl Fn(&str) -> bool) -> Option<String> {
+        self.find_local_module(name).or_else(|| {
+            let prefix = format!("{}.", name);
+            let is_known = self.known_modules.contains(name)
+                || self.function_prefixes.contains(&prefix)
+                || also(&prefix);
+            is_known.then(|| name.to_string())
+        })
+    }
+
     /// Extract a module path from an expression.
     /// Returns Some("module") or Some("outer.inner") if the expression is a module reference.
     /// Also returns Type.Trait prefixes for explicit trait method calls.
@@ -27854,53 +27910,18 @@ return Err(CompileError::UnresolvedTraitMethod {
                 // If the identifier is a local variable (parameter, let-binding, etc.),
                 // it is NOT a module reference, regardless of module names.
                 // Local variables shadow module names in UFCS dispatch.
-                if self.locals.contains_key(&ident.node) {
+                // So do the top-level bindings of the module.
+                if self.locals.contains_key(&ident.node)
+                    || self.top_level_bindings.contains_key(&self.qualify_name(&ident.node))
+                {
                     return None;
                 }
-                // Check if the identifier is a known module OR if there are functions/mvars with this prefix
-                // Use O(1) function_prefixes index instead of O(n) iteration
-                let prefix = format!("{}.", ident.node);
-                if self.known_modules.contains(&ident.node)
-                    || self.function_prefixes.contains(&prefix)
-                    || self.mvars.keys().any(|k| k.starts_with(&prefix)) {
-                    Some(ident.node.clone())
-                } else {
-                    // Also check if this is a sub-module relative to current module path
-                    // e.g., inside module Outer, "Inner" should resolve to "Outer.Inner"
-                    if !self.module_path.is_empty() {
-                        let qualified = format!("{}.{}", self.module_path.join("."), ident.node);
-                        let qprefix = format!("{}.", qualified);
-                        if self.known_modules.contains(&qualified)
-                            || self.function_prefixes.contains(&qprefix)
-                            || self.mvars.keys().any(|k| k.starts_with(&qprefix)) {
-                            return Some(qualified);
-                        }
-                    }
-                    None
-                }
+                self.find_module(&ident.node, |prefix| self.mvars.keys().any(|k| k.starts_with(prefix)))
             }
             // Handle empty Record expressions as module references (e.g., Math in Math.add)
             // or type references (e.g., Box in Box.Doubler.doubler)
             // The parser parses uppercase identifiers like `Math` as Record constructors
-            Expr::Record(type_name, fields, _) if fields.is_empty() => {
-                // Check if it's a known module OR if there are functions with this prefix
-                let prefix = format!("{}.", type_name.node);
-                if self.known_modules.contains(&type_name.node)
-                    || self.function_prefixes.contains(&prefix) {
-                    Some(type_name.node.clone())
-                } else {
-                    // Also check if this is a sub-module relative to current module path
-                    if !self.module_path.is_empty() {
-                        let qualified = format!("{}.{}", self.module_path.join("."), type_name.node);
-                        let qprefix = format!("{}.", qualified);
-                        if self.known_modules.contains(&qualified)
-                            || self.function_prefixes.contains(&qprefix) {
-                            return Some(qualified);
-                        }
-                    }
-                    None
-                }
-            }
+            Expr::Record(type_name, fields, _) if fields.is_empty() => self.find_module(&type_name.node, |_| false),
             Expr::FieldAccess(target, field, _) => {
                 // Check if we're building a nested module path like outer.inner
                 // or Type.Trait prefix like Box.Doubler
@@ -30311,43 +30332,19 @@ scope_depth: self.block_depth,
 
         // Check if this is a variant constructor (not a record type)
         // If type_name matches a variant constructor, emit MakeVariant instead of MakeRecord
-        let mut is_variant_ctor = false;
-        let mut is_reactive_variant = false;
-        let mut parent_type_name: Option<String> = None;
+        let parent_type = match self.types.get(type_name).map(|info| &info.kind) {
+            Some(TypeInfoKind::Record { .. } | TypeInfoKind::Reactive { .. }) => None,
+            _ => self.find_type_for_constructor(type_name),
+        };
 
         // Get the local part of type_name (e.g., "Object" from "stdlib.json.Object")
         let local_type_name = type_name.rsplit('.').next().unwrap_or(type_name);
 
-        // Sort type names alphabetically for deterministic constructor lookup
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for ty_name in type_names {
-            if let Some(info) = self.types.get(ty_name) {
-                // Check both regular variants and reactive variants
-                let constructors = match &info.kind {
-                    TypeInfoKind::Variant { constructors } => Some((constructors, false)),
-                    TypeInfoKind::ReactiveVariant { constructors } => Some((constructors, true)),
-                    _ => None,
-                };
-                if let Some((ctors, reactive)) = constructors {
-                    // Check if type_name (qualified or local) matches any constructor (stored as local name)
-                    if ctors.iter().any(|(ctor_name, _)| {
-                        ctor_name == type_name || ctor_name == local_type_name
-                    }) {
-                        is_variant_ctor = true;
-                        is_reactive_variant = reactive;
-                        parent_type_name = Some(ty_name.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        if is_variant_ctor {
+        if let Some(parent_type) = parent_type {
             // If we have named fields, reorder them to match definition order
             if has_named_fields {
                 let ctor_name = local_type_name;
-                let def_field_names = self.get_constructor_field_names(ctor_name);
+                let def_field_names = self.get_constructor_field_names(type_name);
                 if !def_field_names.is_empty() {
                     // Check for unknown fields (provided but not in definition)
                     for provided_name in named_fields_map.keys() {
@@ -30376,13 +30373,13 @@ scope_depth: self.block_depth,
                     }
                 }
             }
-            let parent_type = parent_type_name.unwrap();
-
             // Check type visibility for variant constructors
             self.check_type_visibility(&parent_type, Span::default())?;
 
             // Use local constructor name (without module path) for better user experience
             let local_ctor = type_name.rsplit('.').next().unwrap_or(type_name);
+            let is_reactive_variant = self.types.get(&parent_type)
+                .is_some_and(|info| matches!(info.kind, TypeInfoKind::ReactiveVariant { .. }));
             if is_reactive_variant {
                 let type_idx = self.chunk.add_constant(Value::String(Arc::new(parent_type)));
                 let ctor_idx = self.chunk.add_constant(Value::String(Arc::new(local_ctor.to_string())));
@@ -30410,7 +30407,7 @@ scope_depth: self.block_depth,
         } else {
             // If we have named fields for a record, reorder them to match definition order
             if has_named_fields {
-                let def_field_names = self.get_constructor_field_names(local_type_name);
+                let def_field_names = self.get_constructor_field_names(type_name);
                 if !def_field_names.is_empty() {
                     // Check for unknown fields
                     for provided_name in named_fields_map.keys() {
@@ -31039,6 +31036,26 @@ scope_depth: self.block_depth,
     /// Get the ordered function list (names).
     pub fn get_function_list_names(&self) -> &[String] {
         &self.function_list
+    }
+
+    /// The keys among the compiled functions that are only aliases for dispatch at runtime.
+    pub fn get_runtime_dispatch_aliases(&self) -> &HashSet<String> {
+        &self.runtime_dispatch_alias_keys
+    }
+
+    /// Mark functions registered from another compiler as aliases for dispatch at
+    /// runtime, which a call in the program does not mean.
+    pub fn register_runtime_dispatch_aliases(&mut self, aliases: &HashSet<String>) {
+        for alias in aliases {
+            let base = alias.split('/').next().unwrap_or(alias);
+            if let Some(keys) = self.functions_by_base.get_mut(base) {
+                keys.remove(alias);
+                if keys.is_empty() {
+                    self.functions_by_base.remove(base);
+                }
+            }
+        }
+        self.runtime_dispatch_alias_keys.extend(aliases.iter().cloned());
     }
 
     /// Get all compiled functions.
@@ -31688,20 +31705,7 @@ scope_depth: self.block_depth,
             }
             MvarInitValue::Record(name, fields) => {
                 let local = name.rsplit('.').next().unwrap_or(name);
-                // A variant constructor? Same deterministic lookup as
-                // compile_record: alphabetical over type names.
-                let mut type_names: Vec<_> = self.types.keys().collect();
-                type_names.sort();
-                let parent = type_names.iter().find_map(|ty_name| {
-                    let info = self.types.get(*ty_name)?;
-                    let ctors = match &info.kind {
-                        TypeInfoKind::Variant { constructors } => constructors,
-                        _ => return None,
-                    };
-                    let idx = ctors.iter().position(|(c, _)| c == name || c == local)?;
-                    Some(((*ty_name).clone(), idx as u16))
-                });
-                if let Some((parent_type, tag_index)) = parent {
+                if let Some((parent_type, tag_index)) = self.variant_of_constructor(name) {
                     let field_values: Vec<Value> = fields.iter()
                         .map(|(_, v)| self.const_init_to_value(v))
                         .collect::<Option<Vec<_>>>()?;
@@ -31971,6 +31975,7 @@ scope_depth: self.block_depth,
 
         // A directory is known as a module for as long as it has modules
         self.known_modules.retain(|m| !is_in(m, module) || below.iter().any(|b| m == b || is_in(m, b)));
+        self.local_modules.retain(|m| !is_in(m, module) || below.iter().any(|b| is_in(m, b)));
         if below.is_empty() {
             self.known_modules.remove(module);
         }
@@ -31983,6 +31988,19 @@ scope_depth: self.block_depth,
             self.known_modules.remove(directory);
             parent = directory;
         }
+        self.cached_hm_base_env = None;
+    }
+
+    /// Forget a `module X ... end` that is deleted from its file.
+    pub fn remove_module_block(&mut self, block: &str) {
+        let inside = format!("{}.", block);
+        let keep = |name: &String| name != block && !name.starts_with(&inside);
+        self.function_visibility.retain(|name, _| keep(name));
+        self.type_visibility.retain(|name, _| keep(name));
+        self.mvar_visibility.retain(|name, _| keep(name));
+        self.types.retain(|name, _| keep(name));
+        self.known_modules.retain(keep);
+        self.local_modules.retain(keep);
         self.cached_hm_base_env = None;
     }
 
@@ -32060,7 +32078,7 @@ scope_depth: self.block_depth,
         let tr_bare = trait_name.rsplit('.').next().unwrap_or(trait_name);
         let pairs: Vec<(String, String)> = self.trait_impls.keys()
             .filter(|(ty, tr)| {
-                ty.rsplit('.').next() == Some(ty_bare)
+                Self::impl_type_names(ty).1 == ty_bare
                     && tr.rsplit('.').next() == Some(tr_bare)
             })
             .cloned()
@@ -32072,10 +32090,45 @@ scope_depth: self.block_depth,
         removed
     }
 
+    /// The type of an impl, from its name in `type_traits`.
+    fn impl_head_type(&self, type_name: &str) -> nostos_types::Type {
+        let Some(params) = self.impl_type_params.get(type_name) else {
+            return self.type_name_to_type(type_name);
+        };
+        let params = params.iter()
+            .map(|name| (name.clone(), nostos_types::Type::TypeParam(name.clone())))
+            .collect();
+        self.type_expr_to_type_with_params(&Self::parse_type_string_to_type_expr(type_name), &params)
+    }
+
+    /// The type of an impl without type arguments, and without its module too:
+    /// "shapes.Box[Int]" gives "shapes.Box" and "Box".
+    fn impl_type_names(ty: &str) -> (&str, &str) {
+        let base = ty.split('[').next().unwrap_or(ty);
+        (base, base.rsplit('.').next().unwrap_or(base))
+    }
+
     fn remove_trait_impl_exact(&mut self, ty: &str, tr: &str) -> Vec<String> {
         self.trait_impls.remove(&(ty.to_string(), tr.to_string()));
-        if let Some(traits) = self.type_traits.get_mut(ty) {
-            traits.retain(|t| t != tr);
+        let (base, short_base) = Self::impl_type_names(ty);
+        for name in [ty, base, short_base] {
+            let mut left = self.trait_impls.keys()
+                .filter(|(t, r)| r == tr && (t == name || Self::impl_type_names(t).0 == name || Self::impl_type_names(t).1 == name))
+                .peekable();
+            let pair = (name.to_string(), tr.to_string());
+            if left.peek().is_none() {
+                if let Some(traits) = self.type_traits.get_mut(name) {
+                    traits.retain(|t| t != tr);
+                }
+                self.partial_type_traits.remove(&pair);
+            } else if left.all(|(t, _)| t.contains('[')) {
+                self.partial_type_traits.insert(pair);
+            }
+        }
+        for key in self.impl_signatures.remove(&(ty.to_string(), tr.to_string())).unwrap_or_default() {
+            if !self.impl_signatures.values().any(|keys| keys.contains(&key)) {
+                self.trait_method_ufcs_signatures.remove(&key);
+            }
         }
         // Compiled impl methods live under keys containing "Type.Trait.".
         let needle = format!("{}.{}.", ty, tr);
@@ -32219,6 +32272,9 @@ scope_depth: self.block_depth,
     /// Register external trait implementations (for compile checking).
     pub fn register_external_trait_impls(&mut self, impls: Vec<(String, String, TraitImplInfo)>) {
         for (type_name, trait_name, info) in impls {
+            if !info.type_params.is_empty() {
+                self.impl_type_params.insert(type_name.clone(), info.type_params.clone());
+            }
             self.trait_impls.insert((type_name.clone(), trait_name.clone()), info);
             // Also update type_traits
             self.type_traits
@@ -32235,6 +32291,7 @@ scope_depth: self.block_depth,
             trait_name: trait_name.to_string(),
             method_names,
             constraints: vec![],
+            type_params: vec![],
         };
         self.trait_impls.insert((type_name.to_string(), trait_name.to_string()), info);
         self.type_traits
@@ -32869,17 +32926,8 @@ scope_depth: self.block_depth,
                     return Some(resolved);
                 }
                 // Check if it's a variant constructor
-                // Sort type names alphabetically for deterministic lookup
-                let mut type_names_sorted: Vec<_> = self.types.keys().collect();
-                type_names_sorted.sort();
-                for ty_name in type_names_sorted {
-                    if let Some(info) = self.types.get(ty_name) {
-                        if let TypeInfoKind::Variant { constructors } = &info.kind {
-                            if constructors.iter().any(|(ctor, _)| ctor == name) {
-                                return Some(ty_name.clone());
-                            }
-                        }
-                    }
+                if let Some(ty_name) = self.find_type_for_constructor(name) {
+                    return Some(ty_name);
                 }
                 Some(name.clone())
             }
@@ -33254,6 +33302,31 @@ scope_depth: self.block_depth,
         false
     }
 
+    /// What type inference must know about the imports of a module. That is the functions,
+    /// constants and constructors that are imported, and the modules they are from.
+    pub(crate) fn imports_for_inference(&self, items: &[Item]) -> (HashMap<String, String>, HashSet<String>) {
+        // Derive prefixes from the module's actual `use` statements:
+        // self.imports also carries auto-registered names, which would
+        // wrongly mark every sibling module as imported.
+        let prefixes: HashSet<String> = items.iter()
+            .filter_map(|item| match item {
+                Item::Use(use_stmt) => Some(self.resolve_use_path(use_stmt)),
+                _ => None,
+            })
+            .collect();
+        let is_known = |qualified: &str| {
+            let (module, name) = qualified.rsplit_once('.').unwrap_or(("", qualified));
+            name.starts_with(|c: char| c.is_ascii_lowercase())
+                || self.constants.contains_key(qualified)
+                || (prefixes.contains(module) && self.known_constructors.contains(qualified))
+        };
+        let imports = self.imports.iter()
+            .filter(|(_, qualified)| is_known(qualified))
+            .map(|(name, qualified)| (name.clone(), qualified.clone()))
+            .collect();
+        (imports, prefixes)
+    }
+
     /// Get the list of modules imported by a given module.
     /// Returns module names as strings (e.g., ["nalgebra", "stdlib.list"]).
     pub fn get_module_imports(&self, module_name: &str) -> Vec<String> {
@@ -33439,16 +33512,7 @@ scope_depth: self.block_depth,
     /// Given a constructor name, find which type it belongs to.
     /// Returns None if the constructor is not found.
     pub fn get_type_for_constructor(&self, ctor_name: &str) -> Option<String> {
-        for (type_name, type_info) in &self.types {
-            if let TypeInfoKind::Variant { constructors } = &type_info.kind {
-                for (name, _) in constructors {
-                    if name == ctor_name {
-                        return Some(type_name.clone());
-                    }
-                }
-            }
-        }
-        None
+        self.find_type_for_constructor(ctor_name)
     }
 
     /// Infer the type signature of a function definition using Hindley-Milner type inference.
@@ -35354,13 +35418,20 @@ impl Compiler {
         Ok(())
     }
 
-    /// Compile a use statement (import).
-    fn compile_use_stmt(&mut self, use_stmt: &UseStmt) -> Result<(), CompileError> {
-        // Build the module path from the use statement
-        let module_path: String = use_stmt.path.iter()
+    /// The full name of the module in a `use` statement. A `module X ... end` is
+    /// written as `X` in the module that has it, and in the modules inside that.
+    fn resolve_use_path(&self, use_stmt: &UseStmt) -> String {
+        let path = use_stmt.path.iter()
             .map(|ident| ident.node.as_str())
             .collect::<Vec<_>>()
             .join(".");
+        self.find_local_module(&path).unwrap_or(path)
+    }
+
+    /// Compile a use statement (import).
+    fn compile_use_stmt(&mut self, use_stmt: &UseStmt) -> Result<(), CompileError> {
+        // Build the module path from the use statement
+        let module_path = self.resolve_use_path(use_stmt);
 
         // Check that the module exists before proceeding
         if !self.known_modules.contains(&module_path) {

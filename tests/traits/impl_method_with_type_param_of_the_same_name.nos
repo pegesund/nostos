@@ -1,0 +1,21 @@
+# expect: "7 and x, 1 and 2"
+# The `T` of the method is not the `T` of the impl.
+trait Desc
+    desc(self) -> String
+end
+
+trait Pairs
+    beside[T](self, other: T, f: (T) -> String) -> String
+end
+
+type Pack[T] = { item: T }
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+Pack[T]: Pairs when T: Desc
+    beside[T](self, other: T, f: (T) -> String) = self.item.desc() ++ " and " ++ f(other)
+end
+
+main() = Pack(7).beside("x", s => s) ++ ", " ++ Pack(1).beside(2, n => show(n))

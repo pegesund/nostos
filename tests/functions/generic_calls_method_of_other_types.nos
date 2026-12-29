@@ -1,0 +1,17 @@
+# expect: 3
+# The methods that exist are not reported in a function that is never called.
+type Clock = { hours: Int, next: (Int) -> Int }
+
+wind(self: Clock) = self.hours + 1
+
+unused(x) = {
+    y = x.refresh()
+    half = (n) => n
+    clock = Clock(2, n => n + 1)
+    a = (1, 2).lt((2, 3))
+    b = clock.next(4) + 5.half() + [1, 2].length()
+    c = Some(1).isSome()
+    clock.wind()
+}
+
+main() = Clock(2, n => n).wind()

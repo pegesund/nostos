@@ -1,0 +1,27 @@
+# expect: 12, 7, 24, wide
+# Modules inside the file of a project, used by the file and by each other.
+module Sizes
+    pub type Shape = Wide | Tall
+    pub width() = 12
+    pub height() = 7
+    pub shape() = Wide
+
+    module Units
+        pub double(n: Int) = n * 2
+    end
+end
+
+module Area
+    pub doubled() = Sizes.Units.double(Sizes.width())
+end
+
+use Sizes.{width, shape}
+use Sizes.*
+use Area.*
+
+name(s) = match s {
+    Wide -> "wide"
+    Tall -> "tall"
+}
+
+main() = show(width()) ++ ", " ++ show(height()) ++ ", " ++ show(doubled()) ++ ", " ++ name(shape())

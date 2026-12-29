@@ -407,6 +407,8 @@ pub fn extract_local_bindings_in(
             if let Some(colon_pos) = trimmed.find(':') {
                 let before_colon = trimmed[..colon_pos].trim();
                 let after_colon = trimmed[colon_pos + 1..].trim();
+                // The bounds of the impl say nothing about `self`
+                let after_colon = after_colon.split_once(" when ").map_or(after_colon, |(traits, _)| traits.trim());
 
                 let type_name = before_colon.split('[').next().unwrap_or(before_colon).trim();
                 if !type_name.is_empty()
@@ -480,7 +482,7 @@ pub fn extract_local_bindings_in(
                                             // Skip unresolved types (?) and single-letter type variables
                                             if !(ptype.is_empty()
                                                 || ptype.contains('?')
-                                                || ptype.len() == 1 && ptype.chars().next().map_or(false, |c| c.is_lowercase()))
+                                                || nostos_types::type_var_index(ptype).is_some())
                                             {
                                                 Some(ptype.clone())
                                             } else {
@@ -797,7 +799,7 @@ pub fn infer_rhs_type(
                 if let Some(arrow_pos) = sig.rfind("->") {
                     let ret_type = sig[arrow_pos + 2..].trim();
 
-                    if ret_type.len() == 1 && ret_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false) {
+                    if nostos_types::type_var_index(ret_type).is_some() {
                         if let Some(first_arg_type) = infer_first_arg_type(args_part, current_bindings) {
                             return Some(first_arg_type);
                         }

@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 fn main() {
@@ -30,8 +32,12 @@ fn main() {
         code.push_str("\npub const EMBEDDED_CORE_MODULES: &str = \"\";\n");
     }
 
-    // Add version for cache invalidation
-    code.push_str(&format!("\npub const STDLIB_VERSION: &str = {:?};\n", env!("CARGO_PKG_VERSION")));
+    // Identifies an extracted copy. The version number alone is not enough,
+    // since builds between two releases share it.
+    let mut hasher = DefaultHasher::new();
+    code.hash(&mut hasher);
+    let version = format!("{}-{:016x}", env!("CARGO_PKG_VERSION"), hasher.finish());
+    code.push_str(&format!("\npub const STDLIB_VERSION: &str = {:?};\n", version));
 
     fs::write(Path::new(&out_dir).join("embedded_stdlib.rs"), code).unwrap();
     

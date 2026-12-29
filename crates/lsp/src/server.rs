@@ -5276,8 +5276,8 @@ impl NostosLanguageServer {
     /// - Types containing unresolved variables: "List[a]", "Option[?X]"
     fn is_unresolved_type_variable(ty: &str) -> bool {
         let ty = ty.trim();
-        // Single lowercase letter (unbound type parameter)
-        if ty.len() == 1 && ty.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false) {
+        // The name of a type variable (unbound type parameter)
+        if nostos_types::type_var_index(ty).is_some() {
             return true;
         }
         // Starts with ? (unresolved inference variable)

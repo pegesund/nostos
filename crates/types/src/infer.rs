@@ -362,7 +362,7 @@ pub struct InferCtx<'a> {
     /// Used by type_from_ast to distinguish type parameters from named types.
     current_type_params: HashSet<String>,
     /// The `outer_type_params` of the functions being inferred.
-    outer_type_params: HashMap<String, String>,
+    outer_type_params: HashSet<String>,
     /// Trait constraints for type parameters in scope (e.g., "T" -> ["Sizeable", "Show"]).
     /// Used by unify_types to propagate trait bounds when creating fresh vars for TypeParams.
     current_type_param_constraints: HashMap<String, Vec<String>>,
@@ -639,7 +639,7 @@ impl<'a> InferCtx<'a> {
             unannotated_param_vars: HashMap::new(),
             unresolved_type_params: Vec::new(),
             current_type_params: HashSet::new(),
-            outer_type_params: HashMap::new(),
+            outer_type_params: HashSet::new(),
             current_type_param_constraints: HashMap::new(),
             solve_completed: false,
             deferred_has_trait: Vec::new(),
@@ -808,13 +808,10 @@ impl<'a> InferCtx<'a> {
         for (&var_id, bounds) in &self.trait_bounds {
             let resolved = self.env.apply_subst(&Type::Var(var_id));
             if let Type::Named { name, args } = &resolved {
-                // Only for single lowercase letter names with no args (type params from annotations)
-                if args.is_empty() && name.len() == 1 {
-                    let ch = name.chars().next().unwrap();
-                    if ch.is_ascii_lowercase() {
-                        for bound in bounds {
-                            result.push((name.clone(), bound.clone()));
-                        }
+                // Only for the names of type variables, with no args (type params from annotations)
+                if args.is_empty() && crate::type_var_index(name).is_some() {
+                    for bound in bounds {
+                        result.push((name.clone(), bound.clone()));
                     }
                 }
             }
@@ -843,6 +840,21 @@ impl<'a> InferCtx<'a> {
     /// Look up the Var type that a TypeParam name maps to.
     pub fn get_type_param_mapping(&self, name: &str) -> Option<Type> {
         self.type_param_mappings.get(name).cloned()
+    }
+
+    /// The type variables that stand for type parameters of the function that was
+    /// inferred last, with the names that the source has for them.
+    pub fn type_param_var_names(&self) -> HashMap<u32, String> {
+        let mut names: HashMap<u32, String> = HashMap::new();
+        for (name, mapped) in &self.type_param_mappings {
+            if let Type::Var(id) = self.env.apply_subst(mapped) {
+                let known = names.entry(id).or_insert_with(|| name.clone());
+                if name < known {
+                    *known = name.clone();
+                }
+            }
+        }
+        names
     }
 
     /// Mark a fresh var as a heterogeneous-concat element.
@@ -1674,17 +1686,7 @@ impl<'a> InferCtx<'a> {
         for type_param in &func_ty.type_params {
             // Try to find existing var_subst entry for this type param
             // TypeParam name "a" → Var(1), "b" → Var(2), etc.
-            let existing_var = if type_param.name.len() == 1 {
-                let ch = type_param.name.chars().next().unwrap();
-                if ch.is_ascii_lowercase() {
-                    let orig_id = (ch as u32) - ('a' as u32) + 1;
-                    var_subst.get(&orig_id).cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let existing_var = crate::type_var_id(&type_param.name).and_then(|id| var_subst.get(&id).cloned());
             let fresh_var = existing_var.unwrap_or_else(|| self.fresh());
             param_subst.insert(type_param.name.clone(), fresh_var);
         }
@@ -1786,13 +1788,7 @@ impl<'a> InferCtx<'a> {
                                 param_subst.get(result_param)
                                     .cloned()
                                     .or_else(|| {
-                                        if result_param.len() == 1 {
-                                            let ch = result_param.chars().next().unwrap();
-                                            if ch.is_ascii_lowercase() {
-                                                let orig_id = (ch as u32) - ('a' as u32) + 1;
-                                                var_subst.get(&orig_id).cloned()
-                                            } else { None }
-                                        } else { None }
+                                        crate::type_var_id(result_param).and_then(|id| var_subst.get(&id).cloned())
                                     })
                                     .unwrap_or_else(|| self.fresh())
                             } else {
@@ -1841,13 +1837,7 @@ impl<'a> InferCtx<'a> {
                             let result_ty = param_subst.get(result_param)
                                 .cloned()
                                 .or_else(|| {
-                                    if result_param.len() == 1 {
-                                        let ch = result_param.chars().next().unwrap();
-                                        if ch.is_ascii_lowercase() {
-                                            let orig_id = (ch as u32) - ('a' as u32) + 1;
-                                            var_subst.get(&orig_id).cloned()
-                                        } else { None }
-                                    } else { None }
+                                    crate::type_var_id(result_param).and_then(|id| var_subst.get(&id).cloned())
                                 })
                                 .unwrap_or_else(|| self.fresh());
                             (fname.to_string(), result_ty)
@@ -1900,16 +1890,7 @@ impl<'a> InferCtx<'a> {
                     continue;
                 }
                 // Map type param name to original Var ID: "a" → 1, "b" → 2, etc.
-                let original_var_id = if tp_name.len() == 1 {
-                    let ch = tp_name.chars().next().unwrap();
-                    if ch.is_ascii_lowercase() {
-                        Some((ch as u32) - ('a' as u32) + 1)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let original_var_id = crate::type_var_id(tp_name);
                 // Find the corresponding fresh var in var_subst
                 if let Some(orig_id) = original_var_id {
                     if let Some(var_subst_var) = var_subst.get(&orig_id) {
@@ -1945,13 +1926,7 @@ impl<'a> InferCtx<'a> {
                                             param_subst.get(result_param)
                                                 .cloned()
                                                 .or_else(|| {
-                                                    if result_param.len() == 1 {
-                                                        let ch = result_param.chars().next().unwrap();
-                                                        if ch.is_ascii_lowercase() {
-                                                            let orig_id = (ch as u32) - ('a' as u32) + 1;
-                                                            var_subst.get(&orig_id).cloned()
-                                                        } else { None }
-                                                    } else { None }
+                                                    crate::type_var_id(result_param).and_then(|id| var_subst.get(&id).cloned())
                                                 })
                                                 .unwrap_or_else(|| self.fresh())
                                         } else {
@@ -1990,13 +1965,7 @@ impl<'a> InferCtx<'a> {
                                         let result_ty = param_subst.get(result_param)
                                             .cloned()
                                             .or_else(|| {
-                                                if result_param.len() == 1 {
-                                                    let ch = result_param.chars().next().unwrap();
-                                                    if ch.is_ascii_lowercase() {
-                                                        let orig_id = (ch as u32) - ('a' as u32) + 1;
-                                                        var_subst.get(&orig_id).cloned()
-                                                    } else { None }
-                                                } else { None }
+                                                crate::type_var_id(result_param).and_then(|id| var_subst.get(&id).cloned())
                                             })
                                             .unwrap_or_else(|| self.fresh());
                                         (fname.to_string(), result_ty)
@@ -2580,14 +2549,10 @@ impl<'a> InferCtx<'a> {
             }
         }
 
-        // Single lowercase letter → type param
-        if s.len() == 1 && s.chars().next().unwrap().is_ascii_lowercase() {
-            let ch = s.chars().next().unwrap();
+        // The name of a type variable → type param
+        if let Some(orig_id) = crate::type_var_id(s) {
             return param_subst.get(s).cloned()
-                .or_else(|| {
-                    let orig_id = (ch as u32) - ('a' as u32) + 1;
-                    var_subst.get(&orig_id).cloned()
-                })
+                .or_else(|| var_subst.get(&orig_id).cloned())
                 .unwrap_or(Type::String); // Should not happen in practice
         }
 
@@ -2852,8 +2817,8 @@ impl<'a> InferCtx<'a> {
                     // A and B become Named { name: "A", args: [] } rather than TypeParam.
                     let is_named_type_param = |t: &Type| matches!(t,
                         Type::Named { name, args }
-                        if args.is_empty() && name.len() == 1
-                            && name.starts_with(|c: char| c.is_alphabetic())
+                        if args.is_empty() && (crate::type_var_index(name).is_some()
+                            || (name.len() == 1 && name.starts_with(char::is_alphabetic)))
                     );
                     if is_named_type_param(&resolved_param) || is_named_type_param(&resolved_arg) { continue; }
 
@@ -3615,6 +3580,7 @@ impl<'a> InferCtx<'a> {
                             self.deferred_has_trait.push((ty, trait_name, span));
                             deferred_count = 0; // Made progress (recorded the bound)
                         }
+                        _ if resolved.is_undecided_name() => deferred_count = 0,
                         _ => {
                             if let Some(err) = self.key_user_impl_error(&resolved, &trait_name) {
                                 trait_impl_errors.push((err, span.or(self.current_constraint_span), Self::var_id(&ty)));
@@ -3962,8 +3928,7 @@ impl<'a> InferCtx<'a> {
                 // Named types with single lowercase letter and no args are type params
                 // leaked through apply_subst (which doesn't call resolve_type_params_with_depth).
                 // Treat them as polymorphic — don't reject, just skip.
-                Type::Named { name, args } if args.is_empty() && name.len() == 1
-                    && name.starts_with(|c: char| c.is_ascii_lowercase()) => {}
+                ty if ty.is_undecided_name() => {}
                 Type::Function(_) => {
                     // Function types NEVER implement standard traits (Eq, Ord, Num, etc.)
                     // regardless of their parameter/return types. So even with unresolved
@@ -4158,8 +4123,7 @@ impl<'a> InferCtx<'a> {
             match &resolved {
                 Type::Var(_) | Type::TypeParam(_) => {} // Still unresolved or polymorphic, skip
                 // Named type params leaked through apply_subst — skip
-                Type::Named { name, args } if args.is_empty() && name.len() == 1
-                    && name.starts_with(|c: char| c.is_ascii_lowercase()) => {}
+                ty if ty.is_undecided_name() => {}
                 Type::Function(_) => {
                     return Err(TypeError::MissingTraitImpl {
                         ty: resolved.display(),
@@ -4374,8 +4338,7 @@ impl<'a> InferCtx<'a> {
             match &resolved {
                 Type::Var(_) | Type::TypeParam(_) => {} // Still unresolved or polymorphic, skip
                 // Named type params leaked through apply_subst — skip
-                Type::Named { name, args } if args.is_empty() && name.len() == 1
-                    && name.starts_with(|c: char| c.is_ascii_lowercase()) => {}
+                ty if ty.is_undecided_name() => {}
                 Type::Function(_) => {
                     return Err(TypeError::MissingTraitImpl {
                         ty: resolved.display(),
@@ -5368,6 +5331,17 @@ impl<'a> InferCtx<'a> {
         self.expr_types.get(span)
     }
 
+    /// The types of the expressions as far as they are known. A variable that
+    /// stands for a type parameter has its name: `Pack[Item]` and not `Pack[?12]`.
+    pub fn take_named_expr_types(&mut self) -> HashMap<Span, Type> {
+        let type_params: HashMap<u32, Type> = self.type_param_var_names().into_iter()
+            .map(|(id, name)| (id, Type::TypeParam(name)))
+            .collect();
+        self.take_expr_types().into_iter()
+            .map(|(span, ty)| (span, self.apply_full_subst(&ty).replace_vars(&type_params)))
+            .collect()
+    }
+
     /// Get all expression types (for transferring to the compiler).
     pub fn take_expr_types(&mut self) -> HashMap<Span, Type> {
         std::mem::take(&mut self.expr_types)
@@ -5739,6 +5713,25 @@ impl<'a> InferCtx<'a> {
         Some(TypeError::ArityMismatch { expected, found })
     }
 
+    /// Whether anything in the program is called `method`, be it a function, a method
+    /// of a trait, a field with a function, or a variable at the call. The first
+    /// ones here are made by the compiler and have no signature.
+    fn method_name_exists(&self, method: &str, call_span: Span) -> bool {
+        if matches!(method, "lt" | "lte" | "gt" | "gte" | "eq" | "neq" | "toType"
+            | "listSum" | "listProduct" | "listMax" | "listMin" | "rangeList")
+            || self.method_calls_with_local_name.contains(&call_span)
+            || self.env.lookup(method).is_some()
+            || self.has_function_field_named(method)
+        {
+            return true;
+        }
+        let names = [Some(method), resolve_option_method_alias(method), resolve_result_method_alias(method)];
+        self.env.functions_by_base.keys()
+            .any(|base| names.contains(&Some(base.rsplit('.').next().unwrap_or(base))))
+            || self.env.traits.values()
+                .any(|def| def.required.iter().chain(&def.defaults).any(|m| m.name == method))
+    }
+
     fn method_arity_impossible(&self, method: &str, provided: usize, call_span: Span) -> Option<usize> {
         if self.method_calls_with_local_name.contains(&call_span) || self.env.lookup(method).is_some() {
             return None;
@@ -5853,6 +5846,8 @@ impl<'a> InferCtx<'a> {
         }
         resolved_first.append(&mut unresolved_later);
         let mut pending = resolved_first;
+        // Calls of methods that are not found for a receiver of known type
+        let mut unknown_methods = Vec::new();
 
         // Iteratively process pending calls. Inner calls may have unresolved
         // receiver types that become resolved after outer calls are processed.
@@ -6099,10 +6094,21 @@ impl<'a> InferCtx<'a> {
                     }
                     _ => None,
                 };
-                let fn_type_opt = full_qualified_name.as_ref().and_then(|q| {
+                // An impl for exactly these type arguments goes before all.
+                let for_type_args = match &resolved_receiver {
+                    Type::Named { args, .. } if args.is_empty() => None,
+                    Type::Named { .. } | Type::List(_) | Type::Map(..) | Type::Set(_) | Type::Array(_) => {
+                        let name = format!("{}.{}", resolved_receiver.display(), call.method_name);
+                        self.env.functions_by_base.contains_key(&name)
+                            .then(|| self.env.lookup_function_with_arity(&name, arity).cloned())
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                let fn_type_opt = for_type_args.or_else(|| full_qualified_name.as_ref().and_then(|q| {
                     self.env.functions.get(q).cloned()
                         .or_else(|| self.env.lookup_function_with_arity(q, arity).cloned())
-                });
+                }));
                 let fn_type_opt = if fn_type_opt.is_some() { fn_type_opt } else { self.env.functions.get(&qualified_name).cloned().or_else(|| {
                     // Try stdlib qualified name first (has real types from source),
                     // then fall back to BUILTINS unqualified name (generic types).
@@ -6318,6 +6324,11 @@ impl<'a> InferCtx<'a> {
                                     c == recv_base || self.env.lookup_type(c).is_none()
                                 })
                             })
+                            // `Box.Label.label/Box[Fruit]` is for a box of fruit only
+                            .filter(|k| {
+                                let first = self.env.functions.get(**k).and_then(|ft| ft.params.first());
+                                first.is_none_or(|first| self.types_compatible(first, &resolved_receiver).is_some())
+                            })
                             .copied()
                             .collect();
                         if !filtered.is_empty() {
@@ -6347,7 +6358,15 @@ impl<'a> InferCtx<'a> {
                     fn_type_opt
                 };
 
-                if let Some(fn_type) = fn_type_opt {
+                if let Some(mut fn_type) = fn_type_opt {
+                    // The bounds are those of the generic impl. With type arguments that
+                    // are not known yet it can still be an impl for some of them, as in
+                    // `wrap(x) = Box(x).label()`. The caller has the type of `x`.
+                    if self.env.methods_by_type_args.contains(&qualified_name)
+                        && has_unresolved_vars(&self.env.apply_subst(&call.receiver_ty))
+                    {
+                        fn_type.var_bounds.clear();
+                    }
                     let func_ty = self.instantiate_function(&fn_type);
                     if let Type::Function(ft) = func_ty {
                         // HasMethod-sourced calls (from signature constraints) don't include
@@ -6506,8 +6525,8 @@ impl<'a> InferCtx<'a> {
                                 // judged by the trait environment, so a user type with a
                                 // Num impl (Money) is summable.
                                 let is_non_numeric = match &resolved_elem {
-                                    Type::Named { name, args } if args.is_empty() && name.len() == 1
-                                        && name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false) => false,
+                                    Type::Named { name, args } if args.is_empty()
+                                        && crate::type_var_index(name).is_some() => false,
                                     _ => self.env.definitely_not_implements(&resolved_elem, "Num"),
                                 };
                                 if is_non_numeric {
@@ -7436,7 +7455,14 @@ impl<'a> InferCtx<'a> {
                         }
                     }
 
-                    // For other methods, don't report - might be trait implementations
+                    let receiver_is_known = builtin_kind(&resolved_receiver).is_some()
+                        || matches!(&resolved_receiver, Type::Named { name, .. } if matches!(
+                            self.env.lookup_type(name),
+                            Some(crate::TypeDef::Record { is_reactive: false, .. }
+                                | crate::TypeDef::Variant { is_reactive: false, .. })));
+                    if let Some(span) = call.span.filter(|_| receiver_is_known) {
+                        unknown_methods.push((call.method_name.clone(), resolved_receiver.display(), span));
+                    }
                 }
             } else {
                 // Type is still not resolved to a concrete name
@@ -7971,6 +7997,16 @@ impl<'a> InferCtx<'a> {
             }
         }
 
+        // A function with a call on a receiver of unknown type is compiled where it
+        // is called, so without a call the compiler never gets to these.
+        if !self.method_calls_stuck_on_var.is_empty() {
+            for (method, receiver_type, span) in unknown_methods {
+                if !self.method_name_exists(&method, span) {
+                    self.record_pending_call_error(TypeError::UndefinedMethod { method, receiver_type }, Some(span));
+                }
+            }
+        }
+
         // Arithmetic on the calls resolved last
         for (e, span) in self.resolve_deferred_arithmetic(false) {
             self.record_pending_call_error(e, Some(span));
@@ -8253,8 +8289,7 @@ impl<'a> InferCtx<'a> {
                     // type_param_mappings, causing Var(1) to resolve to Named("a")
                     // instead of TypeParam("a"). Convert these back at the source.
                     if let Type::Named { ref name, ref args } = result {
-                        if args.is_empty() && name.len() == 1
-                           && name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+                        if args.is_empty() && crate::type_var_index(name).is_some()
                            && !self.type_param_mappings.contains_key(name.as_str()) {
                             return Type::TypeParam(name.clone());
                         }
@@ -8914,8 +8949,6 @@ impl<'a> InferCtx<'a> {
                 if type_params.contains(name) {
                     return Type::TypeParam(name.clone());
                 }
-                let letter = self.outer_type_params.get(name).cloned();
-                let name = letter.as_ref().unwrap_or(name);
                 match name.as_str() {
                     // Integer types
                     "Int" | "PgConn" => Type::Int,
@@ -8942,11 +8975,10 @@ impl<'a> InferCtx<'a> {
                     "Ref" => Type::Ref,
                     "Never" => Type::Never,
                     _ => {
-                        // Single lowercase letters are implicit type variables
+                        // Single lowercase letters, and `a1`, are implicit type variables
                         // (e.g., xs: [a] means a is a type parameter).
                         // This is consistent with type_name_to_type("a") -> Var(1).
-                        if name.len() == 1 && name.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false) {
-                            let var_id = (name.chars().next().unwrap() as u32) - ('a' as u32) + 1;
+                        if let Some(var_id) = crate::type_var_id(name) {
                             Type::Var(var_id)
                         } else if name.len() == 1 && name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
                             // Single uppercase letters (A, B, T, etc.) are implicitly treated as
@@ -11022,7 +11054,11 @@ impl<'a> InferCtx<'a> {
                     // cause eager unification for multi-param methods like map/fold,
                     // which breaks nested pattern inference in lambdas.
                     // Unregistered methods use deferred checking via pending_method_calls.
-                    if let Some(fn_type) = self.env.functions.get(&qualified_name).cloned() {
+                    // The same for a method whose type arguments may be unknown here
+                    // and decide which impl it is from.
+                    let fn_type = self.env.functions.get(&qualified_name)
+                        .filter(|_| !self.env.methods_by_type_args.contains(&qualified_name));
+                    if let Some(fn_type) = fn_type.cloned() {
                         // Found the function - instantiate and unify
                         let func_ty = self.instantiate_function(&fn_type);
                         if let Type::Function(ft) = func_ty {
@@ -12334,12 +12370,31 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// The full name of a constructor. An import can have another name for it, and
+    /// `Sizes.Tall` can be of a module in the current one or in one around it.
+    fn resolve_constructor_name(&self, name: &str) -> String {
+        // The imports of a module are among the function aliases.
+        let imported = self.env.type_aliases.get(name).or_else(|| self.env.function_aliases.get(name));
+        if let Some(full_name) = imported {
+            return full_name.clone();
+        }
+        if let (Some((module, _)), Some(current)) = (name.rsplit_once('.'), &self.env.current_module) {
+            let mut around = Some(current.as_str());
+            while let Some(outer) = around {
+                let prefix = format!("{}.{}.", outer, module);
+                if self.env.types.keys().any(|type_name| type_name.starts_with(&prefix)) {
+                    return format!("{}.{}", outer, name);
+                }
+                around = outer.rsplit_once('.').map(|(outer, _)| outer);
+            }
+        }
+        name.to_string()
+    }
+
     fn lookup_constructor(&mut self, name: &str) -> Option<Type> {
         // Resolve constructor name through type aliases (handles import aliases
         // like `use stdlib.json.{Integer as JInt}` → JInt resolves to stdlib.json.Integer)
-        let resolved_name = self.env.type_aliases.get(name)
-            .cloned()
-            .unwrap_or_else(|| name.to_string());
+        let resolved_name = self.resolve_constructor_name(name);
         let name = resolved_name.as_str();
 
         // Search through all types for this constructor.
@@ -12672,12 +12727,17 @@ impl<'a> InferCtx<'a> {
     /// Look up a variant constructor's named fields AND return type, using shared fresh vars.
     fn lookup_constructor_named_fields_with_ret(&mut self, name: &str) -> Option<(Vec<(String, Type)>, Type)> {
         // Resolve through type aliases (handles import aliases like JInt -> stdlib.json.Integer)
-        let resolved_name = self.env.type_aliases.get(name)
-            .cloned()
-            .unwrap_or_else(|| name.to_string());
+        let resolved_name = self.resolve_constructor_name(name);
         let name = resolved_name.as_str();
         let types_clone = self.env.types.clone();
-        for (type_name, def) in &types_clone {
+        // Several types can have the constructor. The current module's comes first.
+        let current_module = self.env.current_module.clone().unwrap_or_default();
+        let mut types: Vec<_> = types_clone.iter().collect();
+        types.sort_by_key(|(type_name, _)| {
+            let module = type_name.rsplit_once('.').map_or("", |(module, _)| module);
+            (module != current_module, module.starts_with("stdlib."), *type_name)
+        });
+        for (type_name, def) in types {
             if let TypeDef::Variant { params, constructors, .. } = def {
                 for ctor in constructors {
                     if let Constructor::Named(ctor_name, fields) = ctor {
@@ -13325,8 +13385,8 @@ impl<'a> InferCtx<'a> {
         // Set type parameters in scope (e.g., [T: Hash] -> {"T"})
         // Also track their trait constraints for propagation into lambdas
         let saved_outer_type_params = self.outer_type_params.clone();
-        self.outer_type_params.extend(func.outer_type_params.clone());
-        let saved_type_params = std::mem::take(&mut self.current_type_params);
+        self.outer_type_params.extend(func.outer_type_params.iter().cloned());
+        let saved_type_params = std::mem::replace(&mut self.current_type_params, self.outer_type_params.clone());
         let saved_type_param_constraints = std::mem::take(&mut self.current_type_param_constraints);
         for tp in &func.type_params {
             self.current_type_params.insert(tp.name.node.clone());

@@ -6606,8 +6606,13 @@ impl ReplEngine {
             };
             if let Some(name) = name {
                 if span.end <= input.len() && span.start < span.end {
-                    let source = input[span.start..span.end].to_string();
-                    sources.entry(name).or_insert(source);
+                    let source = &input[span.start..span.end];
+                    if matches!(item, Item::TraitImpl(_)) {
+                        // `Box[T]: Show` and `Box[Int]: Show` have the same key
+                        sources.entry(name).or_default().push_str(source);
+                    } else {
+                        sources.entry(name).or_insert_with(|| source.to_string());
+                    }
                 }
             }
         }
@@ -6772,6 +6777,9 @@ impl ReplEngine {
                 self.compiler.remove_function(&function);
                 self.clear_compile_status(&function);
             }
+        }
+        for block in to_delete.iter().filter_map(|name| name.strip_prefix(MODULE_BLOCK)) {
+            self.compiler.remove_module_block(&format!("{}{}", prefix, block));
         }
 
         // CRITICAL: Save old signatures BEFORE removing functions
@@ -8713,6 +8721,7 @@ impl ReplEngine {
         let all_funcs = self.compiler.get_all_functions();
         let func_list = self.compiler.get_function_list_names();
         check_compiler.register_external_functions_with_list(all_funcs, func_list);
+        check_compiler.register_runtime_dispatch_aliases(self.compiler.get_runtime_dispatch_aliases());
 
         // Mirror PROJECT function visibility, or `use module.*` imports nothing
         // in the scratch compiler and a local overload silently shadows the
@@ -8875,6 +8884,7 @@ impl ReplEngine {
         nostos_compiler::Compiler::drop_errors_of_incomplete_variants(&mut errors);
         compile_errors.extend(errors.into_iter().map(|(_, error, _, _)| error));
 
+        let has_stdlib = self.compiler.get_all_functions().keys().any(|name| name.starts_with("stdlib."));
         let is_known_type = |name: &str| {
             known_functions.contains(name) || known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)))
         };
@@ -8894,6 +8904,12 @@ impl ReplEngine {
                     // Format: "no method `map` found for type `List[Int]`"
                     let method = message.strip_prefix("no method `").and_then(|rest| rest.split_once("` found for type `"));
                     if method.is_some_and(|(method, _)| is_stdlib_ufcs_method(method)) {
+                        return None;
+                    }
+                    // Type inference knows the methods that the standard library has when it is
+                    // loaded: "Type List[Int] has no method map"
+                    let method = message.strip_prefix("Type ").and_then(|rest| rest.rsplit_once(" has no method "));
+                    if !has_stdlib && method.is_some_and(|(_, method)| is_stdlib_ufcs_method(method)) {
                         return None;
                     }
                     Some(message.clone())
@@ -10786,6 +10802,7 @@ impl ReplEngine {
             let all_funcs = self.compiler.get_all_functions();
             let func_list = self.compiler.get_function_list_names();
             eval_compiler.register_external_functions_with_list(all_funcs, func_list);
+            eval_compiler.register_runtime_dispatch_aliases(self.compiler.get_runtime_dispatch_aliases());
         }
 
         // Pre-populate with prelude imports
@@ -21567,6 +21584,123 @@ mod lsp_integration_tests {
     use super::*;
     use std::io::Write;
 
+    /// Projects that the compiler accepts have no errors in the editor, neither
+    /// when they are opened nor when their files are checked.
+    #[test]
+    fn test_lsp_impls_and_module_blocks_have_no_errors() {
+        let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/multifile");
+        for project in [
+            "binding_named_like_sibling_file",
+            "constructor_of_imported_type",
+            "constructors_of_module_block",
+            "impl_for_type_arguments_after_generic",
+            "impl_for_type_arguments_before_generic",
+            "impls_for_two_type_arguments",
+            "impls_for_types_of_other_modules",
+            "method_on_constructor_without_fields",
+            "module_blocks_in_a_file",
+            "same_type_and_constructor_names",
+            "when_bound_function_form",
+            "when_two_bounds",
+        ] {
+            let mut engine = ReplEngine::new(ReplConfig::default());
+            engine.load_stdlib().ok();
+            engine.load_directory(tests.join(project).to_str().unwrap()).unwrap();
+            let errors: Vec<_> = engine.get_all_compile_status().into_iter()
+                .filter(|(_, status)| status.contains("Error"))
+                .collect();
+            assert!(errors.is_empty(), "{project}: {errors:?}");
+            for file in std::fs::read_dir(tests.join(project)).unwrap().flatten() {
+                let path = file.path();
+                if path.extension().is_some_and(|e| e == "nos") {
+                    let module = path.file_stem().unwrap().to_str().unwrap();
+                    let content = std::fs::read_to_string(&path).unwrap();
+                    assert_eq!(engine.check_module_compiles(module, &content), Ok(()), "{project}/{module}");
+                }
+            }
+        }
+    }
+
+    /// The impl for some type arguments and the generic impl for a type are two
+    /// items. Changing or deleting the second is noticed, and it leaves nothing behind.
+    #[test]
+    fn test_lsp_impl_for_type_arguments_is_edited() {
+        let head = "trait Label\n    label(self) -> String\nend\nInt: Label\n    label(self) = \"int\"\nend\n\
+            type Crate[T] = Crate(T)\ntype Fruit = Apple | Pear\n\
+            Crate[T]: Label when T: Label\n    label(self) = match self { Crate(x) -> x.label() }\nend\n";
+        let fruit = "Crate[Fruit]: Label\n    label(self) = \"fruit crate\"\nend\n";
+        let main = "main() = Crate(Apple).label()\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.nos"), format!("{head}{fruit}{main}")).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let errors = |engine: &ReplEngine| -> Vec<String> {
+            engine.get_all_compile_status().into_iter()
+                .filter(|(name, status)| name.starts_with("main.") && status.contains("Error"))
+                .map(|(name, status)| format!("{name}: {status}"))
+                .collect()
+        };
+        assert_eq!(errors(&engine), Vec::<String>::new());
+
+        let result = engine.recompile_module_with_content("main", &format!("{head}{main}"));
+        let found = format!("{result:?} {:?}", errors(&engine));
+        assert!(found.contains("does not implement"), "no impl for a crate of fruit is left: {found}");
+
+        let result = engine.recompile_module_with_content("main", &format!("{head}{fruit}{main}"));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(errors(&engine), Vec::<String>::new());
+
+        let wrong = fruit.replace("\"fruit crate\"", "1 + \"a\"");
+        let result = engine.recompile_module_with_content("main", &format!("{head}{wrong}{main}"));
+        let found = format!("{result:?} {:?}", errors(&engine));
+        assert!(found.contains("String"), "the error in the second impl is reported: {found}");
+    }
+
+    /// The impl for some type arguments follows the trait when a method gets
+    /// another return type.
+    #[test]
+    fn test_lsp_trait_of_impl_for_type_arguments_is_edited() {
+        let content = |ty: &str, value: &str| format!(
+            "trait Label\n    label(self) -> {ty}\nend\ntype Crate[T] = Crate(T)\n\
+             Crate[String]: Label\n    label(self) = {value}\nend\nuse1() = Crate(\"a\").label() + 1\n");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.nos"), content("String", "\"a\"").replace(" + 1", "")).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+
+        let result = engine.recompile_module_with_content("main", &content("Int", "1"));
+        assert!(result.is_ok(), "{result:?}");
+        let errors: Vec<_> = engine.get_all_compile_status().into_iter()
+            .filter(|(name, status)| name.starts_with("main.") && status.contains("Error"))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// The name of a deleted `module` block does not stand for a module any more.
+    #[test]
+    fn test_lsp_module_block_is_deleted() {
+        let block = "module Sizes\n    pub width() = 12\nend\n";
+        let main = "main() = Sizes.width()\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.nos"), format!("{block}{main}")).unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let errors = |engine: &ReplEngine| engine.get_all_compile_status().into_iter()
+            .filter(|(name, status)| name.starts_with("main.") && status.contains("Error"))
+            .count();
+        assert_eq!(errors(&engine), 0);
+
+        let result = engine.recompile_module_with_content("main", main);
+        assert!(result.is_err() || errors(&engine) > 0, "Sizes is gone");
+
+        let result = engine.recompile_module_with_content("main", &format!("{block}{main}"));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(errors(&engine), 0);
+    }
+
     #[test]
     fn test_multi_letter_type_params_in_repl_inputs() {
         let mut engine = ReplEngine::new(ReplConfig::default());
@@ -21629,6 +21763,54 @@ mod lsp_integration_tests {
         assert_eq!(errors(&engine), Vec::<String>::new());
         engine.check_module_compiles("main", &main.replace("Leaf(1)", "Leaf(2)")).unwrap();
         assert!(engine.check_module_compiles("main", &main.replace("Leaf(1)", "2.5")).is_err());
+    }
+
+    #[test]
+    fn test_type_param_names_of_an_impl_in_the_editor() {
+        let shapes = "pub type Pack[Item] = { item: Item }\n\n\
+            pub trait Desc\n  desc(self) -> String\nend\n\n\
+            Int: Desc\n  desc(self) = \"int\"\nend\n\n\
+            Pack[Item]: Desc when Item: Desc\n  \
+            desc(self) = { p = self; p.item.desc() }\nend\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nostos.toml"), "[project]\nname = \"test\"\n").unwrap();
+        std::fs::write(dir.path().join("shapes.nos"), shapes).unwrap();
+        std::fs::write(dir.path().join("main.nos"), "use shapes.*\n\nmain() = Pack(1).desc()\n").unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let errors = |engine: &ReplEngine| -> Vec<String> {
+            engine.get_all_compile_status().into_iter()
+                .filter(|(_, status)| status.starts_with("Error"))
+                .map(|(_, status)| status)
+                .collect()
+        };
+        assert_eq!(errors(&engine), Vec::<String>::new());
+        let checked = engine.check_module_diagnostics("shapes", shapes);
+        assert!(checked.is_empty(), "{:?}", checked);
+
+        // Hover and completion
+        let line = shapes.lines().position(|line| line.contains("p = self")).unwrap();
+        let bindings = crate::inference::extract_local_bindings_in(Some("shapes"), shapes, line + 1, Some(&engine));
+        assert_eq!(bindings.get("self").map(String::as_str), Some("Pack[Item]"));
+
+        let (_, types) = engine.check_module_diagnostics_with_types("shapes", shapes);
+        let start = shapes.find("self; p").unwrap();
+        let shown = types.expressions.iter().find(|(from, to, _)| (*from, *to) == (start, start + 4));
+        assert_eq!(shown.map(|(_, _, ty)| ty.as_str()), Some("shapes.Pack[Item]"), "{:?}", types.expressions);
+
+        for (body, message) in [
+            ("self }", "Cannot unify types: String and shapes.Pack[Item]"),
+            ("p.nosuch() }", "no method `nosuch` found for type `shapes.Pack[Item]`"),
+        ] {
+            let edited = shapes.replace("p.item.desc() }", body);
+            let checked = engine.check_module_diagnostics("shapes", &edited);
+            assert!(checked.iter().any(|error| error.message == message), "{:?}", checked);
+        }
+        let _ = engine.recompile_module_with_content("shapes", &shapes.replace("p.item.desc() }", "self }"));
+        let errors = errors(&engine);
+        assert!(errors.iter().any(|error| error.ends_with("shapes.Pack[Item]")), "{:?}", errors);
     }
 
     fn create_temp_dir(name: &str) -> std::path::PathBuf {

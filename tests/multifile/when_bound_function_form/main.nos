@@ -1,0 +1,19 @@
+# expect: crate of int 1, crate of crate of int 2
+# `label(x)` finds the same method as `x.label()`.
+
+trait Label
+    label(self) -> String
+end
+
+Int: Label
+    label(self) = "int " ++ show(self)
+end
+
+type Crate[T] = Crate(T)
+type Fruit = Apple | Pear
+
+Crate[T]: Label when T: Label
+    label(self) = match self { Crate(x) -> "crate of " ++ x.label() }
+end
+
+main() = label(Crate(1)) ++ ", " ++ label(Crate(Crate(2)))

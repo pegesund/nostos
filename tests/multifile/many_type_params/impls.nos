@@ -1,0 +1,6 @@
+use shapes.{Desc, Tagged, Row, newTag}
+
+# `Tag` is a type parameter here. In the trait it is a type.
+Row[Item1, Item2, Item3, Item4, Item5, Item6, Item7, Item8, Item9, Item10, Item11, Item12, Item13, Item14, Item15, Item16, Item17, Item18, Item19, Item20, Item21, Item22, Item23, Item24, Item25, Item26, Item27, Tag]: Tagged when Item27: Desc, Tag: Desc
+  tagged(self, tag) = newTag(tag.text ++ self.f27.desc())
+end

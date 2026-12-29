@@ -1,0 +1,21 @@
+pub type Tag = { text: String }
+pub newTag(text: String) -> Tag = Tag(text: text)
+
+pub trait Desc
+  desc(self) -> String
+end
+
+pub trait Tagged
+  tagged(self, tag: Tag) -> Tag
+  same(self) -> Self = self
+  retagged(self, tag: Tag) -> Tag = newTag("re" ++ self.tagged(tag).text)
+  pair(self, other: Self) -> List[Self] = [self, other]
+end
+
+pub type Leaf = Leaf(Int)
+
+Leaf: Desc
+  desc(self) = match self { Leaf(n) -> "leaf" ++ show(n) }
+end
+
+pub type Row[Item1, Item2, Item3, Item4, Item5, Item6, Item7, Item8, Item9, Item10, Item11, Item12, Item13, Item14, Item15, Item16, Item17, Item18, Item19, Item20, Item21, Item22, Item23, Item24, Item25, Item26, Item27, Item28] = { f1: Item1, f2: Item2, f3: Item3, f4: Item4, f5: Item5, f6: Item6, f7: Item7, f8: Item8, f9: Item9, f10: Item10, f11: Item11, f12: Item12, f13: Item13, f14: Item14, f15: Item15, f16: Item16, f17: Item17, f18: Item18, f19: Item19, f20: Item20, f21: Item21, f22: Item22, f23: Item23, f24: Item24, f25: Item25, f26: Item26, f27: Item27, f28: Item28 }

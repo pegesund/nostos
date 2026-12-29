@@ -1,0 +1,40 @@
+# expect: nothing, some int 1, nothing, nothing, nothing, nothing, slot for an int, bag of a string
+# `Empty` is also a constructor of types in the standard library.
+trait Label
+    label(self) -> String
+end
+
+Int: Label
+    label(self) = "int " ++ show(self)
+end
+
+type Bag[T] = Empty | Holding(T)
+
+Bag[T]: Label when T: Label
+    label(self) = match self {
+        Empty -> "nothing"
+        Holding(x) -> "some " ++ x.label()
+    }
+end
+
+type Slot[T] = Vacant | Taken(T)
+
+Slot[T]: Label
+    label(self) = match self {
+        Vacant -> "nothing"
+        Taken(_) -> "taken"
+    }
+end
+
+Slot[Int]: Label
+    label(self) = "slot for an int"
+end
+
+Bag[String]: Label
+    label(self) = "bag of a string"
+end
+
+main() = {
+    bag = Empty
+    [Empty.label(), Holding(1).label(), label(Empty), bag.label(), Vacant.label(), label(Vacant), Taken(1).label(), Holding("a").label()].join(", ")
+}

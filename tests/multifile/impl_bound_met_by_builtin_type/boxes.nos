@@ -1,0 +1,13 @@
+pub trait Desc
+  desc(self) -> String
+end
+
+Int: Desc
+  desc(self) = "int"
+end
+
+pub type Bx[T] = Bx(T)
+
+Bx[T]: Desc when T: Desc
+  desc(self) = match self { Bx(x) -> "bx " ++ x.desc() }
+end

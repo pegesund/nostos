@@ -1,0 +1,19 @@
+# expect_error: no method `nosuch` found for type `Pack[Item]`
+# The message has the type parameter name that the source has.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "i" ++ show(self)
+end
+String: Desc
+  desc(self) = "s" ++ self
+end
+
+type Pack[Item] = { item: Item }
+
+Pack[Item]: Desc when Item: Desc
+  desc(self) = self.nosuch()
+end
+
+main() = Pack(1).desc()

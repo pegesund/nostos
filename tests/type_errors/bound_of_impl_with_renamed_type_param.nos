@@ -1,0 +1,17 @@
+# expect_error: Bx[No] does not implement Desc
+# The impl calls the type parameter `S`, the type calls it `T`.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "int"
+end
+
+type No = No(Int)
+type Bx[T] = Bx(T)
+
+Bx[S]: Desc when S: Desc
+  desc(self) = match self { Bx(x) -> "bx " ++ x.desc() }
+end
+
+main() = Bx(Bx(No(1))).desc()

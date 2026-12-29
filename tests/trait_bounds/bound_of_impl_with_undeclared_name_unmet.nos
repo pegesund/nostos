@@ -1,0 +1,16 @@
+# expect_error: Bool does not implement Desc
+trait Desc
+    desc(self) -> String
+end
+
+type Duo[A, B] = { first: A, second: B }
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+Duo[Left, Right]: Desc when Right: Desc
+    desc(self) = self.second.desc()
+end
+
+main() = Duo(1, 2).desc() ++ Duo(1, true).desc()

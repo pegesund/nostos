@@ -1,0 +1,5 @@
+# expect: "bx int"
+# The impl for Int is in another module.
+use boxes.*
+
+main() = Bx(1).desc()

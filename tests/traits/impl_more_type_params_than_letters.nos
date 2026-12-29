@@ -1,0 +1,41 @@
+# expect: i1s2s27i28, i1s2s27i28i1s2s27i28, 27x, 1
+# An impl for a type with more type parameters than there are letters. The first
+# and the 27th have different types.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "i" ++ show(self)
+end
+String: Desc
+  desc(self) = "s" ++ self
+end
+
+trait Ends
+  ends(self) -> String
+  same(self, other: Self) -> Self
+  pair[Other](self, other: Other) -> String
+  twice(self) -> String = self.ends() ++ self.ends()
+end
+
+type Row[ItemA, itemb, ItemC, itemd, ItemE, itemf, ItemG, itemh, ItemI, itemj, ItemK, iteml, ItemM, itemn, ItemO, itemp, ItemQ, itemr, ItemS, itemt, ItemU, itemv, ItemW, itemx, ItemY, itemz, Key, Value] = Row(ItemA, itemb, ItemC, itemd, ItemE, itemf, ItemG, itemh, ItemI, itemj, ItemK, iteml, ItemM, itemn, ItemO, itemp, ItemQ, itemr, ItemS, itemt, ItemU, itemv, ItemW, itemx, ItemY, itemz, Key, Value)
+
+Row: Ends when ItemA: Desc, itemb: Desc, Key: Desc, Value: Desc
+  ends(self) = match self {
+    Row(v1, v2, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, v27, v28) -> v1.desc() ++ v2.desc() ++ v27.desc() ++ v28.desc()
+  }
+  same(self, other) = other
+  pair[Other](self, other) = show(other)
+end
+
+getKey(row) = match row {
+  Row(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, x, _) -> x
+}
+
+main() = {
+  row = Row(
+    1, "2", "3", 4, "5", 6, "7", 8, "9", 10, "11", 12, "13", 14, "15", 16, "17", 18,
+    "19", 20, "21", 22, "23", 24, "25", 26, "27", 28
+  )
+  [row.ends(), row.same(row).twice(), getKey(row.same(row)) ++ "x", row.pair(1)].join(", ")
+}

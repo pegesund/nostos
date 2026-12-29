@@ -1,0 +1,18 @@
+# expect_error: String does not implement Label
+
+trait Label
+    label(self) -> String
+end
+
+type Crate[T] = Crate(T)
+type Two[A, B] = Two(A, B)
+
+Int: Label
+    label(self) = "int"
+end
+
+Crate[Q]: Label when Q: Label
+    label(self) = match self { Crate(x) -> "crate of " ++ x.label() }
+end
+
+main() = Crate("s").label()
