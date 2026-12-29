@@ -1,0 +1,8 @@
+# expect: 130
+use lib.{Bulk, load2}
+
+List: Bulk
+    bulk(self) = self.length() * 10
+end
+
+main() = load2([1, 2, 3])

@@ -1,0 +1,5 @@
+pub trait Area2
+    area2(self) -> Int
+end
+
+pub total2[T: Area2](x: T) = x.area2()

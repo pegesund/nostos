@@ -1,0 +1,14 @@
+# expect_error: does not implement Area2
+use lib.{Area2, total2}
+
+type Sq2 = { s: Int }
+
+Sq2: Area2
+    area2(self) = self.s * self.s
+end
+
+List: Area2 when a: Area2
+    area2(self) = self.map(x => x.area2()).sum()
+end
+
+main() = total2([1, 2, 3])

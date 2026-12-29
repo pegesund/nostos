@@ -1451,6 +1451,37 @@ impl TypeEnv {
             if i.constraints.is_empty() {
                 return true;
             }
+            // Builtin containers are their own enum variants with no TypeDef:
+            // check their when-bounds against the element args directly.
+            // A single-arg container (List/Array/Set) is unambiguous: every
+            // when-constraint names its one element. For Map, constraint
+            // names map positionally in declaration order (key, value).
+            let container_args: Option<Vec<&Type>> = match ty {
+                Type::List(t) | Type::Array(t) | Type::Set(t) => Some(vec![t.as_ref()]),
+                Type::Map(k, v) => Some(vec![k.as_ref(), v.as_ref()]),
+                _ => None,
+            };
+            if let Some(args) = container_args {
+                let mut seen: Vec<&str> = Vec::new();
+                return i.constraints.iter().all(|(pname, bounds)| {
+                    let idx = if args.len() == 1 {
+                        0
+                    } else {
+                        let pos = seen.iter().position(|n| *n == pname.as_str());
+                        match pos {
+                            Some(p) => p,
+                            None => {
+                                seen.push(pname);
+                                seen.len() - 1
+                            }
+                        }
+                    };
+                    match args.get(idx) {
+                        Some(arg) => bounds.iter().all(|b| self.implements(arg, b)),
+                        None => true,
+                    }
+                });
+            }
             let Type::Named { name, args } = ty else { return true };
             if args.is_empty() {
                 return true;
@@ -1724,6 +1755,26 @@ impl TypeEnv {
         if let (Some(a_name), Some(b_name)) = (type_to_canonical_name(a), type_to_canonical_name(b)) {
             if a_name == b_name {
                 return true;
+            }
+        }
+        // Builtin CONTAINER types are their own enum variants, but an impl
+        // on one (List: Bulk) registers as Named{"List", []}: normalize the
+        // container to Named form so the generic-impl coverage below applies
+        // (an impl with no args covers every instantiation).
+        fn container_to_named(ty: &Type) -> Option<Type> {
+            let (name, args) = match ty {
+                Type::List(t) => ("List", vec![(**t).clone()]),
+                Type::Array(t) => ("Array", vec![(**t).clone()]),
+                Type::Set(t) => ("Set", vec![(**t).clone()]),
+                Type::Map(k, v) => ("Map", vec![(**k).clone(), (**v).clone()]),
+                _ => return None,
+            };
+            Some(Type::Named { name: name.to_string(), args })
+        }
+        match (container_to_named(a), container_to_named(b)) {
+            (None, None) => {}
+            (na, nb) => {
+                return self.types_match(na.as_ref().unwrap_or(a), nb.as_ref().unwrap_or(b));
             }
         }
         // A generic impl (with no args or TypeParam args) matches a monomorphized type.

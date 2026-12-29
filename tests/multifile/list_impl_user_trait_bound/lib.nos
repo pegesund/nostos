@@ -1,0 +1,5 @@
+pub trait Bulk
+    bulk(self) -> Int
+end
+
+pub load2[T: Bulk](x: T) = x.bulk() + 100
