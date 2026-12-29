@@ -1,0 +1,13 @@
+pub trait Total
+    total(self) -> Int
+end
+
+pub type Pair = { a: Int, b: Int }
+
+Pair: Total
+    total(self) = self.a + self.b
+end
+
+List[T]: Total when T: Total
+    total(self) = self.map(x => x.total()).sum()
+end

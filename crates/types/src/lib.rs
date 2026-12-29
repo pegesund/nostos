@@ -1442,6 +1442,19 @@ impl TypeEnv {
         ok
     }
 
+    /// True when some CONDITIONAL impl of `trait_name` matches `ty`'s head
+    /// (e.g. impl `List[T]: Total when T: Total` for a `List[Int]` receiver),
+    /// regardless of whether the when-bounds hold. Together with a false
+    /// `implements`, this says the receiver was meant for the impl but its
+    /// args break the bounds - a definite error, not a missing method.
+    pub fn conditional_impl_head_matches(&self, ty: &Type, trait_name: &str) -> bool {
+        self.impls.iter().any(|i| {
+            !i.constraints.is_empty()
+                && (i.trait_name == trait_name || self.trait_names_match(&i.trait_name, trait_name))
+                && (self.types_match(&i.for_type, ty) || self.types_match_flexible(&i.for_type, ty))
+        })
+    }
+
     pub fn implements(&self, ty: &Type, trait_name: &str) -> bool {
         // Expand type aliases before checking trait implementation
         if let Type::Named { name, args: _ } = ty {
@@ -1662,6 +1675,17 @@ impl TypeEnv {
             if let Some(TypeDef::Alias { target, .. }) = self.types.get(&resolved_name) {
                 return self.definitely_not_implements(target, trait_name);
             }
+        }
+
+        // A conditional impl whose head matches a fully concrete type decides
+        // the question: its when-bounds are checkable right now, so a false
+        // `implements` is definite ([1,2,3].total() with
+        // `List[T]: Total when T: Total` and no `Int: Total` impl).
+        if !ty.has_any_type_var()
+            && self.conditional_impl_head_matches(ty, trait_name)
+            && !self.implements(ty, trait_name)
+        {
+            return true;
         }
 
         match ty {

@@ -1,0 +1,4 @@
+# expect: 10
+use lib.{Total, Pair}
+
+main() = [Pair(a: 1, b: 2), Pair(a: 3, b: 4)].total()

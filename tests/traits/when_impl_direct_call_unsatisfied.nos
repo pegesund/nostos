@@ -1,0 +1,18 @@
+# expect_error: does not implement Total
+# A DIRECT method call on a receiver whose when-bound fails must error at
+# compile time; it used to dispatch into the impl and panic at runtime.
+trait Total
+    total(self) -> Int
+end
+
+type Pair = { a: Int, b: Int }
+
+Pair: Total
+    total(self) = self.a + self.b
+end
+
+List[T]: Total when T: Total
+    total(self) = self.map(x => x.total()).sum()
+end
+
+main() = [1, 2, 3].total()

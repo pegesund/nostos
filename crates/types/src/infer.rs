@@ -5875,6 +5875,36 @@ impl<'a> InferCtx<'a> {
                 // Try to get the type name
                 let type_name_opt = self.get_type_name(&resolved_receiver);
 
+                // A conditional impl must not dispatch when the receiver's
+                // args break its when-bounds: [1,2,3].total() with
+                // `List[T]: Total when T: Total` (and no Int impl) compiled
+                // and panicked at runtime inside the impl body. When the
+                // method is a trait method, the receiver is fully concrete,
+                // no candidate trait is implemented, and some conditional
+                // impl matches the receiver's head, the call is definitely
+                // wrong - report the unsatisfied trait.
+                if !resolved_receiver.has_any_type_var() {
+                    let candidate_traits: Vec<String> = self.env.traits.iter()
+                        .filter(|(_, td)| td.required.iter().chain(td.defaults.iter())
+                            .any(|m| m.name == call.method_name))
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    if !candidate_traits.is_empty()
+                        && !candidate_traits.iter().any(|t| self.env.implements(&resolved_receiver, t))
+                    {
+                        if let Some(t) = candidate_traits.iter()
+                            .find(|t| self.env.conditional_impl_head_matches(&resolved_receiver, t))
+                        {
+                            self.mark_error_span(call.span);
+                            break 'call Err(TypeError::MissingTraitImpl {
+                                ty: resolved_receiver.display(),
+                                trait_name: t.rsplit('.').next().unwrap_or(t).to_string(),
+                                resolved_type: Some(resolved_receiver.clone()),
+                            });
+                        }
+                    }
+                }
+
                 // mvar atomic update: counter.update(f) requires f: (T) -> T
                 // where T is the mvar's content type (the receiver's type -
                 // mvars are bound as their content type). Without this the

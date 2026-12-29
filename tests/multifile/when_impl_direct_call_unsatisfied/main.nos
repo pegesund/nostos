@@ -1,0 +1,4 @@
+# expect_error: does not implement Total
+use lib.{Total, Pair}
+
+main() = [1, 2, 3].total()
