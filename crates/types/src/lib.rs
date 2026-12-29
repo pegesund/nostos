@@ -741,7 +741,13 @@ impl TypeError {
                 // (indicating HM couldn't determine the actual type).
                 // Empty args means a concrete type with no type params - never suppress.
                 let all_vars = |args: &[Type]| !args.is_empty() && args.iter().all(|a| matches!(a, Type::Var(_) | Type::TypeParam(_)));
-                if all_vars(a1) || all_vars(a2) {
+                let fully_concrete = |args: &[Type]| args.iter().all(|a| !a.has_any_type_var());
+                // When the OTHER side is fully concrete (a plain user type, or
+                // a generic fully applied), the open args cannot make the two
+                // heads equal: `match mk() { Ok(_) -> .. }` with mk() -> MyV
+                // unifies MyV against a fresh Result[?a, ?e], and that
+                // mismatch is real whatever ?a and ?e become.
+                if (all_vars(a1) && !fully_concrete(a2)) || (all_vars(a2) && !fully_concrete(a1)) {
                     return true;
                 }
                 return false; // Real: different named types with concrete args

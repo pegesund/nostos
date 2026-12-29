@@ -1,0 +1,11 @@
+# expect_error: type mismatch
+# Matching Ok/Err patterns against a non-Result scrutinee used to compile
+# and panic at runtime with "Non-exhaustive match".
+type MyV = A7(Int) | B7(String)
+
+mk() -> MyV = A7(1)
+
+main() = match mk() {
+    Ok(j) -> "ok"
+    Err(e) -> "err"
+}

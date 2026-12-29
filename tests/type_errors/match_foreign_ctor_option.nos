@@ -1,0 +1,10 @@
+# expect_error: type mismatch
+# Same for Some/None patterns against a non-Option scrutinee.
+type MyV = A7(Int) | B7(String)
+
+mk() -> MyV = A7(1)
+
+main() = match mk() {
+    Some(n) -> "s"
+    None -> "n"
+}
