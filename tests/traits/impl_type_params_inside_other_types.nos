@@ -1,0 +1,23 @@
+# expect: "1, 2; 3 4 5"
+# `Item` is a type parameter of the first impl, though it is not an argument
+# of `Pack` itself. The second impl has one name for both arguments.
+trait Desc
+    desc(self) -> String
+end
+
+type Pack[T] = { item: T }
+type Duo[Left, Right] = { left: Left, right: Right }
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+Pack[List[Item]]: Desc when Item: Desc
+    desc(self) = self.item.map(x => x.desc()).join(", ")
+end
+
+Duo[Same, Same]: Desc when Same: Desc
+    desc(self) = self.left.desc() ++ " " ++ self.right.desc()
+end
+
+main() = Pack([1, 2]).desc() ++ "; " ++ Duo(3, Duo(4, 5)).desc()

@@ -1,0 +1,5 @@
+pub type Tag = { text: String }
+
+pub type Row[Tag] = { first: Tag, others: List[Tag] }
+
+pub type Slot[Item] = Filled(Item) | Free

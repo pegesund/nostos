@@ -1,0 +1,22 @@
+# expect: i1, s27, i28
+# The first and the 27th type parameter have different types.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "i" ++ show(self)
+end
+String: Desc
+  desc(self) = "s" ++ self
+end
+
+type Row[Item1, Item2, Item3, Item4, Item5, Item6, Item7, Item8, Item9, Item10, Item11, Item12, Item13, Item14, Item15, Item16, Item17, Item18, Item19, Item20, Item21, Item22, Item23, Item24, Item25, Item26, Item27, Item28] = Row(Item1, Item2, Item3, Item4, Item5, Item6, Item7, Item8, Item9, Item10, Item11, Item12, Item13, Item14, Item15, Item16, Item17, Item18, Item19, Item20, Item21, Item22, Item23, Item24, Item25, Item26, Item27, Item28)
+
+ends[Item1: Desc, Item2, Item3, Item4, Item5, Item6, Item7, Item8, Item9, Item10, Item11, Item12, Item13, Item14, Item15, Item16, Item17, Item18, Item19, Item20, Item21, Item22, Item23, Item24, Item25, Item26, Item27: Desc, Item28: Desc](row: Row[Item1, Item2, Item3, Item4, Item5, Item6, Item7, Item8, Item9, Item10, Item11, Item12, Item13, Item14, Item15, Item16, Item17, Item18, Item19, Item20, Item21, Item22, Item23, Item24, Item25, Item26, Item27, Item28]) = match row {
+  Row(x, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, y, z) -> [x.desc(), y.desc(), z.desc()].join(", ")
+}
+
+main() = ends(Row(
+  1, "2", "3", 4, "5", 6, "7", 8, "9", 10, "11", 12, "13", 14, "15", 16, "17", 18,
+  "19", 20, "21", 22, "23", 24, "25", 26, "27", 28
+))

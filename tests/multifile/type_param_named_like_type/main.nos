@@ -1,0 +1,14 @@
+# expect: 2, 1, x!, t, n
+# A type parameter has the name of a type in its own module or in this one.
+use shapes.*
+
+type Item = { name: String }
+
+main() = {
+  row = Row(first: 1, others: [2])
+  slot = match Filled("x") {
+    Filled(s) -> s ++ "!"
+    Free -> "free"
+  }
+  [show(row.first + 1), show(row.others.length()), slot, Tag(text: "t").text, Item(name: "n").name].join(", ")
+}

@@ -21765,6 +21765,54 @@ mod lsp_integration_tests {
         assert!(engine.check_module_compiles("main", &main.replace("Leaf(1)", "2.5")).is_err());
     }
 
+    #[test]
+    fn test_type_param_names_of_an_impl_in_the_editor() {
+        let shapes = "pub type Pack[Item] = { item: Item }\n\n\
+            pub trait Desc\n  desc(self) -> String\nend\n\n\
+            Int: Desc\n  desc(self) = \"int\"\nend\n\n\
+            Pack[Item]: Desc when Item: Desc\n  \
+            desc(self) = { p = self; p.item.desc() }\nend\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nostos.toml"), "[project]\nname = \"test\"\n").unwrap();
+        std::fs::write(dir.path().join("shapes.nos"), shapes).unwrap();
+        std::fs::write(dir.path().join("main.nos"), "use shapes.*\n\nmain() = Pack(1).desc()\n").unwrap();
+
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_stdlib().ok();
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let errors = |engine: &ReplEngine| -> Vec<String> {
+            engine.get_all_compile_status().into_iter()
+                .filter(|(_, status)| status.starts_with("Error"))
+                .map(|(_, status)| status)
+                .collect()
+        };
+        assert_eq!(errors(&engine), Vec::<String>::new());
+        let checked = engine.check_module_diagnostics("shapes", shapes);
+        assert!(checked.is_empty(), "{:?}", checked);
+
+        // Hover and completion
+        let line = shapes.lines().position(|line| line.contains("p = self")).unwrap();
+        let bindings = crate::inference::extract_local_bindings_in(Some("shapes"), shapes, line + 1, Some(&engine));
+        assert_eq!(bindings.get("self").map(String::as_str), Some("Pack[Item]"));
+
+        let (_, types) = engine.check_module_diagnostics_with_types("shapes", shapes);
+        let start = shapes.find("self; p").unwrap();
+        let shown = types.expressions.iter().find(|(from, to, _)| (*from, *to) == (start, start + 4));
+        assert_eq!(shown.map(|(_, _, ty)| ty.as_str()), Some("shapes.Pack[Item]"), "{:?}", types.expressions);
+
+        for (body, message) in [
+            ("self }", "Cannot unify types: String and shapes.Pack[Item]"),
+            ("p.nosuch() }", "no method `nosuch` found for type `shapes.Pack[Item]`"),
+        ] {
+            let edited = shapes.replace("p.item.desc() }", body);
+            let checked = engine.check_module_diagnostics("shapes", &edited);
+            assert!(checked.iter().any(|error| error.message == message), "{:?}", checked);
+        }
+        let _ = engine.recompile_module_with_content("shapes", &shapes.replace("p.item.desc() }", "self }"));
+        let errors = errors(&engine);
+        assert!(errors.iter().any(|error| error.ends_with("shapes.Pack[Item]")), "{:?}", errors);
+    }
+
     fn create_temp_dir(name: &str) -> std::path::PathBuf {
         let temp_dir = std::env::temp_dir().join(format!("nostos_lsp_test_{}_{}", name, std::process::id()));
         std::fs::create_dir_all(&temp_dir).unwrap();

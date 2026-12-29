@@ -1,0 +1,19 @@
+# expect_error: expected `String`, found `Pack[T]`
+# The message has the type parameter name that the source has.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "i" ++ show(self)
+end
+String: Desc
+  desc(self) = "s" ++ self
+end
+
+type Pack[T] = { item: T }
+
+Pack[T]: Desc when T: Desc
+  desc(self) = self
+end
+
+main() = Pack(1).desc()

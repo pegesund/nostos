@@ -1,0 +1,32 @@
+# expect: s7!, i8!, s+x?
+# The impls have a type parameter and a type argument each. A default method
+# belongs to the impl that fits the value.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "i"
+end
+String: Desc
+  desc(self) = "s"
+end
+
+trait Tag
+  mark(self) -> String
+  tag(self) -> String
+  both(self) -> String = self.tag() ++ self.mark()
+end
+
+type Duo[Left, Right] = { l: Left, r: Right }
+
+Duo[Item, Int]: Tag when Item: Desc
+  mark(self) = "!"
+  tag(self) = self.l.desc() ++ show(self.r + 1)
+end
+
+Duo[Item, String]: Tag when Item: Desc
+  mark(self) = "?"
+  tag(self) = self.l.desc() ++ "+" ++ self.r
+end
+
+main() = [Duo("a", 6).both(), Duo(1, 7).both(), Duo("a", "x").both()].join(", ")

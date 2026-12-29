@@ -1,0 +1,14 @@
+# expect_error: List[String] does not implement Desc
+# The bound of an impl for a builtin type is checked where a method is called.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "int"
+end
+
+List[Item]: Desc when Item: Desc
+  desc(self) = "list"
+end
+
+main() = [1].desc() ++ ["a"].desc()

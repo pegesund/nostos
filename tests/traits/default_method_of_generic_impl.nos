@@ -1,0 +1,36 @@
+# expect: s, i, s!, s7
+# A default method uses the methods of the type it is called on, and Self is that
+# type with its type argument. `Duo[Item, Int]` has only one type parameter.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "i"
+end
+String: Desc
+  desc(self) = "s"
+end
+
+trait Tag
+  tag(self) -> String
+  twice(self) -> Self
+  both(self) -> String = self.twice().tag()
+end
+
+type Pack[Item] = { item: Item }
+
+Pack[Item]: Tag when Item: Desc
+  tag(self) = self.item.desc()
+  twice(self) = self
+end
+
+type Duo[Left, Right] = { l: Left, r: Right }
+
+Duo[Item, Int]: Tag when Item: Desc
+  tag(self) = self.l.desc() ++ show(self.r + 1)
+  twice(self) = self
+end
+
+main() = [
+  Pack("a").both(), Pack(1).both(), Pack("a").twice().both() ++ "!", Duo("a", 6).twice().tag()
+].join(", ")

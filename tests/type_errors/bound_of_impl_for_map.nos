@@ -1,0 +1,14 @@
+# expect_error: Map[Int, String] does not implement Desc
+# The bound of an impl for a builtin type is checked where a method is called.
+trait Desc
+  desc(self) -> String
+end
+Int: Desc
+  desc(self) = "int"
+end
+
+Map[K, V]: Desc when V: Desc
+  desc(self) = "map"
+end
+
+main() = %{"a": 1}.desc() ++ %{1: "a"}.desc()

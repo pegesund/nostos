@@ -1,0 +1,17 @@
+# expect: "nothing, some 3"
+trait Desc
+    desc(self) -> String
+end
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+Option[Item]: Desc when Item: Desc
+    desc(self) = match self {
+        Some(x) -> "some " ++ x.desc()
+        None -> "nothing"
+    }
+end
+
+main() = None.desc() ++ ", " ++ Some(3).desc()

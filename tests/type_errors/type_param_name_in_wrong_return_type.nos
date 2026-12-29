@@ -1,0 +1,7 @@
+# expect_error: expected `String`, found `Pack[Item]`
+# The message has the type parameter name that the source has.
+type Pack[Item] = { item: Item }
+
+pack[Item](p: Pack[Item]) -> String = p
+
+main() = pack(Pack(1))
