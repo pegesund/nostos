@@ -3642,30 +3642,10 @@ impl Compiler {
             } else {
                 self.module_path.join(".")
             };
-            let fn_imports: std::collections::HashMap<String, String> = self.imports.iter()
-                .filter(|(_, v)| {
-                    // Function imports have qualified names where last segment starts lowercase
-                    v.split('.').last()
-                        .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
-                        .unwrap_or(false)
-                        // Imported constants (uppercase) must survive too, so
-                        // batch inference and type_check_fn can resolve them.
-                        || self.constants.contains_key(v.as_str())
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let (fn_imports, prefixes) = self.imports_for_inference(&module.items);
             if !fn_imports.is_empty() {
                 self.module_imports.insert(module_key.clone(), fn_imports);
             }
-            // Derive prefixes from the module's actual `use` statements:
-            // self.imports also carries auto-registered names, which would
-            // wrongly mark every sibling module as imported.
-            let prefixes: std::collections::HashSet<String> = module.items.iter()
-                .filter_map(|item| match item {
-                    Item::Use(u) => Some(self.resolve_use_path(u)),
-                    _ => None,
-                })
-                .collect();
             if !prefixes.is_empty() {
                 self.module_import_prefixes.insert(module_key, prefixes);
             }
@@ -4471,29 +4451,8 @@ impl Compiler {
         // This allows batch inference to set up correct function_aliases per module.
         if !self.module_path.is_empty() {
             let module_key = self.module_path.join(".");
-            // Only store function imports (not type imports)
-            let fn_imports: HashMap<String, String> = self.imports.iter()
-                .filter(|(_, v)| {
-                    // Function imports have qualified names where last segment starts lowercase
-                    v.split('.').last()
-                        .map(|s| s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false))
-                        .unwrap_or(false)
-                        // Imported constants (uppercase) must survive too, so
-                        // batch inference and type_check_fn can resolve them.
-                        || self.constants.contains_key(v.as_str())
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let (fn_imports, prefixes) = self.imports_for_inference(&module.items);
             self.module_imports.insert(module_key.clone(), fn_imports);
-            // Derive prefixes from the module's actual `use` statements:
-            // self.imports also carries auto-registered names, which would
-            // wrongly mark every sibling module as imported.
-            let prefixes: std::collections::HashSet<String> = module.items.iter()
-                .filter_map(|item| match item {
-                    Item::Use(u) => Some(self.resolve_use_path(u)),
-                    _ => None,
-                })
-                .collect();
             if !prefixes.is_empty() {
                 self.module_import_prefixes.insert(module_key, prefixes);
             }

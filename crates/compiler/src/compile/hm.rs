@@ -4490,22 +4490,7 @@ impl Compiler {
                 // A variant constructor's value has the PARENT type
                 // (`const level = Info` is a Level, not an "Info"), and a
                 // record name resolves to its registered type key.
-                let local = type_name.rsplit('.').next().unwrap_or(type_name);
-                let mut names: Vec<_> = self.types.keys().collect();
-                names.sort();
-                let parent = names.iter().find_map(|ty| {
-                    let info = self.types.get(*ty)?;
-                    let ctors = match &info.kind {
-                        TypeInfoKind::Variant { constructors } => constructors,
-                        _ => return None,
-                    };
-                    if ctors.iter().any(|(c, _)| c == type_name || c == local) {
-                        Some((*ty).clone())
-                    } else {
-                        None
-                    }
-                });
-                let name = parent.unwrap_or_else(|| {
+                let name = self.variant_of_constructor(type_name).map(|(parent, _)| parent).unwrap_or_else(|| {
                     let resolved = self.resolve_name(type_name);
                     if self.types.contains_key(&resolved) { resolved } else { type_name.clone() }
                 });

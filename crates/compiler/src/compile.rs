@@ -8492,100 +8492,64 @@ impl Compiler {
         Ok(())
     }
 
-    /// Look up field types for a variant constructor.
-    fn get_constructor_field_types(&self, ctor_name: &str) -> Vec<String> {
-        // Sort type names for deterministic constructor lookup when multiple types
-        // have constructors with the same name
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for type_name in type_names {
-            if let Some(info) = self.types.get(type_name) {
-                // Check Record types: for `type Point = { x: Int, y: Int }`,
-                // the constructor name is the type name itself.
-                if let TypeInfoKind::Record { fields, .. } = &info.kind {
-                    if type_name == ctor_name || type_name.ends_with(&format!(".{}", ctor_name)) {
-                        return fields.iter().map(|(_, ty)| ty.clone()).collect();
-                    }
-                }
-                if let TypeInfoKind::Variant { constructors } = &info.kind {
-                    for (name, fields_info) in constructors {
-                        if name == ctor_name {
-                            return match fields_info {
-                                VariantFieldsInfo::Unit => vec![],
-                                VariantFieldsInfo::Positional(types) => types.clone(),
-                                VariantFieldsInfo::Named(fields) => fields.iter().map(|(_, ty)| ty.clone()).collect(),
-                            };
-                        }
-                    }
-                }
-            }
+    /// The type that a constructor is of. For `type Point = { x: Int, y: Int }`,
+    /// the constructor name is the type name itself.
+    fn constructor_type_info(&self, ctor_name: &str) -> Option<&TypeInfo> {
+        let record = |type_name: &str| self.types.get(type_name)
+            .filter(|info| matches!(info.kind, TypeInfoKind::Record { .. }));
+        record(ctor_name)
+            .or_else(|| self.types.get(&self.find_type_for_constructor(ctor_name)?))
+            .or_else(|| {
+                let suffix = format!(".{}", ctor_name);
+                self.types.keys()
+                    .filter(|type_name| type_name.ends_with(&suffix))
+                    .min()
+                    .and_then(|type_name| record(type_name))
+            })
+    }
+
+    /// The variant type that a constructor is of, and its number there.
+    pub(crate) fn variant_of_constructor(&self, ctor_name: &str) -> Option<(String, u16)> {
+        let local_ctor = ctor_name.rsplit('.').next().unwrap_or(ctor_name);
+        let type_name = self.find_type_for_constructor(ctor_name)?;
+        let TypeInfoKind::Variant { constructors } = &self.types[&type_name].kind else { return None };
+        let index = constructors.iter().position(|(name, _)| name == local_ctor)?;
+        Some((type_name, index as u16))
+    }
+
+    /// The fields of a constructor in the order of the type definition.
+    fn constructor_fields(&self, ctor_name: &str) -> Option<VariantFieldsInfo> {
+        let local_ctor = ctor_name.rsplit('.').next().unwrap_or(ctor_name);
+        match &self.constructor_type_info(ctor_name)?.kind {
+            TypeInfoKind::Record { fields, .. } => Some(VariantFieldsInfo::Named(fields.clone())),
+            TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors } =>
+                constructors.iter().find(|(name, _)| name == local_ctor).map(|(_, fields)| fields.clone()),
+            _ => None,
         }
-        vec![]
+    }
+
+    /// Look up field types for a constructor.
+    fn get_constructor_field_types(&self, ctor_name: &str) -> Vec<String> {
+        match self.constructor_fields(ctor_name) {
+            Some(VariantFieldsInfo::Positional(types)) => types,
+            Some(VariantFieldsInfo::Named(fields)) => fields.into_iter().map(|(_, ty)| ty).collect(),
+            Some(VariantFieldsInfo::Unit) | None => vec![],
+        }
     }
 
     /// Get the number of type parameters for the type that contains a given constructor.
     /// Returns None if the constructor's parent type is not found.
     fn get_constructor_type_param_count(&self, ctor_name: &str) -> Option<usize> {
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for type_name in type_names {
-            if let Some(info) = self.types.get(type_name) {
-                if let TypeInfoKind::Record { .. } = &info.kind {
-                    if type_name == ctor_name || type_name.ends_with(&format!(".{}", ctor_name)) {
-                        // Use type_param_names from TypeInfo (works for stdlib and user types)
-                        return Some(info.type_param_names.len());
-                    }
-                }
-                if let TypeInfoKind::Variant { constructors } = &info.kind {
-                    for (name, _) in constructors {
-                        if name == ctor_name {
-                            // Use type_param_names from TypeInfo (works for stdlib and user types)
-                            return Some(info.type_param_names.len());
-                        }
-                    }
-                }
-            }
-        }
-        None
+        self.constructor_type_info(ctor_name).map(|info| info.type_param_names.len())
     }
 
-    /// Get the field names for a variant constructor (from the original type definition).
+    /// Get the field names for a constructor.
     /// Returns an empty Vec if the constructor is not found or doesn't have named fields.
     fn get_constructor_field_names(&self, ctor_name: &str) -> Vec<String> {
-        // First, find which type contains this constructor
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for type_name in type_names {
-            if let Some(info) = self.types.get(type_name) {
-                // Check Record types: for `type Point = { x: Int, y: Int }`,
-                // the constructor name is the type name itself.
-                if let TypeInfoKind::Record { fields, .. } = &info.kind {
-                    if type_name == ctor_name || type_name.ends_with(&format!(".{}", ctor_name)) {
-                        return fields.iter().map(|(name, _)| name.clone()).collect();
-                    }
-                }
-                if let TypeInfoKind::Variant { constructors } = &info.kind {
-                    for (name, _) in constructors {
-                        if name == ctor_name {
-                            // Found the type, now get field names from type_defs
-                            if let Some(type_def) = self.type_defs.get(type_name) {
-                                if let nostos_syntax::ast::TypeBody::Variant(variants) = &type_def.body {
-                                    for v in variants {
-                                        if v.name.node == ctor_name {
-                                            if let nostos_syntax::ast::VariantFields::Named(fields) = &v.fields {
-                                                return fields.iter().map(|f| f.name.node.clone()).collect();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            return vec![];
-                        }
-                    }
-                }
-            }
+        match self.constructor_fields(ctor_name) {
+            Some(VariantFieldsInfo::Named(fields)) => fields.into_iter().map(|(name, _)| name).collect(),
+            _ => vec![],
         }
-        vec![]
     }
 
     /// Get the full name of a type expression including type parameters.
@@ -9577,18 +9541,7 @@ impl Compiler {
                 // is known, so every consumer (codegen, HM, mvar init, cache)
                 // sees the correct shape.
                 let local_ctor = type_name.node.rsplit('.').next().unwrap_or(&type_name.node).to_string();
-                let mut ty_names: Vec<_> = self.types.keys().collect();
-                ty_names.sort();
-                let variant_parent = ty_names.iter().find_map(|ty| {
-                    let info = self.types.get(*ty)?;
-                    let ctors = match &info.kind {
-                        TypeInfoKind::Variant { constructors } => constructors,
-                        _ => return None,
-                    };
-                    let idx = ctors.iter().position(|(c, _)| c == &type_name.node || c == &local_ctor)?;
-                    Some(((*ty).clone(), idx as u16))
-                });
-                if let Some((parent, tag_index)) = variant_parent {
+                if let Some((parent, tag_index)) = self.variant_of_constructor(&type_name.node) {
                     Some(MvarInitValue::Variant {
                         type_name: parent,
                         constructor: local_ctor,
@@ -10498,23 +10451,38 @@ impl Compiler {
         // Extract the module prefix if any
         let module_prefix = constructor.rsplit_once('.').map(|(prefix, _)| prefix);
 
-        for (type_name, info) in &self.types {
-            if let TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors } = &info.kind {
-                for (ctor_name, _) in constructors {
-                    if ctor_name == local_ctor {
-                        // If the constructor was module-qualified, prefer matching module
-                        if let Some(prefix) = module_prefix {
-                            if type_name.starts_with(prefix) {
-                                return Some(type_name.clone());
-                            }
-                        }
-                        // Return the type name (could be qualified like "Trees.Tree")
-                        return Some(type_name.clone());
-                    }
-                }
-            }
-        }
-        None
+        // Several types can have a constructor of this name
+        let current_module = self.module_path.join(".");
+        let is_imported = |module: &str| self.imports.get(constructor)
+            .and_then(|full| full.rsplit_once('.'))
+            .is_some_and(|(source, _)| source == module);
+        // Not from `imports`, where an editor has the types of all modules
+        let has_use_of = |module: &str| ["", &current_module].iter()
+            .filter_map(|user| self.module_import_prefixes.get(*user))
+            .any(|used| used.contains(module));
+        self.types.iter()
+            .filter(|(_, info)| matches!(&info.kind,
+                TypeInfoKind::Variant { constructors } | TypeInfoKind::ReactiveVariant { constructors }
+                    if constructors.iter().any(|(name, _)| name == local_ctor)))
+            .map(|(type_name, _)| type_name)
+            .min_by_key(|type_name| {
+                let module = type_name.rsplit_once('.').map_or("", |(module, _)| module);
+                let rank = if module_prefix == Some(module) {
+                    0
+                } else if module == current_module {
+                    1
+                } else if is_imported(module) {
+                    2
+                } else if has_use_of(module) {
+                    3
+                } else if !module.starts_with("stdlib.") {
+                    4
+                } else {
+                    5
+                };
+                (rank, type_name.as_str())
+            })
+            .cloned()
     }
 
     /// Count parameters in a signature, handling nested brackets correctly.
@@ -23465,11 +23433,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                 }
 
                 // Otherwise check if it's a variant constructor (different from type name)
-                // Sort type names alphabetically for deterministic lookup
-                let mut type_names: Vec<_> = self.types.keys().collect();
-                type_names.sort();
-                for ty_name in type_names {
-                    if let Some(info) = self.types.get(ty_name) {
+                if let Some(ty_name) = self.find_type_for_constructor(name) {
+                    if let Some(info) = self.types.get(&ty_name) {
                         if let TypeInfoKind::Variant { constructors } = &info.kind {
                             if let Some((_, ctor_fields)) = constructors.iter().find(|(ctor_name, _)| ctor_name == name) {
                                 // Check if the constructor has type parameter fields
@@ -30314,43 +30279,19 @@ scope_depth: self.block_depth,
 
         // Check if this is a variant constructor (not a record type)
         // If type_name matches a variant constructor, emit MakeVariant instead of MakeRecord
-        let mut is_variant_ctor = false;
-        let mut is_reactive_variant = false;
-        let mut parent_type_name: Option<String> = None;
+        let parent_type = match self.types.get(type_name).map(|info| &info.kind) {
+            Some(TypeInfoKind::Record { .. } | TypeInfoKind::Reactive { .. }) => None,
+            _ => self.find_type_for_constructor(type_name),
+        };
 
         // Get the local part of type_name (e.g., "Object" from "stdlib.json.Object")
         let local_type_name = type_name.rsplit('.').next().unwrap_or(type_name);
 
-        // Sort type names alphabetically for deterministic constructor lookup
-        let mut type_names: Vec<_> = self.types.keys().collect();
-        type_names.sort();
-        for ty_name in type_names {
-            if let Some(info) = self.types.get(ty_name) {
-                // Check both regular variants and reactive variants
-                let constructors = match &info.kind {
-                    TypeInfoKind::Variant { constructors } => Some((constructors, false)),
-                    TypeInfoKind::ReactiveVariant { constructors } => Some((constructors, true)),
-                    _ => None,
-                };
-                if let Some((ctors, reactive)) = constructors {
-                    // Check if type_name (qualified or local) matches any constructor (stored as local name)
-                    if ctors.iter().any(|(ctor_name, _)| {
-                        ctor_name == type_name || ctor_name == local_type_name
-                    }) {
-                        is_variant_ctor = true;
-                        is_reactive_variant = reactive;
-                        parent_type_name = Some(ty_name.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        if is_variant_ctor {
+        if let Some(parent_type) = parent_type {
             // If we have named fields, reorder them to match definition order
             if has_named_fields {
                 let ctor_name = local_type_name;
-                let def_field_names = self.get_constructor_field_names(ctor_name);
+                let def_field_names = self.get_constructor_field_names(type_name);
                 if !def_field_names.is_empty() {
                     // Check for unknown fields (provided but not in definition)
                     for provided_name in named_fields_map.keys() {
@@ -30379,13 +30320,13 @@ scope_depth: self.block_depth,
                     }
                 }
             }
-            let parent_type = parent_type_name.unwrap();
-
             // Check type visibility for variant constructors
             self.check_type_visibility(&parent_type, Span::default())?;
 
             // Use local constructor name (without module path) for better user experience
             let local_ctor = type_name.rsplit('.').next().unwrap_or(type_name);
+            let is_reactive_variant = self.types.get(&parent_type)
+                .is_some_and(|info| matches!(info.kind, TypeInfoKind::ReactiveVariant { .. }));
             if is_reactive_variant {
                 let type_idx = self.chunk.add_constant(Value::String(Arc::new(parent_type)));
                 let ctor_idx = self.chunk.add_constant(Value::String(Arc::new(local_ctor.to_string())));
@@ -30413,7 +30354,7 @@ scope_depth: self.block_depth,
         } else {
             // If we have named fields for a record, reorder them to match definition order
             if has_named_fields {
-                let def_field_names = self.get_constructor_field_names(local_type_name);
+                let def_field_names = self.get_constructor_field_names(type_name);
                 if !def_field_names.is_empty() {
                     // Check for unknown fields
                     for provided_name in named_fields_map.keys() {
@@ -31691,20 +31632,7 @@ scope_depth: self.block_depth,
             }
             MvarInitValue::Record(name, fields) => {
                 let local = name.rsplit('.').next().unwrap_or(name);
-                // A variant constructor? Same deterministic lookup as
-                // compile_record: alphabetical over type names.
-                let mut type_names: Vec<_> = self.types.keys().collect();
-                type_names.sort();
-                let parent = type_names.iter().find_map(|ty_name| {
-                    let info = self.types.get(*ty_name)?;
-                    let ctors = match &info.kind {
-                        TypeInfoKind::Variant { constructors } => constructors,
-                        _ => return None,
-                    };
-                    let idx = ctors.iter().position(|(c, _)| c == name || c == local)?;
-                    Some(((*ty_name).clone(), idx as u16))
-                });
-                if let Some((parent_type, tag_index)) = parent {
+                if let Some((parent_type, tag_index)) = self.variant_of_constructor(name) {
                     let field_values: Vec<Value> = fields.iter()
                         .map(|(_, v)| self.const_init_to_value(v))
                         .collect::<Option<Vec<_>>>()?;
@@ -32886,17 +32814,8 @@ scope_depth: self.block_depth,
                     return Some(resolved);
                 }
                 // Check if it's a variant constructor
-                // Sort type names alphabetically for deterministic lookup
-                let mut type_names_sorted: Vec<_> = self.types.keys().collect();
-                type_names_sorted.sort();
-                for ty_name in type_names_sorted {
-                    if let Some(info) = self.types.get(ty_name) {
-                        if let TypeInfoKind::Variant { constructors } = &info.kind {
-                            if constructors.iter().any(|(ctor, _)| ctor == name) {
-                                return Some(ty_name.clone());
-                            }
-                        }
-                    }
+                if let Some(ty_name) = self.find_type_for_constructor(name) {
+                    return Some(ty_name);
                 }
                 Some(name.clone())
             }
@@ -33271,6 +33190,31 @@ scope_depth: self.block_depth,
         false
     }
 
+    /// What type inference must know about the imports of a module. That is the functions,
+    /// constants and constructors that are imported, and the modules they are from.
+    pub(crate) fn imports_for_inference(&self, items: &[Item]) -> (HashMap<String, String>, HashSet<String>) {
+        // Derive prefixes from the module's actual `use` statements:
+        // self.imports also carries auto-registered names, which would
+        // wrongly mark every sibling module as imported.
+        let prefixes: HashSet<String> = items.iter()
+            .filter_map(|item| match item {
+                Item::Use(use_stmt) => Some(self.resolve_use_path(use_stmt)),
+                _ => None,
+            })
+            .collect();
+        let is_known = |qualified: &str| {
+            let (module, name) = qualified.rsplit_once('.').unwrap_or(("", qualified));
+            name.starts_with(|c: char| c.is_ascii_lowercase())
+                || self.constants.contains_key(qualified)
+                || (prefixes.contains(module) && self.known_constructors.contains(qualified))
+        };
+        let imports = self.imports.iter()
+            .filter(|(_, qualified)| is_known(qualified))
+            .map(|(name, qualified)| (name.clone(), qualified.clone()))
+            .collect();
+        (imports, prefixes)
+    }
+
     /// Get the list of modules imported by a given module.
     /// Returns module names as strings (e.g., ["nalgebra", "stdlib.list"]).
     pub fn get_module_imports(&self, module_name: &str) -> Vec<String> {
@@ -33456,16 +33400,7 @@ scope_depth: self.block_depth,
     /// Given a constructor name, find which type it belongs to.
     /// Returns None if the constructor is not found.
     pub fn get_type_for_constructor(&self, ctor_name: &str) -> Option<String> {
-        for (type_name, type_info) in &self.types {
-            if let TypeInfoKind::Variant { constructors } = &type_info.kind {
-                for (name, _) in constructors {
-                    if name == ctor_name {
-                        return Some(type_name.clone());
-                    }
-                }
-            }
-        }
-        None
+        self.find_type_for_constructor(ctor_name)
     }
 
     /// Infer the type signature of a function definition using Hindley-Milner type inference.
