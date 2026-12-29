@@ -8732,6 +8732,9 @@ impl ReplEngine {
         // Register external types from the main compiler
         for (name, type_val) in self.compiler.get_all_types() {
             check_compiler.register_external_type(&name, &type_val);
+            if let Some(visibility) = self.compiler.get_type_visibility(&name) {
+                check_compiler.register_type_visibility(&name, visibility);
+            }
             // Also add import alias for unqualified name so Person can be used instead of test_types.Person
             if let Some(dot_pos) = name.rfind('.') {
                 let short_name = &name[dot_pos + 1..];

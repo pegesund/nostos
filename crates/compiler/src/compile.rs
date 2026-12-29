@@ -30899,6 +30899,16 @@ scope_depth: self.block_depth,
         self.mvar_visibility.insert(name.to_string(), visibility);
     }
 
+    /// Registers whether a type is public. `register_external_type` makes every
+    /// type public.
+    pub fn register_type_visibility(&mut self, name: &str, visibility: Visibility) {
+        self.type_visibility.insert(name.to_string(), visibility);
+    }
+
+    pub fn get_type_visibility(&self, name: &str) -> Option<Visibility> {
+        self.type_visibility.get(name).copied()
+    }
+
     /// All known mvar visibilities, for mirroring into a scratch compiler.
     pub fn get_all_mvar_visibility(&self) -> impl Iterator<Item = (&str, Visibility)> {
         self.mvar_visibility.iter().map(|(n, v)| (n.as_str(), *v))
