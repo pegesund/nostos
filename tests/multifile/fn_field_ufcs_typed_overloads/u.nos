@@ -1,0 +1,4 @@
+pub type H = { fmt: Int -> String }
+pub mkH() = H(fmt: n => "field:${n}")
+pub fmt(h: Int, n: Int) = "int:${h + n}"
+pub fmt(h: String, n: Int) = "str:${h}${n}"

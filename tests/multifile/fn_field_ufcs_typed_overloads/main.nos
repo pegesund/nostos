@@ -1,0 +1,11 @@
+# expect: "field:7;int:106;str:x7"
+
+# The runtime UFCS fallback must pick among same-name overloads by the
+# ACTUAL argument types (an Int receiver used to land in the String
+# overload because the lookup matched by arity alone).
+
+use u.*
+
+run(h) = h.fmt(7)
+
+main() = "${run(u.mkH())};${run(99)};${run("x")}"

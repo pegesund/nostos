@@ -4755,15 +4755,47 @@ impl AsyncProcess {
                             // builtin, trait or field method, so that function
                             // takes the call, matching static UFCS resolution.
                             let ufcs: Option<Arc<FunctionValue>> = ufcs_fallback.and_then(|target| {
+                                // Typed key first: the function may be
+                                // overloaded by parameter types, and the
+                                // actual argument types pick the overload,
+                                // exactly as static resolution would.
+                                let mut type_parts = Vec::with_capacity(args.len());
+                                for r in args.iter() {
+                                    let val = reg!(*r);
+                                    let tn = match &val {
+                                        GcValue::Int64(_) => "Int".to_string(),
+                                        GcValue::Float64(_) => "Float".to_string(),
+                                        GcValue::Record(ptr) => self.heap.get_record(*ptr)
+                                            .map(|r| r.type_name.to_string())
+                                            .unwrap_or_else(|| "Record".to_string()),
+                                        GcValue::Variant(ptr) => self.heap.get_variant(*ptr)
+                                            .map(|v| v.type_name.to_string())
+                                            .unwrap_or_else(|| "Variant".to_string()),
+                                        other => other.type_name(&self.heap).to_string(),
+                                    };
+                                    type_parts.push(tn);
+                                }
                                 let funcs = self.shared.functions.read().unwrap();
-                                funcs.get(&target).cloned()
+                                funcs.get(&format!("{}/{}", target, type_parts.join(","))).cloned()
+                                    .or_else(|| Self::dispatch_by_base_types(&funcs, &target, &type_parts).ok())
+                                    .or_else(|| funcs.get(&target).cloned())
                                     .or_else(|| {
+                                        // Unambiguous by arity alone: a single
+                                        // same-arity overload takes the call.
                                         let prefix = format!("{}/", target);
-                                        funcs.iter()
-                                            .find(|(k, f)| k.starts_with(&prefix)
+                                        let mut only: Option<Arc<FunctionValue>> = None;
+                                        for (k, f) in funcs.iter() {
+                                            if k.starts_with(&prefix)
                                                 && f.arity == args.len()
-                                                && !f.code.code.is_empty())
-                                            .map(|(_, f)| f.clone())
+                                                && !f.code.code.is_empty()
+                                            {
+                                                if only.is_some() {
+                                                    return None;
+                                                }
+                                                only = Some(f.clone());
+                                            }
+                                        }
+                                        only
                                     })
                                     .filter(|f| f.arity == args.len() && !f.code.code.is_empty())
                             });
