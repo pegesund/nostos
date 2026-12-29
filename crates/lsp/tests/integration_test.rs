@@ -9056,3 +9056,55 @@ main() = {
     assert_eq!(hints[4].1, ": String");
     project.finish();
 }
+
+/// A method that the compiler accepts is no error because there is one
+/// somewhere else in the file.
+#[test]
+fn test_lsp_accepts_known_methods_beside_another_error() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "methods_beside_error", &[("main.nos", "main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    let errors_of = |project: &mut WatchedProject, text: &str| -> Vec<u32> {
+        project.client.did_change(&uri, text, 2);
+        let mut lines: Vec<u32> = project.client.read_diagnostics(&uri, Duration::from_secs(60)).iter().map(|d| d.line).collect();
+        lines.sort();
+        lines.dedup();
+        lines
+    };
+    project.client.did_open(&uri, "main() = nosuch()\n");
+    project.wait_for_errors("main.nos", "nosuch");
+
+    let build = "build() = {\n    b = Buffer.new()\n    b.append(\"a\")\n    b.append(\"b\").append(\"c\")\n    b.toString()\n}\n";
+    // In another function
+    assert_eq!(errors_of(&mut project, &format!("{}main() = nosuch()\n", build)), [6]);
+    // In the same one
+    let same = build.replace("    b.toString()", "    nosuch(1)\n    b.toString()");
+    assert_eq!(errors_of(&mut project, &same), [4]);
+    // An unknown method is still one
+    let unknown = build.replace("    b.toString()", "    b.shorten()\n    b.toString()");
+    assert_eq!(errors_of(&mut project, &unknown), [4]);
+    // Also where the rest of the expression gives the call a type
+    let typed = "main() = {
+    e = zork
+    a = 1 + \"x\".foo()
+    b: String = \"y\".bar()
+    d = if \"w\".isq() then 1 else 2
+    [1, 2].map(x => 1 + x.foo())
+}
+";
+    assert_eq!(errors_of(&mut project, typed), [1, 2, 3, 4, 5]);
+    // And in every clause
+    let clauses = "kind(0) = zerro\nkind(1) = \"one\".toUper()\nkind(n) = \"many\".foo()\nmain() = println(kind(2))\n";
+    assert_eq!(errors_of(&mut project, clauses), [0, 1, 2]);
+
+    // A type mismatch in the function
+    let mismatch = build.replace("    b.toString()", "    n = 1 + \"a\"\n    b.toString()");
+    assert_eq!(errors_of(&mut project, &mismatch), [4]);
+    // Errors that keep the module from being compiled
+    assert_eq!(errors_of(&mut project, &format!("use nosuch.foo\n{}", build)), [0]);
+    let implementation = "trait Named\n    named(self) -> String\nend\ntype Q = { a: Int }\nQ: Named\n    named(self) = undefinedThing\nend\n";
+    assert_eq!(errors_of(&mut project, &format!("{}{}", implementation, build)), [5]);
+    // A variable that hides one of another type
+    let hidden = "main() = {\n    s = 1\n    println([\"a\"].map(s => s.toUpper()))\n    s + nosuch\n}\n";
+    assert_eq!(errors_of(&mut project, hidden), [3]);
+    project.finish();
+}
