@@ -8959,3 +8959,100 @@ fn test_lsp_exits_when_client_process_dies() {
     );
     cleanup_test_project(&project_path);
 }
+
+/// The hints of a file with the names they stand after.
+fn inlay_hints_by_name(project: &mut WatchedProject, text: &str) -> Vec<(String, String)> {
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, text);
+    let lines: Vec<&str> = text.lines().collect();
+    project.client.inlay_hints(&uri, 0, lines.len() as u32).into_iter()
+        .map(|(line, character, label)| {
+            let before = &lines[line as usize][..character as usize];
+            (before.split_whitespace().last().unwrap().to_string(), label)
+        })
+        .collect()
+}
+
+/// The hint of a variable is the type of its whole value, not of what the
+/// value starts with.
+#[test]
+fn test_inlay_hints_show_the_type_of_the_whole_value() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "inlay_hints_whole", &[("main.nos", "main() = 1\n")]);
+    let text = "main() = {
+    line = \"a:b\"
+    parts = line.split(\":\")
+    size = line.length() + 1
+    is_long = line.length() > 2
+    first = parts[0].trim().length()
+    chain = parts
+        .map(p => p.length())
+        .filter(n => n > 1)
+    choice = if is_long then \"x\" else \"y\"
+    sum = (1 + 2) * 3
+    outer = {
+        inner = parts.length()
+        inner.show()
+    }
+    typed: Int = 5
+    var count = 1
+    count = 2
+    println(size + first + chain.length() + sum + typed + count)
+    println(choice ++ outer)
+}
+";
+    let hints = inlay_hints_by_name(&mut project, text);
+    let expected = [
+        ("line", ": String"), ("parts", ": List[String]"), ("size", ": Int"), ("is_long", ": Bool"),
+        ("first", ": Int"), ("chain", ": List[Int]"), ("choice", ": String"), ("sum", ": Int"),
+        ("outer", ": String"), ("inner", ": Int"),
+    ];
+    for (name, label) in expected {
+        let labels: Vec<&str> = hints.iter().filter(|(n, _)| n == name).map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, [label], "the hint of {}, among {:?}", name, hints);
+    }
+    assert_eq!(hints.len(), expected.len(), "{:?}", hints);
+    project.finish();
+}
+
+/// `x = 1` is only a definition when there is no mutable `x` in scope.
+#[test]
+fn test_inlay_hints_know_what_is_mutable() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "inlay_hints_mutable", &[
+        ("state.nos", "pub mvar total: Int = 0\n"),
+        ("main.nos", "main() = 1\n"),
+    ]);
+    let text = "use state.*
+mvar counter: Int = 0
+bump() = {
+    counter = counter + 1
+    total = total + 1
+    counter
+}
+main() = {
+    f = () => {
+        var n = 0
+        n = 1
+        m = () => { n = 2
+            n }
+        m()
+    }
+    g = () => {
+        n = \"s\"
+        n
+    }
+    inner = {
+        z = 3
+        z + 1
+    }
+    var z = 2
+    z = 4
+    println(f() + g().length() + inner + z + bump())
+}
+";
+    let mut hints = inlay_hints_by_name(&mut project, text);
+    hints.sort();
+    let names: Vec<&str> = hints.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["f", "g", "inner", "m", "n", "z"], "{:?}", hints);
+    assert_eq!(hints[4].1, ": String");
+    project.finish();
+}
