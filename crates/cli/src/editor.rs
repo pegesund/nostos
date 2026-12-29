@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::cell::RefCell;
 use std::time::Instant;
 use nostos_repl::ReplEngine;
+use nostos_repl::completion::Imports;
 use nostos_repl::inference;
 
 use crate::autocomplete::{Autocomplete, CompletionContext, CompletionItem, CompletionSource, parse_imports, extract_module_from_editor_name};
@@ -143,7 +144,7 @@ impl<'a> EditorCompletionSource<'a> {
 
 impl<'a> CompletionSource for EditorCompletionSource<'a> {
     fn get_functions(&self) -> Vec<String> {
-        self.engine.get_functions()
+        Imports::of(self.buffer_content, self.module_name.unwrap_or("")).accessible_functions(self.engine)
     }
 
     fn get_types(&self) -> Vec<String> {
@@ -195,7 +196,8 @@ impl<'a> CompletionSource for EditorCompletionSource<'a> {
     }
 
     fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
-        self.engine.get_ufcs_methods_in_module(type_name, self.module_name.unwrap_or(""))
+        let imports = Imports::of(self.buffer_content, self.module_name.unwrap_or(""));
+        self.engine.get_ufcs_methods_in_scope(type_name, &imports)
     }
 
     fn get_builtin_methods_for_type(&self, type_name: &str) -> Vec<(String, String, String)> {

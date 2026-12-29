@@ -9,6 +9,7 @@ use nostos_compiler::compile::{Compiler, MvarInitValue};
 use nostos_jit::{JitCompiler, JitConfig};
 use nostos_source::SourceManager;
 use crate::CallGraph;
+use crate::completion::Imports;
 use crate::session::{extract_dependencies_from_fn, extract_dependencies_from_type};
 use nostos_syntax::ast::{Item, Pattern};
 use nostos_syntax::{parse, parse_errors_to_source_errors};
@@ -3144,7 +3145,11 @@ impl ReplEngine {
 
     // Introspection methods returning String instead of printing
     pub fn get_functions(&self) -> Vec<String> {
-        let mut functions: Vec<_> = self.compiler.get_function_names().into_iter().map(String::from).collect();
+        // Variants of generic functions have names that cannot be written
+        let mut functions: Vec<_> = self.compiler.get_function_names().into_iter()
+            .filter(|name| !name.contains('$'))
+            .map(String::from)
+            .collect();
         // Add built-in functions (println, File.read, Dir.list, etc.)
         for builtin in Compiler::get_builtin_names() {
             functions.push(builtin.to_string());
@@ -3238,15 +3243,24 @@ impl ReplEngine {
         self.compiler.get_type_for_constructor(ctor_name)
     }
 
-    /// Get UFCS methods for a type (functions whose first parameter matches the type)
-    /// Returns (local_name, signature, doc) tuples
-    pub fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
-        self.compiler.get_ufcs_methods_for_type(type_name, "")
+    /// What a function with this qualified name is called in the REPL, if it
+    /// can be used there without its module.
+    pub fn get_repl_name<'a>(&self, function: &'a str) -> Option<&'a str> {
+        let name = function.rsplit('.').next()?;
+        let is_imported = || self.compiler.get_prelude_imports().get(name).is_some_and(|imported| imported == function);
+        (name == function || is_imported()).then_some(name)
     }
 
-    /// The same for code in `module`, which can call its own private functions.
-    pub fn get_ufcs_methods_in_module(&self, type_name: &str, module: &str) -> Vec<(String, String, Option<String>)> {
-        self.compiler.get_ufcs_methods_for_type(type_name, module)
+    /// Get UFCS methods for a type (functions whose first parameter matches the type)
+    /// that can be used in the REPL as they are.
+    /// Returns (local_name, signature, doc) tuples
+    pub fn get_ufcs_methods_for_type(&self, type_name: &str) -> Vec<(String, String, Option<String>)> {
+        self.compiler.get_ufcs_methods_for_type(type_name, &|function| self.get_repl_name(function).map(String::from))
+    }
+
+    /// The same for a source text, by its own functions and its imports.
+    pub fn get_ufcs_methods_in_scope(&self, type_name: &str, imports: &Imports) -> Vec<(String, String, Option<String>)> {
+        self.compiler.get_ufcs_methods_for_type(type_name, &|function| imports.local_name(self, function))
     }
 
     /// The builtin or the function in the standard library that is called by a
@@ -4106,7 +4120,9 @@ impl ReplEngine {
         }
 
         // Check UFCS methods from stdlib
-        let ufcs_methods = self.get_ufcs_methods_for_type(type_name);
+        let ufcs_methods = self.compiler.get_ufcs_methods_for_type(type_name, &|function| {
+            self.is_function_public(function).then(|| function.rsplit('.').next().unwrap_or(function).to_string())
+        });
         for (name, sig, _) in ufcs_methods {
             if name == method_name {
                 if let Some(arrow_pos) = sig.rfind("->") {
@@ -4559,6 +4575,19 @@ impl ReplEngine {
     /// The module that was loaded from a file.
     pub fn module_loaded_from(&self, file: &std::path::Path) -> Option<&str> {
         self.module_sources.iter().find(|(_, path)| *path == file).map(|(name, _)| name.as_str())
+    }
+
+    /// The names of the public functions in a module.
+    pub fn get_public_functions(&self, module: &str) -> Vec<String> {
+        self.compiler.get_module_public_functions(module).into_iter()
+            .map(|(name, _)| name.split('/').next().unwrap_or(&name).to_string())
+            .filter(|name| !name.contains(['.', '$']))
+            .collect()
+    }
+
+    /// Whether there is a function with this qualified name.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.compiler.has_function_with_base(name)
     }
 
     /// Check if a function is public (exported)
@@ -6282,6 +6311,10 @@ impl ReplEngine {
     /// Get set of imported local names (for autocomplete to know which functions are imported)
     pub fn get_imported_names(&self) -> std::collections::HashSet<String> {
         self.compiler.get_prelude_imports().keys().cloned().collect()
+    }
+
+    pub fn is_known_module(&self, name: &str) -> bool {
+        self.compiler.is_known_module(name)
     }
 
     /// Get known modules (for debugging)

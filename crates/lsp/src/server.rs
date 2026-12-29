@@ -8,7 +8,7 @@ use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer};
 
 use nostos_repl::{CheckedTypes, ReplEngine, ReplConfig};
-use nostos_repl::completion::{NameAtCursor, KEYWORDS};
+use nostos_repl::completion::{ImportAtCursor, Imports, NameAtCursor, KEYWORDS};
 use nostos_repl::inference;
 use crate::references::Target;
 use crate::symbols::{Library, Project, SourceFile, Symbol};
@@ -2097,6 +2097,10 @@ impl LanguageServer for NostosLanguageServer {
         let Some(name) = NameAtCursor::at_end_of(&content[..cursor]) else {
             return Ok(None);
         };
+        let partial = &content[name.start..cursor];
+        if let Some(import) = ImportAtCursor::at_end_of(&content[..name.start]) {
+            return Ok(Some(CompletionResponse::Array(self.get_import_completions(&import, partial))));
+        }
         // The line up to the cursor, or the part of it that is in an interpolation
         let line_start = content[..cursor].rfind('\n').map_or(0, |newline| newline + 1).max(name.code_start);
         let prefix = &content[line_start..cursor];
@@ -2133,12 +2137,19 @@ impl LanguageServer for NostosLanguageServer {
 
             self.get_dot_completions(before_dot, &local_vars, lambda_type.as_deref(), &content, uri, dot)
         } else {
-            let partial = &content[name.start..cursor];
             trace!("Identifier completion, partial: '{}'", partial);
-            self.get_identifier_completions(partial)
+            self.get_identifier_completions(partial, &content, uri, cursor)
         };
 
-        Ok(Some(CompletionResponse::Array(items)))
+        // What needs an import is the first to go when there are too many, and
+        // then what needs its module
+        items.sort_by_key(|item| (item.additional_text_edits.is_some(), item.label.contains('.')));
+        // The client asks again for the rest when more has been written
+        const LIMIT: usize = 200;
+        Ok(Some(CompletionResponse::List(CompletionList {
+            is_incomplete: items.len() > LIMIT,
+            items: items.into_iter().take(LIMIT).collect(),
+        })))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -3908,6 +3919,7 @@ impl NostosLanguageServer {
     /// Get completions after a dot (module functions or UFCS methods)
     fn get_dot_completions(&self, before_dot: &str, local_vars: &std::collections::HashMap<String, String>, lambda_param_type: Option<&str>, document_content: &str, uri: &Uri, dot: usize) -> Vec<CompletionItem> {
         let module_name = self.module_name_for_uri(uri);
+        let imports = Imports::at(document_content, &module_name, dot);
         let mut items = Vec::new();
 
         // Collect intermediate data under the lock, then build CompletionItems after dropping it.
@@ -3942,7 +3954,7 @@ impl NostosLanguageServer {
                 fields
             };
 
-            let ufcs_methods = engine.get_ufcs_methods_in_module(param_type, &module_name);
+            let ufcs_methods = engine.get_ufcs_methods_in_scope(param_type, &imports);
 
             // Add trait methods for lambda parameter types
             let trait_methods = engine.get_trait_methods_for_type(param_type);
@@ -4069,34 +4081,38 @@ impl NostosLanguageServer {
             trace!("Found module: {}", module_name);
 
             // --- Collect data under lock ---
-            let module_functions: Vec<(String, Option<String>, Option<String>)> = all_functions
+            let prefix = format!("{}.", module_name);
+            let mut seen = std::collections::HashSet::new();
+            let module_functions: Vec<(String, Option<String>, Option<String>, Vec<TextEdit>)> = all_functions
                 .iter()
-                .filter(|fn_name| fn_name.starts_with(&format!("{}.", module_name)))
-                .filter_map(|fn_name| {
-                    let short_name = fn_name.strip_prefix(&format!("{}.", module_name))
-                        .unwrap_or(fn_name);
-
+                .filter_map(|function| {
+                    let function = function.split('/').next().unwrap_or(function);
+                    let short_name = function.strip_prefix(&prefix)?;
                     // Skip internal functions (starting with underscore)
-                    if short_name.starts_with('_') {
+                    if short_name.starts_with('_') || !imports.is_accessible(engine, function) || !seen.insert(function) {
                         return None;
                     }
 
-                    let signature = engine.get_function_signature(fn_name);
-                    let doc = engine.get_function_doc(fn_name);
+                    let signature = engine.get_function_signature(function);
+                    let doc = engine.get_function_doc(function);
+                    // Builtins such as `File.read` belong to no module
+                    let owner = function.rsplit_once('.').filter(|_| engine.has_function(function));
+                    let edits = owner.map_or(Vec::new(), |(owner, _)| imports.make_known(owner));
 
-                    Some((short_name.to_string(), signature, doc))
+                    Some((short_name.to_string(), signature, doc, Self::text_edits(document_content, edits)))
                 })
                 .collect();
 
             // --- Drop the lock before building CompletionItems ---
             drop(engine_guard);
 
-            for (short_name, signature, doc) in module_functions {
+            for (short_name, signature, doc, edits) in module_functions {
                 items.push(CompletionItem {
                     label: short_name,
                     kind: Some(CompletionItemKind::FUNCTION),
                     detail: signature,
                     documentation: doc.map(|d| Documentation::String(d)),
+                    additional_text_edits: (!edits.is_empty()).then_some(edits),
                     ..Default::default()
                 });
             }
@@ -4269,7 +4285,7 @@ impl NostosLanguageServer {
             };
 
             let ufcs_methods = if let Some(ref type_name) = inferred_type {
-                engine.get_ufcs_methods_in_module(type_name, &module_name)
+                engine.get_ufcs_methods_in_scope(type_name, &imports)
             } else {
                 Vec::new()
             };
@@ -4389,64 +4405,123 @@ impl NostosLanguageServer {
         items
     }
 
-    /// Get completions for identifier at cursor position
-    fn get_identifier_completions(&self, partial: &str) -> Vec<CompletionItem> {
+    fn text_edits(content: &str, edits: Vec<(std::ops::Range<usize>, String)>) -> Vec<TextEdit> {
+        edits.into_iter()
+            .map(|(span, new_text)| TextEdit { range: position::range(content, &span), new_text })
+            .collect()
+    }
+
+    /// Get completions for a name in a `use` statement, which are the modules
+    /// and what they have to import
+    fn get_import_completions(&self, import: &ImportAtCursor, partial: &str) -> Vec<CompletionItem> {
+        let engine_guard = self.engine.lock().unwrap();
+        let Some(engine) = engine_guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut names = std::collections::BTreeMap::new();
+        if !import.is_in_braces {
+            for function in engine.get_functions() {
+                let Some((module, _)) = function.split('/').next().and_then(|function| function.rsplit_once('.')) else { continue };
+                let rest = match import.path.as_str() {
+                    "" => Some(module),
+                    path => module.strip_prefix(path).and_then(|rest| rest.strip_prefix('.')),
+                };
+                // Builtins such as `File.read` need no import
+                let is_module = || engine.has_function(function.split('/').next().unwrap_or(&function)) && engine.is_known_module(module);
+                if let Some(name) = rest.and_then(|rest| rest.split('.').next()).filter(|_| is_module()) {
+                    names.insert(name.to_string(), CompletionItemKind::MODULE);
+                }
+            }
+        }
+        if !import.path.is_empty() {
+            names.extend(engine.get_public_functions(&import.path).into_iter().map(|name| (name, CompletionItemKind::FUNCTION)));
+        }
+        let partial = partial.to_lowercase();
+        names.into_iter()
+            .filter(|(name, _)| name.to_lowercase().starts_with(&partial))
+            .map(|(name, kind)| CompletionItem {
+                detail: engine.get_function_signature(&format!("{}.{}", import.path, name)),
+                label: name,
+                kind: Some(kind),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Get completions for the identifier at the cursor
+    fn get_identifier_completions(&self, partial: &str, content: &str, uri: &Uri, cursor: usize) -> Vec<CompletionItem> {
         let mut items = Vec::new();
 
         let partial_lower = partial.to_lowercase();
+        let is_match = |name: &str| name.to_lowercase().starts_with(&partial_lower);
 
-        // Add keywords first (always available, even without engine)
-        for (kw, doc) in KEYWORDS {
-            if partial.is_empty() || kw.starts_with(&partial_lower) {
-                items.push(CompletionItem {
-                    label: kw.to_string(),
-                    kind: Some(CompletionItemKind::KEYWORD),
-                    detail: Some("keyword".to_string()),
-                    documentation: Some(Documentation::String(doc.to_string())),
-                    insert_text: Some(kw.to_string()),
-                    ..Default::default()
-                });
-            }
+        for (keyword, doc) in KEYWORDS.iter().filter(|(keyword, _)| is_match(keyword)) {
+            items.push(CompletionItem {
+                label: keyword.to_string(),
+                kind: Some(CompletionItemKind::KEYWORD),
+                detail: Some("keyword".to_string()),
+                documentation: Some(Documentation::String(doc.to_string())),
+                ..Default::default()
+            });
         }
 
+        // The keywords do not have to wait until the project is loaded
         let engine_guard = self.engine.lock().unwrap();
         let Some(engine) = engine_guard.as_ref() else {
             return items;
         };
 
         // Add functions
-        let mut seen_functions = std::collections::HashSet::new();
-        for fn_name in engine.get_functions() {
-            // Only show simple names (not module.function format) or match on full name
-            // Also strip /signature suffix used for overloaded functions
-            let display_name = fn_name.rsplit('.').next().unwrap_or(&fn_name);
-            let display_name = display_name.split('/').next().unwrap_or(display_name);
-
-            // Skip duplicates (from overloaded functions)
-            if !seen_functions.insert(display_name.to_string()) {
-                continue;
-            }
-
-            if partial.is_empty() || display_name.to_lowercase().starts_with(&partial_lower) {
-                let signature = engine.get_function_signature(&fn_name);
-                let doc = engine.get_function_doc(&fn_name);
-
-                // Use short name for label, full name in detail
-                let detail = if fn_name.contains('.') {
-                    Some(format!("{} ({})", signature.unwrap_or_default(), fn_name))
-                } else {
-                    signature
-                };
-
+        let module = self.module_name_for_uri(uri);
+        let imports = Imports::at(content, &module, cursor);
+        let mut functions = engine.get_functions();
+        // Overloads differ in what follows the slash
+        functions.iter_mut().for_each(|function| function.truncate(function.find('/').unwrap_or(function.len())));
+        functions.dedup();
+        // The first ones are kept when there are too many
+        functions.sort_by_key(|function| function.rsplit_once('.').is_none_or(|(owner, _)| owner != imports.module));
+        // The names that can be used without an import. That of a function in
+        // the prelude is in the list by itself too.
+        let mut known_names = std::collections::HashSet::new();
+        for name in imports.definitions.iter().filter(|name| name.starts_with(char::is_lowercase) && is_match(name)) {
+            // What has been written since the last time the file was compiled
+            if !engine.has_function(&format!("{}.{}", imports.module, name)) {
+                known_names.insert(name.clone());
                 items.push(CompletionItem {
-                    label: display_name.to_string(),
+                    label: name.clone(),
                     kind: Some(CompletionItemKind::FUNCTION),
-                    detail,
-                    documentation: doc.map(|d| Documentation::String(d)),
-                    insert_text: Some(display_name.to_string()),
                     ..Default::default()
                 });
             }
+        }
+        for function in &functions {
+            let name = function.rsplit('.').next().unwrap_or(function);
+            let Some(usage) = imports.usage(engine, function) else { continue };
+            if !(is_match(name) || is_match(&usage.name)) {
+                continue;
+            }
+            let is_new = !usage.edits.is_empty() || known_names.insert(usage.name.clone());
+            if !is_new {
+                continue;
+            }
+            let signature = engine.get_function_signature(function);
+            let edits = Self::text_edits(content, usage.edits);
+            items.push(CompletionItem {
+                kind: Some(CompletionItemKind::FUNCTION),
+                detail: if usage.name == *function {
+                    signature
+                } else {
+                    Some(format!("{} ({})", signature.unwrap_or_default(), function))
+                },
+                documentation: engine.get_function_doc(function).map(Documentation::String),
+                // A qualified name is found by its last part too
+                filter_text: (!is_match(&usage.name)).then(|| name.to_string()),
+                // Names that need no import come first
+                sort_text: (!edits.is_empty()).then(|| format!("~{}", usage.name)),
+                additional_text_edits: (!edits.is_empty()).then_some(edits),
+                label: usage.name,
+                ..Default::default()
+            });
         }
 
         // Add types and their constructors
@@ -4475,11 +4550,6 @@ impl NostosLanguageServer {
                     });
                 }
             }
-        }
-
-        // Limit results if too many
-        if items.len() > 200 {
-            items.truncate(200);
         }
 
         items
@@ -4681,7 +4751,7 @@ impl NostosLanguageServer {
                 let partial_lower = partial_after.to_lowercase();
 
                 // Add functions from the module
-                for fn_name in engine.get_functions() {
+                for fn_name in Imports::of("", "").accessible_functions(engine) {
                     if fn_name.starts_with(&format!("{}.", module_name)) {
                         let short_name = fn_name.strip_prefix(&format!("{}.", module_name))
                             .unwrap_or(&fn_name);

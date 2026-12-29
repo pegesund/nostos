@@ -12,6 +12,7 @@ use nostos_syntax::lexer::{Token, lex};
 use std::rc::Rc;
 use std::cell::RefCell;
 use nostos_repl::ReplEngine;
+use nostos_repl::completion::Imports;
 use nostos_vm::{ThreadedEvalHandle, SendableValue};
 use std::fs;
 use std::env;
@@ -34,7 +35,7 @@ struct EngineCompletionSource<'a> {
 
 impl<'a> CompletionSource for EngineCompletionSource<'a> {
     fn get_functions(&self) -> Vec<String> {
-        self.engine.get_functions()
+        Imports::of("", "").accessible_functions(self.engine)
     }
 
     fn get_types(&self) -> Vec<String> {

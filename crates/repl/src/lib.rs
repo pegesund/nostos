@@ -26,6 +26,7 @@
 
 pub mod callgraph;
 pub mod completion;
+pub mod definitions;
 pub mod session;
 pub mod engine;
 pub mod inference;

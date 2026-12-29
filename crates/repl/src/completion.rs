@@ -1,8 +1,15 @@
 //! What the editors and the REPL need to know about the text around the cursor
 //! to complete a name.
 
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
+
+use nostos_syntax::ast::{Item, UseImports, UseItem, UseStmt};
 use nostos_syntax::lexer::{interpolation_end, lex};
 use nostos_syntax::Token;
+
+use crate::definitions::{defined_name, module_block, split_definitions};
+use crate::ReplEngine;
 
 /// The keywords to suggest, each with a description.
 pub const KEYWORDS: &[(&str, &str)] = &[
@@ -118,6 +125,352 @@ fn open_interpolation(text: &str, start: usize) -> Option<usize> {
             at += 1;
         }
     }
+}
+
+/// How a function can be used in a source text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Usage {
+    /// The name to write
+    pub name: String,
+    /// The changes to the text that make the name known
+    pub edits: Vec<(Range<usize>, String)>,
+}
+
+impl Usage {
+    fn as_is(name: impl Into<String>) -> Self {
+        Self { name: name.into(), edits: Vec::new() }
+    }
+}
+
+/// The statement `use` that a name is written in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImportAtCursor {
+    /// The path before the name, or before the braces around it
+    pub path: String,
+    pub is_in_braces: bool,
+}
+
+impl ImportAtCursor {
+    /// The import that is not complete at the end of `text`, which is the text
+    /// before the name.
+    pub fn at_end_of(text: &str) -> Option<Self> {
+        let mut import: Option<Self> = None;
+        let mut is_first_on_line = true;
+        for (token, span) in lex(text) {
+            let is_first = std::mem::replace(&mut is_first_on_line, token == Token::Newline);
+            import = match (token, import) {
+                (Token::Use, _) if is_first => Some(Self { path: String::new(), is_in_braces: false }),
+                (Token::Newline, Some(import)) if !import.is_in_braces => None,
+                (Token::LBrace, Some(import)) if !import.is_in_braces => Some(Self { is_in_braces: true, ..import }),
+                // Neither is part of an import, so a brace is missing
+                (Token::RBrace | Token::Eq | Token::LParen, _) => None,
+                (_, Some(mut import)) => {
+                    if !import.is_in_braces {
+                        import.path.push_str(&text[span]);
+                    }
+                    Some(import)
+                }
+                (_, None) => None,
+            };
+        }
+        import.map(|import| Self { path: import.path.trim_end_matches('.').to_string(), ..import })
+    }
+}
+
+/// What a source text says about the names that can be used at a place in it.
+pub struct Imports<'a> {
+    text: &'a str,
+    /// The module of the text, or the `module` block that the place is in
+    pub module: String,
+    /// The imports that count at the place, with those of the file first
+    statements: Vec<UseStmt>,
+    /// Where the imports of the module itself start among them
+    own_statements: usize,
+    /// The functions, types and traits that the text defines in the module
+    pub definitions: BTreeSet<String>,
+    /// The names around the place that stand for a value
+    values: HashSet<String>,
+    new_statement: NewStatement,
+}
+
+/// Where a new import goes, and what separates it from the text around it.
+struct NewStatement {
+    at: usize,
+    before: String,
+    after: String,
+}
+
+impl<'a> Imports<'a> {
+    /// The names outside of the `module` blocks in `text`, which is the source of
+    /// `module` and can have syntax errors.
+    pub fn of(text: &'a str, module: &str) -> Self {
+        Self::around(text, module, None)
+    }
+
+    /// The names at a byte offset in `text`.
+    pub fn at(text: &'a str, module: &str, offset: usize) -> Self {
+        Self::around(text, module, Some(offset))
+    }
+
+    fn around(text: &'a str, module: &str, offset: Option<usize>) -> Self {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut imports = Self {
+            text,
+            module: module.to_string(),
+            statements: Vec::new(),
+            own_statements: 0,
+            definitions: BTreeSet::new(),
+            values: HashSet::new(),
+            new_statement: NewStatement { at: after_first_comments(text), before: String::new(), after: newline.repeat(2) },
+        };
+        let mut block = imports.add_definitions(0..text.len(), offset, newline);
+        while let Some((name, body)) = block {
+            // A block has the imports of the file, but not its definitions
+            imports.module = qualified(&imports.module, &name);
+            imports.own_statements = imports.statements.len();
+            imports.definitions.clear();
+            let first = split_definitions(text, body.clone()).first().map_or("", |first| &text[first.clone()]);
+            let indentation = &first[..first.len() - first.trim_start().len()];
+            imports.new_statement = NewStatement {
+                at: line_end(text, body.start),
+                before: format!("{}{}", newline, indentation),
+                after: String::new(),
+            };
+            block = imports.add_definitions(body, offset, newline);
+        }
+        imports
+    }
+
+    /// Adds what a module defines and imports. Returns the name and the body of
+    /// the block in it that the place is in.
+    fn add_definitions(&mut self, range: Range<usize>, offset: Option<usize>, newline: &str) -> Option<(String, Range<usize>)> {
+        let mut block = None;
+        for part in split_definitions(self.text, range) {
+            let is_around = |range: &Range<usize>| offset.is_some_and(|offset| range.start <= offset && offset <= range.end);
+            if let Some((name, _, body)) = module_block(self.text, &part) {
+                if is_around(&body) {
+                    block = Some((name.node, body));
+                }
+            } else if let Some(statement) = use_statement(self.text, part.start) {
+                let line = self.text[..statement.span.start].rfind('\n').map_or(0, |newline| newline + 1);
+                self.new_statement = NewStatement {
+                    at: line_end(self.text, statement.span.end),
+                    before: format!("{}{}", newline, &self.text[line..statement.span.start]),
+                    after: String::new(),
+                };
+                self.statements.push(statement);
+            } else {
+                self.definitions.extend(defined_name(self.text, &part).map(|(name, _)| name.node));
+                if is_around(&part) {
+                    self.values.extend(values(self.text, &part, offset));
+                }
+            }
+        }
+        block
+    }
+
+    /// What the function with this qualified name is called here, if it can be
+    /// used without its module.
+    pub fn local_name(&self, engine: &ReplEngine, function: &str) -> Option<String> {
+        let Some((owner, name)) = function.rsplit_once('.') else {
+            return Some(function.to_string());
+        };
+        if owner == self.module || engine.get_prelude_name(name) == Some(function) {
+            return Some(name.to_string());
+        }
+        self.statements.iter().filter(|statement| path_of(statement) == owner).find_map(|statement| {
+            match &statement.imports {
+                UseImports::All => engine.is_function_public(function).then(|| name.to_string()),
+                UseImports::Named(items) => items.iter().find(|item| item.name.node == name).map(|item| local(item).to_string()),
+            }
+        })
+    }
+
+    /// Whether the visibility of a function allows a use of it here, by its
+    /// qualified name.
+    pub fn is_accessible(&self, engine: &ReplEngine, function: &str) -> bool {
+        let owner = function.rsplit_once('.').map_or("", |(owner, _)| owner);
+        owner == self.module || !engine.has_function(function) || engine.is_function_public(function)
+    }
+
+    /// All functions that are not private to another module.
+    pub fn accessible_functions(&self, engine: &ReplEngine) -> Vec<String> {
+        let mut functions = engine.get_functions();
+        // Overloads differ in what follows the slash
+        functions.retain(|function| self.is_accessible(engine, function.split('/').next().unwrap_or(function)));
+        functions
+    }
+
+    /// The imported names, each with its module.
+    pub fn names(&self) -> Vec<String> {
+        self.statements.iter().flat_map(|statement| {
+            let names = match &statement.imports {
+                UseImports::All => vec!["*"],
+                UseImports::Named(items) => items.iter().map(|item| item.name.node.as_str()).collect(),
+            };
+            names.into_iter().map(|name| qualified(&path_of(statement), name)).collect::<Vec<_>>()
+        }).collect()
+    }
+
+    /// How to use a function here, by its qualified name. None when it cannot
+    /// be used.
+    pub fn usage(&self, engine: &ReplEngine, function: &str) -> Option<Usage> {
+        if let Some(name) = self.local_name(engine, function) {
+            return Some(Usage::as_is(name));
+        }
+        // Builtins such as `File.read` belong to no module
+        if !engine.has_function(function) {
+            return Some(Usage::as_is(function));
+        }
+        let (owner, name) = function.rsplit_once('.')?;
+        // Methods of traits need a receiver
+        let is_in_module = owner.starts_with("stdlib.") || engine.is_known_module(owner);
+        if !is_in_module || !self.is_accessible(engine, function) {
+            return None;
+        }
+        // A module inside this one
+        if let Some(name) = function.strip_prefix(&self.module).and_then(|rest| rest.strip_prefix('.')) {
+            return Some(Usage::as_is(name));
+        }
+        if self.is_around_block(owner) || self.is_taken(engine, name) {
+            return Some(Usage { name: function.to_string(), edits: self.make_known(owner) });
+        }
+        Some(Usage { name: name.to_string(), edits: self.import(owner, name) })
+    }
+
+    /// Whether the place is in a block in this module.
+    fn is_around_block(&self, module: &str) -> bool {
+        self.module.strip_prefix(module).is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    /// The edits that let the qualified names of a module be used.
+    pub fn make_known(&self, module: &str) -> Vec<(Range<usize>, String)> {
+        // Any import from a module is enough, but not one outside of the block
+        let is_known = module.starts_with("stdlib.")
+            || module == self.module
+            || self.is_around_block(module)
+            || self.statements[self.own_statements..].iter().any(|statement| path_of(statement) == module);
+        if is_known { Vec::new() } else { vec![self.new_statement(&format!("use {}.{{}}", module))] }
+    }
+
+    /// Whether an import of `name` would be in conflict with another name.
+    fn is_taken(&self, engine: &ReplEngine, name: &str) -> bool {
+        engine.get_prelude_name(name).is_some()
+            || nostos_compiler::Compiler::get_builtin_signature(name).is_some()
+            || engine.has_function(&qualified(&self.module, name))
+            || self.definitions.contains(name)
+            || self.values.contains(name)
+            || self.statements.iter().any(|statement| match &statement.imports {
+                UseImports::All => engine.has_function(&qualified(&path_of(statement), name)),
+                UseImports::Named(items) => items.iter().any(|item| local(item) == name),
+            })
+    }
+
+    /// The edits that import `name` from `module`, into a statement that
+    /// already imports from it when there is one.
+    fn import(&self, module: &str, name: &str) -> Vec<(Range<usize>, String)> {
+        let known = self.statements.iter().find_map(|statement| match &statement.imports {
+            UseImports::Named(items) if path_of(statement) == module => Some((statement.span.end, items)),
+            _ => None,
+        });
+        let Some((end, items)) = known else {
+            return vec![self.new_statement(&format!("use {}.{{{}}}", module, name))];
+        };
+        let last = items.last().map(|item| item.alias.as_ref().unwrap_or(&item.name).span.end);
+        match (last, self.text[..end].strip_suffix('}')) {
+            (Some(last), Some(_)) => vec![(last..last, format!(", {}", name))],
+            (None, Some(inside)) => vec![(inside.len()..inside.len(), name.to_string())],
+            (_, None) => {
+                let start = items[0].name.span.start;
+                vec![(start..start, "{".to_string()), (end..end, format!(", {}}}", name))]
+            }
+        }
+    }
+
+    fn new_statement(&self, statement: &str) -> (Range<usize>, String) {
+        let NewStatement { at, before, after } = &self.new_statement;
+        (*at..*at, format!("{}{}{}", before, statement, after))
+    }
+}
+
+/// The import that starts at an offset, if the source has one without errors
+/// there.
+fn use_statement(text: &str, start: usize) -> Option<UseStmt> {
+    let mut is_in_braces = false;
+    let mut tokens = lex(&text[start..]).peekable();
+    tokens.next_if(|(token, _)| *token == Token::Use)?;
+    let end = tokens.find(|(token, _)| {
+        match token {
+            Token::LBrace => is_in_braces = true,
+            Token::RBrace => is_in_braces = false,
+            _ => {}
+        }
+        *token == Token::Newline && !is_in_braces
+    });
+    let end = end.map_or(text.len(), |(_, span)| start + span.start);
+    // Spaces in place of the text before keep the offsets
+    let statement = " ".repeat(start) + &text[start..end];
+    let (module, errors) = nostos_syntax::parse(&statement);
+    match module?.items.into_iter().next()? {
+        Item::Use(statement) if errors.is_empty() => Some(statement),
+        _ => None,
+    }
+}
+
+/// The names in a definition that stand for a value, except the one that ends
+/// at `cursor`.
+fn values(text: &str, part: &Range<usize>, cursor: Option<usize>) -> HashSet<String> {
+    let tokens: Vec<_> = lex(&text[part.clone()]).collect();
+    let is = |i: Option<usize>, token: Token| i.and_then(|i| tokens.get(i)).is_some_and(|(t, _)| *t == token);
+    tokens.iter().enumerate()
+        .filter(|(i, (_, span))| {
+            let is_member = is(i.checked_sub(1), Token::Dot);
+            let is_call = is(Some(i + 1), Token::LParen);
+            !is_member && !is_call && cursor != Some(part.start + span.end)
+        })
+        .filter_map(|(_, (token, _))| match token {
+            Token::LowerIdent(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The end of the line that an offset is on.
+fn line_end(text: &str, offset: usize) -> usize {
+    let rest = text[offset..].lines().next().unwrap_or("");
+    offset + rest.len()
+}
+
+/// The start of a text, but after the comments there that do not belong to a
+/// definition.
+fn after_first_comments(text: &str) -> usize {
+    let mut at = 0;
+    let mut is_after_comment = false;
+    for (token, span) in lex(text) {
+        match token {
+            Token::Comment | Token::MultiLineComment => is_after_comment = true,
+            Token::Newline => {
+                if text[span.clone()].matches('\n').count() > 1 || !is_after_comment {
+                    at = span.end;
+                }
+                is_after_comment = false;
+            }
+            _ => break,
+        }
+    }
+    at
+}
+
+fn path_of(statement: &UseStmt) -> String {
+    statement.path.iter().map(|part| part.node.as_str()).collect::<Vec<_>>().join(".")
+}
+
+fn qualified(module: &str, name: &str) -> String {
+    if module.is_empty() { name.to_string() } else { format!("{}.{}", module, name) }
+}
+
+fn local(item: &UseItem) -> &str {
+    &item.alias.as_ref().unwrap_or(&item.name).node
 }
 
 #[cfg(test)]

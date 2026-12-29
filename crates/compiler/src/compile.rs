@@ -6913,7 +6913,7 @@ impl Compiler {
     }
 
     /// Check if there's any function with the given base name (ignoring signature suffix).
-    fn has_function_with_base(&self, base_name: &str) -> bool {
+    pub fn has_function_with_base(&self, base_name: &str) -> bool {
         // Check compiled functions using O(1) index lookup
         if self.functions_by_base.contains_key(base_name) {
             return true;
@@ -32301,6 +32301,10 @@ scope_depth: self.block_depth,
         }
     }
 
+    pub fn is_known_module(&self, name: &str) -> bool {
+        self.known_modules.contains(name)
+    }
+
     /// Get all known module prefixes.
     pub fn get_known_modules(&self) -> impl Iterator<Item = &str> {
         self.known_modules.iter().map(|s| s.as_str())
@@ -32374,6 +32378,9 @@ scope_depth: self.block_depth,
         let base_name = name.split('/').next().unwrap_or(name);
         if let Some(vis) = self.function_visibility.get(base_name) {
             return *vis == Visibility::Public;
+        }
+        if let Some(overloads) = self.functions_by_base.get(base_name) {
+            return overloads.iter().any(|key| self.function_visibility.get(key) == Some(&Visibility::Public));
         }
         // Search for any function with this base name (handles qualified names)
         // e.g., "htmlParse" should match "stdlib.html_parser.htmlParse/String"
@@ -32968,9 +32975,9 @@ scope_depth: self.block_depth,
         }
     }
 
-    /// The functions that can be called as methods on a type, from code in
-    /// `module`. The private functions of other modules are left out.
-    pub fn get_ufcs_methods_for_type(&self, type_name: &str, module: &str) -> Vec<(String, String, Option<String>)> {
+    /// The functions that can be called as methods on a type, among those that
+    /// `local_name` has a name for when it gets their qualified name.
+    pub fn get_ufcs_methods_for_type(&self, type_name: &str, local_name: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String, Option<String>)> {
         let mut methods = Vec::new();
         let mut seen_names = std::collections::HashSet::new();
 
@@ -32987,6 +32994,9 @@ scope_depth: self.block_depth,
             }
         }
 
+        // Variants of generic functions have names that cannot be written
+        candidate_fn_names.retain(|name| !name.contains('$'));
+
         // Deduplicate candidates
         candidate_fn_names.sort();
         candidate_fn_names.dedup();
@@ -32994,23 +33004,8 @@ scope_depth: self.block_depth,
         for fn_name in &candidate_fn_names {
             let Some(func) = self.functions.get(*fn_name) else { continue };
 
-            let is_private = self.function_visibility.get(*fn_name) == Some(&Visibility::Private);
             let base = fn_name.split('/').next().unwrap_or(fn_name);
-            let defined_in = base.rsplit_once('.').map_or("", |(module, _)| module);
-            if is_private && defined_in != module && !self.prelude_functions.contains(*fn_name) {
-                continue;
-            }
-
-            // Extract local function name (remove module prefix and signature suffix)
-            let local_name = fn_name
-                .rsplit('.')
-                .next()
-                .unwrap_or(fn_name)
-                .split('/')
-                .next()
-                .unwrap_or(fn_name)
-                .to_string();
-
+            let Some(local_name) = local_name(base) else { continue };
             if !seen_names.insert(local_name.clone()) {
                 continue;
             }

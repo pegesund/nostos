@@ -8,7 +8,7 @@ use cursive::view::Resizable;
 use cursive::utils::markup::StyledString;
 use cursive::event::{Event, EventResult, EventTrigger, Key};
 use nostos_repl::{ReplEngine, ReplConfig, BrowserItem, FileChildKind, CompileStatus, SearchResult, PanelInfo, NostletInfo};
-use nostos_repl::completion::{NameAtCursor, KEYWORDS};
+use nostos_repl::completion::{Imports, NameAtCursor, KEYWORDS};
 use nostos_repl::inference;
 use crate::server::{ServerCommand, ServerResponse, ServerError, CompletionItem, start_server};
 use nostos_vm::PanelCommand;
@@ -1112,13 +1112,13 @@ fn get_identifier_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, partia
     let engine_ref = engine.borrow();
 
     // Functions - with signatures and docs
-    for func in engine_ref.get_functions() {
-        // Get just the base name (after last dot, before any / signature)
-        let full_name = func.clone();
-        let name = func.split('.').last().unwrap_or(&func);
+    for full_name in Imports::of("", "").accessible_functions(&engine_ref) {
         // Strip signature suffix (e.g., "li/List[Html],_,_,_,_" -> "li")
-        let name = name.split('/').next().unwrap_or(name);
-        if name.to_lowercase().starts_with(&partial_lower) {
+        let function = full_name.split('/').next().unwrap_or(&full_name);
+        let base_name = function.rsplit('.').next().unwrap_or(function);
+        // What is not imported needs its module
+        let name = engine_ref.get_repl_name(function).unwrap_or(function);
+        if base_name.to_lowercase().starts_with(&partial_lower) {
             completions.push(name.to_string());
 
             // Get signature and doc for this function
@@ -1188,7 +1188,7 @@ fn get_dot_completions_with_info(engine: &Rc<RefCell<ReplEngine>>, before_dot: &
     };
 
     // Get functions and check if this is a module
-    let functions = engine_ref.get_functions();
+    let functions = Imports::of("", "").accessible_functions(&engine_ref);
     // Only extract module prefixes from functions that have a dot (are qualified)
     let known_modules: HashSet<String> = functions
         .iter()
