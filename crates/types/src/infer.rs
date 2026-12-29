@@ -5732,6 +5732,25 @@ impl<'a> InferCtx<'a> {
         Some(TypeError::ArityMismatch { expected, found })
     }
 
+    /// Whether anything in the program is called `method`, be it a function, a method
+    /// of a trait, a field with a function, or a variable at the call. The first
+    /// ones here are made by the compiler and have no signature.
+    fn method_name_exists(&self, method: &str, call_span: Span) -> bool {
+        if matches!(method, "lt" | "lte" | "gt" | "gte" | "eq" | "neq" | "toType"
+            | "listSum" | "listProduct" | "listMax" | "listMin" | "rangeList")
+            || self.method_calls_with_local_name.contains(&call_span)
+            || self.env.lookup(method).is_some()
+            || self.has_function_field_named(method)
+        {
+            return true;
+        }
+        let names = [Some(method), resolve_option_method_alias(method), resolve_result_method_alias(method)];
+        self.env.functions_by_base.keys()
+            .any(|base| names.contains(&Some(base.rsplit('.').next().unwrap_or(base))))
+            || self.env.traits.values()
+                .any(|def| def.required.iter().chain(&def.defaults).any(|m| m.name == method))
+    }
+
     fn method_arity_impossible(&self, method: &str, provided: usize, call_span: Span) -> Option<usize> {
         if self.method_calls_with_local_name.contains(&call_span) || self.env.lookup(method).is_some() {
             return None;
@@ -5846,6 +5865,8 @@ impl<'a> InferCtx<'a> {
         }
         resolved_first.append(&mut unresolved_later);
         let mut pending = resolved_first;
+        // Calls of methods that are not found for a receiver of known type
+        let mut unknown_methods = Vec::new();
 
         // Iteratively process pending calls. Inner calls may have unresolved
         // receiver types that become resolved after outer calls are processed.
@@ -7399,7 +7420,14 @@ impl<'a> InferCtx<'a> {
                         }
                     }
 
-                    // For other methods, don't report - might be trait implementations
+                    let receiver_is_known = builtin_kind(&resolved_receiver).is_some()
+                        || matches!(&resolved_receiver, Type::Named { name, .. } if matches!(
+                            self.env.lookup_type(name),
+                            Some(crate::TypeDef::Record { is_reactive: false, .. }
+                                | crate::TypeDef::Variant { is_reactive: false, .. })));
+                    if let Some(span) = call.span.filter(|_| receiver_is_known) {
+                        unknown_methods.push((call.method_name.clone(), resolved_receiver.display(), span));
+                    }
                 }
             } else {
                 // Type is still not resolved to a concrete name
@@ -7931,6 +7959,16 @@ impl<'a> InferCtx<'a> {
                 self.deferred_has_trait.push((ty, trait_name, span));
             } else {
                 self.constraints.push(constraint);
+            }
+        }
+
+        // A function with a call on a receiver of unknown type is compiled where it
+        // is called, so without a call the compiler never gets to these.
+        if !self.method_calls_stuck_on_var.is_empty() {
+            for (method, receiver_type, span) in unknown_methods {
+                if !self.method_name_exists(&method, span) {
+                    self.record_pending_call_error(TypeError::UndefinedMethod { method, receiver_type }, Some(span));
+                }
             }
         }
 

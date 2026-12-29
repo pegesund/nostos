@@ -8875,6 +8875,7 @@ impl ReplEngine {
         nostos_compiler::Compiler::drop_errors_of_incomplete_variants(&mut errors);
         compile_errors.extend(errors.into_iter().map(|(_, error, _, _)| error));
 
+        let has_stdlib = self.compiler.get_all_functions().keys().any(|name| name.starts_with("stdlib."));
         let is_known_type = |name: &str| {
             known_functions.contains(name) || known_functions.iter().any(|f| f.ends_with(&format!(".{}", name)))
         };
@@ -8894,6 +8895,12 @@ impl ReplEngine {
                     // Format: "no method `map` found for type `List[Int]`"
                     let method = message.strip_prefix("no method `").and_then(|rest| rest.split_once("` found for type `"));
                     if method.is_some_and(|(method, _)| is_stdlib_ufcs_method(method)) {
+                        return None;
+                    }
+                    // Type inference knows the methods that the standard library has when it is
+                    // loaded: "Type List[Int] has no method map"
+                    let method = message.strip_prefix("Type ").and_then(|rest| rest.rsplit_once(" has no method "));
+                    if !has_stdlib && method.is_some_and(|(_, method)| is_stdlib_ufcs_method(method)) {
                         return None;
                     }
                     Some(message.clone())
