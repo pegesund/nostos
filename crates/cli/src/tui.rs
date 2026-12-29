@@ -3404,8 +3404,6 @@ fn create_editor_view(_s: &mut Cursive, engine: &Rc<RefCell<ReplEngine>>, name: 
 
             // Check if this is a rename (existing definition, expected name not in actual names)
             let was_renamed = !is_new_definition && !actual_names.contains(&expected_simple_name);
-            if was_renamed {
-            }
 
             let mut engine = engine_save.borrow_mut();
 

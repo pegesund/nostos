@@ -1167,7 +1167,7 @@ impl TypeEnv {
             }
 
             // Check exact match - but only if arity is compatible
-            if let Some(ft) = self.function(*check_name) {
+            if let Some(ft) = self.function(check_name) {
                 if !results.contains(&ft) {
                     let min_required = ft.required_params.unwrap_or(ft.params.len());
                     if arity >= min_required && arity <= ft.params.len() {
@@ -1278,7 +1278,7 @@ impl TypeEnv {
                 }
             }
             // Try exact match
-            if let Some(ft) = self.function(*check_name) {
+            if let Some(ft) = self.function(check_name) {
                 return Some(ft);
             }
         }

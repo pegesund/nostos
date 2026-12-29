@@ -302,7 +302,7 @@ impl ReplPanel {
             autocomplete.update_from_source(&source);
         }
 
-        let panel = Self {
+        Self {
             history: Vec::new(),
             current: ReplEntry::new(),
             cursor: (0, 0),
@@ -321,8 +321,7 @@ impl ReplPanel {
             eval_handle: None,
             debug_session: None,
             pending_tui_command: None,
-        };
-        panel
+        }
     }
 
     /// Check if all braces/brackets/parens are balanced in the current input
