@@ -22630,9 +22630,12 @@ mod lsp_integration_tests {
         // Public types with the same name are
         let error = engine.check_module_compiles("main", "use a.*\nuse c.*\nmain() = 1\n").unwrap_err().join("\n");
         assert!(error.contains("import conflict: `Shared`"), "{}", error);
-        // A private type cannot be used
-        let error = engine.check_module_compiles("main", "use a.*\nmain() = Conf(1).x\n").unwrap_err().join("\n");
-        assert!(error.contains("type `Conf` is private"), "{}", error);
+        // A private type cannot be used, and the one that the program means is
+        // the one in the imported module
+        for source in ["use a.*\nmain() = Conf(1).x\n", "use b.*\nmain() = Conf(\"b\").y\n"] {
+            let error = engine.check_module_compiles("main", source).unwrap_err().join("\n");
+            assert!(error.contains("type `Conf` is private"), "{}: {}", source, error);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
