@@ -1617,6 +1617,31 @@ impl Compiler {
                 }
             }
         }
+        // DECLARED bounds come first: `applyScale[T: Scale](x: T, ..)` keeps
+        // its Scale clause in the exported signature even when the body adds
+        // no inferred bound, so call sites in other modules check the trait
+        // (the bound used to be silently dropped across modules).
+        for tp in &def.type_params {
+            // The letter for the declared param: direct TypeParam mapping, or
+            // the letter of the inference Var it was generalized through.
+            let letter = type_param_map.get(&tp.name.node).copied().or_else(|| {
+                let var_type = ctx.get_type_param_mapping(&tp.name.node)?;
+                let var_id = match (ctx.env.apply_subst(&var_type), &var_type) {
+                    (nostos_types::Type::Var(id), _) => id,
+                    (_, nostos_types::Type::Var(id)) => *id,
+                    _ => return None,
+                };
+                var_map.get(&var_id).copied()
+            });
+            if let Some(tp_char) = letter {
+                for c in &tp.constraints {
+                    let clause = format!("{} {}", c.node, tp_char);
+                    if !bounds.contains(&clause) {
+                        bounds.push(clause);
+                    }
+                }
+            }
+        }
         // Also collect trait bounds from deferred_has_trait for TypeParam types.
         // For single-clause functions with type annotations (e.g., contains[T]),
         // the type params stay as TypeParam("T") throughout inference (no Var mapping).

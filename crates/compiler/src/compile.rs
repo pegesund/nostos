@@ -12451,7 +12451,9 @@ impl Compiler {
                     for (span, ty) in expr_types {
                         self.inferred_expr_types.insert(span, ty);
                     }
-                } else if let Some((_, e, span)) = hm_err.filter(|(_, e, _)| Self::definite_variant_error(e)) {
+                } else if let Some((_, e, span)) = hm_err.filter(|(_, e, _)| {
+                    Self::definite_variant_error(e) || self.mono_missing_impl_is_definite(e)
+                }) {
                     // Some mistakes on a formerly-generic parameter are only
                     // checkable once the variant has concrete types; the base
                     // function's inference left the call pending on a
@@ -14279,6 +14281,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                             || !self.current_fn_type_params.is_empty()
                             || !self.current_type_bindings.is_empty()
                         {
+if let Some(err) = self.trait_bound_violation_in_context(&name, ident.span) {
+                                return Err(err);
+                            }
 return Err(CompileError::UnresolvedTraitMethod {
                                 method: name.clone(),
                                 span: ident.span,
@@ -17654,6 +17659,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                             &type_name
                         };
                         if !self.is_type_concrete(base_type) {
+if let Some(err) = self.trait_bound_violation_in_context(&method.node, method.span) {
+                                return Err(err);
+                            }
 return Err(CompileError::UnresolvedTraitMethod {
                                 method: method.node.clone(),
                                 span: method.span,
@@ -29011,6 +29019,66 @@ scope_depth: self.block_depth,
             nostos_types::TypeError::MissingTraitImpl { resolved_type: Some(ty), .. } => builtin(ty),
             _ => false,
         }
+    }
+
+    /// A MissingTraitImpl from a monomorphized variant's inference is also
+    /// definite for a USER type when the whole program is loaded and no impl
+    /// of a matching trait is registered for the type anywhere: "code not
+    /// seen yet" no longer applies at monomorphization time. A registered
+    /// impl (even a conditional one) keeps the error non-definite.
+    fn mono_missing_impl_is_definite(&self, e: &nostos_types::TypeError) -> bool {
+        let nostos_types::TypeError::MissingTraitImpl {
+            resolved_type: Some(nostos_types::Type::Named { name, .. }), trait_name, ..
+        } = e else { return false; };
+        let short_ty = name.rsplit('.').next().unwrap_or(name);
+        let short_tr = trait_name.rsplit('.').next().unwrap_or(trait_name);
+        !self.trait_impls.keys().any(|(ty, tr)| {
+            ty.rsplit('.').next().unwrap_or(ty) == short_ty
+                && tr.rsplit('.').next().unwrap_or(tr) == short_tr
+        })
+    }
+
+    /// When an unresolved trait method is raised while compiling a
+    /// monomorphized variant: if exactly one USER trait declares the method
+    /// and a concrete USER type bound to one of the variant's type params
+    /// does not implement it, the real mistake is the unsatisfied bound.
+    /// Gives "P does not implement Scale" instead of "cannot resolve trait
+    /// method `scale` without type information".
+    fn trait_bound_violation_in_context(&self, method: &str, span: Span) -> Option<CompileError> {
+        let declaring: Vec<&String> = self.trait_defs.iter()
+            .filter(|(_, td)| td.methods.iter().any(|m| m.name == method))
+            .map(|(name, _)| name)
+            .collect();
+        let [trait_name] = declaring.as_slice() else { return None };
+        let short_tr = trait_name.rsplit('.').next().unwrap_or(trait_name);
+        if matches!(short_tr, "Eq" | "Ord" | "Show" | "Hash" | "Num" | "Concat" | "Copy" | "Default" | "Clone" | "ToString") {
+            return None;
+        }
+        // Only the monomorphized variant's TYPE-PARAM bindings are reliable
+        // culprits: a param's container type (Wrapper[T]) must not be blamed
+        // for a bound on its field type T, and in a plain generic context
+        // (no bindings) the error must stay deferrable.
+        for ty in self.current_type_bindings.values() {
+            let type_name = ty.display();
+            let base = type_name.split('[').next().unwrap_or(&type_name);
+            let short_base = base.rsplit('.').next().unwrap_or(base);
+            if short_base.is_empty() || !short_base.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                continue;
+            }
+            let is_user_type = self.type_defs.keys()
+                .any(|k| k == base || k.rsplit('.').next() == Some(short_base));
+            if !is_user_type || !self.is_type_concrete(base) {
+                continue;
+            }
+            if !self.type_implements_trait_recursive(base, trait_name) {
+                return Some(CompileError::TraitBoundNotSatisfied {
+                    type_name: short_base.to_string(),
+                    trait_name: short_tr.to_string(),
+                    span,
+                });
+            }
+        }
+        None
     }
 
     /// Compile a local function definition with default parameters.

@@ -1,0 +1,7 @@
+pub trait Scale
+    scale(self, k: Int) -> Int
+end
+
+pub type P = { v: Int }
+
+pub applyScale[T: Scale](x: T, k: Int) = x.scale(k)

@@ -1,0 +1,4 @@
+# expect_error: does not implement Scale
+use lib.{P, applyScale}
+
+main() = applyScale(P(v: 6), 7)
