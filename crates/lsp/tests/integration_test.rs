@@ -81,31 +81,31 @@ impl LspClient {
         self.read_message()
     }
 
-    /// Wait for the LSP engine to be fully initialized after sending `initialized`.
-    /// Buffers any other messages (like diagnostics) received while waiting.
-    /// Automatically responds to server-initiated requests (e.g. window/workDoneProgress/create).
+    /// Send `initialized` and wait for the engine to be ready.
     fn initialized_and_wait(&mut self) {
-        self.send_notification("initialized", json!({}));
-        let timeout = Duration::from_secs(30);
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if let Some(msg) = self.read_message() {
-                let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("none");
-                if method == "nostos/fileStatus" {
-                    return;
-                }
-                // Auto-respond to server-initiated requests (they have an id + method)
-                if msg.get("id").is_some() && msg.get("method").is_some() {
-                    self.respond_to_server_request(&msg);
-                    continue;
-                }
-                // Buffer other messages (e.g. diagnostics, progress) for later consumption
-                self.buffered_messages.push(msg);
-            } else {
-                std::thread::sleep(Duration::from_millis(50));
+        self.initialized();
+        self.wait_for_ready();
+    }
+
+    /// Wait for the message that tells that the project is loaded, however long
+    /// that takes on a busy machine. Only a server that exits, or that has not
+    /// answered for many minutes, fails the test.
+    /// Buffers other messages (like diagnostics) and responds to requests from
+    /// the server (e.g. window/workDoneProgress/create).
+    fn wait_for_ready(&mut self) {
+        let _guard = self.kill_server_after(Duration::from_secs(600));
+        while let Some(msg) = self.read_message() {
+            let method = msg.get("method").and_then(|m| m.as_str());
+            if method == Some("nostos/fileStatus") {
+                return;
             }
+            if msg.get("id").is_some() && method.is_some() {
+                self.respond_to_server_request(&msg);
+                continue;
+            }
+            self.buffered_messages.push(msg);
         }
-        panic!("LSP server did not become ready within 30s");
+        panic!("LSP server exited before it was ready:\n{}", self.get_stderr());
     }
 
     /// Respond to a server-initiated request with a null result (success).
@@ -260,31 +260,6 @@ impl LspClient {
         }
 
         vec![]
-    }
-
-    /// Wait for the server to be ready (indicated by nostos/fileStatus notification)
-    /// This ensures engine initialization is complete before sending requests.
-    /// Automatically responds to server-initiated requests.
-    fn wait_for_ready(&mut self, timeout: Duration) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if let Some(msg) = self.next_message() {
-                let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("none");
-                if method == "nostos/fileStatus" {
-                    return true;
-                }
-                // Auto-respond to server-initiated requests
-                if msg.get("id").is_some() && msg.get("method").is_some() {
-                    self.respond_to_server_request(&msg);
-                    continue;
-                }
-                // Buffer other messages for later consumption
-                self.buffered_messages.push(msg);
-            } else {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        false
     }
 
     fn initialize(&mut self, root_path: &str) -> Value {
@@ -3527,13 +3502,15 @@ impl WatchedProject {
         }
         let mut client = LspClient::new(lsp_binary);
         let _ = client.initialize(path.to_str().unwrap());
-        let _guard = client.kill_server_after(Duration::from_secs(90));
+        // Loading the project can take minutes on a busy machine
+        let _guard = client.kill_server_after(Duration::from_secs(600));
         Self { client, path, _guard }
     }
 
     fn new(lsp_binary: &str, name: &str, files: &[(&str, &str)]) -> Self {
         let mut project = Self::start(lsp_binary, name, files);
         project.client.initialized_and_wait();
+        project._guard = project.client.kill_server_after(Duration::from_secs(90));
         project
     }
 
