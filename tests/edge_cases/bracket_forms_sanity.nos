@@ -1,0 +1,14 @@
+# expect: 15114
+# Ranges, lists, cons, empty and multiline brackets share one parser.
+main() = {
+    r = [1..5].sum()
+    l = [10, 20, 30]
+    [h | t] = l
+    e = []
+    m = [
+        1,
+        2
+    ]
+    cons = [99 | l]
+    r * 1000 + h + t.length() + e.length() + m.sum() + cons.head()
+}

@@ -1,0 +1,4 @@
+# expect: 1
+# 50 nested list literals: the range/list/cons alternatives used to each
+# re-parse the head expression - exponential, 20 levels hung the parser.
+main() = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]].length()

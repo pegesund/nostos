@@ -992,44 +992,62 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
                 }
             });
 
-        // Range expression: [start..end] (inclusive) desugars to range(start, end + 1)
-        // Also supports [start..=end] (same as [start..end], both inclusive)
-        let range_expr = nl.clone()
+        // Bracketed forms share ONE parse of the leading element: [a..b]
+        // ranges, [a, b, c] lists and [h | t] cons used to be separate
+        // alternatives that each re-parsed the head expression, which is
+        // exponential in nesting depth ([[...[1]...]] 20 deep hung).
+        // [start..end] desugars to range(start, end + 1); ..= is the same.
+        let range_rest = just(Token::DotDotEq).or(just(Token::DotDot))
+            .ignore_then(nl.clone())
             .ignore_then(expr.clone())
-            .then_ignore(just(Token::DotDotEq).or(just(Token::DotDot)))
-            .then(expr.clone())
             .then_ignore(nl.clone())
-            .delimited_by(just(Token::LBracket), just(Token::RBracket))
-            .map_with_span(|(start, end), span| {
-                let s = to_span(span);
-                // Desugar [start..end] to range(start, end + 1) for inclusive range
-                let end_plus_one = Expr::BinOp(
-                    Box::new(end),
-                    BinOp::Add,
-                    Box::new(Expr::Int(1, s)),
-                    s,
-                );
-                Expr::Call(
-                    Box::new(Expr::Var(Ident { node: "range".to_string(), span: s })),
-                    vec![],
-                    vec![
-                        CallArg::Positional(start),
-                        CallArg::Positional(end_plus_one),
-                    ],
-                    s,
-                )
-            });
-
-        // List: [a, b, c] or [h | t]
-        let list = nl.clone()
+            .then_ignore(just(Token::RBracket));
+        let list_rest = comma_sep.clone()
             .ignore_then(expr.clone())
-            .separated_by(comma_sep.clone())
+            .repeated()
             .then(nl.clone().ignore_then(just(Token::Pipe)).ignore_then(nl.clone()).ignore_then(expr.clone()).or_not())
             .then_ignore(nl.clone())
-            .delimited_by(just(Token::LBracket), just(Token::RBracket))
-            .map_with_span(|(elems, tail), span| {
-                Expr::List(elems, tail.map(Box::new), to_span(span))
+            .then_ignore(just(Token::RBracket));
+        let bracket_tail = choice((
+            range_rest.map(|end| (Some(end), vec![], None)),
+            list_rest.map(|(rest, tail)| (None, rest, tail)),
+        ));
+        let empty_list = just(Token::LBracket)
+            .ignore_then(nl.clone())
+            .ignore_then(just(Token::RBracket))
+            .map_with_span(|_, span| Expr::List(vec![], None, to_span(span)));
+        let list = just(Token::LBracket)
+            .ignore_then(nl.clone())
+            .ignore_then(expr.clone())
+            .then(bracket_tail)
+            .map_with_span(|(head, (range_end, rest, tail)), span| {
+                let s = to_span(span);
+                match range_end {
+                    Some(end) => {
+                        let end_plus_one = Expr::BinOp(
+                            Box::new(end),
+                            BinOp::Add,
+                            Box::new(Expr::Int(1, s)),
+                            s,
+                        );
+                        Expr::Call(
+                            Box::new(Expr::Var(Ident { node: "range".to_string(), span: s })),
+                            vec![],
+                            vec![
+                                CallArg::Positional(head),
+                                CallArg::Positional(end_plus_one),
+                            ],
+                            s,
+                        )
+                    }
+                    None => {
+                        let mut elems = vec![head];
+                        elems.extend(rest);
+                        Expr::List(elems, tail.map(Box::new), s)
+                    }
+                }
             });
+        let list = empty_list.or(list);
 
         // Map literal: %{"key": value, "key2": value2}
         let map_entry = nl.clone()
@@ -1712,7 +1730,7 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
         // Note: splice_expr is added below after primary is defined
         let special_no_splice = skip_newlines().ignore_then(choice((spawn_expr, quote_expr, lambda))).boxed();
         let lit = skip_newlines().ignore_then(choice((bool_expr, int, float, string, char_expr))).boxed();
-        let collections = skip_newlines().ignore_then(choice((map, set, record, unit_variant, tuple, unit, range_expr, list, block))).boxed();
+        let collections = skip_newlines().ignore_then(choice((map, set, record, unit_variant, tuple, unit, list, block))).boxed();
         // Note: splice is now handled after postfix operations for proper precedence
 
         let simple = skip_newlines().ignore_then(choice((wildcard, var))).boxed();
