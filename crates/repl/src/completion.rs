@@ -84,3 +84,78 @@ fn open_interpolation(text: &str, start: usize) -> Option<usize> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The part of a text before a dot, and the name after it.
+    fn member(text: &str) -> Option<(&str, &str)> {
+        let name = NameAtCursor::at_end_of(text)?;
+        Some((text[name.code_start..name.dot?].trim_end(), &text[name.start..]))
+    }
+
+    /// The name at the end of a text, when it does not follow a dot.
+    fn plain(text: &str) -> Option<&str> {
+        let name = NameAtCursor::at_end_of(text)?;
+        name.dot.is_none().then(|| &text[name.start..])
+    }
+
+    #[test]
+    fn only_the_dot_before_the_name_counts() {
+        assert_eq!(member("xs.le"), Some(("xs", "le")));
+        assert_eq!(member("\"a,b\".split(\",\")."), Some(("\"a,b\".split(\",\")", "")));
+        assert_eq!(member("words\n    .fil"), Some(("words", "fil")));
+        assert_eq!(member("words.\n    fil"), Some(("words", "fil")));
+        assert_eq!(member("words. # Of the line\n    fil"), Some(("words", "fil")));
+        assert_eq!(plain("xs.map(x => pri"), Some("pri"));
+        assert_eq!(plain("println(name.length()) pri"), Some("pri"));
+        assert_eq!(plain("y = 1.5 + pri"), Some("pri"));
+        assert_eq!(plain("[xs.length(), "), Some(""));
+        assert_eq!(plain(""), Some(""));
+    }
+
+    #[test]
+    fn a_range_is_not_a_member() {
+        assert_eq!(plain("[1..le"), Some("le"));
+        assert_eq!(plain("[low.."), Some(""));
+        assert_eq!(plain("[low..=hi"), Some("hi"));
+    }
+
+    #[test]
+    fn a_number_is_not_a_name() {
+        assert_eq!(NameAtCursor::at_end_of("x = 42"), None);
+        assert_eq!(NameAtCursor::at_end_of("x = 1.5"), None);
+        assert_eq!(NameAtCursor::at_end_of("x = 0xff"), None);
+        // A method can be called on a number
+        assert_eq!(member("1.sh"), Some(("1", "sh")));
+        assert_eq!(member("1.5."), Some(("1.5", "")));
+        assert_eq!(plain("x1"), Some("x1"));
+    }
+
+    #[test]
+    fn there_are_no_names_in_strings_and_comments() {
+        for text in [
+            "\"foo.pri", "\"", "\"a \\\" b.pri", "\"${xs.length()} foo.pri", "\"costs $5.pri", "'foo.pri",
+            "# foo.pri", "x = 1 # foo.pri", "#", "#*", "#* foo.pri", "#* a\n b.pri", "\"${xs.map(x => \"foo.pri",
+        ] {
+            assert_eq!(NameAtCursor::at_end_of(text), None, "{}", text);
+        }
+        // A quote is missing on the line before
+        for text in ["f() = \"abc\nmain() = pri", "f() = 'abc\nmain() = pri", "f() = g(\"a)\ng() = \"b\"\nh() = pri"] {
+            assert_eq!(plain(text), Some("pri"), "{}", text);
+        }
+        assert_eq!(member("f() = \"abc\nmain() = \"x\".le"), Some(("main() = \"x\"", "le")));
+        for text in ["\"foo\" pri", "# foo.\npri", "#* foo. *# pri", "\"a # b\" ++ pri", "x = #{pri"] {
+            assert_eq!(plain(text), Some("pri"), "{}", text);
+        }
+    }
+
+    #[test]
+    fn an_interpolation_is_code() {
+        assert_eq!(member("println(\"a. ${xs.le"), Some(("xs", "le")));
+        assert_eq!(plain("println(\"a. ${le"), Some("le"));
+        assert_eq!(member("\"${a} ${\"${ys.le"), Some(("ys", "le")));
+        assert_eq!(member("\"å ${\"b\".le"), Some(("\"b\"", "le")));
+    }
+}

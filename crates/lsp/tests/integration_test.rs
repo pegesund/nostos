@@ -5134,8 +5134,8 @@ fn test_lsp_autocomplete_nested_list_lambda() {
 
     // Request completions after "row." (line 3, 0-based: 2)
     // "    matrix.map(row => row.)"
-    //                           ^^ position 26
-    let completions = client.completion(&main_uri, 2, 27);
+    //                           ^ position 26
+    let completions = client.completion(&main_uri, 2, 26);
 
     println!("=== Completions for nested list lambda (row in map) ===");
     for c in &completions {
@@ -5205,8 +5205,8 @@ fn test_lsp_autocomplete_doubly_nested_lambda() {
 
     // Request completions after "x." in the inner map (line 3, 0-based: 2)
     // "    matrix.map(row => row.map(x => x.))"
-    //                                      ^^ position 38
-    let completions = client.completion(&main_uri, 2, 39);
+    //                                      ^ position 37
+    let completions = client.completion(&main_uri, 2, 37);
 
     println!("=== Completions for doubly nested lambda (x in inner map) ===");
     for c in &completions {
@@ -9106,5 +9106,82 @@ fn test_lsp_accepts_known_methods_beside_another_error() {
     // A variable that hides one of another type
     let hidden = "main() = {\n    s = 1\n    println([\"a\"].map(s => s.toUpper()))\n    s + nosuch\n}\n";
     assert_eq!(errors_of(&mut project, hidden), [3]);
+    project.finish();
+}
+
+/// The completions where `|` is in a text, without the line with the type.
+fn completions_at(project: &mut WatchedProject, text: &str) -> Vec<Value> {
+    let (before, after) = text.split_once('|').unwrap();
+    let uri = project.uri("main.nos");
+    project.client.did_change(&uri, &format!("{}{}", before, after), 2);
+    let line = before.matches('\n').count() as u32;
+    let character = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+    let mut items = project.client.completion_items(&uri, line, character);
+    items.retain(|item| !item["label"].as_str().unwrap().starts_with(':'));
+    items
+}
+
+fn labels(items: &[Value]) -> Vec<&str> {
+    items.iter().map(|item| item["label"].as_str().unwrap()).collect()
+}
+
+/// Only a dot right before the name makes it a member. Otherwise the functions
+/// and keywords are suggested, and nothing in strings and comments.
+#[test]
+fn test_completion_looks_at_the_dot_before_the_name() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_dot", &[("main.nos", "main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    let mut at = |line: &str| {
+        let items = completions_at(&mut project, &format!("main() = {{\n    xs = [1, 2]\n    s = \"a,b\"\n    {}\n}}\n", line));
+        labels(&items).into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    for line in ["xs.map(x => print|)", "y = 1.5 + print|", "println(xs.length()) print|", "[1..print|", "s.length() + print|"] {
+        assert!(at(line).iter().any(|label| label == "println"), "{}: {:?}", line, at(line));
+    }
+    for line in ["\"xs.|\"", "\"print|\"", "# xs.|", "x = 1 # print|", "\"${s} xs.|\"", "x = 1|", "x = 1.5|"] {
+        assert_eq!(at(line), Vec::<String>::new(), "{}", line);
+    }
+    let on_list = ["xs.|", "s.split(\",\").|", "xs.map(x => x + 1).|", "println(xs.|)", "\"${xs.|}\"", "(1 + xs.|", "xs\n        .|"];
+    for line in on_list {
+        assert!(at(line).iter().any(|label| label == "filter"), "{}: {:?}", line, at(line));
+        assert!(!at(line).iter().any(|label| label == "toUpper"), "{}: {:?}", line, at(line));
+    }
+    for line in ["s.|", "\"abc\".|", "s.split(\",\")[0].|", "xs.map(x => s.|)", "1.show().|"] {
+        assert!(at(line).iter().any(|label| label == "toUpper"), "{}: {:?}", line, at(line));
+    }
+    project.finish();
+}
+
+/// The REPL gets the part of the text to replace in the units that the client
+/// counts in.
+#[test]
+fn test_repl_completion_replaces_the_name() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_repl", &[
+        ("main.nos", "main() = 1\n"),
+    ]);
+    let mut complete = |text: &str| -> Vec<(String, u64, u64)> {
+        let result = project.client.send_request("workspace/executeCommand", json!({
+            "command": "nostos.replComplete", "arguments": [text, text.encode_utf16().count()]
+        }))["result"].clone();
+        result["completions"].as_array().unwrap_or_else(|| panic!("{}", result)).iter()
+            .map(|item| (item["label"].as_str().unwrap().to_string(), item["replaceStart"].as_u64().unwrap(), item["replaceEnd"].as_u64().unwrap()))
+            .collect()
+    };
+    for (text, start, end) in [("\"a\".", 4, 4), ("\"å😀\".toUp", 6, 10)] {
+        let items = complete(text);
+        assert!(items.contains(&("toUpper".to_string(), start, end)), "{}: {:?}", text, items);
+    }
+    project.finish();
+}
+
+/// Lines can end with a carriage return, and have characters of several bytes.
+#[test]
+fn test_completion_finds_the_line_in_any_text() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_lines", &[("main.nos", "pub main() = 1\n")]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    let items = completions_at(&mut project, "# a\r\n# b\r\n# blå\r\npri|\r\n");
+    assert!(labels(&items).contains(&"println"), "{:?}", labels(&items));
     project.finish();
 }
