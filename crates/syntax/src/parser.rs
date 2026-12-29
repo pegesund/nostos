@@ -680,13 +680,21 @@ fn pattern() -> impl Parser<Token, Pattern, Error = Simple<Token>> + Clone {
             .ignore_then(ident())
             .map_with_span(|id, span| Pattern::Pin(Box::new(Expr::Var(id)), to_span(span)));
 
-        // Tuple pattern: (a, b)
+        // Tuple pattern (a, b) and grouped pattern (p) in ONE parser:
+        // separate alternatives re-parse the inner pattern once each, which
+        // is exponential in paren depth.
         let tuple = pat
             .clone()
             .separated_by(just(Token::Comma))
-            .at_least(2)
+            .at_least(1)
             .delimited_by(just(Token::LParen), just(Token::RParen))
-            .map_with_span(|pats, span| Pattern::Tuple(pats, to_span(span)));
+            .map_with_span(|mut pats, span| {
+                if pats.len() == 1 {
+                    pats.pop().unwrap()
+                } else {
+                    Pattern::Tuple(pats, to_span(span))
+                }
+            });
 
         // Record pattern field
         let record_field = choice((
@@ -759,10 +767,6 @@ fn pattern() -> impl Parser<Token, Pattern, Error = Simple<Token>> + Clone {
         // Combined named variant: try parens first (Point(x: a)), then braces (Point{x: a})
         let variant_named = variant_named_parens.or(variant_named_braces);
 
-        // Single element in parens is just grouping
-        let grouped = pat
-            .clone()
-            .delimited_by(just(Token::LParen), just(Token::RParen));
 
         // Map pattern: %{key: pat, ...}
         // Keys must be literals or pinned variables
@@ -805,7 +809,7 @@ fn pattern() -> impl Parser<Token, Pattern, Error = Simple<Token>> + Clone {
         // Order matters: ranges must come before neg_int/int to match `-10..0` before just `-10`
         // Note: neg_int must come before int to properly parse negative literals
         let literals = choice((wildcard.clone(), bool_pat, range_inclusive.clone(), range_exclusive.clone(), neg_int.clone(), int, float, string, char_pat)).boxed();
-        let base_containers = choice((unit.clone(), tuple.clone(), grouped.clone(), record.clone(), map_pat.clone(), set_pat.clone())).boxed();
+        let base_containers = choice((unit.clone(), tuple.clone(), record.clone(), map_pat.clone(), set_pat.clone())).boxed();
         let variants_box = choice((pin.clone(), variant_positional.clone(), variant_named.clone(), variant_unit.clone(), var.clone())).boxed();
         let base_no_list = choice((literals.clone(), base_containers.clone(), variants_box.clone())).boxed();
 
@@ -872,7 +876,7 @@ fn pattern() -> impl Parser<Token, Pattern, Error = Simple<Token>> + Clone {
             });
 
         // Full containers including list patterns
-        let containers = choice((unit, list_empty, list_cons, tuple, grouped, record, map_pat, set_pat)).boxed();
+        let containers = choice((unit, list_empty, list_cons, tuple, record, map_pat, set_pat)).boxed();
         let variants_final = choice((pin, variant_positional, variant_named, variant_unit, var)).boxed();
         let base = choice((literals, containers, variants_final));
 
@@ -970,20 +974,23 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
         let nl = just(Token::Newline).repeated();
         let comma_sep = nl.clone().ignore_then(just(Token::Comma)).then_ignore(nl.clone());
 
-        // Tuple: (a, b, c)
+        // Tuple (a, b, c) and grouped (expr) in ONE parser: trying them as
+        // separate alternatives re-parsed the inner expression once per
+        // alternative, which is exponential in paren depth (20 nested parens
+        // used to take over a minute).
         let tuple = nl.clone()
             .ignore_then(expr.clone())
             .separated_by(comma_sep.clone())
-            .at_least(2)
+            .at_least(1)
             .then_ignore(nl.clone())
             .delimited_by(just(Token::LParen), just(Token::RParen))
-            .map_with_span(|exprs, span| Expr::Tuple(exprs, to_span(span)));
-
-        // Grouped expression: (expr)
-        let grouped = nl.clone()
-            .ignore_then(expr.clone())
-            .then_ignore(nl.clone())
-            .delimited_by(just(Token::LParen), just(Token::RParen));
+            .map_with_span(|mut exprs, span| {
+                if exprs.len() == 1 {
+                    exprs.pop().unwrap()
+                } else {
+                    Expr::Tuple(exprs, to_span(span))
+                }
+            });
 
         // Range expression: [start..end] (inclusive) desugars to range(start, end + 1)
         // Also supports [start..=end] (same as [start..end], both inclusive)
@@ -1708,7 +1715,7 @@ pub fn expr() -> impl Parser<Token, Expr, Error = Simple<Token>> + Clone {
         let collections = skip_newlines().ignore_then(choice((map, set, record, unit_variant, tuple, unit, range_expr, list, block))).boxed();
         // Note: splice is now handled after postfix operations for proper precedence
 
-        let simple = skip_newlines().ignore_then(choice((grouped, wildcard, var))).boxed();
+        let simple = skip_newlines().ignore_then(choice((wildcard, var))).boxed();
 
         let primary = choice((control_flow, special_no_splice, lit, collections, simple));
 
