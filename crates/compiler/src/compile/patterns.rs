@@ -735,17 +735,23 @@ impl Compiler {
             // Always emit JumpIfFalse, even for last arm (to handle no-match case)
             let next_arm_jump = self.chunk.emit(Instruction::JumpIfFalse(match_success, 0), 0);
 
-            // Bind pattern variables with type info from pattern.
-            // Exception variables are commonly String (throw() often takes a String message),
-            // so register them in local_types as String to enable method dispatch like .split().
-            // Note: comparison guards (e.g., `when n > 100`) are handled specially in
-            // compile_binop to use generic instructions when the types are mismatched
-            // (String LHS vs Int RHS), enabling Int exception comparison to work correctly.
+            // Bind pattern variables with type info from the pattern.
+            // A constructor pattern (Boom(n) -> ...) gives its bindings their
+            // real field types. A bare variable catching the WHOLE exception
+            // stays untyped: the thrown value can be anything (runtime panics
+            // are Strings, user throws carry user types), so method calls on
+            // it go through runtime dispatch, which picks String natives and
+            // trait impls by the actual value.
+            // Note: comparison guards (e.g., `when n > 100`) are handled in
+            // compile_binop with generic instructions when types are unknown,
+            // so Int exception comparison keeps working.
+            let mut ctor_binding_types: Vec<(String, String)> = Vec::new();
+            self.extract_variant_binding_types_from_constructor(&arm.pattern, &mut ctor_binding_types);
             for (name, reg, is_float) in bindings {
                 self.locals.insert(name.clone(), LocalInfo { reg, is_float, mutable: false, is_cell: false, scope_depth: self.block_depth });
-                // Register exception variable as String type for UFCS method resolution
-                // (comparison operators handle type mismatches via generic instructions)
-                self.local_types.insert(name, nostos_types::Type::String);
+                if let Some((_, ty)) = ctor_binding_types.iter().find(|(n, _)| *n == name) {
+                    self.local_types.insert(name, self.type_name_to_type(ty));
+                }
             }
 
             // Compile guard if present

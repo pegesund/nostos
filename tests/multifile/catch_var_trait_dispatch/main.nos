@@ -1,0 +1,6 @@
+# expect: 7
+use lib.{Describe, E5, failNow}
+
+main() = try { failNow() } catch {
+    e -> { msg = e.describe(); msg.length() }
+}

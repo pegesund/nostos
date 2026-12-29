@@ -1,0 +1,13 @@
+pub trait Describe
+    describe(self) -> String
+end
+
+pub type E5 = Oops(Int)
+
+E5: Describe
+    describe(self) = match self {
+        Oops(n) -> "oops:" ++ n.toString()
+    }
+end
+
+pub failNow() -> Int = throw(Oops(13))
