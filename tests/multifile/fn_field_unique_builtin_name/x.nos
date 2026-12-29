@@ -1,0 +1,2 @@
+pub type T = { trim: () -> String }
+pub mkT() = T(trim: () => "field-trim")

@@ -1,0 +1,11 @@
+# expect: "field-trim;hei"
+
+# trim is a builtin unique to String; speculative String dispatch used to
+# steal the call from a same-name fn field on an unknown receiver (running
+# the String native on a Record). Both receivers must dispatch by value.
+
+use x.*
+
+clean(v) = v.trim()
+
+main() = "${clean(x.mkT())};${clean("  hei  ")}"

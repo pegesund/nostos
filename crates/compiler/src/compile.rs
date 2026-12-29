@@ -18180,7 +18180,12 @@ return Err(CompileError::UnresolvedTraitMethod {
                     // BUT: skip if HM inference resolved the receiver to a non-String type —
                     // methods like toFloat/toInt have both String-specific and generic numeric
                     // versions, so assuming String dispatch would be wrong for numeric receivers.
-                    if let Some(native_name) = Self::find_unique_builtin_method(&method.node) {
+                    // Also skip when some type carries a same-name fn field with this
+                    // arity: the __dispatch_method deferral below handles both the
+                    // builtin receiver and the field receiver by runtime type.
+                    if let Some(native_name) = Self::find_unique_builtin_method(&method.node)
+                        .filter(|_| !self.any_type_has_fn_field(&method.node, args.len()))
+                    {
                         // For methods with both String-specific and generic numeric versions
                         // (toFloat, toInt): skip the String shortcut in generic functions
                         // that may be monomorphized. The receiver could be a non-String type
