@@ -1,0 +1,22 @@
+# expect_error: conflicting trait implementations
+# Two different traits providing the same method name for one type used to
+# register both impls and silently dispatch whichever came first.
+trait Render
+    paint(self) -> String
+end
+
+trait Draw
+    paint(self) -> String
+end
+
+type Both = { v: Int }
+
+Both: Render
+    paint(self) = "r"
+end
+
+Both: Draw
+    paint(self) = "d"
+end
+
+main() = Both(v: 1).paint()

@@ -1,0 +1,18 @@
+pub trait Render
+    paint(self) -> String
+end
+
+pub trait Draw
+    paint(self) -> String
+end
+
+pub type Web = { u: String }
+pub type Canvas = { n: Int }
+
+Web: Render
+    paint(self) = "web:" ++ self.u
+end
+
+Canvas: Draw
+    paint(self) = "cv:" ++ self.n.toString()
+end

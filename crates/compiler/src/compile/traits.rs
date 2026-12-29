@@ -1851,6 +1851,36 @@ impl Compiler {
             }
         }
 
+        // Two DIFFERENT traits providing a same-named method for one type
+        // make every call of it ambiguous, and the language has no
+        // disambiguating call syntax: reject the impl instead of silently
+        // dispatching whichever trait registered first. Builtin derivable
+        // traits keep their special-cased dispatch and are exempt.
+        if !self.is_builtin_derivable_trait(&trait_name) {
+            let short = |m: &str| m.rsplit('.').next().unwrap_or(m).to_string();
+            let new_shorts: Vec<String> = method_names.iter().map(|m| short(m)).collect();
+            for ((other_ty, other_trait), info) in self.trait_impls.iter() {
+                if other_ty == &qualified_type_name
+                    && other_trait != &trait_name
+                    && !self.is_builtin_derivable_trait(other_trait)
+                {
+                    if let Some(dup) = new_shorts.iter().find(|m| {
+                        info.method_names.iter().any(|om| &short(om) == *m)
+                    }) {
+                        let t1 = other_trait.rsplit('.').next().unwrap_or(other_trait);
+                        let t2 = trait_name.rsplit('.').next().unwrap_or(&trait_name);
+                        return Err(CompileError::TypeError {
+                            message: format!(
+                                "conflicting trait implementations: method `{}` for type `{}` is provided by both `{}` and `{}`, making calls ambiguous",
+                                dup, qualified_type_name, t1, t2
+                            ),
+                            span: source_impl.span,
+                        });
+                    }
+                }
+            }
+        }
+
         // Register the trait implementation with qualified type name.
         // Merge method_names with any existing entry (methods may be spread
         // across multiple impl blocks for the same type+trait pair).

@@ -1,0 +1,4 @@
+# expect: "web:x;cv:4"
+use lib.{Render, Draw, Web, Canvas}
+
+main() = Web(u: "x").paint() ++ ";" ++ Canvas(n: 4).paint()
