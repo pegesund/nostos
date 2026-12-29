@@ -199,7 +199,6 @@ impl Compiler {
             Pattern::Var(ident) => {
                 // Bind variable to the type
                 if !ty.is_empty() && ty != "Tuple" {
-                    let ty = self.outer_type_params.get(ty).map_or(ty, |letter| letter);
                     result.push((ident.node.clone(), ty.to_string()));
                 }
             }

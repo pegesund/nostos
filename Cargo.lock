@@ -2346,6 +2346,7 @@ dependencies = [
  "nostos-compiler",
  "nostos-repl",
  "nostos-syntax",
+ "nostos-types",
  "serde",
  "serde_json",
  "tempfile",

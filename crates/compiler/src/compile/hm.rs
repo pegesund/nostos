@@ -5,6 +5,26 @@
 
 use super::*;
 
+/// Hands out names for the type variables of a signature: `a` to `z`, then `a1`.
+#[derive(Default)]
+struct TypeVarNames {
+    used: usize,
+    /// Names that the signature has already
+    reserved: HashSet<String>,
+}
+
+impl TypeVarNames {
+    fn next(&mut self) -> String {
+        loop {
+            let name = nostos_types::type_var_name(self.used);
+            self.used += 1;
+            if !self.reserved.contains(&name) {
+                return name;
+            }
+        }
+    }
+}
+
 impl Compiler {
     /// Register trait method UFCS signatures for check_pending_method_calls.
     /// Always overwrite: UFCS signatures have carefully assigned var IDs (starting at 100)
@@ -52,7 +72,7 @@ impl Compiler {
         let mut impls = Vec::new();
         for (type_name, traits) in &self.type_traits {
             let for_type = if type_name.contains(['[', '(']) || self.type_alias_targets.contains_key(type_name) {
-                self.type_name_to_type(type_name)
+                self.impl_head_type(type_name)
             } else {
                 nostos_types::Type::Named { name: type_name.clone(), args: vec![] }
             };
@@ -165,7 +185,7 @@ impl Compiler {
                 TypeInfoKind::Record { fields, mutable } => {
                     let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                         .iter()
-                        .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                        .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                         .collect();
                     env.define_type(
                         name.clone(),
@@ -180,7 +200,7 @@ impl Compiler {
                 TypeInfoKind::Reactive { fields } => {
                     let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                         .iter()
-                        .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                        .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                         .collect();
                     env.define_type(
                         name.clone(),
@@ -202,13 +222,13 @@ impl Compiler {
                             VariantFieldsInfo::Positional(types) => {
                                 nostos_types::Constructor::Positional(
                                     ctor_name.clone(),
-                                    types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                    types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                 )
                             }
                             VariantFieldsInfo::Named(fields) => {
                                 nostos_types::Constructor::Named(
                                     ctor_name.clone(),
-                                    fields.iter().map(|(fname, ty)| (fname.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                    fields.iter().map(|(fname, ty)| (fname.clone(), self.field_type(ty, &type_params))).collect(),
                                 )
                             }
                         })
@@ -232,13 +252,13 @@ impl Compiler {
                             VariantFieldsInfo::Positional(types) => {
                                 nostos_types::Constructor::Positional(
                                     ctor_name.clone(),
-                                    types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                    types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                 )
                             }
                             VariantFieldsInfo::Named(fields) => {
                                 nostos_types::Constructor::Named(
                                     ctor_name.clone(),
-                                    fields.iter().map(|(fname, ty)| (fname.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                    fields.iter().map(|(fname, ty)| (fname.clone(), self.field_type(ty, &type_params))).collect(),
                                 )
                             }
                         })
@@ -879,7 +899,9 @@ impl Compiler {
                 // for Named types (e.g., "Num" not "M.Num"). Register under both forms.
                 if let Some(alias) = self.trait_method_type_aliases.get(base_name) {
                     if let Some(fv) = self.functions.get(fn_name).cloned() {
-                        if let Some(ft) = fv.signature.as_deref().and_then(|sig| self.parse_signature_string(sig)) {
+                        let ft = self.typed_env_fn_type(fn_name, fv.signature.as_deref(), fv.required_params)
+                            .or_else(|| self.parse_signature_string(fv.signature.as_deref()?));
+                        if let Some(ft) = ft {
                             // The signature string does not encode parameter
                             // defaults: carry required_params from the compiled
                             // impl, or a defaulted trailing param makes every
@@ -1026,17 +1048,8 @@ impl Compiler {
         // This allows the function to call itself during type inference
         // Always register (overwrite builtins if needed) so user functions can shadow builtins
         let fn_name = &def.name.node;
-        // Build set of explicitly declared type parameters (e.g., El, Key, Val from fn[El, Key, Val])
-        // These must map to fresh type variables (not Named{El}) to match what HM inference uses
-        let declared_type_params: std::collections::HashSet<String> = def.type_params.iter()
-            .map(|tp| tp.name.node.clone())
-            .collect();
         if let Some(clause) = def.clauses.first() {
-            // Map each declared type param to a fresh var for consistent pre-registration
-            let mut type_param_var_map: HashMap<String, nostos_types::Type> = HashMap::new();
-            for tp_name in &declared_type_params {
-                type_param_var_map.insert(tp_name.clone(), env.fresh_var());
-            }
+            let type_param_var_map = Self::type_param_vars(def, &mut env);
             // Use a loop instead of .map() so we can call env.fresh_var() alongside self methods
             let mut param_types: Vec<nostos_types::Type> = Vec::new();
             for p in &clause.params {
@@ -1268,8 +1281,8 @@ impl Compiler {
             if merged {
                 // Build corrected signature preserving distinct type params
                 let clause = &def.clauses[0];
-                let mut next_letter = b'a';
-                let mut tp_to_letter: HashMap<String, char> = HashMap::new();
+                let mut names = TypeVarNames::default();
+                let mut tp_to_letter: HashMap<String, String> = HashMap::new();
                 let mut param_strs: Vec<String> = Vec::new();
 
                 for (i, param) in clause.params.iter().enumerate() {
@@ -1277,12 +1290,7 @@ impl Compiler {
                         let ty_str = self.type_expr_to_string(ty_expr);
                         // Check if this is one of the explicit type params
                         if def.type_params.iter().any(|tp| tp.name.node == ty_str) {
-                            let letter = *tp_to_letter.entry(ty_str).or_insert_with(|| {
-                                let l = next_letter as char;
-                                next_letter += 1;
-                                l
-                            });
-                            param_strs.push(letter.to_string());
+                            param_strs.push(tp_to_letter.entry(ty_str).or_insert_with(|| names.next()).clone());
                         } else {
                             // Concrete type annotation (e.g., Int, String)
                             param_strs.push(ty_str);
@@ -1294,17 +1302,14 @@ impl Compiler {
                             let formatted = self.format_resolved_type_simple(&resolved);
                             param_strs.push(formatted);
                         } else {
-                            let letter = next_letter as char;
-                            next_letter += 1;
-                            param_strs.push(letter.to_string());
+                            param_strs.push(names.next());
                         }
                     }
                 }
 
                 // Return type: use a fresh type var since the actual return type
                 // depends on runtime values and can't be statically determined
-                let ret_letter = next_letter as char;
-                let ret_str = ret_letter.to_string();
+                let ret_str = names.next();
 
                 let type_sig = if param_strs.is_empty() {
                     ret_str
@@ -1314,7 +1319,7 @@ impl Compiler {
 
                 // Collect trait bounds from the inference (they may still be valid)
                 let mut bounds: Vec<String> = Vec::new();
-                for (tp_name, &tp_letter) in &tp_to_letter {
+                for (tp_name, tp_letter) in &tp_to_letter {
                     if let Some(var_type) = ctx.get_type_param_mapping(tp_name) {
                         if let nostos_types::Type::Var(var_id) = ctx.env.apply_subst(&var_type) {
                             let trait_names = ctx.get_trait_bounds(var_id);
@@ -1328,9 +1333,8 @@ impl Compiler {
                 bounds.dedup();
 
                 // Extract expr types before returning (merged type params special case)
-                let resolved_expr_types: Vec<(Span, nostos_types::Type)> = ctx.take_expr_types()
+                let resolved_expr_types: Vec<(Span, nostos_types::Type)> = ctx.take_named_expr_types()
                     .into_iter()
-                    .map(|(span, ty)| (span, ctx.apply_full_subst(&ty)))
                     .filter(|(_, ty)| !matches!(ty, nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_)))
                     .collect();
                 let method_named_like_value = std::mem::take(&mut ctx.method_named_like_value);
@@ -1506,27 +1510,18 @@ impl Compiler {
         // known concrete types). These come from annotations like `p: Pair[a, b]` where
         // `a` and `b` are stored as Named("a") / Named("b") in HM inference.
         // We must reserve their letters so Var letter assignment doesn't collide.
-        let mut named_type_param_letters: HashSet<char> = HashSet::new();
+        let mut named_type_param_letters: HashSet<String> = HashSet::new();
         for ty in resolved_params.iter().chain(std::iter::once(&resolved_ret)) {
             self.collect_named_type_param_letters(ty, &mut named_type_param_letters);
         }
 
         // Create mapping from type var ID to normalized letter, skipping letters
         // reserved by Named type params from annotations
-        let mut var_map: HashMap<u32, char> = HashMap::new();
-        let mut next_letter_idx: u8 = 0;
+        let mut names = TypeVarNames { used: 0, reserved: named_type_param_letters.clone() };
+        let mut var_map: HashMap<u32, String> = HashMap::new();
         for &id in &var_order {
-            // Find next available letter that isn't reserved by annotation type params
-            loop {
-                let letter = (b'a' + (next_letter_idx % 26)) as char;
-                next_letter_idx += 1;
-                if !named_type_param_letters.contains(&letter) {
-                    var_map.insert(id, letter);
-                    break;
-                }
-            }
+            var_map.insert(id, names.next());
         }
-        let mut next_var_letter = next_letter_idx as usize;
 
         // Also collect TypeParam names and map them to normalized letters
         // TypeParams (from explicit annotations) don't have Var IDs directly,
@@ -1548,8 +1543,8 @@ impl Compiler {
         // TypeParam("b"), both mapped to one Var. Lettering them
         // independently rendered "a -> List[b]" and the signature lost the
         // param/return connection, so callers saw an unconstrained result.
-        let mut mapped_var_letter: HashMap<u32, char> = HashMap::new();
-        let mut type_param_map: HashMap<String, char> = HashMap::new();
+        let mut mapped_var_letter: HashMap<u32, String> = HashMap::new();
+        let mut type_param_map: HashMap<String, String> = HashMap::new();
         for name in &type_param_order {
             let mapped_var = ctx.get_type_param_mapping(name)
                 .map(|m| ctx.env.apply_subst(&m))
@@ -1557,20 +1552,14 @@ impl Compiler {
             if let Some(var_id) = mapped_var {
                 // Reuse the letter of the var itself (if it occurs in the
                 // signature) or of an earlier TypeParam with the same var.
-                if let Some(&letter) = var_map.get(&var_id).or_else(|| mapped_var_letter.get(&var_id)) {
-                    type_param_map.insert(name.clone(), letter);
+                if let Some(letter) = var_map.get(&var_id).or_else(|| mapped_var_letter.get(&var_id)) {
+                    type_param_map.insert(name.clone(), letter.clone());
                     continue;
                 }
             }
-            let mut letter = (b'a' + (next_var_letter as u8 % 26)) as char;
-            // Also skip reserved Named type param letters for TypeParams
-            while named_type_param_letters.contains(&letter) {
-                next_var_letter += 1;
-                letter = (b'a' + (next_var_letter as u8 % 26)) as char;
-            }
-            next_var_letter += 1;
+            let letter = names.next();
             if let Some(var_id) = mapped_var {
-                mapped_var_letter.insert(var_id, letter);
+                mapped_var_letter.insert(var_id, letter.clone());
             }
             type_param_map.insert(name.clone(), letter);
         }
@@ -1604,14 +1593,7 @@ impl Compiler {
                             !b.starts_with("HasField(") && !b.starts_with("HasMethod(") && !b.starts_with("HasIndex(")
                         );
                         if has_relevant_bound {
-                            loop {
-                                let letter = (b'a' + (next_var_letter as u8 % 26)) as char;
-                                next_var_letter += 1;
-                                if !named_type_param_letters.contains(&letter) {
-                                    var_map.insert(var_id, letter);
-                                    break;
-                                }
-                            }
+                            var_map.insert(var_id, names.next());
                         }
                     }
                 }
@@ -1625,14 +1607,7 @@ impl Compiler {
                         !b.starts_with("HasField(") && !b.starts_with("HasMethod(") && !b.starts_with("HasIndex(")
                     );
                     if has_relevant_bound {
-                        loop {
-                            let letter = (b'a' + (next_var_letter as u8 % 26)) as char;
-                            next_var_letter += 1;
-                            if !named_type_param_letters.contains(&letter) {
-                                var_map.insert(var_id, letter);
-                                break;
-                            }
-                        }
+                        var_map.insert(var_id, names.next());
                     }
                 }
             }
@@ -1646,7 +1621,7 @@ impl Compiler {
         // where 'b' refers to unbox's return type) that would be misinterpreted as letters
         // in THIS function's namespace.
         let mut bounds: Vec<String> = Vec::new();
-        for (&var_id, &var_name) in &var_map {
+        for (&var_id, var_name) in &var_map {
             let trait_names = ctx.get_trait_bounds(var_id);
             for trait_name in trait_names {
                 if trait_name.starts_with("HasField(") || trait_name.starts_with("HasMethod(") || trait_name.starts_with("HasIndex(") {
@@ -1660,7 +1635,7 @@ impl Compiler {
         // After solve, apply_subst may resolve the Var to TypeParam("T") (when annotations
         // fully determine the type), making `if let Type::Var` fail. To capture bounds
         // discovered through usage (e.g., Eq from ==), also check the ORIGINAL Var ID.
-        for (tp_name, &tp_char) in &type_param_map {
+        for (tp_name, tp_char) in &type_param_map {
             if let Some(var_type) = ctx.get_type_param_mapping(tp_name) {
                 // Try resolved var first
                 let var_id_opt = if let nostos_types::Type::Var(var_id) = ctx.env.apply_subst(&var_type) {
@@ -1689,14 +1664,14 @@ impl Compiler {
         for tp in &def.type_params {
             // The letter for the declared param: direct TypeParam mapping, or
             // the letter of the inference Var it was generalized through.
-            let letter = type_param_map.get(&tp.name.node).copied().or_else(|| {
+            let letter = type_param_map.get(&tp.name.node).cloned().or_else(|| {
                 let var_type = ctx.get_type_param_mapping(&tp.name.node)?;
                 let var_id = match (ctx.env.apply_subst(&var_type), &var_type) {
                     (nostos_types::Type::Var(id), _) => id,
                     (_, nostos_types::Type::Var(id)) => *id,
                     _ => return None,
                 };
-                var_map.get(&var_id).copied()
+                var_map.get(&var_id).cloned()
             });
             if let Some(tp_char) = letter {
                 for c in &tp.constraints {
@@ -1719,7 +1694,7 @@ impl Compiler {
             }
             let resolved = ctx.env.apply_subst(ty);
             if let nostos_types::Type::TypeParam(ref tp_name) = resolved {
-                if let Some(&tp_char) = type_param_map.get(tp_name) {
+                if let Some(tp_char) = type_param_map.get(tp_name) {
                     bounds.push(format!("{} {}", trait_name, tp_char));
                 }
             }
@@ -1734,10 +1709,8 @@ impl Compiler {
                 continue;
             }
             // The Named type param letter is its own name (e.g., "a" maps to letter 'a')
-            if let Some(&ch) = named_param.chars().next().as_ref() {
-                if named_type_param_letters.contains(&ch) {
-                    bounds.push(format!("{} {}", trait_name, ch));
-                }
+            if named_type_param_letters.contains(named_param) {
+                bounds.push(format!("{} {}", trait_name, named_param));
             }
         }
         // Collect HasMethod constraints FIRST (before HasField), because HasMethod
@@ -1749,7 +1722,7 @@ impl Compiler {
         for (ty, method_name, arg_types, ret_ty, _span) in &deferred_methods {
             let resolved = ctx.env.apply_subst(ty);
             if let nostos_types::Type::Var(var_id) = &resolved {
-                if let Some(&var_letter) = var_map.get(var_id) {
+                if let Some(var_letter) = var_map.get(var_id).cloned() {
                     // Encode arg types using | separator: HasMethod(name|arg1|arg2,retparam) receiver
                     // This enables callers to validate method argument type compatibility.
                     // e.g., hasString(xs) = xs.contains("hello") → HasMethod(contains|String) a
@@ -1768,13 +1741,12 @@ impl Compiler {
                     // Check if return type is an unresolved var - if so, encode it
                     let resolved_ret_method = ctx.env.apply_subst(ret_ty);
                     if let nostos_types::Type::Var(ret_var_id) = &resolved_ret_method {
-                        let ret_letter = if let Some(&existing) = var_map.get(ret_var_id) {
-                            existing
+                        let ret_letter = if let Some(existing) = var_map.get(ret_var_id) {
+                            existing.clone()
                         } else {
                             // Return type var not in var_map - add it as intermediate
-                            let letter = (b'a' + (next_var_letter as u8 % 26)) as char;
-                            var_map.insert(*ret_var_id, letter);
-                            next_var_letter += 1;
+                            let letter = names.next();
+                            var_map.insert(*ret_var_id, letter.clone());
                             letter
                         };
                         bounds.push(format!("HasMethod({}{},{}) {}", method_name, args_suffix, ret_letter, var_letter));
@@ -1802,8 +1774,8 @@ impl Compiler {
             let resolved = ctx.env.apply_subst(ty);
             if let nostos_types::Type::Var(var_id) = &resolved {
                 // Source var might be in var_map from params/return or from HasMethod
-                let var_letter = if let Some(&existing) = var_map.get(var_id) {
-                    existing
+                let var_letter = if let Some(existing) = var_map.get(var_id) {
+                    existing.clone()
                 } else {
                     // Source var not in var_map - skip (not reachable from signature)
                     continue;
@@ -1817,13 +1789,12 @@ impl Compiler {
                 // Check if the field result type maps to a known type param
                 let resolved_field = ctx.env.apply_subst(field_ty);
                 if let nostos_types::Type::Var(field_var_id) = &resolved_field {
-                    let field_letter = if let Some(&existing) = var_map.get(field_var_id) {
-                        existing
+                    let field_letter = if let Some(existing) = var_map.get(field_var_id) {
+                        existing.clone()
                     } else {
                         // Field result var not in var_map - add it as intermediate
-                        let letter = (b'a' + (next_var_letter as u8 % 26)) as char;
-                        var_map.insert(*field_var_id, letter);
-                        next_var_letter += 1;
+                        let letter = names.next();
+                        var_map.insert(*field_var_id, letter.clone());
                         letter
                     };
                     bounds.push(format!("HasField({},{}) {}", field_name, field_letter, var_letter));
@@ -1857,18 +1828,17 @@ impl Compiler {
         for (container_ty, index, elem_ty) in &literal_index_accesses {
             let resolved = ctx.env.apply_subst(container_ty);
             let nostos_types::Type::Var(var_id) = &resolved else { continue };
-            let Some(&var_letter) = var_map.get(var_id) else { continue };
+            let Some(var_letter) = var_map.get(var_id).cloned() else { continue };
             if !seen_has_index.insert((*var_id, *index)) {
                 continue;
             }
             let resolved_elem = ctx.env.apply_subst(elem_ty);
             if let nostos_types::Type::Var(elem_var_id) = &resolved_elem {
-                let elem_letter = if let Some(&existing) = var_map.get(elem_var_id) {
-                    existing
+                let elem_letter = if let Some(existing) = var_map.get(elem_var_id) {
+                    existing.clone()
                 } else {
-                    let letter = (b'a' + (next_var_letter as u8 % 26)) as char;
-                    var_map.insert(*elem_var_id, letter);
-                    next_var_letter += 1;
+                    let letter = names.next();
+                    var_map.insert(*elem_var_id, letter.clone());
                     letter
                 };
                 bounds.push(format!("HasIndex({},{}) {}", index, elem_letter, var_letter));
@@ -1882,7 +1852,7 @@ impl Compiler {
         // Collect trait bounds for vars added during HasMethod/HasField processing.
         // These intermediate vars may carry trait bounds (e.g., Concat on a field result var)
         // that must appear in the signature for callers to check.
-        for (&var_id, &var_name) in &var_map {
+        for (&var_id, var_name) in &var_map {
             if var_order.contains(&var_id) {
                 continue; // Already collected in the main trait bounds loop
             }
@@ -2009,26 +1979,25 @@ impl Compiler {
         // cannot be expressed in letter form the capture is cleared and the
         // string path serves this function.
         if !bounds.is_empty() {
-            fn letter_var(ch: char) -> nostos_types::Type {
-                nostos_types::Type::Var((ch as u32) - ('a' as u32) + 1)
+            fn letter_var(name: &str) -> nostos_types::Type {
+                match name.as_bytes() {
+                    [letter @ b'a'..=b'z'] => nostos_types::Type::Var(u32::from(letter - b'a') + 1),
+                    // Only the letters have a Var of their own
+                    _ => nostos_types::Type::TypeParam(name.to_string()),
+                }
             }
             fn to_letter_form(
                 ty: &nostos_types::Type,
-                var_map: &HashMap<u32, char>,
-                type_param_map: &HashMap<String, char>,
-                named_letters: &HashSet<char>,
+                var_map: &HashMap<u32, String>,
+                type_param_map: &HashMap<String, String>,
+                named_letters: &HashSet<String>,
             ) -> Option<nostos_types::Type> {
                 use nostos_types::Type;
                 Some(match ty {
-                    Type::Var(id) => letter_var(*var_map.get(id)?),
+                    Type::Var(id) => letter_var(var_map.get(id)?),
                     Type::TypeParam(n) if n == "Self" => ty.clone(),
-                    Type::TypeParam(n) => letter_var(*type_param_map.get(n)?),
-                    Type::Named { name, args } if args.is_empty()
-                        && name.len() == 1
-                        && name.chars().next().map(|c| c.is_ascii_lowercase() && named_letters.contains(&c)).unwrap_or(false) =>
-                    {
-                        letter_var(name.chars().next().unwrap())
-                    }
+                    Type::TypeParam(n) => letter_var(type_param_map.get(n)?),
+                    Type::Named { name, args } if args.is_empty() && named_letters.contains(name) => letter_var(name),
                     Type::List(e) => Type::List(Box::new(to_letter_form(e, var_map, type_param_map, named_letters)?)),
                     Type::Array(e) => Type::Array(Box::new(to_letter_form(e, var_map, type_param_map, named_letters)?)),
                     Type::Set(e) => Type::Set(Box::new(to_letter_form(e, var_map, type_param_map, named_letters)?)),
@@ -2127,9 +2096,8 @@ impl Compiler {
         // Extract resolved expression types from inference.
         // Filter to include types with resolved params (for overload selection)
         // even if return type has Vars.
-        let resolved_expr_types: Vec<(Span, nostos_types::Type)> = ctx.take_expr_types()
+        let resolved_expr_types: Vec<(Span, nostos_types::Type)> = ctx.take_named_expr_types()
             .into_iter()
-            .map(|(span, ty)| (span, ctx.apply_full_subst(&ty)))
             .filter(|(_, ty)| {
                 fn is_resolved(ty: &nostos_types::Type) -> bool {
                     match ty {
@@ -2264,6 +2232,9 @@ impl Compiler {
         // Further errors from an earlier check of this function (a probe, or
         // the other pass) are replaced by this check's.
         self.extra_type_errors.borrow_mut().retain(|(name, _, _)| name != qualified_name);
+        let type_error = |ctx: &InferCtx, e: nostos_types::TypeError, span: Span| {
+            self.convert_type_error(e, span).with_type_var_names(&ctx.type_param_var_names())
+        };
         // Create a fresh type environment for inference
         let mut env = nostos_types::standard_env();
         // Per-overload parameter names: the named-argument overload selection
@@ -2319,7 +2290,7 @@ impl Compiler {
                 TypeInfoKind::Record { fields, mutable } => {
                     let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                         .iter()
-                        .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                        .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                         .collect();
                     env.define_type(
                         name.clone(),
@@ -2335,7 +2306,7 @@ impl Compiler {
                     // Reactive records are treated like mutable records in the type system
                     let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                         .iter()
-                        .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                        .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                         .collect();
                     env.define_type(
                         name.clone(),
@@ -2357,13 +2328,13 @@ impl Compiler {
                             VariantFieldsInfo::Positional(types) => {
                                 nostos_types::Constructor::Positional(
                                     ctor_name.clone(),
-                                    types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                    types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                 )
                             }
                             VariantFieldsInfo::Named(fields) => {
                                 nostos_types::Constructor::Named(
                                     ctor_name.clone(),
-                                    fields.iter().map(|(fname, ty)| (fname.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                    fields.iter().map(|(fname, ty)| (fname.clone(), self.field_type(ty, &type_params))).collect(),
                                 )
                             }
                         })
@@ -2388,13 +2359,13 @@ impl Compiler {
                             VariantFieldsInfo::Positional(types) => {
                                 nostos_types::Constructor::Positional(
                                     ctor_name.clone(),
-                                    types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                    types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                 )
                             }
                             VariantFieldsInfo::Named(fields) => {
                                 nostos_types::Constructor::Named(
                                     ctor_name.clone(),
-                                    fields.iter().map(|(fname, ty)| (fname.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                    fields.iter().map(|(fname, ty)| (fname.clone(), self.field_type(ty, &type_params))).collect(),
                                 )
                             }
                         })
@@ -3126,19 +3097,18 @@ impl Compiler {
         // types, not another overload's types that might have been registered earlier
         let fn_name = &def.name.node;
         if let Some(clause) = def.clauses.first() {
+            let type_param_var_map = Self::type_param_vars(def, &mut env);
             let param_types: Vec<nostos_types::Type> = clause.params
                 .iter()
-                .map(|p| {
-                    if let Some(ty_expr) = &p.ty {
-                        self.type_name_to_type(&self.type_expr_to_string(ty_expr))
-                    } else {
-                        env.fresh_var()
-                    }
+                .map(|p| match &p.ty {
+                    Some(ty) => Self::type_expr_to_hm_type(ty, &type_param_var_map, self, &mut env),
+                    None => env.fresh_var(),
                 })
                 .collect();
-            let ret_ty = clause.return_type.as_ref()
-                .map(|ty| self.type_name_to_type(&self.type_expr_to_string(ty)))
-                .unwrap_or_else(|| env.fresh_var());
+            let ret_ty = match &clause.return_type {
+                Some(ty) => Self::type_expr_to_hm_type(ty, &type_param_var_map, self, &mut env),
+                None => env.fresh_var(),
+            };
 
             // Compute required_params for functions with optional parameters
             let required_count = clause.params.iter()
@@ -3485,7 +3455,7 @@ impl Compiler {
             };
             if !suppress {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(e, error_span));
+                return Err(type_error(&ctx, e, error_span));
             }
             // Inference failed with a suppressed error — constraints are incomplete,
             // so skip solve() and return empty resolved types.
@@ -3545,43 +3515,43 @@ impl Compiler {
             if let Some(mismatch_err) = ctx.check_fn_call_mismatches() {
                 if !mismatch_err.should_suppress() {
                     let error_span = ctx.last_error_span().unwrap_or(span);
-                    return Err(self.convert_type_error(mismatch_err, error_span));
+                    return Err(type_error(&ctx, mismatch_err, error_span));
                 }
             }
             // Check indirect calls (curried functions, higher-order returns)
             if let Some(mismatch_err) = ctx.check_indirect_call_mismatches() {
                 if !mismatch_err.should_suppress() {
                     let error_span = ctx.last_error_span().unwrap_or(span);
-                    return Err(self.convert_type_error(mismatch_err, error_span));
+                    return Err(type_error(&ctx, mismatch_err, error_span));
                 }
             }
             // Check freshened binding var conflicts (let-polymorphism on monomorphic HOF results)
             if let Some(freshened_err) = ctx.check_freshened_binding_conflicts() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(freshened_err, error_span));
+                return Err(type_error(&ctx, freshened_err, error_span));
             }
             // Check generic function trait bounds (e.g., Num constraint on String arg).
             // The solve may fail with an UnificationFailed error that gets filtered,
             // but the underlying cause is a trait bound violation which should be reported.
             if let Some(trait_err) = ctx.check_generic_trait_bounds() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(trait_err, error_span));
+                return Err(type_error(&ctx, trait_err, error_span));
             }
             // Check typed binding annotations even when solve fails - structural
             // container mismatches (List vs Set) are real errors regardless of type vars
             if let Some(binding_err) = ctx.check_typed_binding_mismatches() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(binding_err, error_span));
+                return Err(type_error(&ctx, binding_err, error_span));
             }
             // Check binding tuple-pattern arities (e.g. (a, b, c) = (1, 2))
             if let Some(arity_err) = ctx.check_pattern_arity_mismatches() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(arity_err, error_span));
+                return Err(type_error(&ctx, arity_err, error_span));
             }
             // Check branch type mismatches (if-else/match with different container types)
             if let Some(branch_err) = ctx.check_branch_type_mismatches() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(branch_err, error_span));
+                return Err(type_error(&ctx, branch_err, error_span));
             }
             // Suppress errors that are likely HM inference noise using proper Type-based
             // logic instead of string matching on error messages.
@@ -3604,11 +3574,11 @@ impl Compiler {
                 // so their further errors are not kept.
                 if !def.name.node.contains('.') {
                     for (extra, extra_span) in found {
-                        let extra_error = self.convert_type_error(extra, extra_span);
+                        let extra_error = type_error(&ctx, extra, extra_span);
                         self.extra_type_errors.borrow_mut().push((qualified_name.to_string(), error_span, extra_error));
                     }
                 }
-                return Err(self.convert_type_error(first, error_span));
+                return Err(type_error(&ctx, first, error_span));
             }
         }
 
@@ -3620,7 +3590,7 @@ impl Compiler {
         if let Some(mismatch_err) = ctx.check_fn_call_mismatches() {
             if !mismatch_err.should_suppress() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(mismatch_err, error_span));
+                return Err(type_error(&ctx, mismatch_err, error_span));
             }
         }
 
@@ -3628,7 +3598,7 @@ impl Compiler {
         if let Some(mismatch_err) = ctx.check_indirect_call_mismatches() {
             if !mismatch_err.should_suppress() {
                 let error_span = ctx.last_error_span().unwrap_or(span);
-                return Err(self.convert_type_error(mismatch_err, error_span));
+                return Err(type_error(&ctx, mismatch_err, error_span));
             }
         }
 
@@ -3636,42 +3606,41 @@ impl Compiler {
         if let Some(freshened_err) = ctx.check_freshened_binding_conflicts() {
 
             let error_span = ctx.last_error_span().unwrap_or(span);
-            return Err(self.convert_type_error(freshened_err, error_span));
+            return Err(type_error(&ctx, freshened_err, error_span));
         }
 
         // Check generic function trait bounds (e.g., equal[T: Eq] called with functions)
         if let Some(trait_err) = ctx.check_generic_trait_bounds() {
 
             let error_span = ctx.last_error_span().unwrap_or(span);
-            return Err(self.convert_type_error(trait_err, error_span));
+            return Err(type_error(&ctx, trait_err, error_span));
         }
 
         // Check typed binding annotations (e.g., b: Box[Int] = Box(value: "hello"))
         if let Some(binding_err) = ctx.check_typed_binding_mismatches() {
 
             let error_span = ctx.last_error_span().unwrap_or(span);
-            return Err(self.convert_type_error(binding_err, error_span));
+            return Err(type_error(&ctx, binding_err, error_span));
         }
 
         // Check binding tuple-pattern arities (e.g. (a, b, c) = (1, 2))
         if let Some(arity_err) = ctx.check_pattern_arity_mismatches() {
             let error_span = ctx.last_error_span().unwrap_or(span);
-            return Err(self.convert_type_error(arity_err, error_span));
+            return Err(type_error(&ctx, arity_err, error_span));
         }
 
         // Check branch type mismatches (if-else/match with different container types)
         if let Some(branch_err) = ctx.check_branch_type_mismatches() {
             let error_span = ctx.last_error_span().unwrap_or(span);
-            return Err(self.convert_type_error(branch_err, error_span));
+            return Err(type_error(&ctx, branch_err, error_span));
         }
 
         // Extract resolved expression types from per-function inference.
         // These may resolve types that the batch inference left as Var/TypeParam
         // because batch inference uses separate type variables for each function's
         // definition (not connected to call-site instantiation).
-        let resolved_types: Vec<(Span, nostos_types::Type)> = ctx.take_expr_types()
+        let resolved_types: Vec<(Span, nostos_types::Type)> = ctx.take_named_expr_types()
             .into_iter()
-            .map(|(span, ty)| (span, ctx.apply_full_subst(&ty)))
             .filter(|(_, ty)| {
                 // Only keep types that are fully resolved (no Vars or TypeParams).
                 // Exceptions:
@@ -3845,6 +3814,11 @@ impl Compiler {
     // NOTE: is_type_variable_only_error has been removed. Type error filtering now
     // happens in type_check_fn via TypeError::should_suppress(), which operates on
     // the actual Type enum values instead of parsing error message strings.
+
+    /// A fresh type variable for each type parameter in scope in a function.
+    fn type_param_vars(def: &FnDef, env: &mut nostos_types::TypeEnv) -> HashMap<String, nostos_types::Type> {
+        def.type_param_names().map(|name| (name.clone(), env.fresh_var())).collect()
+    }
 
     /// Check if a function definition is recursive (calls itself)
     pub(super) fn is_recursive_fn(def: &FnDef) -> bool {
@@ -4155,7 +4129,7 @@ impl Compiler {
     /// When a function has `p: Pair[a, b]` and `a`/`b` are not in current_type_params,
     /// HM inference stores them as `Named("a", [])` / `Named("b", [])`. We need to know
     /// these letters to avoid collisions when assigning letters to Var IDs in signatures.
-    pub(super) fn collect_named_type_param_letters(&self, ty: &nostos_types::Type, letters: &mut HashSet<char>) {
+    pub(super) fn collect_named_type_param_letters(&self, ty: &nostos_types::Type, letters: &mut HashSet<String>) {
         match ty {
             nostos_types::Type::Named { name, args } => {
                 // A Named type with no args and a single lowercase letter name
@@ -4163,7 +4137,7 @@ impl Compiler {
                 if args.is_empty() && name.len() == 1 {
                     let ch = name.chars().next().unwrap();
                     if ch.is_ascii_lowercase() {
-                        letters.insert(ch);
+                        letters.insert(name.clone());
                     }
                 }
                 for a in args {
@@ -4199,18 +4173,18 @@ impl Compiler {
     }
 
     /// Format a type using both Var and TypeParam mappings to normalized letters.
-    pub(super) fn format_type_normalized_both(&self, ty: &nostos_types::Type, var_map: &HashMap<u32, char>, tp_map: &HashMap<String, char>) -> String {
+    pub(super) fn format_type_normalized_both(&self, ty: &nostos_types::Type, var_map: &HashMap<u32, String>, tp_map: &HashMap<String, String>) -> String {
         match ty {
             nostos_types::Type::Var(id) => {
-                if let Some(&c) = var_map.get(id) {
-                    c.to_string()
+                if let Some(name) = var_map.get(id) {
+                    name.clone()
                 } else {
                     format!("?{}", id)
                 }
             }
             nostos_types::Type::TypeParam(name) => {
-                if let Some(&c) = tp_map.get(name) {
-                    c.to_string()
+                if let Some(name) = tp_map.get(name) {
+                    name.clone()
                 } else {
                     name.clone()
                 }
@@ -4472,79 +4446,15 @@ impl Compiler {
         }
     }
 
-    /// Convert Var IDs back to TypeParam names for type definition fields.
-    /// When lowercase type params like `a`, `b` are used in type definitions,
-    /// `type_name_to_type` converts them to Var(1), Var(2) etc. But for HM
-    /// type definitions, they need to be TypeParam("a"), TypeParam("b") etc.
-    pub(super) fn vars_to_type_params(ty: &nostos_types::Type, type_params: &[nostos_types::TypeParam]) -> nostos_types::Type {
+    /// The type of a field in the declaration of a type with these parameters.
+    /// A parameter can have the name of a type.
+    pub(super) fn field_type(&self, ty: &str, type_params: &[nostos_types::TypeParam]) -> nostos_types::Type {
         if type_params.is_empty() {
-            return ty.clone();
+            return self.type_name_to_type(ty);
         }
-        // Build mapping: Var(id) -> TypeParam(name) for lowercase single-letter params
-        let var_to_param: std::collections::HashMap<u32, String> = type_params.iter()
-            .filter_map(|tp| {
-                if tp.name.len() == 1 {
-                    let ch = tp.name.chars().next().unwrap();
-                    if ch.is_ascii_lowercase() {
-                        let var_id = (ch as u32) - ('a' as u32) + 1;
-                        return Some((var_id, tp.name.clone()));
-                    }
-                }
-                None
-            })
+        let params = type_params.iter()
+            .map(|p| (p.name.clone(), nostos_types::Type::TypeParam(p.name.clone())))
             .collect();
-        if var_to_param.is_empty() {
-            return ty.clone();
-        }
-        Self::replace_vars_with_params(ty, &var_to_param)
-    }
-
-    pub(super) fn replace_vars_with_params(ty: &nostos_types::Type, map: &std::collections::HashMap<u32, String>) -> nostos_types::Type {
-        match ty {
-            nostos_types::Type::Var(id) => {
-                if let Some(name) = map.get(id) {
-                    nostos_types::Type::TypeParam(name.clone())
-                } else {
-                    ty.clone()
-                }
-            }
-            nostos_types::Type::List(inner) => {
-                nostos_types::Type::List(Box::new(Self::replace_vars_with_params(inner, map)))
-            }
-            nostos_types::Type::Array(inner) => {
-                nostos_types::Type::Array(Box::new(Self::replace_vars_with_params(inner, map)))
-            }
-            nostos_types::Type::Set(inner) => {
-                nostos_types::Type::Set(Box::new(Self::replace_vars_with_params(inner, map)))
-            }
-            nostos_types::Type::IO(inner) => {
-                nostos_types::Type::IO(Box::new(Self::replace_vars_with_params(inner, map)))
-            }
-            nostos_types::Type::Map(k, v) => {
-                nostos_types::Type::Map(
-                    Box::new(Self::replace_vars_with_params(k, map)),
-                    Box::new(Self::replace_vars_with_params(v, map)),
-                )
-            }
-            nostos_types::Type::Tuple(elems) => {
-                nostos_types::Type::Tuple(elems.iter().map(|e| Self::replace_vars_with_params(e, map)).collect())
-            }
-            nostos_types::Type::Named { name, args } => {
-                nostos_types::Type::Named {
-                    name: name.clone(),
-                    args: args.iter().map(|a| Self::replace_vars_with_params(a, map)).collect(),
-                }
-            }
-            nostos_types::Type::Function(ft) => {
-                nostos_types::Type::Function(nostos_types::FunctionType {
-                    params: ft.params.iter().map(|p| Self::replace_vars_with_params(p, map)).collect(),
-                    ret: Box::new(Self::replace_vars_with_params(&ft.ret, map)),
-                    type_params: ft.type_params.clone(),
-                    var_bounds: ft.var_bounds.clone(),
-                    required_params: ft.required_params,
-                })
-            }
-            _ => ty.clone(),
-        }
+        self.type_expr_to_type_with_params(&Self::parse_type_string_to_type_expr(ty), &params)
     }
 }

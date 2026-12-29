@@ -740,7 +740,7 @@ impl Compiler {
                     TypeInfoKind::Record { fields, mutable } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -755,7 +755,7 @@ impl Compiler {
                     TypeInfoKind::Reactive { fields } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -779,13 +779,13 @@ impl Compiler {
                                     VariantFieldsInfo::Positional(field_types) => {
                                         nostos_types::Constructor::Positional(
                                             ctor_name.clone(),
-                                            field_types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                            field_types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                         )
                                     }
                                     VariantFieldsInfo::Named(fields) => {
                                         nostos_types::Constructor::Named(
                                             ctor_name.clone(),
-                                            fields.iter().map(|(name, ty)| (name.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                            fields.iter().map(|(name, ty)| (name.clone(), self.field_type(ty, &type_params))).collect(),
                                         )
                                     }
                                 }
@@ -945,7 +945,7 @@ impl Compiler {
                     TypeInfoKind::Record { fields, mutable } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -960,7 +960,7 @@ impl Compiler {
                     TypeInfoKind::Reactive { fields } => {
                         let field_types: Vec<(String, nostos_types::Type, bool)> = fields
                             .iter()
-                            .map(|(n, ty)| (n.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params), false))
+                            .map(|(n, ty)| (n.clone(), self.field_type(ty, &type_params), false))
                             .collect();
                         env.define_type(
                             name.clone(),
@@ -984,13 +984,13 @@ impl Compiler {
                                     VariantFieldsInfo::Positional(field_types) => {
                                         nostos_types::Constructor::Positional(
                                             ctor_name.clone(),
-                                            field_types.iter().map(|ty| Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params)).collect(),
+                                            field_types.iter().map(|ty| self.field_type(ty, &type_params)).collect(),
                                         )
                                     }
                                     VariantFieldsInfo::Named(fields) => {
                                         nostos_types::Constructor::Named(
                                             ctor_name.clone(),
-                                            fields.iter().map(|(name, ty)| (name.clone(), Self::vars_to_type_params(&self.type_name_to_type(ty), &type_params))).collect(),
+                                            fields.iter().map(|(name, ty)| (name.clone(), self.field_type(ty, &type_params))).collect(),
                                         )
                                     }
                                 }

@@ -257,12 +257,9 @@ impl Compiler {
                 if ty == "Self" {
                     return nostos_types::Type::TypeParam("Self".to_string());
                 }
-                // Check if this is a type variable (single lowercase letter)
+                // Check if this is a type variable (single lowercase letter, or `a1` after `z`)
                 // Type variables like 'a', 'b', 'c' are used in polymorphic signatures
-                if ty.len() == 1 && ty.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false) {
-                    // Convert to a consistent type variable ID based on the letter
-                    // 'a' -> 1, 'b' -> 2, etc.
-                    let var_id = (ty.chars().next().expect("single char type should have a char") as u32) - ('a' as u32) + 1;
+                if let Some(var_id) = nostos_types::type_var_id(ty) {
                     nostos_types::Type::Var(var_id)
                 } else if ty.len() == 1 && ty.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
                     // Single uppercase letter could be a type parameter (T, U, V)

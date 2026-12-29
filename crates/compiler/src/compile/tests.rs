@@ -90,7 +90,7 @@
         def.clauses.clear();
         // The type checker would report it, but does not check local functions
         def.name.node = "f.__local_g".to_string();
-        def.outer_type_params.insert("Item".to_string(), "a".to_string());
+        def.outer_type_params.insert("Item".to_string());
         let mut compiler = Compiler::new_empty();
         let result = compiler.compile_fn_def_guarded(&def);
         assert!(matches!(result, Err(CompileError::InternalError { .. })), "{:?}", result);

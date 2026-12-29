@@ -516,7 +516,7 @@ impl TypeError {
                 } else {
                     // Fallback string checks when resolved_type not available
                     let is_bare_var = |s: &str| s.starts_with('?') && s[1..].chars().all(|c| c.is_ascii_digit());
-                    let is_type_param = |s: &str| s.len() == 1 && s.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false);
+                    let is_type_param = |s: &str| type_var_index(s).is_some() || (s.len() == 1 && s.starts_with(char::is_alphabetic));
                     if is_bare_var(ty) || is_type_param(ty) {
                         return true;
                     }
@@ -576,10 +576,8 @@ impl TypeError {
                 // Mismatch are noise from annotated generic functions like swapPair(p: Pair[A, B]).
                 // When cross-module generic types are used in annotations, A and B become
                 // Named types that the solver may try to unify, producing false Mismatch errors.
-                let is_single_letter_type_param = |s: &str| {
-                    s.len() == 1 && s.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false)
-                };
-                if is_single_letter_type_param(expected) || is_single_letter_type_param(found) {
+                let is_type_param = |s: &str| type_var_index(s).is_some() || (s.len() == 1 && s.starts_with(char::is_alphabetic));
+                if is_type_param(expected) || is_type_param(found) {
                     return true;
                 }
                 false
@@ -1979,11 +1977,33 @@ impl Type {
         }
     }
 
+    /// The type with other types for some of its variables.
+    pub fn replace_vars(&self, types: &HashMap<u32, Type>) -> Type {
+        let replace = |ty: &Type| ty.replace_vars(types);
+        let boxed = |ty: &Type| Box::new(ty.replace_vars(types));
+        match self {
+            Type::Var(id) => types.get(id).unwrap_or(self).clone(),
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(replace).collect()),
+            Type::List(elem) => Type::List(boxed(elem)),
+            Type::Array(elem) => Type::Array(boxed(elem)),
+            Type::Set(elem) => Type::Set(boxed(elem)),
+            Type::IO(elem) => Type::IO(boxed(elem)),
+            Type::Map(key, value) => Type::Map(boxed(key), boxed(value)),
+            Type::Named { name, args } => Type::Named { name: name.clone(), args: args.iter().map(replace).collect() },
+            Type::Function(f) => Type::Function(FunctionType {
+                params: f.params.iter().map(replace).collect(),
+                ret: boxed(&f.ret),
+                ..f.clone()
+            }),
+            _ => self.clone(),
+        }
+    }
+
     /// Whether this is the name of a type that nothing has decided, as in `Box[a]` or
     /// `Box[?7]` for an empty box. Such a type does not fail any trait bound.
     pub fn is_undecided_name(&self) -> bool {
         matches!(self, Type::Named { name, args } if args.is_empty()
-            && (name.starts_with('?') || name.len() == 1 && name.starts_with(|c: char| c.is_ascii_lowercase())))
+            && (name.starts_with('?') || type_var_index(name).is_some()))
     }
 
     /// Check if this type contains any type variable (resolved or not).
@@ -2148,6 +2168,35 @@ impl Type {
             Type::Ref => "Ref".to_string(),
         }
     }
+}
+
+/// The name that a signature or message shows for its type variable number
+/// `index`: `a` to `z`, then `a1` to `z1` and so on.
+pub fn type_var_name(index: usize) -> String {
+    let letter = char::from(b'a' + (index % 26) as u8);
+    match index / 26 {
+        0 => letter.to_string(),
+        round => format!("{letter}{round}"),
+    }
+}
+
+/// The number of the type variable with this name, the inverse of `type_var_name`.
+/// None for all other names. No type of a program has such a name, since they
+/// start with an uppercase letter.
+pub fn type_var_index(name: &str) -> Option<usize> {
+    let letter = name.bytes().next().filter(u8::is_ascii_lowercase)?;
+    let round = match &name[1..] {
+        "" => 0,
+        round if !round.starts_with('0') && round.bytes().all(|b| b.is_ascii_digit()) => round.parse::<usize>().ok()?,
+        _ => return None,
+    };
+    round.checked_mul(26)?.checked_add((letter - b'a') as usize)
+}
+
+/// The variable that a type variable's name stands for in a signature in text:
+/// 1 for `a`, 2 for `b` and so on.
+pub fn type_var_id(name: &str) -> Option<u32> {
+    u32::try_from(type_var_index(name)?).ok()?.checked_add(1)
 }
 
 impl std::fmt::Display for Type {
@@ -2480,6 +2529,17 @@ pub fn standard_env() -> TypeEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_type_var_names() {
+        for index in [0, 25, 26, 51, 52, 700] {
+            assert_eq!(type_var_index(&type_var_name(index)), Some(index));
+        }
+        assert_eq!((type_var_name(26), type_var_id("a1")), ("a1".to_string(), Some(27)));
+        for name in ["", "A", "A1", "ab", "a0", "a01", "a1b", "a+1", "?1", "æ", "a99999999999999999999"] {
+            assert_eq!(type_var_index(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn test_type_display() {
