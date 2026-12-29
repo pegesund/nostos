@@ -8729,8 +8729,24 @@ impl ReplEngine {
             check_compiler.register_template(name, def, def_module);
         }
 
-        // Register external types from the main compiler
-        for (name, type_val) in self.compiler.get_all_types() {
+        // Register external types from the main compiler. The last alias for a
+        // short name wins, and that must be a type of an imported module when
+        // there is one, and otherwise the same type each time.
+        let used_modules: std::collections::HashSet<String> = module.items.iter()
+            .filter_map(|item| match item {
+                nostos_syntax::Item::Use(stmt) => {
+                    Some(stmt.path.iter().map(|part| part.node.as_str()).collect::<Vec<_>>().join("."))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut external_types: Vec<_> = self.compiler.get_all_types().into_iter().collect();
+        external_types.sort_by_cached_key(|(name, _)| {
+            let is_used = name.rsplit_once('.').is_some_and(|(owner, _)| used_modules.contains(owner));
+            let is_public = self.compiler.get_type_visibility(name) != Some(nostos_syntax::ast::Visibility::Private);
+            (is_used, is_public, name.clone())
+        });
+        for (name, type_val) in external_types {
             check_compiler.register_external_type(&name, &type_val);
             if let Some(visibility) = self.compiler.get_type_visibility(&name) {
                 check_compiler.register_type_visibility(&name, visibility);
