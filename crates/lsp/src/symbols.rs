@@ -77,6 +77,9 @@ pub struct FileSymbols {
     pub implicit_types: HashSet<usize>,
     /// Names that the compiler looks for, by the same offset
     pub fixed: HashSet<usize>,
+    /// Where a variable that cannot change is defined without a written type, as
+    /// the spans of the name and of the value
+    pub untyped_bindings: Vec<(Span, Span)>,
 }
 
 /// A source file and its syntax tree.
@@ -558,6 +561,7 @@ impl Project {
             wildcards: Vec::new(),
             scopes: Vec::new(),
             type_scopes: Vec::new(),
+            mutable: HashSet::new(),
             later_functions: Vec::new(),
             local_parameters: HashMap::new(),
             clause: None,
@@ -680,6 +684,8 @@ struct Resolver<'a> {
     wildcards: Vec<(String, String)>,
     scopes: Vec<Vec<(String, usize)>>,
     type_scopes: Vec<Vec<(String, usize)>>,
+    /// The local variables declared with `var`, by where they start
+    mutable: HashSet<usize>,
     /// The functions defined in the blocks around, which other functions there
     /// can call before the definition
     later_functions: Vec<Vec<(String, usize)>>,
@@ -1096,6 +1102,9 @@ impl<'a> Resolver<'a> {
                 }
                 self.optional_type(&binding.ty);
                 self.expr(&binding.value);
+                if let Some(name) = variable(&binding.pattern).filter(|_| !binding.mutable) {
+                    self.add_untyped(name, binding);
+                }
             }
             Item::TypeDef(def) => self.type_def(def),
             Item::TraitDef(def) => {
@@ -1670,6 +1679,25 @@ impl<'a> Resolver<'a> {
     }
 
     fn local_binding(&mut self, binding: &Binding) {
+        self.bind_local(binding);
+        // An mvar is not local, and gets a new value here
+        let Some((name, start)) = variable(&binding.pattern).and_then(|name| Some((name, self.local(&name.node)?))) else {
+            return;
+        };
+        if binding.mutable {
+            self.mutable.insert(start);
+        } else if !self.mutable.contains(&start) {
+            self.add_untyped(name, binding);
+        }
+    }
+
+    fn add_untyped(&mut self, name: &Ident, binding: &Binding) {
+        if binding.ty.is_none() && matches!(binding.pattern, Pattern::Var(_)) {
+            self.found.untyped_bindings.push((name.span, binding.value.span()));
+        }
+    }
+
+    fn bind_local(&mut self, binding: &Binding) {
         self.optional_type(&binding.ty);
         let binds = if binding.mutable { Binds::New } else { Binds::Visible };
         let name = variable(&binding.pattern).filter(|name| binding.mutable || !self.is_mvar(name));
