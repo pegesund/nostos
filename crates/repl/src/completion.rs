@@ -476,6 +476,7 @@ fn local(item: &UseItem) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReplConfig;
 
     /// The part of a text before a dot, and the name after it.
     fn member(text: &str) -> Option<(&str, &str)> {
@@ -554,5 +555,171 @@ mod tests {
             assert_eq!(tokens.len(), 1, "{}", keyword);
             assert!(!matches!(tokens[0], Token::LowerIdent(_) | Token::UpperIdent(_)), "{}", keyword);
         }
+    }
+
+    #[test]
+    fn an_import_can_have_several_lines() {
+        let import = |text| ImportAtCursor::at_end_of(text).map(|import| (import.path, import.is_in_braces));
+        let some = |path: &str, is_in_braces| Some((path.to_string(), is_in_braces));
+        assert_eq!(import("use "), some("", false));
+        assert_eq!(import("main() = 1\nuse a.b."), some("a.b", false));
+        assert_eq!(import("use a.b.{"), some("a.b", true));
+        assert_eq!(import("use a.b.{ # Why\n    c,\n    d as e,\n"), some("a.b", true));
+        for text in ["", "use a.{b}\n", "use a.*\n", "use a.{b} ", "use a.{\n    b\nmain() = ", "reuse ", "xs.use "] {
+            assert_eq!(import(text), None, "{}", text);
+        }
+    }
+
+    fn engine_with(files: &[(&str, &str)]) -> ReplEngine {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source) in files {
+            std::fs::write(dir.path().join(name), source).unwrap();
+        }
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        engine
+    }
+
+    /// The name to write for a function in `main`, and the text with its edits.
+    /// The place is where `|` is, or else on the top level.
+    fn used(engine: &ReplEngine, text: &str, function: &str) -> Option<(String, String)> {
+        let mut edited = text.replace('|', "");
+        let imports = match text.find('|') {
+            Some(cursor) => Imports::at(&edited, "main", cursor),
+            None => Imports::of(&edited, "main"),
+        };
+        let usage = imports.usage(engine, function)?;
+        for (range, new) in usage.edits.iter().rev() {
+            edited.replace_range(range.clone(), new);
+        }
+        Some((usage.name, edited))
+    }
+
+    #[test]
+    fn a_function_is_imported_where_it_fits() {
+        let engine = engine_with(&[
+            ("helpers.nos", "pub shout(s: String) -> String = s\npub trim2(s: String) -> String = s\nhidden() = 1\n"),
+            ("other.nos", "pub shout(n: Int) -> Int = n\n"),
+            ("main.nos", "own() = 1\nmain() = 1\n"),
+        ]);
+        let shout = |text| used(&engine, text, "helpers.shout").unwrap();
+        for (text, expected) in [
+            // Without an import
+            ("main() = 1\n", "use helpers.{shout}\n\nmain() = 1\n"),
+            ("# License\n\n# Starts\nmain() = 1\n", "# License\n\nuse helpers.{shout}\n\n# Starts\nmain() = 1\n"),
+            // After the imports from other modules, also when the rest cannot be parsed
+            ("use stdlib.json.{jsonParse}\n\nmain() = (\n", "use stdlib.json.{jsonParse}\nuse helpers.{shout}\n\nmain() = (\n"),
+            // Into an import from the same module
+            ("use helpers.{trim2}\nmain() = 1\n", "use helpers.{trim2, shout}\nmain() = 1\n"),
+            ("use helpers.{trim2 as t}\nmain() = 1\n", "use helpers.{trim2 as t, shout}\nmain() = 1\n"),
+            ("use helpers.{\n    trim2,\n}\nmain() = 1\n", "use helpers.{\n    trim2, shout,\n}\nmain() = 1\n"),
+            ("use helpers.{}\nmain() = 1\n", "use helpers.{shout}\nmain() = 1\n"),
+            ("use helpers.trim2\nmain() = 1\n", "use helpers.{trim2, shout}\nmain() = 1\n"),
+            ("use helpers.trim2 as t\nmain() = 1\n", "use helpers.{trim2 as t, shout}\nmain() = 1\n"),
+            // The comment and the line endings are kept
+            ("use other.{} # Why\nmain() = 1\n", "use other.{} # Why\nuse helpers.{shout}\nmain() = 1\n"),
+            ("use other.{}\r\nmain() = 1\r\n", "use other.{}\r\nuse helpers.{shout}\r\nmain() = 1\r\n"),
+            ("# License\r\n\r\nmain() = 1\r\n", "# License\r\n\r\nuse helpers.{shout}\r\n\r\nmain() = 1\r\n"),
+            // Not into a block
+            ("module Q\nuse other.{}\nf() = 1\nend\nmain() = 1\n", "use helpers.{shout}\n\nmodule Q\nuse other.{}\nf() = 1\nend\nmain() = 1\n"),
+        ] {
+            assert_eq!(shout(text), ("shout".to_string(), expected.to_string()));
+        }
+        for (text, name) in [
+            ("use helpers.{shout}\n", "shout"),
+            ("use helpers.{shout as loud}\n", "loud"),
+            ("use helpers.*\n", "shout"),
+            ("use helpers.shout\n", "shout"),
+        ] {
+            assert_eq!(shout(text), (name.to_string(), text.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_function_with_a_name_in_use_is_qualified() {
+        let engine = engine_with(&[
+            ("helpers.nos", "pub shout(s: String) -> String = s\npub own() = 2\n"),
+            ("other.nos", "pub shout(n: Int) -> Int = n\n"),
+            ("main.nos", "own() = 1\nmain() = 1\n"),
+        ]);
+        let expect = |text, function, name: &str, edited: &str| {
+            assert_eq!(used(&engine, text, function), Some((name.to_string(), edited.to_string())));
+        };
+        expect("use other.{shout}\n", "helpers.shout", "helpers.shout", "use other.{shout}\nuse helpers.{}\n");
+        expect("use other.*\n", "helpers.shout", "helpers.shout", "use other.*\nuse helpers.{}\n");
+        expect("use helpers.{shout}\n", "helpers.own", "helpers.own", "use helpers.{shout}\n");
+        // The names in the text count also before they are compiled
+        expect("shout() = 1\n", "helpers.shout", "helpers.shout", "use helpers.{}\n\nshout() = 1\n");
+        expect("f(shout) = |\n", "helpers.shout", "helpers.shout", "use helpers.{}\n\nf(shout) = \n");
+        expect("f() = { shout = 1; sho| }\n", "helpers.shout", "helpers.shout", "use helpers.{}\n\nf() = { shout = 1; sho }\n");
+        expect("f() = shout|\ng(shout) = 1\n", "helpers.shout", "shout", "use helpers.{shout}\n\nf() = shout\ng(shout) = 1\n");
+    }
+
+    #[test]
+    fn a_block_is_a_module() {
+        let text = "module M\n  priv() = 1\n  pub gee() = 1\nend\npub top() = 1\nlow() = 1\nmain() = 1\n";
+        let engine = engine_with(&[
+            ("helpers.nos", "pub shout(s: String) -> String = s\npub priv() = 1\nmodule Inner\n  pub deep() = 1\nend\n"),
+            ("main.nos", text),
+        ]);
+        let inside = text.replace("priv() = 1", "priv() = |1");
+        let name = |text: &str, function| used(&engine, text, function).map(|(name, _)| name);
+        for (function, from_file, from_block) in [
+            ("main.M.priv", None, Some("priv")),
+            ("main.M.gee", Some("M.gee"), Some("gee")),
+            ("main.top", Some("top"), Some("main.top")),
+            ("main.low", Some("low"), None),
+            ("helpers.Inner.deep", Some("deep"), Some("deep")),
+        ] {
+            assert_eq!(name(text, function).as_deref(), from_file, "{}", function);
+            assert_eq!(name(&inside, function).as_deref(), from_block, "{}", function);
+        }
+        let imported = |text: &str, function| used(&engine, text, function).unwrap().1;
+        assert!(imported(&inside, "helpers.shout").starts_with("module M\n  use helpers.{shout}\n  priv()"));
+        assert!(imported(&inside, "helpers.priv").starts_with("module M\n  use helpers.{}\n  priv()"));
+        // An import of the file makes its names known in the block, but not the module
+        let with_import = format!("use helpers.{{shout}}\n{}", inside);
+        assert_eq!(imported(&with_import, "helpers.shout"), with_import.replace('|', ""));
+        assert!(imported(&with_import, "helpers.priv").contains("module M\n  use helpers.{}\n  priv()"));
+    }
+
+    #[test]
+    fn a_private_function_belongs_to_its_module() {
+        let engine = engine_with(&[
+            ("helpers.nos", "hidden() = 1\npub shown() = hidden()\n"),
+            ("main.nos", "own() = 1\nmain() = own()\n"),
+        ]);
+        let imports = Imports::of("", "main");
+        assert_eq!(imports.usage(&engine, "helpers.hidden"), None);
+        assert_eq!(imports.usage(&engine, "main.own"), Some(Usage::as_is("own")));
+        assert_eq!(imports.usage(&engine, "File.read"), Some(Usage::as_is("File.read")));
+        assert!(!imports.accessible_functions(&engine).iter().any(|name| name.starts_with("helpers.hidden")));
+    }
+
+    #[test]
+    fn the_repl_has_its_own_private_functions() {
+        let mut engine = engine_with(&[("helpers.nos", "hidden() = 1\npub shown() = hidden()\n")]);
+        engine.eval("mine(x: Int) = x + 1").unwrap();
+        let functions = Imports::of("", "").accessible_functions(&engine);
+        for (name, is_accessible) in [("mine/", true), ("helpers.shown/", true), ("helpers.hidden/", false)] {
+            assert_eq!(functions.iter().any(|function| function.starts_with(name)), is_accessible, "{}", name);
+        }
+    }
+
+    #[test]
+    fn no_function_has_an_internal_name() {
+        let mut engine = engine_with(&[
+            ("main.nos", "twice(x) = [x, x]\nmain() = { a = twice(\"a\"); b = twice(1); a.length() + b.length() }\n"),
+        ]);
+        engine.load_stdlib().unwrap();
+        assert!(engine.get_functions().iter().any(|name| name.starts_with("stdlib.html.div")));
+        assert!(!engine.get_functions().iter().any(|name| name.contains('$')));
+        for ty in ["String", "Int", "List"] {
+            let imports = Imports::of("use stdlib.html.*\n", "main");
+            let methods = engine.get_ufcs_methods_in_scope(ty, &imports);
+            assert!(!methods.iter().any(|(name, ..)| name.contains('$')), "{}: {:?}", ty, methods);
+        }
+        let plain = engine.get_ufcs_methods_in_scope("String", &Imports::of("", "main"));
+        assert!(!plain.iter().any(|(name, ..)| name == "div" || name == "h1"), "{:?}", plain);
     }
 }

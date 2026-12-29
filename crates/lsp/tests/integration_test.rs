@@ -9177,10 +9177,11 @@ fn test_completion_suggests_only_keywords_of_the_language() {
 }
 
 /// The REPL gets the part of the text to replace in the units that the client
-/// counts in.
+/// counts in, and no private functions of the project.
 #[test]
 fn test_repl_completion_replaces_the_name() {
     let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_repl", &[
+        ("helpers.nos", "pub shout(s: String) -> String = s\nshoutPrivately(s: String) -> String = s\n"),
         ("main.nos", "main() = 1\n"),
     ]);
     let mut complete = |text: &str| -> Vec<(String, u64, u64)> {
@@ -9191,6 +9192,7 @@ fn test_repl_completion_replaces_the_name() {
             .map(|item| (item["label"].as_str().unwrap().to_string(), item["replaceStart"].as_u64().unwrap(), item["replaceEnd"].as_u64().unwrap()))
             .collect()
     };
+    assert_eq!(complete("helpers."), [("shout".to_string(), 8, 8)]);
     for (text, start, end) in [("\"a\".", 4, 4), ("\"å😀\".toUp", 6, 10)] {
         let items = complete(text);
         assert!(items.contains(&("toUpper".to_string(), start, end)), "{}: {:?}", text, items);
@@ -9206,5 +9208,107 @@ fn test_completion_finds_the_line_in_any_text() {
     project.client.did_open(&uri, "main() = 1\n");
     let items = completions_at(&mut project, "# a\r\n# b\r\n# blå\r\npri|\r\n");
     assert!(labels(&items).contains(&"println"), "{:?}", labels(&items));
+    let items = completions_at(&mut project, "# a\r\n# b\r\n# c\r\nuse main.{ma|\r\n");
+    assert_eq!(labels(&items), ["main"]);
+    project.finish();
+}
+
+/// What is suggested must be possible to use, with an import when it needs one.
+#[test]
+fn test_completion_suggests_functions_that_can_be_used() {
+    let mut project = WatchedProject::new(&require_lsp_binary!(), "completion_usable", &[
+        ("helpers.nos", "pub shout(s: String) -> String = s\npub shorten(s: String) -> String = s\nshoutPrivately(s: String) -> String = s\n"),
+        ("other.nos", "pub shout(n: Int) -> Int = n\n"),
+        ("sub/deep.nos", "pub deepFn() = 1\n"),
+        ("main.nos", "main() = 1\n"),
+    ]);
+    let uri = project.uri("main.nos");
+    project.client.did_open(&uri, "main() = 1\n");
+    let details = |items: &[Value]| -> Vec<(String, String, String)> {
+        let mut found: Vec<_> = items.iter().map(|item| (
+            item["label"].as_str().unwrap().to_string(),
+            item["detail"].as_str().unwrap_or_default().to_string(),
+            item["additionalTextEdits"][0]["newText"].as_str().unwrap_or_default().to_string(),
+        )).collect();
+        found.sort();
+        found
+    };
+    let entry = |label: &str, detail: &str, edit: &str| (label.to_string(), detail.to_string(), edit.to_string());
+
+    // Nothing is imported
+    assert_eq!(details(&completions_at(&mut project, "main() = shou|\n")), [
+        entry("shout", "Int -> Int (other.shout)", "use other.{shout}\n\n"),
+        entry("shout", "String -> String (helpers.shout)", "use helpers.{shout}\n\n"),
+    ]);
+    // One of them is imported, so the other needs its module
+    assert_eq!(details(&completions_at(&mut project, "use helpers.{shout}\nmain() = shou|\n")), [
+        entry("other.shout", "Int -> Int", "\nuse other.{}"),
+        entry("shout", "String -> String (helpers.shout)", ""),
+    ]);
+    // The import is extended
+    let items = completions_at(&mut project, "use helpers.{shorten}\nmain() = shou|\n");
+    let extended = items.iter().find(|item| item["detail"].as_str().unwrap().contains("helpers")).unwrap();
+    assert_eq!(extended["additionalTextEdits"], json!([{
+        "range": { "start": { "line": 0, "character": 20 }, "end": { "line": 0, "character": 20 } }, "newText": ", shout"
+    }]));
+
+    // After the name of the module
+    assert_eq!(labels(&completions_at(&mut project, "use helpers.{shorten}\nmain() = helpers.|\n")), ["shorten", "shout"]);
+    assert_eq!(details(&completions_at(&mut project, "main() = other.|\n")), [entry("shout", "Int -> Int", "use other.{}\n\n")]);
+    // Of the module that has the function
+    let deep = details(&completions_at(&mut project, "main() = sub.|\n"));
+    assert_eq!(deep, [entry("deep.deepFn", deep[0].1.as_str(), "use sub.deep.{}\n\n")]);
+    // Builtins need no import
+    for text in ["main() = File.|\n", "main() = String.|\n", "main() = stdlib.json.|\n"] {
+        let items = completions_at(&mut project, text);
+        assert!(!items.is_empty() && items.iter().all(|item| item["additionalTextEdits"].is_null()), "{}: {:?}", text, items);
+    }
+    // What the file defines, but is not compiled yet
+    let own = details(&completions_at(&mut project, "shoutNow() = 1\nmain() = shoutN|\n"));
+    assert_eq!(own, [entry("shoutNow", "", "")]);
+    // In an import
+    assert_eq!(details(&completions_at(&mut project, "use helpers.{sho|}\nmain() = 1\n")), [entry("shorten", "String -> String", ""), entry("shout", "String -> String", "")]);
+    let lines = ["use helpers.{\n    sho|\n}\nmain() = 1\n", "use helpers.{shorten,\n    sho|}\nmain() = 1\n", "use helpers.{\n    sho|\nmain() = 1\n"];
+    for text in lines {
+        assert_eq!(details(&completions_at(&mut project, text)), [entry("shorten", "String -> String", ""), entry("shout", "String -> String", "")], "{}", text);
+    }
+    assert_eq!(details(&completions_at(&mut project, "use |\nmain() = 1\n")).iter().filter(|(name, ..)| name == "other" || name == "sub" || name == "println").count(), 2);
+    assert_eq!(details(&completions_at(&mut project, "use oth|\nmain() = 1\n")), [entry("other", "", "")]);
+    assert_eq!(details(&completions_at(&mut project, "use sub.|\nmain() = 1\n")), [entry("deep", "", "")]);
+    assert_eq!(details(&completions_at(&mut project, "use other.|\nmain() = 1\n")), [entry("shout", "Int -> Int", "")]);
+
+    // As methods
+    let methods = |project: &mut WatchedProject, text: &str| details(&completions_at(project, text)).into_iter().map(|(label, ..)| label).collect::<Vec<_>>();
+    let unimported = methods(&mut project, "main() = \"a\".|\n");
+    let imported = methods(&mut project, "use helpers.{shout}\nown(s: String) = s\nmain() = \"a\".|\n");
+    assert!(unimported.contains(&"toUpper".to_string()), "{:?}", unimported);
+    for name in ["shout", "shorten", "shoutPrivately", "div", "h1"] {
+        assert!(!unimported.contains(&name.to_string()), "{}: {:?}", name, unimported);
+        assert_eq!(imported.contains(&name.to_string()), name == "shout", "{}: {:?}", name, imported);
+    }
+
+    // The rest is left out when there are too many, and first what needs an import
+    let uri = project.uri("main.nos");
+    let all = project.client.send_request("textDocument/completion", json!({
+        "textDocument": { "uri": uri }, "position": { "line": 0, "character": 0 }
+    }))["result"].clone();
+    assert_eq!(all["isIncomplete"], json!(true));
+    let names = labels(all["items"].as_array().unwrap());
+    assert_eq!(names.len(), 200);
+    assert!(names.contains(&"println"), "{:?}", names);
+    assert!(names.contains(&"own"), "{:?}", names);
+    // Names that only match by their module do not take the place of others
+    let items = completions_at(&mut project, "stepUp() = 1\nmain() = st|\n");
+    assert!(labels(&items).contains(&"stepUp"), "{:?}", labels(&items));
+    assert!(items.iter().all(|item| {
+        let name = item["filterText"].as_str().unwrap_or(item["label"].as_str().unwrap());
+        name.to_lowercase().starts_with("st")
+    }), "{:?}", items);
+
+    // No names that the compiler has made
+    for text in ["main() = |\n", "main() = row|\n", "main() = \"a\".|\n", "main() = [1].|\n", "main() = stdlib.|\n"] {
+        let items = completions_at(&mut project, text);
+        assert!(!labels(&items).iter().any(|label| label.contains('$')), "{}: {:?}", text, labels(&items));
+    }
     project.finish();
 }
