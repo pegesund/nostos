@@ -1,0 +1,8 @@
+# expect_error: expected `String`, found `Int`
+# A mismatch inside a pipe chain used to surface at the END of the chain
+# (println) with the direction reversed; it must point into the failing
+# links with "expected <downstream need>, found <what the link gives>".
+dbl(n: Int) -> Int = n * 2
+shout(s: String) -> String = s.toUpper()
+
+main() = 5 |> dbl |> shout |> println

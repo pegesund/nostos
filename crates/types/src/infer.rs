@@ -11832,7 +11832,12 @@ impl<'a> InferCtx<'a> {
                     ret: Box::new(result_ty.clone()),
                     var_bounds: vec![],
                 });
-                self.unify(right_ty, expected_func);
+                // Anchor the constraint at the applied function so a mismatch
+                // in a chain (5 |> dbl |> shout) points at the link whose
+                // parameter disagrees, not at the end of the chain. The
+                // required shape goes first so the message reads "expected
+                // <what the chain needs>, found <what this link provides>".
+                self.unify_at(expected_func, right_ty, right.span());
 
                 // Pipe behaves like a function call. Apply the same deferred
                 // checks that Expr::Call does (e.g., length on non-collections).
