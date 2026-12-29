@@ -1,0 +1,21 @@
+# expect: b;b;leaf
+
+# `Empty` and `Full` are imported from `other`, and `alphabet` has them too. `Leaf` is of the
+# type in this file.
+
+use alphabet.{Label}
+use other.{Tree, Empty, Full}
+
+type Zed = Leaf | Node(Int, Zed)
+
+const START = Leaf
+
+name(z: Zed) = match z {
+    Leaf -> "leaf"
+    Node(_, _) -> "node"
+}
+
+main() = {
+    e: Tree = Empty
+    Full(1).label() ++ ";" ++ e.label() ++ ";" ++ name(START)
+}

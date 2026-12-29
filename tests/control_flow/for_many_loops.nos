@@ -1,0 +1,49 @@
+# expect: 40
+
+# Each loop takes few registers, so that many fit in one function.
+
+main() = {
+    n = 2
+    var s = 0
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    for i = 0 to n { s = s + i }
+    s
+}

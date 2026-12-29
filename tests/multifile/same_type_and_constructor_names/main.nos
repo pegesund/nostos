@@ -1,0 +1,7 @@
+# expect: 7;Named(4, 3)
+
+# Both modules have the types `Point` and a constructor `Named`, with other fields.
+
+use beta.*
+
+main() = show(total()) ++ ";" ++ named()

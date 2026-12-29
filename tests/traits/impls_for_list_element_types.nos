@@ -1,0 +1,21 @@
+# expect: ints;strings;scores;ints
+
+# Impls for lists and maps with different element types.
+
+trait Label
+    label(self) -> String
+end
+
+List[Int]: Label
+    label(self) = "ints"
+end
+
+List[String]: Label
+    label(self) = "strings"
+end
+
+Map[String, Int]: Label
+    label(self) = "scores"
+end
+
+main() = [[1].label(), ["a"].label(), %{"a": 1}.label(), label([2])].join(";")

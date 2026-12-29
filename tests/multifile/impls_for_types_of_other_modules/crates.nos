@@ -1,0 +1,17 @@
+pub trait Label
+    label(self) -> String
+end
+
+pub type Crate[T] = Crate(T) | Missing
+pub type Fruit = Apple | Pear
+
+Int: Label
+    label(self) = "int"
+end
+
+Crate[T]: Label when T: Label
+    label(self) = match self {
+        Crate(x) -> "crate of " ++ x.label()
+        Missing -> "no crate"
+    }
+end

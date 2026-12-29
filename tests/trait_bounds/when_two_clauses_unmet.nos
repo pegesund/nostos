@@ -1,0 +1,28 @@
+# expect_error: String does not implement Mark
+trait Label
+    label(self) -> String
+end
+
+trait Mark
+    mark(self) -> String
+end
+
+type Box[T] = Box(T)
+
+Int: Label
+    label(self) = show(self)
+end
+
+String: Label
+    label(self) = self
+end
+
+Int: Mark
+    mark(self) = "m"
+end
+
+Box[T]: Label when T: Label, T: Mark
+    label(self) = match self { Box(x) -> x.label() ++ x.mark() }
+end
+
+main() = Box(1).label() ++ Box("a").label()

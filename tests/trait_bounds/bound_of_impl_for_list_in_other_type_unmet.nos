@@ -1,0 +1,20 @@
+# expect_error: does not implement Desc
+trait Desc
+    desc(self) -> String
+end
+
+type Box[T] = Box(T)
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+List[Item]: Desc when Item: Desc
+    desc(self) = self.map(x => x.desc()).join(",")
+end
+
+Box[T]: Desc when T: Desc
+    desc(self) = match self { Box(x) -> x.desc() }
+end
+
+main() = Box([1, 2]).desc() ++ Box(["a"]).desc()

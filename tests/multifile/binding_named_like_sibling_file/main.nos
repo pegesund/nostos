@@ -1,0 +1,6 @@
+# expect: 5;7
+
+use lib.geo.*
+use area.*
+
+main() = show(size()) ++ ";" ++ show(areaSize())

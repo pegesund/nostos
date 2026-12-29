@@ -6,6 +6,123 @@
 use super::*;
 
 impl Compiler {
+    /// Register trait method UFCS signatures for check_pending_method_calls.
+    /// Always overwrite: UFCS signatures have carefully assigned var IDs (starting at 100)
+    /// to avoid collisions between type params and method params. The compiled function's
+    /// signature (registered via trait_method_type_aliases) may have incorrect var IDs
+    /// where e.g. a generic type's param 'a' (Var(1)) collides with method param 'f' (also Var(1)),
+    /// and can be from an impl for some type arguments only.
+    fn add_ufcs_signatures(&self, env: &mut nostos_types::TypeEnv) {
+        for (fn_name, fn_type) in &self.trait_method_ufcs_signatures {
+            env.insert_function(fn_name.clone(), fn_type.clone());
+            // Also register under bare name (without arity suffix) because
+            // check_pending_method_calls first tries env.functions.get("Type.method")
+            // before falling back to lookup_function_with_arity.
+            if let Some(slash_pos) = fn_name.find('/') {
+                env.insert_function(fn_name[..slash_pos].to_string(), fn_type.clone());
+            }
+        }
+    }
+
+    /// The module in the qualified name of a function. The name of an impl's method
+    /// ("shapes.Box.shapes.Label.label") has the type and the trait after it.
+    fn module_in_function_name<'n>(&self, base_name: &'n str) -> Option<&'n str> {
+        let owner = base_name.rsplit_once('.')?.0;
+        let mut module = owner;
+        while !self.known_modules.contains(module) {
+            match module.rsplit_once('.') {
+                Some((outer, _)) => module = outer,
+                // Not all modules are known, but a type or a trait is none
+                None => return owner.split('.').all(|part| !part.starts_with(|c: char| c.is_uppercase())).then_some(owner),
+            }
+        }
+        Some(module)
+    }
+
+    /// The keys of the compiled functions, but not of the aliases for dispatch at
+    /// runtime ("label/Box[Int]"). As overloads of the bare trait method these would
+    /// bind a call in a generic function to one impl.
+    fn functions_that_calls_mean(&self) -> impl Iterator<Item = &String> {
+        self.functions.keys().filter(|key| !self.runtime_dispatch_alias_keys.contains(*key))
+    }
+
+    /// The impls that the program has written, for the type environment. An impl
+    /// for some type arguments only (`Box[Int]: Show`) covers just that type.
+    pub(super) fn explicit_trait_impls(&self, builtin_traits: &[&str]) -> Vec<nostos_types::TraitImpl> {
+        let mut impls = Vec::new();
+        for (type_name, traits) in &self.type_traits {
+            let for_type = if type_name.contains(['[', '(']) || self.type_alias_targets.contains_key(type_name) {
+                self.type_name_to_type(type_name)
+            } else {
+                nostos_types::Type::Named { name: type_name.clone(), args: vec![] }
+            };
+            for trait_name in traits {
+                if builtin_traits.contains(&trait_name.as_str())
+                    || self.partial_type_traits.contains(&(type_name.clone(), trait_name.clone()))
+                {
+                    continue;
+                }
+                impls.push(nostos_types::TraitImpl {
+                    trait_name: trait_name.clone(),
+                    for_type: for_type.clone(),
+                    constraints: self.impl_when_constraints(type_name, trait_name),
+                });
+            }
+        }
+        impls
+    }
+
+    /// Generic signatures for the trait methods under their bare names, with and
+    /// without arity suffix, for calls like `area(shape)` and `shapes.map(area)`.
+    fn trait_method_signatures(&self) -> Vec<(String, nostos_types::FunctionType)> {
+        let short_name = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
+        let mut traits_with_method: HashMap<&str, HashSet<String>> = HashMap::new();
+        for (trait_name, trait_info) in &self.trait_defs {
+            for method in &trait_info.methods {
+                traits_with_method.entry(&method.name).or_default().insert(short_name(trait_name));
+            }
+        }
+
+        let mut signatures = Vec::new();
+        let mut next_var = 200u32;
+        let mut fresh_var = || {
+            next_var += 1;
+            next_var
+        };
+        for (trait_name, trait_info) in &self.trait_defs {
+            for method in &trait_info.methods {
+                let self_var = fresh_var();
+                let mut params = vec![nostos_types::Type::Var(self_var)];
+                params.extend((1..method.param_count).map(|_| nostos_types::Type::Var(fresh_var())));
+                let is_known_type = !matches!(method.return_type.as_str(), "" | "()" | "_")
+                    && !method.return_type.starts_with(|c: char| c.is_lowercase())
+                    && !method.return_type.contains("->");
+                let ret = if is_known_type {
+                    self.type_name_to_type(&method.return_type)
+                } else {
+                    nostos_types::Type::Var(fresh_var())
+                };
+                // The receiver must have the trait, when it can only be this one.
+                let is_only_trait = traits_with_method[method.name.as_str()].len() == 1;
+                let var_bounds = if method.param_count > 0 && is_only_trait && !Self::is_builtin_trait(trait_name) {
+                    vec![(self_var, trait_name.clone())]
+                } else {
+                    vec![]
+                };
+                let fn_type = nostos_types::FunctionType {
+                    required_params: method.required_params,
+                    type_params: vec![],
+                    params,
+                    ret: Box::new(ret),
+                    var_bounds,
+                };
+                signatures.push((format!("{}/{}", method.name, vec!["_"; method.param_count].join(",")), fn_type.clone()));
+                signatures.push((method.name.clone(), fn_type));
+            }
+        }
+        signatures
+    }
+
     /// Build the base TypeEnv for HM inference. Contains everything stable during Pass 2:
     /// standard_env, types, traits, impls, builtins, mvars, top_level_bindings,
     /// pending_fn_signatures, trait_method_ufcs_signatures, trait method bare names.
@@ -222,22 +339,7 @@ impl Compiler {
                     });
                 }
             }
-            for (type_name, traits) in &self.type_traits {
-                let for_type = nostos_types::Type::Named {
-                    name: type_name.clone(),
-                    args: vec![],
-                };
-                for trait_name in traits {
-                    if !builtin_traits.contains(&trait_name.as_str()) {
-                        let constraints = self.impl_when_constraints(type_name, trait_name);
-                        env.impls.push(nostos_types::TraitImpl {
-                            trait_name: trait_name.clone(),
-                            for_type: for_type.clone(),
-                            constraints,
-                        });
-                    }
-                }
-            }
+            env.impls.extend(self.explicit_trait_impls(&builtin_traits));
         }
 
         // Register mvars as bindings (qualified names only).
@@ -352,67 +454,8 @@ impl Compiler {
             }
         }
 
-        // Register trait methods under bare names with generic signatures
-        {
-            let mut trait_var_base = 200u32;
-            for trait_info in self.trait_defs.values() {
-                for method in &trait_info.methods {
-                    let method_name = &method.name;
-                    let mut params = Vec::new();
-                    trait_var_base += 1;
-                    params.push(nostos_types::Type::Var(trait_var_base));
-                    for _ in 1..method.param_count {
-                        trait_var_base += 1;
-                        params.push(nostos_types::Type::Var(trait_var_base));
-                    }
-                    let ret = if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
-                        && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
-                        && !method.return_type.contains("->")
-                    {
-                        self.type_name_to_type(&method.return_type)
-                    } else {
-                        trait_var_base += 1;
-                        nostos_types::Type::Var(trait_var_base)
-                    };
-                    let arity_suffix = if method.param_count == 0 {
-                        "/".to_string()
-                    } else {
-                        format!("/{}", vec!["_"; method.param_count].join(","))
-                    };
-                    let fn_key = format!("{}{}", method_name, arity_suffix);
-                    env.insert_function(fn_key, nostos_types::FunctionType {
-                        required_params: method.required_params,
-                        type_params: vec![],
-                        params,
-                        ret: Box::new(ret),
-                        var_bounds: vec![],
-                    });
-                    env.insert_function(method_name.clone(), nostos_types::FunctionType {
-                        required_params: method.required_params,
-                        type_params: vec![],
-                        params: {
-                            let mut p = Vec::new();
-                            trait_var_base += 1;
-                            p.push(nostos_types::Type::Var(trait_var_base));
-                            for _ in 1..method.param_count {
-                                trait_var_base += 1;
-                                p.push(nostos_types::Type::Var(trait_var_base));
-                            }
-                            p
-                        },
-                        ret: Box::new(if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
-                            && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
-                            && !method.return_type.contains("->")
-                        {
-                            self.type_name_to_type(&method.return_type)
-                        } else {
-                            trait_var_base += 1;
-                            nostos_types::Type::Var(trait_var_base)
-                        }),
-                        var_bounds: vec![],
-                    });
-                }
-            }
+        for (name, fn_type) in self.trait_method_signatures() {
+            env.insert_function(name, fn_type);
         }
 
         // Bind REPL local variables
@@ -684,7 +727,7 @@ impl Compiler {
         // then user-defined functions second (which can overwrite those aliases).
         // This prevents stdlib functions from shadowing user-defined functions with the same name.
         // E.g., user's `stringify(x) = show(x)` should shadow `stdlib.json.stringify`.
-        let mut fn_names: Vec<&String> = self.functions.keys().collect();
+        let mut fn_names: Vec<&String> = self.functions_that_calls_mean().collect();
         fn_names.sort();
         for pass in 0..2u8 {
         for fn_name_ref in &fn_names {
@@ -908,6 +951,8 @@ impl Compiler {
                 }
             }
         }
+
+        self.add_ufcs_signatures(&mut env);
 
         // Override function short names based on explicit user imports (module-specific).
         // This fixes the case where both stdlib.html and stdlib.rhtml define functions with
@@ -2427,22 +2472,7 @@ impl Compiler {
         }
 
         // Also register any explicit trait implementations
-        for (type_name, traits) in &self.type_traits {
-            let for_type = nostos_types::Type::Named {
-                name: type_name.clone(),
-                args: vec![],
-            };
-            for trait_name in traits {
-                if !builtin_traits.contains(&trait_name.as_str()) {
-                    let constraints = self.impl_when_constraints(type_name, trait_name);
-                    env.impls.push(nostos_types::TraitImpl {
-                        trait_name: trait_name.clone(),
-                        for_type: for_type.clone(),
-                        constraints,
-                    });
-                }
-            }
-        }
+        env.impls.extend(self.explicit_trait_impls(&builtin_traits));
 
         // Mark types with a hand-written Eq or Hash impl (see build_hm_base_env).
         for (type_name, trait_name) in self.trait_impls.keys() {
@@ -2513,7 +2543,7 @@ impl Compiler {
         // Sort function names to ensure deterministic processing order - this matters for overloaded
         // functions with different arities. When sorted, "foo/" comes before "foo/_", so the
         // 0-arity version gets registered as the base name "foo" first.
-        let mut fn_names_sorted: Vec<&String> = self.functions.keys().collect();
+        let mut fn_names_sorted: Vec<&String> = self.functions_that_calls_mean().collect();
         fn_names_sorted.sort();
         for fn_name in fn_names_sorted {
             let fn_val = match self.functions.get(fn_name) {
@@ -2763,8 +2793,8 @@ impl Compiler {
         // Extract the current function's module prefix (e.g., "moduleB.main" -> "moduleB.")
         let current_module_prefix: Option<String> = {
             let base_name = qualified_name.split('/').next().unwrap_or(qualified_name);
-            if let Some(dot_pos) = base_name.rfind('.') {
-                Some(format!("{}.", &base_name[..dot_pos]))
+            if let Some(module) = self.module_in_function_name(base_name) {
+                Some(format!("{}.", module))
             } else if !self.module_path.is_empty() {
                 // An entry function keeps its bare name but still belongs to
                 // the module being compiled: without this fallback its own
@@ -3066,87 +3096,13 @@ impl Compiler {
             }
         }
 
-        // Register trait method UFCS signatures for check_pending_method_calls.
-        // Always overwrite: UFCS signatures have carefully assigned var IDs (starting at 100)
-        // to avoid collisions between type params and method params. The compiled function's
-        // signature (registered via trait_method_type_aliases above) may have incorrect var IDs
-        // where e.g. a generic type's param 'a' (Var(1)) collides with method param 'f' (also Var(1)).
-        for (fn_name, fn_type) in &self.trait_method_ufcs_signatures {
-            env.insert_function(fn_name.clone(), fn_type.clone());
-            // Also register under bare name (without arity suffix) because
-            // check_pending_method_calls first tries env.functions.get("Type.method")
-            // before falling back to lookup_function_with_arity.
-            if let Some(slash_pos) = fn_name.find('/') {
-                let bare_name = &fn_name[..slash_pos];
-                env.insert_function(bare_name.to_string(), fn_type.clone());
-            }
-        }
+        self.add_ufcs_signatures(&mut env);
 
-        // Register trait methods under bare names with generic signatures.
-        // Same logic as in try_hm_inference - prevents concrete impl types from
-        // conflicting when trait methods are called in function form.
-        {
-            let mut trait_var_base = 200u32;
-            for trait_info in self.trait_defs.values() {
-                for method in &trait_info.methods {
-                    let method_name = &method.name;
-                    if self.function_hides_trait_method(method_name) {
-                        continue;
-                    }
-                    let mut params = Vec::new();
-                    trait_var_base += 1;
-                    params.push(nostos_types::Type::Var(trait_var_base));
-                    for _ in 1..method.param_count {
-                        trait_var_base += 1;
-                        params.push(nostos_types::Type::Var(trait_var_base));
-                    }
-                    let ret = if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
-                        && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
-                        && !method.return_type.contains("->")
-                    {
-                        self.type_name_to_type(&method.return_type)
-                    } else {
-                        trait_var_base += 1;
-                        nostos_types::Type::Var(trait_var_base)
-                    };
-                    let arity_suffix = if method.param_count == 0 {
-                        "/".to_string()
-                    } else {
-                        format!("/{}", vec!["_"; method.param_count].join(","))
-                    };
-                    let fn_key = format!("{}{}", method_name, arity_suffix);
-                    env.insert_function(fn_key, nostos_types::FunctionType {
-                        required_params: method.required_params,
-                        type_params: vec![],
-                        params: params.clone(),
-                        ret: Box::new(ret.clone()),
-                        var_bounds: vec![],
-                    });
-                    env.insert_function(method_name.clone(), nostos_types::FunctionType {
-                        required_params: method.required_params,
-                        type_params: vec![],
-                        params: {
-                            let mut p = Vec::new();
-                            trait_var_base += 1;
-                            p.push(nostos_types::Type::Var(trait_var_base));
-                            for _ in 1..method.param_count {
-                                trait_var_base += 1;
-                                p.push(nostos_types::Type::Var(trait_var_base));
-                            }
-                            p
-                        },
-                        ret: Box::new(if method.return_type != "()" && method.return_type != "_" && !method.return_type.is_empty()
-                            && !method.return_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
-                            && !method.return_type.contains("->")
-                        {
-                            self.type_name_to_type(&method.return_type)
-                        } else {
-                            trait_var_base += 1;
-                            nostos_types::Type::Var(trait_var_base)
-                        }),
-                        var_bounds: vec![],
-                    });
-                }
+        // Prevents concrete impl types from conflicting when trait methods are
+        // called in function form.
+        for (name, fn_type) in self.trait_method_signatures() {
+            if !self.function_hides_trait_method(name.split('/').next().unwrap_or(&name)) {
+                env.insert_function(name, fn_type);
             }
         }
 
@@ -4490,22 +4446,7 @@ impl Compiler {
                 // A variant constructor's value has the PARENT type
                 // (`const level = Info` is a Level, not an "Info"), and a
                 // record name resolves to its registered type key.
-                let local = type_name.rsplit('.').next().unwrap_or(type_name);
-                let mut names: Vec<_> = self.types.keys().collect();
-                names.sort();
-                let parent = names.iter().find_map(|ty| {
-                    let info = self.types.get(*ty)?;
-                    let ctors = match &info.kind {
-                        TypeInfoKind::Variant { constructors } => constructors,
-                        _ => return None,
-                    };
-                    if ctors.iter().any(|(c, _)| c == type_name || c == local) {
-                        Some((*ty).clone())
-                    } else {
-                        None
-                    }
-                });
-                let name = parent.unwrap_or_else(|| {
+                let name = self.variant_of_constructor(type_name).map(|(parent, _)| parent).unwrap_or_else(|| {
                     let resolved = self.resolve_name(type_name);
                     if self.types.contains_key(&resolved) { resolved } else { type_name.clone() }
                 });

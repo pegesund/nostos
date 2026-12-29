@@ -1,0 +1,27 @@
+# expect: 1
+# The type of `Duo(b, a)` has the type parameters of the impl in the other order.
+trait Desc
+    desc(self) -> String
+end
+
+trait Steps
+    steps(self, n: Int) -> Int
+end
+
+type Duo[L, R] = Duo(L, R)
+
+Int: Desc
+    desc(self) = show(self)
+end
+
+String: Desc
+    desc(self) = self
+end
+
+Duo[Left, Right]: Steps when Left: Desc, Right: Desc
+    steps(self, n) = match self {
+        Duo(a, b) -> if n == 0 then 1 else Duo(b, a).steps(n - 1)
+    }
+end
+
+main() = Duo(1, "s").steps(3)

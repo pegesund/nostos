@@ -1,0 +1,16 @@
+# expect_error: Crate[Int] does not implement Label
+
+# `T` is a type here, so the impl is for `Crate[T]` only.
+
+trait Label
+    label(self) -> String
+end
+
+type T = First | Second
+type Crate[a] = Crate(a)
+
+Crate[T]: Label
+    label(self) = "crate of T"
+end
+
+main() = Crate(1).label()

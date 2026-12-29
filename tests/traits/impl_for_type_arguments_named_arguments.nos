@@ -1,0 +1,21 @@
+# expect: "Bl1k lfruitk"
+trait Wrap
+    wrap(self, left: String, right: String = "?") -> String
+end
+
+type Fruit = Apple | Pear
+type Box[T] = Box(T)
+
+Int: Wrap
+    wrap(self, left, right = "?") = left ++ show(self) ++ right
+end
+
+Box[T]: Wrap when T: Wrap
+    wrap(self, left: String, right: String = "?") = match self { Box(x) -> "B" ++ x.wrap(left, right) }
+end
+
+Box[Fruit]: Wrap
+    wrap(self, left: String, right: String = "?") = left ++ "fruit" ++ right
+end
+
+main() = Box(1).wrap(right: "k", left: "l") ++ " " ++ Box(Apple).wrap(right: "k", left: "l")

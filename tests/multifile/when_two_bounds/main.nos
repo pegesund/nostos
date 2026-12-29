@@ -1,0 +1,24 @@
+# expect: int 1 and yes
+trait Label
+    label(self) -> String
+end
+
+trait Marked
+    marked(self) -> String
+end
+
+Int: Label
+    label(self) = "int " ++ show(self)
+end
+
+Int: Marked
+    marked(self) = "yes"
+end
+
+type Crate[T] = Crate(T)
+
+Crate[T]: Label when T: Label, T: Marked
+    label(self) = match self { Crate(x) -> x.label() ++ " and " ++ x.marked() }
+end
+
+main() = Crate(1).label()

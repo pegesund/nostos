@@ -1,0 +1,2 @@
+pub type Point = { name: String }
+pub type First = Named { s: String, k: Int } | Nothing

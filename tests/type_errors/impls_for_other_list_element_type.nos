@@ -1,0 +1,15 @@
+# expect_error: List[Bool] does not implement Label
+
+trait Label
+    label(self) -> String
+end
+
+List[Int]: Label
+    label(self) = "ints"
+end
+
+List[String]: Label
+    label(self) = "strings"
+end
+
+main() = [true].label()

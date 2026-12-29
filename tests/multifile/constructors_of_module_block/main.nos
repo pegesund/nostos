@@ -1,0 +1,15 @@
+# expect: Tall(4);3;Square(2)
+
+module Sizes
+    pub type Shape = Wide | Tall(Int)
+    pub type Point = { x: Int, y: Int }
+
+    module Inner
+        pub type Form = Square(Int) | Round
+    end
+end
+
+main() = {
+    p = Sizes.Point(x: 1, y: 2)
+    show(Sizes.Tall(4)) ++ ";" ++ show(p.x + p.y) ++ ";" ++ show(Sizes.Inner.Square(2))
+}

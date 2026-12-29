@@ -1,0 +1,7 @@
+use crates.{Label, Crate, Fruit}
+
+Crate[Fruit]: Label
+    label(self) = "fruit crate"
+end
+
+pub numbered(n: Int) = Crate(n).label()

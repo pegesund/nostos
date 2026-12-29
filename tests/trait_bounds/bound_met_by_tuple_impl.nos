@@ -1,0 +1,12 @@
+# expect: "a pair, a pair"
+trait Desc
+    desc(self) -> String
+end
+
+(Int, Int): Desc
+    desc(self) = "a pair"
+end
+
+describe[T: Desc](x: T) -> String = x.desc()
+
+main() = describe((1, 2)) ++ ", " ++ [(3, 4)].map(p => describe(p)).join(";")
