@@ -1,0 +1,13 @@
+# Unannotated parameters in arithmetic chains that mix Int and Float
+# literals: the first (source-order) operation pins the parameter's
+# type, later Float operands widen the chain's RESULT without
+# re-typing the parameter. f and g take Int, h takes Float.
+# expect: (5.5, 4.0, 2.5)
+
+f(x) = x + 1 + x + 0.5
+
+g(x) = x / 2 + x * 0.5
+
+h(x) = 0.5 + x + 1
+
+main() = (f(2), g(4), h(1.0))

@@ -1,10 +1,12 @@
-# expect_error: String does not implement Num
-# Trait bounds should propagate through call chains:
-# bump(x) = x + 1 requires Num
-# wrap(x) = bump(x) propagates the Num requirement
-# main() = wrap("hello") should fail at compile time
-# (Functions are not named a/b: stdlib.rhtml exports `a`, and shadowing
-# a stdlib function is itself a compile error.)
+# expect_error: expected `Int`, found `String`
+# Unannotated parameters are pinned by their body's arithmetic:
+# bump(x) = x + 1 infers x := Int (canonical choice), so bump and
+# wrap are (Int) -> Int and wrap("hello") errors at the call site.
+# (The pre-deferral compiler reported "String does not implement
+# Num" here, but bump was never actually generic over Num -
+# bump(1.5) was rejected too - so the mismatch names the real
+# contract. Functions are not named a/b: stdlib.rhtml exports `a`,
+# and shadowing a stdlib function is itself a compile error.)
 bump(x) = x + 1
 wrap(x) = bump(x)
 main() = wrap("hello")

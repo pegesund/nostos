@@ -11565,7 +11565,12 @@ impl<'a> InferCtx<'a> {
     }
 
     fn resolve_deferred_arithmetic(&mut self, last: bool) -> Vec<(TypeError, Span)> {
-        let mut errors = self.resolve_deferred_comparisons(last);
+        // Arithmetic resolves before comparisons: arithmetic evidence decides
+        // an operand's representation (`x / 2` makes x an Int), while a
+        // comparison accepts any numeric mix. Forcing a comparison first
+        // would adopt the literal's type (`x < 1.0` making x Float) and
+        // contradict the body's own arithmetic.
+        let mut errors = Vec::new();
         // The result of one entry can be an operand of an earlier one
         loop {
             let mut progress = false;
@@ -11605,6 +11610,7 @@ impl<'a> InferCtx<'a> {
                 continue;
             }
             if !last || self.deferred_arithmetic.is_empty() {
+                errors.extend(self.resolve_deferred_comparisons(last));
                 return errors;
             }
             let entry = self.deferred_arithmetic.remove(0);
@@ -11638,7 +11644,8 @@ impl<'a> InferCtx<'a> {
         // ("(Int, Int) does not implement Num"), not a raw unification
         // mismatch against the other operand.
         let from_deferred_var = matches!(operand, Type::Var(id)
-            if self.method_ret_vars.contains(id) || self.lambda_param_vars.contains(id));
+            if self.method_ret_vars.contains(id) || self.lambda_param_vars.contains(id)
+                || self.unannotated_param_vars.contains_key(id));
         if (from_deferred_var && !found.has_any_type_var()) || self.env.definitely_not_implements(other, "Num") {
             return Some((TypeError::MissingTraitImpl {
                 ty: found.display(),
@@ -11809,6 +11816,15 @@ impl<'a> InferCtx<'a> {
                             // `floats.map(x => x + 2)`), so the operand pair
                             // is decided after solving, like for result vars.
                             Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
+                        } else if self.unannotated_param_vars.contains_key(id) {
+                            // An unannotated function parameter defers like a
+                            // lambda parameter: in `x + 1 + x + 0.5` an eager
+                            // x := Float from the last operation would win the
+                            // LIFO constraint solve and make the legal x + 1
+                            // fail. Deferred entries resolve in source order,
+                            // so the first operation pins the parameter and
+                            // the mix rule types the rest.
+                            Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
                         } else {
                             // Normal Var - unify to infer the type
                             self.unify(left_ty.clone(), right_ty.clone());
@@ -11821,6 +11837,9 @@ impl<'a> InferCtx<'a> {
                             self.require_trait_at(right_ty.clone(), "Num", op_span);
                             Ok(right_ty)
                         } else if self.lambda_param_vars.contains(id) {
+                            Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
+                        } else if self.unannotated_param_vars.contains_key(id) {
+                            // Mirror of the branch above: numeric OP param.
                             Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
                         } else {
                             self.unify(left_ty.clone(), right_ty.clone());
