@@ -1,0 +1,11 @@
+# expect: (1.5, 3.5)
+# Lambdas passed to MODULE-QUALIFIED top-level functions must get their
+# parameter types from the callee's signature, not from eager body typing:
+# `n + 0.5` must not pin n := Float before mapFirst imposes A = Int.
+use lib.*
+
+main() = {
+    p = lib.mapFirst(lib.Pair(1, "x"), n => n + 0.5)
+    a = lib.applyF(x => x + 2, 1.5)
+    (p.first, a)
+}

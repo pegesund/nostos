@@ -1,0 +1,5 @@
+pub type Pair[A, B] = { first: A, second: B }
+
+pub mapFirst(p: Pair[A, B], f: (A) -> C) -> Pair[C, B] = Pair(f(p.first), p.second)
+
+pub applyF(f: (Float) -> Float, x: Float) -> Float = f(x)

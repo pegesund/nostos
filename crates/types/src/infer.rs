@@ -9346,6 +9346,22 @@ impl<'a> InferCtx<'a> {
                 let callee_is_toplevel_fn = if let Expr::Var(ident) = func.as_ref() {
                     self.env.lookup(&ident.node).is_none()
                         && !self.env.lookup_all_functions_with_arity(&ident.node, args.len()).is_empty()
+                } else if let Expr::FieldAccess(base_expr, field, _) = func.as_ref() {
+                    // Qualified call like lib.mapFirst(...): mirror the
+                    // dispatch below, which resolves the qualified name in
+                    // the function table and instantiates its signature, so
+                    // lambda arguments defer exactly when that signature will
+                    // impose their parameter types.
+                    match Self::extract_qualified_name(base_expr) {
+                        Some(base_name) => {
+                            let qualified_name = format!("{}.{}", base_name, field.node);
+                            !self
+                                .env
+                                .lookup_all_functions_with_arity(&qualified_name, args.len())
+                                .is_empty()
+                        }
+                        None => false,
+                    }
                 } else {
                     false
                 };
@@ -10839,7 +10855,13 @@ impl<'a> InferCtx<'a> {
                                 let expr = match arg {
                                     CallArg::Positional(e) | CallArg::Named(_, e) => e,
                                 };
-                                arg_types.push(self.infer_expr(expr)?);
+                                // Module-qualified call: the resolved signature
+                                // imposes lambda parameter types, so defer like
+                                // in method-call arguments.
+                                self.next_lambda_is_method_arg = matches!(expr, Expr::Lambda(_, _, _));
+                                let inferred = self.infer_expr(expr);
+                                self.next_lambda_is_method_arg = false;
+                                arg_types.push(inferred?);
                             }
 
                             // Instantiate the function type
@@ -10924,7 +10946,13 @@ impl<'a> InferCtx<'a> {
                             let expr = match arg {
                                 CallArg::Positional(e) | CallArg::Named(_, e) => e,
                             };
-                            arg_types.push(self.infer_expr(expr)?);
+                            // Module-qualified call: the resolved signature
+                            // imposes lambda parameter types, so defer like
+                            // in method-call arguments.
+                            self.next_lambda_is_method_arg = matches!(expr, Expr::Lambda(_, _, _));
+                            let inferred = self.infer_expr(expr);
+                            self.next_lambda_is_method_arg = false;
+                            arg_types.push(inferred?);
                         }
 
                         // Select the best overload based on argument types
@@ -11016,7 +11044,13 @@ impl<'a> InferCtx<'a> {
                             let expr = match arg {
                                 CallArg::Positional(e) | CallArg::Named(_, e) => e,
                             };
-                            arg_types.push(self.infer_expr(expr)?);
+                            // Module-qualified call: the resolved signature
+                            // imposes lambda parameter types, so defer like
+                            // in method-call arguments.
+                            self.next_lambda_is_method_arg = matches!(expr, Expr::Lambda(_, _, _));
+                            let inferred = self.infer_expr(expr);
+                            self.next_lambda_is_method_arg = false;
+                            arg_types.push(inferred?);
                         }
                         let func_ty = self.instantiate_function(&fn_type);
                         if let Type::Function(ft) = func_ty {
