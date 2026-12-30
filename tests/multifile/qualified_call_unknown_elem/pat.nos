@@ -1,0 +1,4 @@
+pub route([]) = "empty"
+pub route([x]) = "one:" ++ show(x)
+pub route([x, y]) = "two:" ++ show(x + y)
+pub route(xs) = "many:" ++ show(xs.length())

@@ -1,0 +1,8 @@
+# A qualified call to a generic multi-clause fn with an argument whose
+# element type never resolves (empty list) used to be refused with
+# "cannot resolve trait method pat.route/_", while the unqualified
+# spelling compiled a runtime-dispatch variant. Both must work.
+# expect: ("empty", "one:5", "two:5", "many:4")
+use pat.*
+
+main() = (pat.route([]), pat.route([5]), pat.route([2, 3]), pat.route([1, 2, 3, 4]))

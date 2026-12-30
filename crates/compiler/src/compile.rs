@@ -17352,11 +17352,20 @@ return Err(CompileError::UnresolvedTraitMethod {
                                         span: method.span,
                                     });
                                 }
-                                // Check for empty polymorphic stub - propagate error
+                                // Check for empty polymorphic stub. Mirror the
+                                // bare-name call path: a non-generic caller with
+                                // genuinely unknown argument types (route([]))
+                                // gets a runtime-dispatch variant of the callee,
+                                // not a hard error — only the qualified spelling
+                                // used to refuse what pat.route([]) accepts
+                                // unqualified.
                                 if self.polymorphic_fns.contains(&call_name) {
                                     let has_empty_code = self.functions.get(&call_name)
                                         .map(|f| f.code.code.is_empty()).unwrap_or(false);
                                     if has_empty_code {
+                                        if let Some(dispatch) = self.lambda_runtime_dispatch_name(&call_name) {
+                                            return Ok(self.emit_call_by_name(dispatch, arg_regs, line));
+                                        }
 return Err(CompileError::UnresolvedTraitMethod {
                                             method: call_name.clone(),
                                             span: method.span,
