@@ -19070,6 +19070,43 @@ return Err(CompileError::UnresolvedTraitMethod {
                             });
                         }
 
+                        // Operator-trait methods on primitive receivers:
+                        // the builtins implement Ord/Eq/Num through their
+                        // OPERATORS, so generic code written against the
+                        // trait methods (acc.lt(x) in maximumOrd, a.add(b)
+                        // in sumNum) must lower to the same operator the
+                        // infix form compiles to. Synthesizing the BinOp
+                        // reuses the whole operator path (Int/Float/String
+                        // instruction selection included), so every type the
+                        // operator accepts, the method now accepts too.
+                        if args.len() == 1
+                            && matches!(receiver_type.as_str(),
+                                "Int" | "Float" | "String" | "Bool" | "Char" | "BigInt")
+                        {
+                            let op = match name.as_str() {
+                                "lt" => Some(BinOp::Lt),
+                                "lte" => Some(BinOp::LtEq),
+                                "gt" => Some(BinOp::Gt),
+                                "gte" => Some(BinOp::GtEq),
+                                "eq" => Some(BinOp::Eq),
+                                "neq" => Some(BinOp::NotEq),
+                                "add" => Some(BinOp::Add),
+                                "sub" => Some(BinOp::Sub),
+                                "mul" => Some(BinOp::Mul),
+                                "div" => Some(BinOp::Div),
+                                _ => None,
+                            };
+                            if let Some(op) = op {
+                                let synth = Expr::BinOp(
+                                    Box::new((**obj).clone()),
+                                    op,
+                                    Box::new(Self::call_arg_expr(&args[0]).clone()),
+                                    span,
+                                );
+                                return self.compile_expr_tail(&synth, false);
+                            }
+                        }
+
                         // Comparison/equality methods on tuples and records
                         // whose fields carry user impls: no real method exists
                         // (the native comparison is structural), so route to
