@@ -24392,10 +24392,14 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         };
 
-        // Extract the module path from the base_name (e.g., "json.jsonParse" -> ["json"])
-        // This is needed to compile the function in its original module context
-        let original_module_path: Vec<String> = if base_name.contains('.') {
-            let parts: Vec<&str> = base_name.rsplitn(2, '.').collect();
+        // Extract the module path from the base function name (e.g.,
+        // "json.jsonParse" -> ["json"]). The NAME part only: base_name may
+        // carry a /signature whose types hold dots ("...heft/boxm.Pack[t]"),
+        // and splitting through it put "heft/boxm" in the module path, so the
+        // compiled specialization was keyed under a name no lookup ever asks
+        // for and the placeholder stayed empty bytecode.
+        let original_module_path: Vec<String> = if fn_base.contains('.') {
+            let parts: Vec<&str> = fn_base.rsplitn(2, '.').collect();
             if parts.len() == 2 {
                 parts[1].split('.').map(|s| s.to_string()).collect()
             } else {

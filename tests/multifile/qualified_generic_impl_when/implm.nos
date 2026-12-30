@@ -1,0 +1,9 @@
+use boxm.*
+use traitm.*
+
+# Qualified generic for-type from a third module. The monomorphized
+# method used to be keyed under a garbage name (module path derived
+# through the /signature) and panicked at runtime with empty bytecode.
+boxm.Pack[T]: Weight when T: Weight
+    heft(self) = self.item.heft() + 1
+end

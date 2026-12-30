@@ -1,0 +1,7 @@
+pub trait Weight
+    heft(self) -> Int
+end
+
+Int: Weight
+    heft(self) = self
+end

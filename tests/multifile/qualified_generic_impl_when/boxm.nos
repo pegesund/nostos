@@ -1,0 +1,1 @@
+pub type Pack[T] = { item: T }

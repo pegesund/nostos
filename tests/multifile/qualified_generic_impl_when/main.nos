@@ -1,0 +1,6 @@
+# expect: (42, 5, 9)
+use boxm.*
+use traitm.*
+use implm.*
+
+main() = (boxm.Pack(41).heft(), boxm.Pack(boxm.Pack(3)).heft(), 9.heft())
