@@ -1,0 +1,8 @@
+# A method the receiver's RESOLVED type does not have must be a compile
+# error, not a runtime panic: unwrap/unwrapOr are Option+Result-ambiguous,
+# and the ambiguity routed a concrete Int receiver to runtime dispatch.
+# expect_error: no method `unwrapOr` found for type `Int`
+main() = {
+  x = 5
+  x.unwrapOr(0)
+}

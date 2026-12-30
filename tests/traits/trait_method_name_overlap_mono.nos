@@ -1,0 +1,15 @@
+# A user trait that declares a method named `lt` makes `lt` a "known trait
+# method", so the UFCS callee in smaller's body compiled as a first-class
+# trait-method reference and DEFERRED — skipping the receiver-typed
+# fallbacks — even though the monomorphized receiver was concretely Int.
+# (The same divergence appeared without this trait whenever the stdlib was
+# compiled in-process instead of loaded from the bytecode cache: stdlib
+# Ord then sits in trait_defs.)
+# expect: (5, "a")
+trait MyOrder
+  lt(self, other: Self) -> Bool
+end
+
+smaller[T: Ord](a: T, b: T) = if a.lt(b) then a else b
+
+main() = (smaller(5, 9), smaller("b", "a"))

@@ -18733,13 +18733,32 @@ return Err(CompileError::UnresolvedTraitMethod {
                             nostos_types::Type::List(_) => Some("List"),
                             _ => None,
                         };
+                        // Only a receiver whose type is genuinely UNRESOLVED
+                        // may fall back to runtime dispatch below. A RESOLVED
+                        // type that just isn't a container (Int, Bool, a user
+                        // record) must take the static path so a method it
+                        // does not have is a compile error, not a runtime
+                        // panic (`5.unwrapOr(1)` dispatched dynamically
+                        // because unwrapOr is Option+Result-ambiguous).
+                        let hm_unresolved = matches!(
+                            hm_ty,
+                            nostos_types::Type::Var(_) | nostos_types::Type::TypeParam(_)
+                        );
                         if hm_type_name == Some("List") {
                             // List methods are stdlib functions resolved via UFCS,
                             // not native builtins — don't qualify, just pass through.
                             Expr::Var(method.clone())
                         } else if let Some(type_name) = hm_type_name {
-                            let qualified = format!("{}.{}", type_name, method.node);
-                            Expr::Var(Ident { node: qualified, span: method.span })
+                            if method_function_name(type_name, &method.node).is_some() {
+                                let qualified = format!("{}.{}", type_name, method.node);
+                                Expr::Var(Ident { node: qualified, span: method.span })
+                            } else {
+                                // The receiver's kind has no such native method:
+                                // keep the bare name so the normal UFCS path
+                                // reports "no method X for type Y" instead of
+                                // "unknown function String.X/_".
+                                Expr::Var(method.clone())
+                            }
                         } else {
                             // HM type is unresolved (e.g., polymorphic lambda parameter).
                             // For lambda/closure bodies (current_function_name is None),
@@ -18756,8 +18775,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                             // receiver type there, and the default UFCS
                             // fallback would silently pick one overload
                             // (stdlib list contains on a String receiver).
-                            let dispatch_name = if self.current_function_name.is_none()
-                                || !self.enclosing_can_defer_trait_method()
+                            let dispatch_name = if hm_unresolved
+                                && (self.current_function_name.is_none()
+                                    || !self.enclosing_can_defer_trait_method())
                             {
                                 self.runtime_method_dispatch_name_for(&method.node, obj)
                             } else {
@@ -18954,10 +18974,39 @@ return Err(CompileError::UnresolvedTraitMethod {
                         self.emit_call_native(dst, &dispatch, arg_regs.into(), line);
                         Ok(dst)
                     }
-                    Err(nested @ (CompileError::UnknownVariable { .. } | CompileError::UnknownFunction { .. })) => {
+                    Err(nested @ (CompileError::UnknownVariable { .. }
+                        | CompileError::UnknownFunction { .. }
+                        | CompileError::UnresolvedTraitMethod { .. })) => {
                         let (name, span) = match &nested {
                             CompileError::UnknownVariable { name, span, .. }
                             | CompileError::UnknownFunction { name, span, .. } => (name.clone(), *span),
+                            // The UFCS callee compiled as a first-class
+                            // trait-method reference and deferred. When the
+                            // receiver's type is already CONCRETE the deferral
+                            // is wrong — nothing will monomorphize main — and
+                            // without this arm it skipped every receiver-typed
+                            // fallback below (operator lowering on primitives,
+                            // structural comparison), so `a.lt(b)` in a mono
+                            // failed only when the stdlib was compiled
+                            // in-process (trait_defs then holds Ord) and not
+                            // from the bytecode cache: two-phase divergence.
+                            CompileError::UnresolvedTraitMethod { method: m, span } => {
+                                let recv_concrete = self.expr_type_info(obj).display_name()
+                                    .map(|tn| {
+                                        tn != "unknown"
+                                            && !tn.contains("polymorphic")
+                                            && !tn.starts_with('?')
+                                            && !(tn.len() == 1 && tn.chars().next().is_some_and(|c| c.is_ascii_lowercase()))
+                                    })
+                                    .unwrap_or(false);
+                                if m != &method.node || !recv_concrete {
+                                    return Err(nested);
+                                }
+                                // Drop any code the failed attempt emitted.
+                                self.chunk.code.truncate(ufcs_code_start);
+                                self.chunk.lines.truncate(ufcs_lines_start);
+                                (m.clone(), *span)
+                            }
                             _ => return Err(nested),
                         };
                         // Only re-interpret as UFCS error if the failed name matches the method
