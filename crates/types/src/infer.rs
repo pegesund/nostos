@@ -11440,14 +11440,21 @@ impl<'a> InferCtx<'a> {
         op_span: Span,
         span: Span,
     ) -> bool {
-        let lambda_var = |s: &Self, t: &Type| {
-            matches!(t, Type::Var(id) if s.lambda_param_vars.contains(id))
+        // The same vars whose arithmetic defers: their type is found while
+        // solving (a call's result, a field access, a context-typed lambda
+        // parameter), and Int/Float/BigInt mix in comparisons exactly like
+        // in arithmetic, so the other operand must not decide them eagerly.
+        let deferable_var = |s: &Self, t: &Type| {
+            matches!(t, Type::Var(id) if s.lambda_param_vars.contains(id)
+                || s.method_ret_vars.contains(id)
+                || s.result_vars.contains(id)
+                || s.field_result_vars.contains(id))
         };
         let concrete_num = |t: &Type| {
             matches!(t, Type::Int | Type::Int64 | Type::Float | Type::Float64 | Type::BigInt)
         };
-        if (lambda_var(self, resolved_left) && concrete_num(resolved_right))
-            || (concrete_num(resolved_left) && lambda_var(self, resolved_right))
+        if (deferable_var(self, resolved_left) && concrete_num(resolved_right))
+            || (concrete_num(resolved_left) && deferable_var(self, resolved_right))
         {
             let result = self.fresh(); // dummy; nothing reads it
             self.deferred_comparisons.push(DeferredArithmetic {

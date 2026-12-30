@@ -1,0 +1,17 @@
+# expect: (6, 6, 1)
+# A call returning BigInt mixed with an Int literal must get the ToBigInt
+# coercion in codegen: the syntactic walk cannot classify calls, so the
+# HM-inferred type decides. Both operand orders and arithmetic covered.
+big(n: Int) -> BigInt = n.toBigInt()
+fact(n: Int) -> BigInt = if n <= 1 then 1n else fact(n - 1) * n.toBigInt()
+main() = {
+  var count = 0
+  var i = 1
+  while fact(i) < 1000 {
+    count = count + 1
+    i = i + 1
+  }
+  a = big(5) + 1
+  b = if 1000 > big(5) then 1 else 0
+  (count, a, b)
+}

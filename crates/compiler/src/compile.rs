@@ -8249,6 +8249,21 @@ impl Compiler {
 
     /// Check if an expression is known to be a BigInt at compile time.
     fn is_bigint_expr(&self, expr: &Expr) -> bool {
+        // The HM-inferred type is authoritative when present: it covers calls,
+        // method results and every other expression the syntactic walk below
+        // cannot classify (a call returning BigInt must get the ToBigInt
+        // coercion, or Int-specialized instructions panic at runtime).
+        // A Var/TypeParam entry decides nothing; fall through to the walk.
+        if let Some(ty) = self.inferred_expr_types.get(&expr.span()) {
+            use nostos_types::Type;
+            match ty {
+                Type::BigInt => return true,
+                Type::Int | Type::Int64 | Type::Int32 | Type::Int16 | Type::Int8
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+                | Type::Float | Type::Float64 | Type::Float32 | Type::Decimal => return false,
+                _ => {}
+            }
+        }
         match expr {
             Expr::BigInt(_, _) => true,
             Expr::Int(_, _) | Expr::Int8(_, _) | Expr::Int16(_, _) | Expr::Int32(_, _)
@@ -8306,6 +8321,19 @@ impl Compiler {
 
     /// Check if an expression is a small int (not BigInt) at compile time.
     fn is_small_int_expr(&self, expr: &Expr) -> bool {
+        // HM-inferred type first, same as is_bigint_expr: a call returning Int
+        // mixed with a BigInt operand needs the ToBigInt coercion too.
+        if let Some(ty) = self.inferred_expr_types.get(&expr.span()) {
+            use nostos_types::Type;
+            match ty {
+                Type::Int | Type::Int64 | Type::Int32 | Type::Int16 | Type::Int8
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 => return true,
+                Type::BigInt | Type::Float | Type::Float64 | Type::Float32 | Type::Decimal => {
+                    return false
+                }
+                _ => {}
+            }
+        }
         match expr {
             Expr::Int(_, _) | Expr::Int8(_, _) | Expr::Int16(_, _) | Expr::Int32(_, _)
             | Expr::UInt8(_, _) | Expr::UInt16(_, _) | Expr::UInt32(_, _) | Expr::UInt64(_, _) => true,

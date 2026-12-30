@@ -1,0 +1,15 @@
+# expect: "11111"
+# A call's or field's numeric type is found while solving; comparing it to a
+# literal of the other numeric kind must mix like arithmetic does, not pin
+# the unresolved var to the literal's type.
+type P = { x: Int, w: Float }
+half(n: Int) -> Float = n.toFloat() / 2.0
+main() = {
+  p = P(3, 9.5)
+  a = if p.x > 1.5 then 1 else 0
+  b = if p.w >= 9 then 1 else 0
+  c = if half(5) > 2 then 1 else 0
+  d = if [1,2,3].length() > 2.5 then 1 else 0
+  e = if half(4) == 2 then 1 else 0
+  "" ++ show(a) ++ show(b) ++ show(c) ++ show(d) ++ show(e)
+}
