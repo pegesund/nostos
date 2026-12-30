@@ -1,0 +1,4 @@
+pub trait Monoid
+    unit() -> Self
+    combine(self, other: Self) -> Self
+    double() = Self.unit().combine(Self.unit())

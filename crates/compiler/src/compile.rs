@@ -12573,9 +12573,17 @@ impl Compiler {
                         _ => false,
                     }
                 }
-                let should_overwrite = self.inferred_expr_types.get(&span)
-                    .map(|existing| has_unresolved_pre(existing))
-                    .unwrap_or(true);
+                // Materialized trait-default bodies share the trait
+                // declaration's spans across every impl, like template
+                // expansions and monomorphized variants: the inference
+                // that just ran for THIS impl's copy must win, or the
+                // first impl's concrete types leak into every later
+                // impl's body and its method calls dispatch to the
+                // wrong impl.
+                let should_overwrite = self.current_impl_self_type.is_some()
+                    || self.inferred_expr_types.get(&span)
+                        .map(|existing| has_unresolved_pre(existing))
+                        .unwrap_or(true);
                 if should_overwrite {
                     self.inferred_expr_types.insert(span, ty);
                 }
@@ -33705,9 +33713,14 @@ scope_depth: self.block_depth,
                         _ => false,
                     }
                 }
-                let should_overwrite = self.inferred_expr_types.get(&span)
-                    .map(|existing| has_unresolved(existing))
-                    .unwrap_or(true);
+                // Same rule as compile_fn_def's storage: a body compiled
+                // per-impl (materialized trait default) shares its spans
+                // with the other impls' copies, so the current impl's
+                // inference must overwrite.
+                let should_overwrite = self.current_impl_self_type.is_some()
+                    || self.inferred_expr_types.get(&span)
+                        .map(|existing| has_unresolved(existing))
+                        .unwrap_or(true);
                 if should_overwrite {
                     self.inferred_expr_types.insert(span, ty);
                 }

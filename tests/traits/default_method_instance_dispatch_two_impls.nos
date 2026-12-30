@@ -1,0 +1,24 @@
+# Materialized trait-default bodies share the trait declaration's spans
+# across impls: the span-keyed inferred types from the FIRST impl's copy
+# used to survive into every later impl's copy, so `.tag()` on the
+# Self-typed result of `Self.unit()` dispatched to the wrong impl
+# (A.Monoid.tag received Int's unit value and panicked on self.v).
+# expect: (101, 207, 101, 207)
+trait Monoid
+    unit() -> Self
+    tag(self) -> Int
+    double() = Self.unit().tag()
+
+type A = { v: Int }
+
+A: Monoid
+    unit() = A(1)
+    tag(self) = 100 + self.v
+end
+
+Int: Monoid
+    unit() = 7
+    tag(self) = 200 + self
+end
+
+main() = println((A.double(), Int.double(), A.unit().tag(), Int.unit().tag()))

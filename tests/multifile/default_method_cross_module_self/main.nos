@@ -1,0 +1,11 @@
+# Self in a cross-module trait default body: the default is declared in
+# zero.nos, implemented for a user type and a builtin in impls.nos, and
+# each materialization must bind Self.unit()/combine to ITS impl.
+# expect: (1, 20)
+use impls.*
+
+main() = {
+    a = Score.double()
+    b = Int.double()
+    println((a.v, b))
+}

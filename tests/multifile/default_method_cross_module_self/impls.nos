@@ -1,0 +1,13 @@
+use zero.*
+
+pub type Score = { v: Int }
+
+Score: Monoid
+    unit() = Score(0)
+    combine(self, other) = Score(self.v + other.v + 1)
+end
+
+Int: Monoid
+    unit() = 10
+    combine(self, other) = self + other
+end
