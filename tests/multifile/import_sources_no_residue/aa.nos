@@ -1,0 +1,3 @@
+use base.*
+
+pub mk(n) = Tag(n)

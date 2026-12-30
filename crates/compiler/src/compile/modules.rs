@@ -4215,6 +4215,11 @@ impl Compiler {
 
         let old_module_path = std::mem::replace(&mut self.module_path, module_path);
         let saved_imports = self.imports.clone();
+        // import_sources must be restored with imports: leaving a module's
+        // use-statement sources behind made a LATER module's own import of
+        // the same name a false "import conflict" with a module it never
+        // imported.
+        let saved_import_sources = self.import_sources.clone();
 
         // Process use statements first (needed to resolve imported type names)
         for item in &module.items {
@@ -4253,6 +4258,7 @@ impl Compiler {
 
         // Restore state - imports will be properly set up in pre_register_module_metadata
         self.imports = saved_imports;
+        self.import_sources = saved_import_sources;
         self.module_path = old_module_path;
         Ok(())
     }
@@ -4263,6 +4269,11 @@ impl Compiler {
 
         let saved = self.module_path.clone();
         self.module_path.push(module_def.name.node.clone());
+        // The nested module's use statements must not leak into siblings:
+        // restore BOTH maps (a stale import_sources entry alone produces a
+        // false "import conflict" later).
+        let saved_imports = self.imports.clone();
+        let saved_import_sources = self.import_sources.clone();
 
         // Process use statements
         for item in &module_def.items {
@@ -4299,6 +4310,8 @@ impl Compiler {
             }
         }
 
+        self.imports = saved_imports;
+        self.import_sources = saved_import_sources;
         self.module_path = saved;
         Ok(())
     }
@@ -4521,6 +4534,7 @@ impl Compiler {
         // "Ops.Vec2" instead of "Types.Vec2", creating an empty placeholder
         // function that's never overwritten by the actual compilation.
         let saved_imports = self.imports.clone();
+        let saved_import_sources = self.import_sources.clone();
         for inner_item in &module_def.items {
             if let Item::Use(use_stmt) = inner_item {
                 // Only process if the imported module is already known
@@ -4552,6 +4566,7 @@ impl Compiler {
 
         // Restore imports - don't let nested module imports leak into parent scope
         self.imports = saved_imports;
+        self.import_sources = saved_import_sources;
 
         // Recurse into deeper nested modules
         for inner_item in &module_def.items {

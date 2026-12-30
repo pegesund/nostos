@@ -1,0 +1,9 @@
+# aa.nos imports base.Tag for itself; main imports Tag ONLY from other.
+# The type-defs pre-pass used to leave aa's import_sources entry behind,
+# so this file was refused with a false "import conflict: Tag is
+# imported from both base and other".
+# expect: (2, 5)
+use other.{Tag}
+use aa.*
+
+main() = (Tag(1, 2).w, aa.mk(5).v)
