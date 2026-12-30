@@ -1220,6 +1220,10 @@ pub struct Compiler {
     /// Self in such a body substitutes to this (qualified) type, which must
     /// stay accessible even though the body compiles in the TRAIT's module.
     allowed_self_type: Option<String>,
+    /// The (type, trait) of the impl block whose methods are currently
+    /// compiling. trait_impls gets the impl only AFTER its methods compile,
+    /// so resolving `Self` inside an override body needs this instead.
+    current_impl_self_type: Option<(String, String)>,
     /// While compiling a dynamic (__dyn) variant of a generic trait impl:
     /// trait-method calls on bound type params compile to runtime dispatch
     /// instead of deferring to monomorphization.
@@ -1840,6 +1844,7 @@ impl Compiler {
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
+            current_impl_self_type: None,
             force_runtime_trait_dispatch: false,
             runtime_dispatch_alias_keys: std::collections::HashSet::new(),
             pending_call_expr_span: None,
@@ -2624,6 +2629,7 @@ impl Compiler {
             fn_type_params: HashMap::new(),
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
+            current_impl_self_type: None,
             force_runtime_trait_dispatch: false,
             runtime_dispatch_alias_keys: std::collections::HashSet::new(),
             pending_call_expr_span: None,
@@ -11088,6 +11094,23 @@ impl Compiler {
                 return Some(type_name);
             }
         }
+        // The impl currently compiling is not yet in trait_impls (it is
+        // registered after its method bodies compile), so an override body
+        // like `pair() = (Self.seed(), ..)` resolves Self through the
+        // in-progress impl's context, guarded by the function name actually
+        // belonging to that impl.
+        if let Some((type_name, trait_name)) = &self.current_impl_self_type {
+            let unqualified_type = type_name.rsplit('.').next().unwrap_or(type_name);
+            for t in [type_name.as_str(), unqualified_type] {
+                let impl_prefix = format!("{}.{}.", t, trait_name);
+                if base.starts_with(&impl_prefix) {
+                    if let Some(m) = mono {
+                        return Some(m.replace('~', "."));
+                    }
+                    return Some(type_name.clone());
+                }
+            }
+        }
         None
     }
 
@@ -17420,7 +17443,15 @@ return Err(CompileError::UnresolvedTraitMethod {
                             let module_prefix = format!("{}.", module_path);
                             let is_user_module = self.function_prefixes.contains(&module_prefix)
                                 || self.known_modules.contains(&module_path);
-                            if is_user_module {
+                            // The "module" segment may really be a TYPE whose
+                            // impl functions share the prefix (Int.Seeded.seed
+                            // makes "Int." a function prefix): when a trait
+                            // impl provides the method, fall through so the
+                            // static trait-method path dispatches it
+                            // (Int.pair() reaching a default method).
+                            let is_static_trait_call =
+                                self.find_trait_method(&module_path, &method.node).is_some();
+                            if is_user_module && !is_static_trait_call {
                                 return Err(CompileError::UnknownFunction {
                                     name: qualified_name.clone(),
                                     suggestions: vec![],

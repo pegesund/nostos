@@ -1,0 +1,28 @@
+# `Self.method()` inside an impl OVERRIDE body: the (type, trait) pair
+# was only registered in trait_impls AFTER the impl's method bodies
+# compiled, so self_type_from_current_fn could not resolve Self and the
+# receiver fell through to "unknown type Self" -- for user types and
+# builtins alike. Defaults worked; overrides did not.
+# expect: ((9, 1), (5, 2))
+trait Seeded
+  seed() -> Self
+  pair() = (Self.seed(), Self.seed())
+end
+
+Int: Seeded
+  seed() = 9
+  pair() = (Self.seed(), 1)
+end
+
+type Tok = { v: Int }
+
+Tok: Seeded
+  seed() = Tok(5)
+  pair() = (Self.seed(), Tok(2))
+end
+
+main() = {
+  a = Int.pair()
+  b = Tok.pair()
+  (a, (b.0.v, b.1.v))
+}

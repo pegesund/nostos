@@ -866,6 +866,16 @@ impl Compiler {
                 .collect())
             .unwrap_or_default();
 
+        // Record the implementing type before any method BODY compiles:
+        // self_type_from_current_fn resolves `Self` in a body
+        // ("Int.Seeded.pair" -> Int) from trait_impls, but THIS impl is only
+        // registered there at the end, after its methods have compiled — so an
+        // override written as `pair() = (Self.seed(), ..)` could not resolve
+        // Self. A dedicated context field avoids pre-inserting into
+        // trait_impls, which runtime-dispatch (__dyn) decisions also consult.
+        let saved_impl_self_type = self.current_impl_self_type.take();
+        self.current_impl_self_type = Some((qualified_type_name.clone(), trait_name.clone()));
+
         // FORWARD DECLARATION PASS: Add all trait impl methods to function_indices AND functions
         // before compiling any of them, to enable recursive calls via resolve_function_call
         for method in &impl_def.methods {
@@ -1910,6 +1920,8 @@ impl Compiler {
             };
             self.trait_impls.insert(key, impl_info);
         }
+
+        self.current_impl_self_type = saved_impl_self_type;
 
         Ok(())
     }

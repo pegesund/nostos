@@ -1,0 +1,26 @@
+# A STATIC default trait method must be callable through the type name
+# for BUILTIN receivers too: Int.Seeded.seed registers "Int." as a
+# function prefix, and the module-qualified-call error path concluded
+# "unknown function Int.pair" before the static trait path could
+# dispatch the (uncompiled-per-impl) default.
+# expect: ((9, 9), (5, 5))
+trait Seeded
+  seed() -> Self
+  pair() = (Self.seed(), Self.seed())
+end
+
+Int: Seeded
+  seed() = 9
+end
+
+type Tok = { v: Int }
+
+Tok: Seeded
+  seed() = Tok(5)
+end
+
+main() = {
+  a = Int.pair()
+  b = Tok.pair()
+  (a, (b.0.v, b.1.v))
+}
