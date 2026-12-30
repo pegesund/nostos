@@ -1,0 +1,7 @@
+# expect_error: Wrong number of arguments for `length`: expected 0, found 1
+# Buffer.length takes no arguments.
+
+main() = {
+    b = Buffer.new().append("hello")
+    b.length(1)
+}

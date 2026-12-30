@@ -2089,14 +2089,24 @@ total = arr.toList().sum()
 ## Buffer Type
 
 ```nostos
-# Growable byte buffer
+# Growable string buffer
 
 var buf = Buffer.new()
 buf = buf.append("Hello")
 buf = buf.append(" World")
 buf.toString()          # "Hello World"
 
-# Useful for building strings or binary data
+# Length in characters, like the length of a string
+buf.length()            # 11
+length(buf)             # 11
+
+# Read a part without making a string of the whole buffer. The end is not
+# included. A bound after the end of the buffer is moved to the end, and so is
+# a negative one. The result is empty when the end is before the start.
+buf.slice(0, 5)         # "Hello"
+buf.slice(6, 100)       # "World"
+
+# Useful for building strings
 buildCsv(rows: List[List[String]]) -> String = {
     var buf = Buffer.new()
     rows.each(row => {

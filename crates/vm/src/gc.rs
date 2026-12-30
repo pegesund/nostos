@@ -32,6 +32,7 @@ use std::sync::Arc;
 use nostos_extension::GcNativeHandle;
 use num_bigint::BigInt;
 
+use crate::char_slice::char_slice;
 use crate::shared_types::{SharedMap, SharedMapKey, SharedMapValue};
 use crate::value::AstValue;
 
@@ -216,6 +217,16 @@ impl GcBuffer {
     #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> String {
         self.data.borrow().clone()
+    }
+
+    /// The length in characters.
+    pub fn length(&self) -> usize {
+        self.data.borrow().chars().count()
+    }
+
+    /// Copy the characters from `start` up to `end`, and nothing else.
+    pub fn slice(&self, start: usize, end: usize) -> String {
+        char_slice(&self.data.borrow(), start, end).to_string()
     }
 }
 

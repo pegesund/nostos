@@ -1,0 +1,15 @@
+# expect: (["el", "or"], ["h", "w"], "he", "ell", "hw", [2, 3])
+# A buffer is read wherever its type is known. slice on a parameter without
+# a type still means a list.
+type Doc = { text: Buffer }
+
+part(b: Buffer) = b.slice(1, 4)
+middle(xs) = xs.slice(1, 3)
+
+main() = {
+    b = Buffer.new().append("hello")
+    bs = [b, Buffer.new().append("world")]
+    first = (x: Buffer) => x.slice(0, 1)
+    joined = bs.fold("", (acc, x) => acc ++ x.slice(0, 1))
+    (bs.map(x => x.slice(1, 3)), bs.map(first), Doc(b).text.slice(0, 2), part(b), joined, middle([1, 2, 3, 4]))
+}

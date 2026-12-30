@@ -1,0 +1,11 @@
+# expect: []
+# Buffer.slice treats its bounds as String.substring does. The result lists the
+# bounds where the two differ.
+
+main() = {
+    text = "blå 😀 bær"
+    b = Buffer.new().append(text)
+    bounds = [-9223372036854775807, -100, -1, 0, 1, 3, 4, 5, 8, 9, 10, 100, 9223372036854775807]
+    pairs = bounds.flatMap(from => bounds.map(to => (from, to)))
+    pairs.filter(((from, to)) => b.slice(from, to) != text.substring(from, to))
+}

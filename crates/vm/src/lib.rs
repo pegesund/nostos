@@ -13,6 +13,7 @@
 
 pub mod async_vm;
 pub mod cache;
+pub mod char_slice;
 pub mod extensions;
 pub mod builtin_methods;
 pub mod gc;

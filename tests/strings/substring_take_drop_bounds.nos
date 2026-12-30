@@ -1,0 +1,19 @@
+# expect: "å 😀|blå|😀 bær|[]|[blå 😀 bær]|[]|[bl]|[]|[blå 😀 bær]|[]|[blå 😀 bær]|[]|[blå 😀 bær]|[]|blå|😀 bær|å😀r"
+# Positions in a string are counted in characters. Bounds outside the string
+# are moved to its end, and that includes negative ones.
+
+box(s: String) = "[" ++ s ++ "]"
+firstOf(x, n) = x.take(n)
+restOf(x, n) = x.drop(n)
+
+main() = {
+    s = "blå 😀 bær"
+    [
+        s.substring(2, 5), s.take(3), s.drop(4),
+        box(s.substring(5, 2)), box(s.substring(0, 100)), box(s.substring(-1, 3)),
+        box(s.substring(0, 2)), box(s.take(0)), box(s.take(-1)),
+        box(s.drop(-1)), box(s.drop(0)), box(s.drop(9)),
+        box(firstOf(s, 100)), box(restOf(s, 100)),
+        firstOf(s, 3), restOf(s, 4), [s[2], s[4], s[8]].join("")
+    ].join("|")
+}

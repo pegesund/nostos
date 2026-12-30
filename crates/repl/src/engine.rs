@@ -3163,8 +3163,7 @@ impl ReplEngine {
         for builtin in Compiler::get_builtin_names() {
             functions.push(builtin.to_string());
         }
-        // Add Buffer methods for autocomplete (not in BUILTINS to avoid type conflicts with html.nos)
-        functions.push("Buffer.new".to_string());
+        // Add the Buffer methods that are not in BUILTINS (to avoid type conflicts with html.nos)
         functions.push("Buffer.append".to_string());
         functions.push("Buffer.toString".to_string());
         // Add imported function names (local aliases from use statements)
@@ -3451,6 +3450,8 @@ impl ReplEngine {
             vec![
                 ("append", "(data) -> ()", "Append data to buffer"),
                 ("toString", "() -> String", "Convert buffer to string"),
+                ("length", "() -> Int", "Get the length in characters"),
+                ("slice", "(start, end) -> String", "Get the part from start to end index"),
                 ("show", "() -> String", "Convert to string"),
             ]
         } else if base_type == "HttpRequest" {
@@ -8044,6 +8045,8 @@ impl ReplEngine {
                     "new" => Some("Buffer".to_string()),
                     "append" => Some("()".to_string()),
                     "toString" => Some("String".to_string()),
+                    "length" => Some("Int".to_string()),
+                    "slice" => Some("String".to_string()),
                     _ => None,
                 },
                 _ => None,
@@ -8243,7 +8246,8 @@ impl ReplEngine {
                 "Buffer" => match method {
                     // Instance methods (UFCS arity = args besides receiver)
                     "append" => Some(1),
-                    "toString" => Some(0),
+                    "toString" | "length" => Some(0),
+                    "slice" => Some(2),
                     // Static methods (new) handled via known_functions
                     _ => None,
                 },
@@ -20159,6 +20163,40 @@ mod postgres_module_tests {
         let result = engine.eval("a.append(\"aa\")");
         println!("a.append(\"aa\") result: {:?}", result);
         assert!(result.is_ok(), "Should call a.append(): {:?}", result);
+    }
+
+    #[test]
+    fn test_buffer_length_and_slice() {
+        let config = ReplConfig { enable_jit: false, num_threads: 1 };
+        let mut engine = ReplEngine::new(config);
+        engine.eval("a = Buffer.new().append(\"blåbær\")").unwrap();
+
+        assert_eq!(engine.eval("a.length()").unwrap().trim(), "6");
+        assert!(engine.eval("a.slice(0, 3)").unwrap().contains("blå"));
+
+        let methods = ReplEngine::get_builtin_methods_for_type("Buffer");
+        for name in ["length", "slice"] {
+            assert!(methods.iter().any(|(method, ..)| *method == name), "{name} is not completed");
+        }
+    }
+
+    #[test]
+    fn test_buffer_methods_are_checked_in_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("text.nos"), "pub start(b: Buffer) = b.slice(0, 3)\n").unwrap();
+        std::fs::write(dir.path().join("main.nos"), "use text.*\nmain() = text.start(Buffer.new())\n").unwrap();
+        let mut engine = ReplEngine::new(ReplConfig::default());
+        engine.load_directory(dir.path().to_str().unwrap()).unwrap();
+        let status = engine.get_all_compile_status();
+        assert!(!status.iter().any(|(_, s)| s.contains("Error")), "{status:?}");
+
+        let check = |body: &str| engine.check_module_compiles("text", &format!("pub start(b: Buffer) = {body}\n"));
+        for wrong in ["b.slice(\"a\", 1)", "b.slice(1)", "b.length(1)", "b.length() ++ \"x\""] {
+            assert!(check(wrong).is_err(), "no error for {wrong}");
+        }
+        for right in ["b.slice(1, 2) ++ \"x\"", "show(b.length() + 1)"] {
+            assert_eq!(check(right), Ok(()), "{right}");
+        }
     }
 
     #[test]

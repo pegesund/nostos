@@ -1,0 +1,7 @@
+# expect_error: String does not implement Num
+# Buffer.slice returns a String.
+
+main() = {
+    b = Buffer.new().append("hello")
+    b.slice(0, 1) + 1
+}

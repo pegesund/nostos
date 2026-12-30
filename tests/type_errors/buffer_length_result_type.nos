@@ -1,0 +1,7 @@
+# expect_error: Int does not implement Concat
+# Buffer.length returns an Int.
+
+main() = {
+    b = Buffer.new().append("hello")
+    b.length() ++ "x"
+}
