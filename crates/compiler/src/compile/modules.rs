@@ -1375,13 +1375,27 @@ impl Compiler {
                         });
                     }
                 }
+                // Same rule as build_hm_base_env: a specialized impl enters
+                // with its real type args, and its bare lookup alias is
+                // skipped so it does not become a blanket impl.
                 for (type_name, traits) in &self.type_traits {
-                    let for_type = nostos_types::Type::Named {
-                        name: type_name.clone(),
-                        args: vec![],
+                    let for_type = if type_name.contains('[') {
+                        self.type_name_to_type(type_name)
+                    } else {
+                        nostos_types::Type::Named {
+                            name: type_name.clone(),
+                            args: vec![],
+                        }
                     };
                     for trait_name in traits {
                         if !builtin_traits.contains(&trait_name.as_str()) {
+                            let key = (type_name.clone(), trait_name.clone());
+                            if !type_name.contains('[')
+                                && self.specialized_impl_alias_keys.contains(&key)
+                                && !self.genuine_impl_keys.contains(&key)
+                            {
+                                continue;
+                            }
                             env.impls.push(nostos_types::TraitImpl {
                                 trait_name: trait_name.clone(),
                                 for_type: for_type.clone(),

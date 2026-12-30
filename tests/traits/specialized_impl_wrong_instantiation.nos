@@ -1,0 +1,17 @@
+# expect_error: Box[String] does not implement Pretty
+# An impl on a specific instantiation (Box[Int]) must NOT serve other
+# instantiations: Box[String].text() silently ran the Int impl.
+
+type Box[T] = { item: T }
+
+trait Pretty
+    text(self) -> String
+
+Box[Int]: Pretty
+    text(self) = "int:" ++ show(self.item)
+end
+
+main() = {
+    b = Box("a")
+    println(b.text())
+}

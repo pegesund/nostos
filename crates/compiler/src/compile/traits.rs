@@ -858,6 +858,26 @@ impl Compiler {
                 traits_vec2.push(trait_name.clone());
             }
         }
+        // Tell the HM env which bare keys are real impls and which only
+        // exist so dispatch lookups find the trait: "Box[Int]: Pretty"
+        // registers "Box" too, and treating that alias as an impl made the
+        // specialized impl cover EVERY instantiation (Box[String] silently
+        // ran the Int impl).
+        if qualified_type_name.contains('[') {
+            for alias in [base_for_traits, short_base] {
+                if alias != qualified_type_name {
+                    self.specialized_impl_alias_keys
+                        .insert((alias.to_string(), trait_name.clone()));
+                }
+            }
+        } else {
+            self.genuine_impl_keys
+                .insert((qualified_type_name.clone(), trait_name.clone()));
+            if short_base != qualified_type_name {
+                self.genuine_impl_keys
+                    .insert((short_base.to_string(), trait_name.clone()));
+            }
+        }
 
         // Pre-compute trait param types for each method (clone to avoid borrow issues)
         let trait_method_params: HashMap<String, Vec<(String, String)>> = self.trait_defs.get(&trait_name)

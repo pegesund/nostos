@@ -1,0 +1,19 @@
+# expect_error: Box[String] does not implement Pretty
+# A bounded generic fn monomorphized at a type whose instantiation lacks
+# the impl must report the missing bound (Box[Int]: Pretty exists, but
+# callText is instantiated at Box[String]).
+
+type Box[T] = { item: T }
+
+trait Pretty
+    text(self) -> String
+
+Box[Int]: Pretty
+    text(self) = "int:" ++ show(self.item)
+end
+
+callText[T: Pretty](x: T) -> String = x.text()
+
+main() = {
+    println(callText(Box("a")))
+}

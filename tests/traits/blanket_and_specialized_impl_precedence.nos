@@ -1,0 +1,26 @@
+# expect: ("generic", "generic!", "int:5", "int:5!")
+# With both a blanket impl (Box[T]) and a specialized impl (Box[Int]):
+# Box[String] uses the blanket impl for the method AND for the trait's
+# default method (whose self.text() must bind the blanket text, not the
+# sibling Int impl's), while Box[Int] uses the specialized impl for both.
+
+type Box[T] = { item: T }
+
+trait Pretty
+    text(self) -> String
+    loud(self) = self.text() ++ "!"
+
+Box[T]: Pretty
+    text(self) = "generic"
+end
+
+Box[Int]: Pretty
+    text(self) = "int:" ++ show(self.item)
+end
+
+main() = {
+    b = Box("a")
+    t = b.text()
+    l = b.loud()
+    println((t, l, Box(5).text(), Box(5).loud()))
+}

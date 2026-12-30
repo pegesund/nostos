@@ -1224,6 +1224,14 @@ pub struct Compiler {
     /// compiling. trait_impls gets the impl only AFTER its methods compile,
     /// so resolving `Self` inside an override body needs this instead.
     current_impl_self_type: Option<(String, String)>,
+    /// (type_traits key, trait) pairs that exist ONLY as lookup aliases of a
+    /// specialized impl ("Box[Int]: Pretty" also registers "Box" so method
+    /// dispatch on an unparameterized receiver finds the trait). The HM env
+    /// must not turn such an alias into a blanket impl.
+    specialized_impl_alias_keys: HashSet<(String, String)>,
+    /// (type_traits key, trait) pairs registered by a genuine impl on the
+    /// bare type (blanket or when-impl), which DO cover every instantiation.
+    genuine_impl_keys: HashSet<(String, String)>,
     /// While compiling a dynamic (__dyn) variant of a generic trait impl:
     /// trait-method calls on bound type params compile to runtime dispatch
     /// instead of deferring to monomorphization.
@@ -1845,6 +1853,8 @@ impl Compiler {
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
             current_impl_self_type: None,
+            specialized_impl_alias_keys: HashSet::new(),
+            genuine_impl_keys: HashSet::new(),
             force_runtime_trait_dispatch: false,
             runtime_dispatch_alias_keys: std::collections::HashSet::new(),
             pending_call_expr_span: None,
@@ -2630,6 +2640,8 @@ impl Compiler {
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
             current_impl_self_type: None,
+            specialized_impl_alias_keys: HashSet::new(),
+            genuine_impl_keys: HashSet::new(),
             force_runtime_trait_dispatch: false,
             runtime_dispatch_alias_keys: std::collections::HashSet::new(),
             pending_call_expr_span: None,
@@ -10370,13 +10382,30 @@ impl Compiler {
                             TypeFit::Generic { depth } => ANYTHING + depth.min(EXACT - ANYTHING - 1),
                         };
                     } else if cand_type.starts_with(arg_type) && cand_type[arg_type.len()..].starts_with('[') {
-                        // Parameterized type match: arg_type="List", cand_type="List[Html]"
-                        // This is a compatible match but less specific than exact
-                        score += ANYTHING;
+                        // Parameterized type match: arg_type="List", cand_type="List[Html]".
+                        // A bare-base receiver covers every instantiation: a
+                        // candidate with type-VARIABLE args (the generic impl,
+                        // "Box[t]") still fits fully, but one pinned to a
+                        // single instantiation ("Box[Int]") scores one less,
+                        // so inside a blanket impl's default method,
+                        // self.text() binds the blanket text and not a
+                        // sibling Box[Int] impl's.
+                        let inner = &cand_type[arg_type.len() + 1..cand_type.len().saturating_sub(1)];
+                        let args_are_vars = !inner.is_empty() && inner.split(',').all(|p| {
+                            let p = p.trim();
+                            p.len() == 1 && p.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                        });
+                        score += if args_are_vars { ANYTHING } else { ANYTHING - 1 };
                     } else if Self::types_are_compatible(arg_type, cand_type) {
                         // Polymorphic type compatible with concrete type
-                        // e.g., "Map k v" compatible with "Map[String, String]"
-                        score += ANYTHING;
+                        // e.g., "Map k v" compatible with "Map[String, String]".
+                        // One LESS than a wildcard/generic candidate: an arg
+                        // that ranges over every instantiation must prefer a
+                        // generic candidate over one pinned to a single
+                        // instantiation (inside a blanket impl's default
+                        // method, self: Box[a] calling self.text() must bind
+                        // the blanket text, not a sibling Box[Int] impl's).
+                        score += ANYTHING - 1;
                     } else if Self::types_are_compatible(cand_type, arg_type) {
                         // Mirror image: the CANDIDATE is the polymorphic side
                         // (generic impl key "Wrap[t]" against concrete receiver
@@ -11124,21 +11153,23 @@ impl Compiler {
         } else {
             type_name
         };
+        // The INSTANTIATED name goes first: an impl registered on a specific
+        // instantiation ("Container[Int]: HasValue") is more specific than
+        // the bare-base registration, which is also where a blanket impl
+        // lives — base-first shadowed every specialized impl's methods.
         let type_names_to_try = if base_type_name.contains('.') {
-            let mut names = vec![base_type_name.to_string()];
-            // Also try the original (with type params) in case it was registered that way
-            // e.g., trait registered under "Container[Int]" for `Container[Int]: HasValue`
-            if base_type_name != type_name && !names.contains(&type_name.to_string()) {
+            let mut names = Vec::new();
+            if base_type_name != type_name {
                 names.push(type_name.to_string());
             }
+            names.push(base_type_name.to_string());
             names
         } else {
-            let mut names = vec![base_type_name.to_string()];
-            // Also try the full name with type params (e.g., "Container[Int]")
-            // Traits can be registered on specific instantiations like `Container[Int]: HasValue`
-            if base_type_name != type_name && !names.contains(&type_name.to_string()) {
+            let mut names = Vec::new();
+            if base_type_name != type_name {
                 names.push(type_name.to_string());
             }
+            names.push(base_type_name.to_string());
             // Try with module prefix
             let qualified = self.qualify_name(base_type_name);
             if !names.contains(&qualified) {
@@ -11174,6 +11205,12 @@ impl Compiler {
             names
         };
 
+        // When a trait key matches but no function was registered under any of
+        // the probed names, remember the basic name instead of returning it at
+        // once: the instantiated name ("Box[Int]") is tried before the base
+        // ("Box"), and its no-function fallback must not shadow the base
+        // name's real functions.
+        let mut no_function_fallback: Option<String> = None;
         for type_name_to_try in &type_names_to_try {
             if let Some(traits) = self.type_traits.get(type_name_to_try) {
                 for trait_name in traits {
@@ -11322,11 +11359,18 @@ impl Compiler {
                             }
                         }
 
-                        // Fall back to the basic name (might be resolved by caller)
-                        return Some(method_base);
+                        // Fall back to the basic name (might be resolved by caller),
+                        // but only after every candidate name has been probed for
+                        // real functions.
+                        if no_function_fallback.is_none() {
+                            no_function_fallback = Some(method_base);
+                        }
                     }
                 }
             }
+        }
+        if let Some(fallback) = no_function_fallback {
+            return Some(fallback);
         }
 
         // Check if type_name is a type parameter with trait bounds that provide this method
@@ -17816,8 +17860,8 @@ return Err(CompileError::UnresolvedTraitMethod {
                                 .filter(|k| k.starts_with(&prefix))
                                 .collect();
                             keys_sorted.sort();
-                            let any_arity_match = keys_sorted.iter()
-                                .find(|k| {
+                            let arity_matches: Vec<&String> = keys_sorted.iter()
+                                .filter(|k| {
                                     if let Some(suffix) = k.strip_prefix(&prefix) {
                                         let param_count = if suffix.is_empty() { 0 } else { Self::count_signature_params(suffix) };
                                         // Match either caller arity or any arity when named args
@@ -17838,9 +17882,64 @@ return Err(CompileError::UnresolvedTraitMethod {
                                         false
                                     }
                                 })
+                                .copied()
+                                .collect();
+                            // A fully known receiver must not be sent to an
+                            // overload whose self type CONFLICTS with it: with
+                            // only `Box[Int]: Pretty`, Box[String].text() used
+                            // to pick "Box.Pretty.text/Box[Int]" here and run
+                            // the Int impl. Keep the lenient fallback when the
+                            // receiver type is unknown or partial.
+                            let recv_concrete: Option<&String> = arg_types.first()
+                                .and_then(|t| t.as_ref())
+                                .filter(|t| !t.contains('?')
+                                    && !t.ends_with("(type parameter)")
+                                    && t.len() > 1)
+                                .filter(|t| {
+                                    // A bare base name of a parameterized type
+                                    // ("Pack" where the type is Pack[Elem]) is
+                                    // not concrete: the instantiation is
+                                    // unknown.
+                                    t.contains('[') || {
+                                        let base = t.rsplit('.').next().unwrap_or(t);
+                                        !self.types.get(t.as_str())
+                                            .or_else(|| self.types.get(base))
+                                            .is_some_and(|ti| !ti.type_param_names.is_empty())
+                                    }
+                                });
+                            let recv_fits = |k: &str| -> bool {
+                                let Some(recv) = recv_concrete else { return true };
+                                let Some(suffix) = k.strip_prefix(&prefix) else { return true };
+                                if suffix.is_empty() { return true; }
+                                let first = Self::split_signature_types(suffix)
+                                    .into_iter().next().unwrap_or_default();
+                                first == "_" || first.len() == 1
+                                    || first == *recv.as_str()
+                                    || recv.ends_with(&format!(".{}", first))
+                                    || first.ends_with(&format!(".{}", recv))
+                                    || self.param_type_fit(k, &first, recv).is_some()
+                                    || Self::types_are_compatible(recv, &first)
+                                    || Self::types_are_compatible(&first, recv)
+                                    || Self::types_structurally_compatible(recv, &first)
+                            };
+                            let any_arity_match = arity_matches.iter()
+                                .find(|k| recv_fits(k))
                                 .map(|k| (*k).clone());
                             if let Some(found) = any_arity_match {
                                 found
+                            } else if let (Some(recv), false) = (recv_concrete, arity_matches.is_empty()) {
+                                // Impls of this trait exist for OTHER
+                                // instantiations only: the receiver's does not
+                                // implement it.
+                                let segs: Vec<&str> = qualified_method.split('.').collect();
+                                let short_trait = if segs.len() >= 2 { segs[segs.len() - 2] } else { "" };
+                                return Err(CompileError::TypeError {
+                                    message: format!(
+                                        "Missing trait implementation: {} does not implement {}",
+                                        recv, short_trait
+                                    ),
+                                    span: method.span,
+                                });
                             } else {
                                 // Last resort: all wildcards
                                 let wildcard_sig = vec!["_".to_string(); arg_types.len()].join(",");
@@ -24590,6 +24689,7 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
             map
         };
+        self.check_mono_type_param_bounds(&fn_def.type_params, &type_param_subst_map, fn_def.name.span)?;
 
         // Update parameter types in clauses to use concrete types instead of type params
         // This ensures the function signature uses concrete types.
@@ -24875,6 +24975,79 @@ return Err(CompileError::UnresolvedTraitMethod {
 
     /// Compile a monomorphized variant of a polymorphic function using explicit type arguments.
     /// Used for functions like `getTypeName[Int]()` where type is specified explicitly.
+    /// A monomorphization binds a function's type parameters to concrete
+    /// types, and the declared bounds are the contract on that binding.
+    /// The generic CALL SITE often cannot check them (the binding may
+    /// still be an unresolved type variable there), and the specialized
+    /// def clears type_params, which would erase the bounds entirely:
+    /// `callText[T: Pretty]` monomorphized at Box[String] must fail when
+    /// only `Box[Int]: Pretty` exists, instead of silently dispatching
+    /// to the Int impl. Only fully concrete bindings are judged; a
+    /// binding that still contains type variables is left to the next
+    /// monomorphization level.
+    fn check_mono_type_param_bounds(
+        &mut self,
+        type_params: &[nostos_syntax::TypeParam],
+        subst: &HashMap<String, String>,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        for tp in type_params {
+            if tp.constraints.is_empty() {
+                continue;
+            }
+            let Some(concrete) = subst.get(&tp.name.node) else { continue };
+            if concrete == "_" || concrete.contains('?') {
+                continue;
+            }
+            let ty = self.type_name_to_type(concrete);
+            if ty.has_any_type_var()
+                || matches!(&ty, nostos_types::Type::TypeParam(_) | nostos_types::Type::Var(_))
+            {
+                continue;
+            }
+            // A bare base name of a PARAMETERIZED type ("Pack" where the type
+            // is Pack[Elem]) is not a concrete binding: the instantiation is
+            // unknown, and a when-impl's constraints cannot be judged without
+            // the args. Leave it to the next monomorphization level.
+            if !concrete.contains('[') {
+                let base = concrete.rsplit('.').next().unwrap_or(concrete);
+                let is_generic_type = self.types.get(concrete)
+                    .or_else(|| self.types.get(base))
+                    .is_some_and(|ti| !ti.type_param_names.is_empty());
+                if is_generic_type {
+                    continue;
+                }
+            }
+            let env = if let Some(ref cached) = self.cached_hm_base_env {
+                cached.clone()
+            } else {
+                let base = self.build_hm_base_env();
+                self.cached_hm_base_env = Some(base.clone());
+                base
+            };
+            for c in &tp.constraints {
+                let trait_name = &c.node;
+                // Judge only traits the type env actually knows (the same
+                // rule the call-site HasTrait emission uses).
+                let known = env.traits.contains_key(trait_name.as_str())
+                    || env.traits.keys().any(|k| k.ends_with(&format!(".{}", trait_name)));
+                if !known {
+                    continue;
+                }
+                if !env.implements(&ty, trait_name) {
+                    return Err(CompileError::TypeError {
+                        message: format!(
+                            "Missing trait implementation: {} does not implement {}",
+                            concrete, trait_name
+                        ),
+                        span,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compile_monomorphized_variant_with_type_args(
         &mut self,
         base_name: &str,
@@ -24959,6 +25132,11 @@ return Err(CompileError::UnresolvedTraitMethod {
                 type_arg_names.get(i).map(|concrete| (tp.name.node.clone(), concrete.clone()))
             })
             .collect();
+        self.check_mono_type_param_bounds(
+            declared_type_params,
+            &type_param_subst_map_with_args,
+            fn_def.name.span,
+        )?;
 
         // Update parameter types in clauses to use concrete types
         // This ensures compile_fn_def generates the correct mangled function name

@@ -223,12 +223,28 @@ impl Compiler {
                 }
             }
             for (type_name, traits) in &self.type_traits {
-                let for_type = nostos_types::Type::Named {
-                    name: type_name.clone(),
-                    args: vec![],
+                // A specialized impl ("Box[Int]: Pretty") must enter the env
+                // with its real type args, and the bare "Box" key it also
+                // registered is only a dispatch-lookup alias, not a blanket
+                // impl: as Named{"Box", []} it covered every instantiation
+                // and Box[String] silently passed the Int impl's bound.
+                let for_type = if type_name.contains('[') {
+                    self.type_name_to_type(type_name)
+                } else {
+                    nostos_types::Type::Named {
+                        name: type_name.clone(),
+                        args: vec![],
+                    }
                 };
                 for trait_name in traits {
                     if !builtin_traits.contains(&trait_name.as_str()) {
+                        let key = (type_name.clone(), trait_name.clone());
+                        if !type_name.contains('[')
+                            && self.specialized_impl_alias_keys.contains(&key)
+                            && !self.genuine_impl_keys.contains(&key)
+                        {
+                            continue;
+                        }
                         let constraints = self.impl_when_constraints(type_name, trait_name);
                         env.impls.push(nostos_types::TraitImpl {
                             trait_name: trait_name.clone(),
@@ -2426,14 +2442,28 @@ impl Compiler {
             }
         }
 
-        // Also register any explicit trait implementations
+        // Also register any explicit trait implementations.
+        // Same rule as build_hm_base_env: a specialized impl enters with its
+        // real type args, and its bare lookup alias is skipped so it does not
+        // become a blanket impl.
         for (type_name, traits) in &self.type_traits {
-            let for_type = nostos_types::Type::Named {
-                name: type_name.clone(),
-                args: vec![],
+            let for_type = if type_name.contains('[') {
+                self.type_name_to_type(type_name)
+            } else {
+                nostos_types::Type::Named {
+                    name: type_name.clone(),
+                    args: vec![],
+                }
             };
             for trait_name in traits {
                 if !builtin_traits.contains(&trait_name.as_str()) {
+                    let key = (type_name.clone(), trait_name.clone());
+                    if !type_name.contains('[')
+                        && self.specialized_impl_alias_keys.contains(&key)
+                        && !self.genuine_impl_keys.contains(&key)
+                    {
+                        continue;
+                    }
                     let constraints = self.impl_when_constraints(type_name, trait_name);
                     env.impls.push(nostos_types::TraitImpl {
                         trait_name: trait_name.clone(),
