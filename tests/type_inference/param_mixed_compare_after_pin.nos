@@ -1,0 +1,11 @@
+# expect: (2, true, false)
+# An unannotated parameter compared against a Float literal must not be
+# eagerly pinned to Float by the comparison: `x / 2` decides x := Int and
+# the Int/Float comparison is then a legal numeric mix. When the
+# comparison is the ONLY evidence, the final pass adopts the literal's
+# type (y := Float).
+f(x) = if x < 1.0 then x else x / 2
+
+g(y) = y < 1.5
+
+main() = (f(4), g(1.0), f(10) < 4.5)

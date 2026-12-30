@@ -11496,11 +11496,17 @@ impl<'a> InferCtx<'a> {
         // solving (a call's result, a field access, a context-typed lambda
         // parameter), and Int/Float/BigInt mix in comparisons exactly like
         // in arithmetic, so the other operand must not decide them eagerly.
+        // Unannotated FUNCTION parameters also defer here (comparisons only):
+        // `f(x) = if x < 1.0 then x else x / 2` must let the arithmetic pin
+        // x := Int and then accept the Int/Float mixed comparison, instead of
+        // the comparison racing to unify x with Float first. Arithmetic on
+        // such params stays eager - something has to decide their type.
         let deferable_var = |s: &Self, t: &Type| {
             matches!(t, Type::Var(id) if s.lambda_param_vars.contains(id)
                 || s.method_ret_vars.contains(id)
                 || s.result_vars.contains(id)
-                || s.field_result_vars.contains(id))
+                || s.field_result_vars.contains(id)
+                || s.unannotated_param_vars.contains_key(id))
         };
         let concrete_num = |t: &Type| {
             matches!(t, Type::Int | Type::Int64 | Type::Float | Type::Float64 | Type::BigInt)
