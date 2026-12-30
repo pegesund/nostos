@@ -1,4 +1,4 @@
-# expect_error: String does not implement Num
+# expect_error: expected type implementing Num, found String
 # Bug 92: String passed to generic numeric fn - should fail at compile time
 # When add(x,y) = x + y infers Num constraint, passing String should be caught
 add(x, y) = x + y

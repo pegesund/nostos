@@ -1,0 +1,11 @@
+# Arithmetic over several fields of an UNANNOTATED record parameter
+# must not unify the fields with each other: p.x (Float) and p.y (Int)
+# resolve through HasField, and the operator mix rule types the sums.
+# expect: (5.5, 5.0)
+type P = { x: Float, y: Int }
+
+scale(p) = p.x * 2 + p.y + 0.5
+
+addxy(p) = p.x * 2 + p.y
+
+main() = (scale(P(1.5, 2)), addxy(P(1.5, 2)))

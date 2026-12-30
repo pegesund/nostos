@@ -11462,6 +11462,17 @@ impl<'a> InferCtx<'a> {
     }
 
     /// Leave the type of an arithmetic expression to `resolve_deferred_arithmetic`.
+    /// Whether this variable's type is found during solving (a call or
+    /// field result, a lambda or unannotated parameter), so an arithmetic
+    /// operand pair holding it is decided after solving, not eagerly.
+    fn deferable_arith_var(&self, id: &u32) -> bool {
+        self.result_vars.contains(id)
+            || self.method_ret_vars.contains(id)
+            || self.field_result_vars.contains(id)
+            || self.lambda_param_vars.contains(id)
+            || self.unannotated_param_vars.contains_key(id)
+    }
+
     fn defer_arithmetic(&mut self, left: (Type, Span), right: (Type, Span), op_span: Span, span: Span) -> Type {
         let result = self.fresh();
         if let Type::Var(id) = result {
@@ -11773,8 +11784,13 @@ impl<'a> InferCtx<'a> {
                     (Type::Int | Type::Int64, Type::Var(id)) if self.result_vars.contains(id) => {
                         Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
                     }
+                    // Two operands that both resolve during solving (call
+                    // results, field accesses, lambda or unannotated params)
+                    // must not be unified with each other here: `p.x + p.y`
+                    // would force the two FIELDS to one type before HasField
+                    // resolves them, rejecting a legal Float/Int mix.
                     (Type::Var(l), Type::Var(r))
-                        if l != r && self.result_vars.contains(l) && self.result_vars.contains(r) =>
+                        if l != r && self.deferable_arith_var(l) && self.deferable_arith_var(r) =>
                     {
                         Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
                     }
