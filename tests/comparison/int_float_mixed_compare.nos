@@ -1,0 +1,16 @@
+# expect: 101011
+# Int/Float mix in comparison and equality exactly like in arithmetic
+# (implicit Int->Float coercion): x > 0 is as valid as x + 0.
+# Bug history: `1 + 2.5` compiled but `1 < 2.0` was rejected with
+# "cannot implicitly convert between Int and Float".
+
+main() = {
+  a = if 2.0 > 1 then 1 else 0        # Float > Int literal
+  b = if 1 == 1.0 then 10 else 0      # equal as Float
+  c = if 1.5 == 1 then 100 else 0     # not equal
+  d = if 3 >= 2.5 then 1000 else 0    # Int literal >= Float
+  e = if 2 != 2.0 then 10000 else 0   # equal as Float -> 0
+  x = 1.5
+  f = if x <= 2 then 100000 else 0    # Float var vs Int literal
+  a + b + c + d + e + f
+}

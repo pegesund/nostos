@@ -1,4 +1,4 @@
-# expect_error: type mismatch: expected (Float, Float), found Option[(Float, Float)]
+# expect_error: no method `scale` found for type `Option[(Float, Float)]`
 
 scale(t: (Float, Float), x: Float) -> (Float, Float) = (t[0] * x, t[1] * x)
 lookUp(n: String) -> Option[(Float, Float)] = Some((1.0, 2.0))

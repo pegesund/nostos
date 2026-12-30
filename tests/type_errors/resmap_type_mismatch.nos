@@ -1,2 +1,2 @@
-# expect_error: type mismatch
+# expect_error: String does not implement Num
 main() = Ok("hello").resMap(x => x + 1)

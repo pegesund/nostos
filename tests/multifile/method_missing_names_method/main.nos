@@ -1,0 +1,6 @@
+# expect_error: no method `label` found for type `lib.P`
+# A missing method on an imported type must name the method and type, not
+# report a raw mismatch against an unrelated UFCS candidate's parameter
+# ("expected List[Html], found lib.P" from stdlib html.label).
+use lib.{P}
+main() = P("x").label().length()

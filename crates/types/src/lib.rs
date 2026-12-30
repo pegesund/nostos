@@ -351,6 +351,9 @@ pub enum TypeError {
     #[error("Type {receiver_type} has no method {method}")]
     UndefinedMethod { method: String, receiver_type: String },
 
+    #[error("no method `{method}` found for type `{receiver_type}`: the `{method}` in scope expects `{candidate}` as its receiver")]
+    MethodDispatchMismatch { method: String, receiver_type: String, candidate: String },
+
     #[error("Recursive type without indirection: {0}")]
     InvalidRecursiveType(String),
 

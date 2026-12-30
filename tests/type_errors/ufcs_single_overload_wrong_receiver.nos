@@ -1,4 +1,4 @@
-# expect_error: type mismatch
+# expect_error: no method `speak` found for type `Bot`
 # With exactly one speak(Cat) visible, calling announce(Bot) must be a
 # compile-time mismatch, not a wrong UFCS dispatch into speak(Cat) that
 # panics at runtime.

@@ -1,4 +1,4 @@
-# expect_error: type mismatch
+# expect_error: String does not implement Num
 # Regression test: let-poly with method call must propagate type constraints
 # Bug: addOne = (xs) => xs.map(x => x+1) compiled with ["a","b"] arg,
 # giving runtime error instead of compile-time type error.

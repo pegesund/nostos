@@ -1,0 +1,15 @@
+# expect: 111111
+# Int/BigInt mix in comparison and equality exactly like in arithmetic
+# (implicit Int->BigInt coercion): big > 5 is as valid as big + 5.
+
+main() = {
+  big = 100000000000000000000000n
+  a = if big > 5 then 1 else 0
+  b = if 5 < big then 10 else 0
+  c = if big == 100000000000000000000000n then 100 else 0
+  d = if 2n == 2 then 1000 else 0
+  e = if 2n != 3 then 10000 else 0
+  x = 7
+  f = if big >= x then 100000 else 0
+  a + b + c + d + e + f
+}

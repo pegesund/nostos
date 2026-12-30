@@ -428,6 +428,24 @@ pub struct InferCtx<'a> {
     /// Arithmetic where the type of an operand in `result_vars` was unknown.
     /// The result depends on both types, since Int and Float can be mixed.
     deferred_arithmetic: Vec<DeferredArithmetic>,
+    /// Fresh vars standing for the unannotated parameters of a lambda that
+    /// is a DIRECT method-call argument. There a pending method call imposes
+    /// the parameter types from the receiver (x is Float in
+    /// `floats.map(x => x + 2)`), so arithmetic and comparison against a
+    /// numeric literal must not decide them eagerly. Lambdas in any other
+    /// position keep the eager behavior: nothing would resolve their
+    /// parameters later, and consumers (dispatch decisions, per-name lambda
+    /// specialization) need the concrete type during solving.
+    lambda_param_vars: HashSet<u32>,
+    /// Set just before inferring a method-call argument that is a lambda;
+    /// consumed by Expr::Lambda to decide whether its parameter vars join
+    /// lambda_param_vars.
+    next_lambda_is_method_arg: bool,
+    /// Comparisons (and equality) where a lambda-parameter operand was still
+    /// unknown. The result is already Bool; what waits is the operand check:
+    /// same type, or a coercible Int/Float or Int/BigInt mix. The `result`
+    /// field of the entry is a dummy that nothing reads.
+    deferred_comparisons: Vec<DeferredArithmetic>,
     /// Spans of method calls whose method name was a local name in scope
     /// (a parameter, a let binding, a local function, a pattern binding)
     /// when the call was inferred. `receiver.f()` may then call that local,
@@ -655,6 +673,9 @@ impl<'a> InferCtx<'a> {
             method_ret_vars: HashSet::new(),
             result_vars: HashSet::new(),
             deferred_arithmetic: Vec::new(),
+            lambda_param_vars: HashSet::new(),
+            next_lambda_is_method_arg: false,
+            deferred_comparisons: Vec::new(),
             method_calls_with_local_name: HashSet::new(),
             method_variable_types: HashMap::new(),
             arithmetic_operand_vars: HashMap::new(),
@@ -7345,13 +7366,18 @@ impl<'a> InferCtx<'a> {
                                         }
                                     });
                                     if !any_compatible {
+                                        // Blame the missing method, not the candidate's
+                                        // parameter type: "expected List[Html], found lib.P"
+                                        // read as if the user's value were wrong, when the
+                                        // actual problem is that no `label` accepts lib.P.
                                         let expected = fallback.params.first()
                                             .map(|p| p.display())
                                             .unwrap_or_default();
                                         self.mark_error_span(call.span);
-                                        break 'call Err(TypeError::Mismatch {
-                                            expected,
-                                            found: resolved_receiver.display(),
+                                        break 'call Err(TypeError::MethodDispatchMismatch {
+                                            method: call.method_name.clone(),
+                                            receiver_type: resolved_receiver.display(),
+                                            candidate: expected,
                                         });
                                     }
                                 }
@@ -9732,9 +9758,19 @@ impl<'a> InferCtx<'a> {
                 // Save current bindings
                 let saved_bindings = self.env.bindings.clone();
 
+                // Only a lambda that is a direct method-call argument gets
+                // context-typed parameters: the pending method call will
+                // impose their types from the receiver, so arithmetic and
+                // comparison on them defer instead of deciding eagerly.
+                let is_direct_method_arg = std::mem::take(&mut self.next_lambda_is_method_arg);
                 let mut param_types = Vec::new();
                 for param in params {
                     let param_ty = self.fresh();
+                    if is_direct_method_arg {
+                        if let Type::Var(id) = &param_ty {
+                            self.lambda_param_vars.insert(*id);
+                        }
+                    }
                     self.infer_pattern(param, &param_ty)?;
                     param_types.push(param_ty);
                 }
@@ -11005,7 +11041,10 @@ impl<'a> InferCtx<'a> {
                         CallArg::Positional(e) => (e, false),
                     };
                     let _ = is_named;
-                    arg_types.push(self.infer_expr(expr)?);
+                    self.next_lambda_is_method_arg = matches!(expr, Expr::Lambda(_, _, _));
+                    let arg_ty = self.infer_expr(expr);
+                    self.next_lambda_is_method_arg = false;
+                    arg_types.push(arg_ty?);
                 }
 
                 // Create a fresh return type variable
@@ -11345,6 +11384,18 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// The operand pairs that arithmetic accepts with implicit coercion:
+    /// Int-like with Float-like (coerced to Float) and Int-like with BigInt
+    /// (coerced to BigInt). Comparison and equality accept the same pairs,
+    /// so `x > 0` works on a Float or BigInt exactly like `x + 0` does;
+    /// codegen already coerces the narrow side before emitting the
+    /// comparison instruction.
+    fn is_coercible_numeric_mix(left: &Type, right: &Type) -> bool {
+        let int_like = |t: &Type| matches!(t, Type::Int | Type::Int64);
+        let wide = |t: &Type| matches!(t, Type::Float | Type::Float64 | Type::BigInt);
+        (int_like(left) && wide(right)) || (wide(left) && int_like(right))
+    }
+
     /// A type for the result of an expression that is already an error.
     /// It unifies with every type without being bound and never fails a
     /// trait requirement, so later uses of the result report nothing new.
@@ -11376,8 +11427,80 @@ impl<'a> InferCtx<'a> {
     /// Give deferred arithmetic its type where both operands are known by now,
     /// and return the mistakes found. With `last`, an operand that is still
     /// unknown gets the type of the other.
-    fn resolve_deferred_arithmetic(&mut self, last: bool) -> Vec<(TypeError, Span)> {
+    /// Queue the operand check of a comparison whose lambda-parameter
+    /// operand is still unknown against a concrete numeric operand. Returns
+    /// whether the check was queued; the caller then gives the comparison
+    /// type Bool right away.
+    fn defer_comparison(
+        &mut self,
+        resolved_left: &Type,
+        resolved_right: &Type,
+        left: (Type, Span),
+        right: (Type, Span),
+        op_span: Span,
+        span: Span,
+    ) -> bool {
+        let lambda_var = |s: &Self, t: &Type| {
+            matches!(t, Type::Var(id) if s.lambda_param_vars.contains(id))
+        };
+        let concrete_num = |t: &Type| {
+            matches!(t, Type::Int | Type::Int64 | Type::Float | Type::Float64 | Type::BigInt)
+        };
+        if (lambda_var(self, resolved_left) && concrete_num(resolved_right))
+            || (concrete_num(resolved_left) && lambda_var(self, resolved_right))
+        {
+            let result = self.fresh(); // dummy; nothing reads it
+            self.deferred_comparisons.push(DeferredArithmetic {
+                operands: [left, right],
+                result,
+                op_span,
+                span,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Give deferred comparisons their operand check now that lambda
+    /// parameters may have been resolved: same type, or a coercible numeric
+    /// mix, is fine. With `last`, an operand that is still unknown gets the
+    /// type of the other, like in arithmetic.
+    fn resolve_deferred_comparisons(&mut self, last: bool) -> Vec<(TypeError, Span)> {
         let mut errors = Vec::new();
+        loop {
+            let mut progress = false;
+            for entry in std::mem::take(&mut self.deferred_comparisons) {
+                let [left, right] = [0, 1].map(|i| {
+                    let ty = self.env.apply_subst(&entry.operands[i].0);
+                    self.expand_type_alias(&ty).unwrap_or(ty)
+                });
+                if matches!(left, Type::Var(_)) || matches!(right, Type::Var(_)) {
+                    self.deferred_comparisons.push(entry);
+                    continue;
+                }
+                progress = true;
+                if Self::is_coercible_numeric_mix(&left, &right) {
+                    continue;
+                }
+                if let Err(e) = self.unify_types(&left, &right) {
+                    errors.push((e, entry.op_span));
+                }
+            }
+            if progress {
+                continue;
+            }
+            if !last || self.deferred_comparisons.is_empty() {
+                return errors;
+            }
+            let entry = self.deferred_comparisons.remove(0);
+            if let Err(e) = self.unify_types(&entry.operands[0].0, &entry.operands[1].0) {
+                errors.push((e, entry.op_span));
+            }
+        }
+    }
+
+    fn resolve_deferred_arithmetic(&mut self, last: bool) -> Vec<(TypeError, Span)> {
+        let mut errors = self.resolve_deferred_comparisons(last);
         // The result of one entry can be an operand of an earlier one
         loop {
             let mut progress = false;
@@ -11444,8 +11567,14 @@ impl<'a> InferCtx<'a> {
         } else {
             return None;
         };
-        let from_method = matches!(operand, Type::Var(id) if self.method_ret_vars.contains(id));
-        if (from_method && !found.has_any_type_var()) || self.env.definitely_not_implements(other, "Num") {
+        // A method's return and a lambda parameter both resolve during
+        // solving; once resolved to a type that can never be numeric, the
+        // operand itself is the mistake and is blamed with a Num error
+        // ("(Int, Int) does not implement Num"), not a raw unification
+        // mismatch against the other operand.
+        let from_deferred_var = matches!(operand, Type::Var(id)
+            if self.method_ret_vars.contains(id) || self.lambda_param_vars.contains(id));
+        if (from_deferred_var && !found.has_any_type_var()) || self.env.definitely_not_implements(other, "Num") {
             return Some((TypeError::MissingTraitImpl {
                 ty: found.display(),
                 trait_name: "Num".to_string(),
@@ -11609,8 +11738,14 @@ impl<'a> InferCtx<'a> {
                             // checked at call sites after HasField resolution.
                             self.require_trait_at(left_ty.clone(), "Num", op_span);
                             Ok(left_ty)
+                        } else if self.lambda_param_vars.contains(id) {
+                            // A lambda parameter's type may be imposed by a
+                            // pending method call (x is Float in
+                            // `floats.map(x => x + 2)`), so the operand pair
+                            // is decided after solving, like for result vars.
+                            Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
                         } else {
-                            // Normal Var (lambda param, etc.) - unify to infer the type
+                            // Normal Var - unify to infer the type
                             self.unify(left_ty.clone(), right_ty.clone());
                             self.require_trait_at(left_ty.clone(), "Num", op_span);
                             Ok(left_ty)
@@ -11620,6 +11755,8 @@ impl<'a> InferCtx<'a> {
                         if self.field_result_vars.contains(id) {
                             self.require_trait_at(right_ty.clone(), "Num", op_span);
                             Ok(right_ty)
+                        } else if self.lambda_param_vars.contains(id) {
+                            Ok(self.defer_arithmetic((left_ty, left.span()), (right_ty, right.span()), op_span, span))
                         } else {
                             self.unify(left_ty.clone(), right_ty.clone());
                             self.require_trait_at(left_ty.clone(), "Num", op_span);
@@ -11640,17 +11777,45 @@ impl<'a> InferCtx<'a> {
                 arithmetic_result
             }
 
-            // Comparison: both operands same type with Ord, result Bool
+            // Comparison: both operands same type with Ord, result Bool.
+            // Exception: Int/Float and Int/BigInt mix exactly like in
+            // arithmetic (implicit coercion), so `x > 0` is as valid as
+            // `x + 0`. A lambda-parameter operand against a numeric literal
+            // defers the operand check: its type may be imposed by a pending
+            // method call (x is Float in `floats.filter(x => x > 2)`).
             BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => {
+                let resolved_left = self.env.apply_subst(&left_ty);
+                let resolved_right = self.env.apply_subst(&right_ty);
+                if Self::is_coercible_numeric_mix(&resolved_left, &resolved_right) {
+                    return Ok(Type::Bool);
+                }
+                if self.defer_comparison(&resolved_left, &resolved_right,
+                    (left_ty.clone(), left.span()), (right_ty.clone(), right.span()),
+                    self.operator_span(left, op, right, span), span)
+                {
+                    return Ok(Type::Bool);
+                }
                 self.unify(left_ty.clone(), right_ty);
                 self.require_trait_at(left_ty, "Ord", span);
                 Ok(Type::Bool)
             }
 
-            // Equality: both operands same type with Eq, result Bool
+            // Equality: both operands same type with Eq, result Bool.
+            // Int/Float and Int/BigInt mix like in arithmetic.
             BinOp::Eq | BinOp::NotEq => {
-                self.unify(left_ty.clone(), right_ty);
+                let resolved_left = self.env.apply_subst(&left_ty);
+                let resolved_right = self.env.apply_subst(&right_ty);
+                if Self::is_coercible_numeric_mix(&resolved_left, &resolved_right) {
+                    return Ok(Type::Bool);
+                }
                 let op_span = self.operator_span(left, op, right, span);
+                if self.defer_comparison(&resolved_left, &resolved_right,
+                    (left_ty.clone(), left.span()), (right_ty.clone(), right.span()),
+                    op_span, span)
+                {
+                    return Ok(Type::Bool);
+                }
+                self.unify(left_ty.clone(), right_ty);
                 self.require_trait_at(left_ty, "Eq", op_span);
                 Ok(Type::Bool)
             }

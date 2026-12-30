@@ -1,2 +1,2 @@
-# expect_error: type mismatch
+# expect_error: String does not implement Num
 main() = Some("hello").optMap(x => x + 1)
