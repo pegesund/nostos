@@ -1,0 +1,12 @@
+use task.*
+
+# The impl names the type by its FULL module path. This must register
+# under the type's canonical name: it used to be re-qualified with the
+# impl's own module and silently ignored, so sort()/>/max fell back to
+# the structural order.
+task.Task: Ord
+    lt(self, other: task.Task) = self.pri > other.pri
+    lte(self, other: task.Task) = self.pri >= other.pri
+    gt(self, other: task.Task) = self.pri < other.pri
+    gte(self, other: task.Task) = self.pri <= other.pri
+end

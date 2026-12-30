@@ -584,6 +584,14 @@ impl Compiler {
                 }
             } else if let Some(imported) = self.imports.get(&unqualified_type_name) {
                 imported.clone()
+            } else if base_name.contains('.')
+                && (self.type_defs.contains_key(base_name) || self.types.contains_key(base_name))
+            {
+                // The impl names the type by its full module path
+                // (`task.Task: Ord`): that IS the canonical name. Prefixing
+                // the impl's own module would register the methods under a
+                // key dispatch never looks up, silently ignoring the impl.
+                unqualified_type_name.clone()
             } else {
                 self.qualify_name(&unqualified_type_name)
             }
