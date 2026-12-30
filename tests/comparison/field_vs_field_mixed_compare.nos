@@ -1,0 +1,12 @@
+# Comparing two fields of an UNANNOTATED record parameter with
+# different numeric types: inference defers both field vars, and the
+# generic comparison instructions order the Int/Float mix at runtime
+# (a polymorphic body cannot pick a typed instruction).
+# expect: (true, false, 2, true)
+type P = { x: Float, y: Int }
+
+over(p) = p.x > p.y
+
+also(p) = if p.y < p.x then p.y else 0
+
+main() = (over(P(2.5, 2)), over(P(1.5, 2)), also(P(2.5, 2)), P(3.5, 3).x >= P(3.5, 3).y)

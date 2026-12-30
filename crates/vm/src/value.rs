@@ -2458,8 +2458,49 @@ impl Value {
             (Value::Decimal(a), Value::Decimal(b)) => a.partial_cmp(b),
             (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
             (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
-            _ => None,
+            (Value::BigInt(a), Value::BigInt(b)) => Some(a.cmp(b)),
+            _ => Self::numeric_cross_compare(a, b),
         }
+    }
+
+    /// Comparisons mix numeric types exactly like arithmetic does
+    /// (Int/Float coerce, Int/BigInt widen), so the generic comparison
+    /// instructions must order mixed numeric operands instead of refusing
+    /// them: a polymorphic function cannot pick a typed instruction.
+    fn numeric_cross_compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+        fn as_int(v: &Value) -> Option<i128> {
+            match v {
+                Value::Int8(x) => Some(*x as i128),
+                Value::Int16(x) => Some(*x as i128),
+                Value::Int32(x) => Some(*x as i128),
+                Value::Int64(x) => Some(*x as i128),
+                Value::UInt8(x) => Some(*x as i128),
+                Value::UInt16(x) => Some(*x as i128),
+                Value::UInt32(x) => Some(*x as i128),
+                Value::UInt64(x) => Some(*x as i128),
+                _ => None,
+            }
+        }
+        fn as_float(v: &Value) -> Option<f64> {
+            match v {
+                Value::Float32(x) => Some(*x as f64),
+                Value::Float64(x) => Some(*x),
+                _ => None,
+            }
+        }
+        if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
+            return Some(x.cmp(&y));
+        }
+        if let (Value::BigInt(x), Some(y)) = (a, as_int(b)) {
+            return Some((**x).cmp(&num_bigint::BigInt::from(y)));
+        }
+        if let (Some(x), Value::BigInt(y)) = (as_int(a), b) {
+            return Some(num_bigint::BigInt::from(x).cmp(y));
+        }
+        let xf = as_float(a).or_else(|| as_int(a).map(|x| x as f64))?;
+        let yf = as_float(b).or_else(|| as_int(b).map(|y| y as f64))?;
+        // At least one side is a float here: ints alone returned above.
+        xf.partial_cmp(&yf)
     }
 
     /// Get the type name of this value.

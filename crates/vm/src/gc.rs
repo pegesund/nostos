@@ -2493,8 +2493,58 @@ impl Heap {
                     _ => None,
                 }
             }
-            _ => None,
+            _ => self.numeric_cross_compare(a, b),
         }
+    }
+
+    /// Comparisons mix numeric types exactly like arithmetic does
+    /// (Int/Float coerce, Int/BigInt widen), so the generic comparison
+    /// instructions must order mixed numeric operands instead of refusing
+    /// them: a polymorphic function cannot pick a typed instruction.
+    fn numeric_cross_compare(&self, a: &GcValue, b: &GcValue) -> Option<std::cmp::Ordering> {
+        fn as_int(v: &GcValue) -> Option<i128> {
+            match v {
+                GcValue::Int8(x) => Some(*x as i128),
+                GcValue::Int16(x) => Some(*x as i128),
+                GcValue::Int32(x) => Some(*x as i128),
+                GcValue::Int64(x) => Some(*x as i128),
+                GcValue::UInt8(x) => Some(*x as i128),
+                GcValue::UInt16(x) => Some(*x as i128),
+                GcValue::UInt32(x) => Some(*x as i128),
+                GcValue::UInt64(x) => Some(*x as i128),
+                _ => None,
+            }
+        }
+        fn as_float(v: &GcValue) -> Option<f64> {
+            match v {
+                GcValue::Float32(x) => Some(*x as f64),
+                GcValue::Float64(x) => Some(*x),
+                _ => None,
+            }
+        }
+        if let (Some(x), Some(y)) = (as_int(a), as_int(b)) {
+            return Some(x.cmp(&y));
+        }
+        if let (GcValue::BigInt(pa), Some(y)) = (a, as_int(b)) {
+            return self
+                .get_bigint(*pa)
+                .map(|ba| ba.value.cmp(&num_bigint::BigInt::from(y)));
+        }
+        if let (Some(x), GcValue::BigInt(pb)) = (as_int(a), b) {
+            return self
+                .get_bigint(*pb)
+                .map(|bb| num_bigint::BigInt::from(x).cmp(&bb.value));
+        }
+        let xf = as_float(a).or_else(|| as_int(a).map(|x| x as f64))?;
+        let yf = as_float(b).or_else(|| as_int(b).map(|y| y as f64))?;
+        // At least one side is a float here (ints alone returned above);
+        // NaN sorts last, matching the same-type float ordering above.
+        Some(match (xf.is_nan(), yf.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => xf.partial_cmp(&yf).unwrap_or(std::cmp::Ordering::Equal),
+        })
     }
 
     /// Format a GcValue as a show string (used by show() builtin).

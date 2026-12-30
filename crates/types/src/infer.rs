@@ -294,6 +294,11 @@ struct DeferredArithmetic {
     /// Type and span of the left and the right operand
     operands: [(Type, Span); 2],
     result: Type,
+    /// What the operator requires of its operands: Num for arithmetic,
+    /// Ord or Eq for a comparison. The deferred resolution must demand it
+    /// like the eager path does, or `a == b` called with functions would
+    /// compare closures at runtime.
+    trait_name: &'static str,
     op_span: Span,
     span: Span,
 }
@@ -11481,6 +11486,7 @@ impl<'a> InferCtx<'a> {
         self.deferred_arithmetic.push(DeferredArithmetic {
             operands: [left, right],
             result: result.clone(),
+            trait_name: "Num",
             op_span,
             span,
         });
@@ -11494,41 +11500,46 @@ impl<'a> InferCtx<'a> {
     /// operand is still unknown against a concrete numeric operand. Returns
     /// whether the check was queued; the caller then gives the comparison
     /// type Bool right away.
+    #[allow(clippy::too_many_arguments)]
     fn defer_comparison(
         &mut self,
         resolved_left: &Type,
         resolved_right: &Type,
         left: (Type, Span),
         right: (Type, Span),
+        trait_name: &'static str,
         op_span: Span,
         span: Span,
     ) -> bool {
         // The same vars whose arithmetic defers: their type is found while
         // solving (a call's result, a field access, a context-typed lambda
-        // parameter), and Int/Float/BigInt mix in comparisons exactly like
-        // in arithmetic, so the other operand must not decide them eagerly.
-        // Unannotated FUNCTION parameters also defer here (comparisons only):
-        // `f(x) = if x < 1.0 then x else x / 2` must let the arithmetic pin
-        // x := Int and then accept the Int/Float mixed comparison, instead of
-        // the comparison racing to unify x with Float first. Arithmetic on
-        // such params stays eager - something has to decide their type.
+        // or unannotated parameter), and Int/Float/BigInt mix in comparisons
+        // exactly like in arithmetic, so the other operand must not decide
+        // them eagerly. `f(x) = if x < 1.0 then x else x / 2` lets the
+        // arithmetic pin x := Int and accepts the mixed comparison. Two such
+        // vars also never unify with each other: `p.x > p.y` on Float/Int
+        // fields is a legal mix once HasField resolves both.
         let deferable_var = |s: &Self, t: &Type| {
-            matches!(t, Type::Var(id) if s.lambda_param_vars.contains(id)
-                || s.method_ret_vars.contains(id)
-                || s.result_vars.contains(id)
-                || s.field_result_vars.contains(id)
-                || s.unannotated_param_vars.contains_key(id))
+            matches!(t, Type::Var(id) if s.deferable_arith_var(id))
         };
         let concrete_num = |t: &Type| {
             matches!(t, Type::Int | Type::Int64 | Type::Float | Type::Float64 | Type::BigInt)
         };
-        if (deferable_var(self, resolved_left) && concrete_num(resolved_right))
+        let both_deferable = match (resolved_left, resolved_right) {
+            (Type::Var(l), Type::Var(r)) => {
+                l != r && self.deferable_arith_var(l) && self.deferable_arith_var(r)
+            }
+            _ => false,
+        };
+        if both_deferable
+            || (deferable_var(self, resolved_left) && concrete_num(resolved_right))
             || (concrete_num(resolved_left) && deferable_var(self, resolved_right))
         {
             let result = self.fresh(); // dummy; nothing reads it
             self.deferred_comparisons.push(DeferredArithmetic {
                 operands: [left, right],
                 result,
+                trait_name,
                 op_span,
                 span,
             });
@@ -11560,6 +11571,21 @@ impl<'a> InferCtx<'a> {
                 }
                 if let Err(e) = self.unify_types(&left, &right) {
                     errors.push((e, entry.op_span));
+                    continue;
+                }
+                // The eager path puts Ord/Eq on the operands; the deferred
+                // one must too. Only a fully concrete type is judged here:
+                // one still holding vars keeps the benefit of the doubt,
+                // exactly like a deferred HasTrait constraint.
+                let resolved = self.env.apply_subst(&left);
+                if !resolved.has_any_type_var()
+                    && !self.env.implements(&resolved, entry.trait_name)
+                {
+                    errors.push((TypeError::MissingTraitImpl {
+                        ty: resolved.display(),
+                        trait_name: entry.trait_name.to_string(),
+                        resolved_type: Some(resolved),
+                    }, entry.op_span));
                 }
             }
             if progress {
@@ -11571,6 +11597,12 @@ impl<'a> InferCtx<'a> {
             let entry = self.deferred_comparisons.remove(0);
             if let Err(e) = self.unify_types(&entry.operands[0].0, &entry.operands[1].0) {
                 errors.push((e, entry.op_span));
+            } else if let Type::Var(id) = self.env.apply_subst(&entry.operands[0].0) {
+                // Mirror the arithmetic forcing's Num bound: an operand that
+                // stays generic carries the operator's Ord/Eq requirement
+                // into the function's signature, so a call with functions is
+                // refused at the call site like the eager path refused it.
+                self.add_trait_bound(id, entry.trait_name.to_string());
             }
         }
     }
@@ -11891,7 +11923,7 @@ impl<'a> InferCtx<'a> {
                 }
                 if self.defer_comparison(&resolved_left, &resolved_right,
                     (left_ty.clone(), left.span()), (right_ty.clone(), right.span()),
-                    self.operator_span(left, op, right, span), span)
+                    "Ord", self.operator_span(left, op, right, span), span)
                 {
                     return Ok(Type::Bool);
                 }
@@ -11911,7 +11943,7 @@ impl<'a> InferCtx<'a> {
                 let op_span = self.operator_span(left, op, right, span);
                 if self.defer_comparison(&resolved_left, &resolved_right,
                     (left_ty.clone(), left.span()), (right_ty.clone(), right.span()),
-                    op_span, span)
+                    "Eq", op_span, span)
                 {
                     return Ok(Type::Bool);
                 }
