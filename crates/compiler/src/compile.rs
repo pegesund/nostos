@@ -17695,11 +17695,12 @@ return Err(CompileError::UnresolvedTraitMethod {
                             });
                         }
                         let target_type = bound.unwrap_or_else(|| obj_name.clone());
-                        let base = target_type.split('[').next().unwrap_or(&target_type).to_string();
-                        let is_known_type = self.type_defs.contains_key(&base)
-                            || self.type_defs.contains_key(&self.qualify_name(&base))
-                            || self.imports.get(&base).map(|q| self.type_defs.contains_key(q)).unwrap_or(false);
-                        if is_known_type {
+                        // The impl lookup itself decides whether the static
+                        // path applies: gating on type_defs would exclude
+                        // builtin receivers (`Int: Zero` makes `Int.zero()`
+                        // and `T.zero()` at T=Int legal, but Int never
+                        // appears in type_defs).
+                        {
                             if let Some(qualified_method) = self.find_trait_method(&target_type, &method.node) {
                                 // Only when the impl's method matches the call
                                 // WITHOUT a self value (a static method like

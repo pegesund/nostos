@@ -1,0 +1,33 @@
+# A user trait implemented ON A BUILTIN type must support the static
+# (no-self) call form both directly (Int.zero()) and through a bound
+# (T.zero() monomorphized at Int): the static-dispatch path used to
+# require the receiver type to be user-defined, so the mono stub
+# compiled to empty bytecode and panicked at runtime.
+# expect: (0, 0.0, 7, 0)
+trait Zero
+  zero() -> Self
+end
+
+Int: Zero
+  zero() = 0
+end
+
+Float: Zero
+  zero() = 0.0
+end
+
+type Pts = { v: Int }
+
+Pts: Zero
+  zero() = Pts(0)
+end
+
+zilch[T: Zero]() -> T = T.zero()
+
+main() = {
+  a: Int = zilch()
+  b: Float = zilch()
+  c = Int.zero() + 7
+  d: Pts = zilch()
+  (a, b, c, d.v)
+}
