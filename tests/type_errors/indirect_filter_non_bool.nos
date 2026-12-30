@@ -1,7 +1,7 @@
-# expect_error: expected `(Int) -> Bool`, found `(Int) -> Int`
+# expect_error: expected `Bool`, found `Int`
 # Generic wrapper around filter must reject a non-Bool predicate. The
 # rejection used to surface as a confusing downstream "does not implement
-# Num"; with filter no longer List-pinning its receiver the mismatch is
-# reported directly on the predicate's function type.
+# Num"; with deferred lambda-parameter typing the mismatch is now reported
+# directly on the predicate's body expression (`x * 2`), which must be Bool.
 applyFilter(xs, pred) = xs.filter(pred)
 main() = show(applyFilter([1,2,3], (x) => x * 2))

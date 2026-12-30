@@ -1,0 +1,15 @@
+# expect: (1.5, 3.5, 3, 2.0)
+# A lambda passed directly to a named top-level function gets context-typed
+# parameters, like a method-call argument: the signature imposes the type,
+# so arithmetic/comparison against a numeric literal must not pin the param.
+type Pair[A, B] = { first: A, second: B }
+mapFirst[A, B, C](p: Pair[A, B], f: (A) -> C) -> Pair[C, B] = Pair(f(p.first), p.second)
+apply(f: (Float) -> Float, v: Float) -> Float = f(v)
+pick(f: (Int) -> Int, n: Int) -> Int = f(n)
+main() = {
+  r = mapFirst(Pair(1, "x"), n => n + 0.5)
+  a = apply(x => x + 2, 1.5)
+  b = pick(x => x + 2, 1)
+  c = apply(x => x * 2, 1.0)
+  (r.first, a, b, c)
+}

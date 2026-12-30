@@ -437,9 +437,12 @@ pub struct InferCtx<'a> {
     /// parameters later, and consumers (dispatch decisions, per-name lambda
     /// specialization) need the concrete type during solving.
     lambda_param_vars: HashSet<u32>,
-    /// Set just before inferring a method-call argument that is a lambda;
-    /// consumed by Expr::Lambda to decide whether its parameter vars join
-    /// lambda_param_vars.
+    /// Set just before inferring a call argument that is a lambda and whose
+    /// callee will impose the lambda's parameter types (a method call's
+    /// pending resolution, or a named top-level function's instantiated
+    /// signature); consumed by Expr::Lambda to decide whether its parameter
+    /// vars join lambda_param_vars. Calls through local bindings never set
+    /// it: per-name lambda specialization needs eagerly typed parameters.
     next_lambda_is_method_arg: bool,
     /// Comparisons (and equality) where a lambda-parameter operand was still
     /// unknown. The result is already Bool; what waits is the operand check:
@@ -9336,6 +9339,17 @@ impl<'a> InferCtx<'a> {
                     Vec::new()
                 };
 
+                // Does the callee name a top-level function (not a local
+                // binding)? Its instantiated signature will impose the types
+                // of lambda-argument parameters, so arithmetic/comparison in
+                // such a lambda body defers like in method-call arguments.
+                let callee_is_toplevel_fn = if let Expr::Var(ident) = func.as_ref() {
+                    self.env.lookup(&ident.node).is_none()
+                        && !self.env.lookup_all_functions_with_arity(&ident.node, args.len()).is_empty()
+                } else {
+                    false
+                };
+
                 // Infer argument types first (needed for overload resolution)
                 let mut arg_types = Vec::new();
                 let mut arg_spans = Vec::new();
@@ -9344,16 +9358,20 @@ impl<'a> InferCtx<'a> {
                         CallArg::Positional(e) | CallArg::Named(_, e) => e,
                     };
                     arg_spans.push(expr.span());
+                    self.next_lambda_is_method_arg =
+                        callee_is_toplevel_fn && matches!(expr, Expr::Lambda(_, _, _));
                     let hint = param_hints.get(arg_idx).cloned().flatten();
-                    if let Some(h) = hint {
+                    let inferred = if let Some(h) = hint {
                         let saved = self.current_declared_return_type.clone();
                         self.current_declared_return_type = Some(h);
                         let t = self.infer_expr(expr);
                         self.current_declared_return_type = saved;
-                        arg_types.push(t?);
+                        t
                     } else {
-                        arg_types.push(self.infer_expr(expr)?);
-                    }
+                        self.infer_expr(expr)
+                    };
+                    self.next_lambda_is_method_arg = false;
+                    arg_types.push(inferred?);
                 }
 
                 // Special handling for simple variable function calls: try all overloads
