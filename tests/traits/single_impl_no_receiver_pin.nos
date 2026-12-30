@@ -1,0 +1,16 @@
+# A trait method must never pin a generic receiver to the ONE type that
+# happens to implement the trait: traits are open-world (builtins satisfy
+# Ord through <), so with exactly one user Ord impl in scope, smaller's
+# receiver stayed generic before this test's era only when a SECOND impl
+# made the candidate ambiguous — and whether the bug fired even depended
+# on the stdlib cache's provenance (--build-cache vs lazily built).
+# expect: (5, "a", 1, 3)
+type Lvl = { v: Int }
+
+Lvl: Ord
+  lt(self, other) = self.v < other.v
+end
+
+smaller(a, b) = if a.lt(b) then a else b
+
+main() = (smaller(5, 9), smaller("b", "a"), smaller(Lvl(3), Lvl(1)).v, smaller(Lvl(3), Lvl(7)).v)

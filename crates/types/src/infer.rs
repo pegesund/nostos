@@ -7869,6 +7869,21 @@ impl<'a> InferCtx<'a> {
                     {
                         candidate_type = None;
                     }
+                    // A TRAIT method never pins the receiver, however unique
+                    // the registered impl is: traits are open-world (builtins
+                    // satisfy Ord/Eq/Num through their operators, and more
+                    // impls may exist elsewhere), so the sole `Lvl.lt` entry
+                    // must not force `smaller(a, b) = ..a.lt(b)..` to Lvl.
+                    // The call stays generic and monomorphizes per call site.
+                    if candidate_type.is_some() {
+                        let is_trait_method = self.env.traits.values().any(|td| {
+                            td.required.iter().chain(td.defaults.iter())
+                                .any(|m| m.name == call.method_name)
+                        });
+                        if is_trait_method {
+                            candidate_type = None;
+                        }
+                    }
                     if !multiple {
                         if let Some(type_name) = candidate_type {
                             // Found unique type - unify receiver with it.

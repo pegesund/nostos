@@ -2246,7 +2246,13 @@ pub fn standard_env() -> TypeEnv {
                     ("other".to_string(), Type::TypeParam("Self".to_string())),
                 ],
                 ret: Type::Bool,
-            }],
+            },
+            // The METHOD spellings of the operators. Anything that asks
+            // "is this name a method of a trait?" (e.g. the open-world
+            // guard in check_pending_method_calls) must see them: the
+            // source-level Eq contract is eq/neq, not the operator glyphs.
+            TraitMethod { name: "eq".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::Bool },
+            TraitMethod { name: "neq".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::Bool },],
         },
     );
 
@@ -2266,7 +2272,15 @@ pub fn standard_env() -> TypeEnv {
                     args: vec![],
                 },
             }],
-            defaults: vec![],
+            // The source-level Ord contract is lt (+ derived lte/gt/gte):
+            // list the method spellings so name-based trait-method checks
+            // recognize them (see the Eq defaults note above).
+            defaults: vec![
+                TraitMethod { name: "lt".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::Bool },
+                TraitMethod { name: "lte".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::Bool },
+                TraitMethod { name: "gt".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::Bool },
+                TraitMethod { name: "gte".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::Bool },
+            ],
         },
     );
 
@@ -2406,7 +2420,13 @@ pub fn standard_env() -> TypeEnv {
                     ret: Type::TypeParam("Self".to_string()),
                 },
             ],
-            defaults: vec![],
+            // Method spellings of the operators (see the Eq defaults note).
+            defaults: vec![
+                TraitMethod { name: "add".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::TypeParam("Self".to_string()) },
+                TraitMethod { name: "sub".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::TypeParam("Self".to_string()) },
+                TraitMethod { name: "mul".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::TypeParam("Self".to_string()) },
+                TraitMethod { name: "div".to_string(), params: vec![("self".to_string(), Type::TypeParam("Self".to_string())), ("other".to_string(), Type::TypeParam("Self".to_string())),], ret: Type::TypeParam("Self".to_string()) },
+            ],
         },
     );
 
