@@ -1,0 +1,5 @@
+pub type Box[T] = { item: T }
+
+pub trait Pretty
+    text(self) -> String
+    loud(self) = self.text() ++ "!"

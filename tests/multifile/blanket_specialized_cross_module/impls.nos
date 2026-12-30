@@ -1,0 +1,9 @@
+use lib.{Box, Pretty}
+
+Box[T]: Pretty
+    text(self) = "generic"
+end
+
+Box[Int]: Pretty
+    text(self) = "int:" ++ show(self.item)
+end

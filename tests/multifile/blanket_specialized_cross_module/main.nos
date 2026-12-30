@@ -1,0 +1,13 @@
+# expect: ("generic", "generic!", "int:7", "int:7!")
+# A blanket impl and an instantiation-specific impl defined in another
+# module: the receiver's module-qualified type ("lib.Box") must still
+# rank the generic candidate above the Int-pinned one, both for the
+# direct method and inside the trait default's self.text().
+use lib.{Box, Pretty}
+use impls.*
+
+main() = {
+    a = Box("x")
+    b = Box(7)
+    println((a.text(), a.loud(), b.text(), b.loud()))
+}

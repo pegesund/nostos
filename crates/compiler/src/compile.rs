@@ -10381,7 +10381,7 @@ impl Compiler {
                             TypeFit::Same => EXACT,
                             TypeFit::Generic { depth } => ANYTHING + depth.min(EXACT - ANYTHING - 1),
                         };
-                    } else if cand_type.starts_with(arg_type) && cand_type[arg_type.len()..].starts_with('[') {
+                    } else if Self::parameterized_match_module_stripped(cand_type, arg_type) {
                         // Parameterized type match: arg_type="List", cand_type="List[Html]".
                         // A bare-base receiver covers every instantiation: a
                         // candidate with type-VARIABLE args (the generic impl,
@@ -10390,7 +10390,8 @@ impl Compiler {
                         // so inside a blanket impl's default method,
                         // self.text() binds the blanket text and not a
                         // sibling Box[Int] impl's.
-                        let inner = &cand_type[arg_type.len() + 1..cand_type.len().saturating_sub(1)];
+                        let base_end = cand_type.find('[').map(|i| i + 1).unwrap_or(cand_type.len());
+                        let inner = &cand_type[base_end..cand_type.len().saturating_sub(1)];
                         let args_are_vars = !inner.is_empty() && inner.split(',').all(|p| {
                             let p = p.trim();
                             p.len() == 1 && p.chars().next().is_some_and(|c| c.is_ascii_lowercase())
@@ -24985,6 +24986,21 @@ return Err(CompileError::UnresolvedTraitMethod {
     /// to the Int impl. Only fully concrete bindings are judged; a
     /// binding that still contains type variables is left to the next
     /// monomorphization level.
+    /// True when cand_type is a parameterization of arg_type's base, with
+    /// module prefixes stripped from both bases: a receiver typed "lib.Box"
+    /// must match candidates "Box[t]" and "Box[Int]" in the overload scorer's
+    /// parameterized branch, or both fall through to coarser branches and tie.
+    fn parameterized_match_module_stripped(cand_type: &str, arg_type: &str) -> bool {
+        let strip_base = |s: &str| {
+            let base_end = s.find('[').unwrap_or(s.len());
+            let short = s[..base_end].rsplit('.').next().unwrap_or(&s[..base_end]);
+            format!("{}{}", short, &s[base_end..])
+        };
+        let cs = strip_base(cand_type);
+        let as_ = strip_base(arg_type);
+        cs.starts_with(as_.as_str()) && cs[as_.len()..].starts_with('[')
+    }
+
     fn check_mono_type_param_bounds(
         &mut self,
         type_params: &[nostos_syntax::TypeParam],
