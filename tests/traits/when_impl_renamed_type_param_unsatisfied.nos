@@ -1,0 +1,29 @@
+# expect_error: Pack[Float] does not implement Desc
+# The impl head may name the type's param differently than the type
+# definition (Pack[E] vs type Pack[T]): the when-clause bound E: Desc must
+# still be enforced. It was silently dropped (the bound was matched against
+# the type definition's param names), so Pack(2.5).desc() compiled and
+# panicked at runtime inside the when-impl's body.
+type Pack[T] = { v: T }
+type Leaf = { n: Int }
+
+trait Desc
+    desc(self) -> String
+
+Leaf: Desc
+    desc(self) = "leaf" ++ show(self.n)
+end
+
+Int: Desc
+    desc(self) = "i" ++ show(self)
+end
+
+Pack[E]: Desc when E: Desc
+    desc(self) = "pack(" ++ self.v.desc() ++ ")"
+end
+
+Pack[Int]: Desc
+    desc(self) = "intpack:" ++ show(self.v)
+end
+
+main() = println(Pack(2.5).desc())

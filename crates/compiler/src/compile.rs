@@ -18025,6 +18025,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     // bound is reported at the call site instead
                                     // of as an unresolved method inside the impl.
                                     if let Some(fd) = self.fn_asts.get(&key) {
+                                        if std::env::var("NOSTOS_WHENDBG").is_ok() {
+                                            eprintln!("WHENDBG poly key={} tps={:?} args={:?}", key, fd.type_params.iter().map(|tp| (tp.name.node.clone(), tp.constraints.iter().map(|c| c.node.clone()).collect::<Vec<_>>())).collect::<Vec<_>>(), arg_types);
+                                        }
                                         if !fd.type_params.is_empty() {
                                             let tps = fd.type_params.clone();
                                             self.check_trait_bounds(&key, &tps, &arg_types, method.span)?;

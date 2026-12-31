@@ -1,0 +1,7 @@
+# expect_error: does not implement Desc
+# Cross-module version: the when-impl in impls.nos names the type's param E
+# while lib.nos declares Pack[T]; its bound E: Desc must reject Pack[Float].
+use lib.{Pack, Leaf, Desc}
+use impls.*
+
+main() = println(Pack(2.5).desc())

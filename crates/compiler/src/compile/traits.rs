@@ -265,12 +265,53 @@ impl Compiler {
             format!("/{}", vec!["_"; arity].join(","))
         };
 
+        // When two different impls of one trait share a UFCS key (a blanket
+        // when-impl and a specialized instantiation, in either declaration
+        // order), the bare-name signature must cover BOTH impls: use the
+        // blanket (all-var self) form and drop its when-bounds. The bounds
+        // belong to the one impl only — unconditional var_bounds here made
+        // Bx(Red).desc() fail the blanket's `S: Desc` even though the
+        // specialized `Bx[Color]` impl serves that receiver. Per-impl bound
+        // enforcement happens through env.impls' constraints (implements())
+        // and the compile-time bound checks, not through this signature.
+        let resolve_ufcs_entry = |existing: Option<&nostos_types::FunctionType>,
+                                  new: &nostos_types::FunctionType|
+         -> nostos_types::FunctionType {
+            let Some(existing) = existing else { return new.clone() };
+            if existing == new {
+                return new.clone();
+            }
+            let is_blanket = |ft: &nostos_types::FunctionType| {
+                matches!(
+                    ft.params.first(),
+                    Some(nostos_types::Type::Named { args, .. })
+                        if !args.is_empty()
+                            && args.iter().all(|a| matches!(a, nostos_types::Type::Var(_)))
+                )
+            };
+            if is_blanket(new) {
+                let mut g = new.clone();
+                g.var_bounds.clear();
+                g
+            } else if is_blanket(existing) {
+                let mut g = existing.clone();
+                g.var_bounds.clear();
+                g
+            } else {
+                existing.clone()
+            }
+        };
+
         // Register under bare (unqualified) type name
         let bare_ufcs_key = format!("{}.{}", bare_unqualified, method_name);
         let bare_ufcs_fn_name = format!("{}{}", bare_ufcs_key, ufcs_arity_suffix);
+        let bare_entry = resolve_ufcs_entry(
+            self.trait_method_ufcs_signatures.get(&bare_ufcs_fn_name),
+            &fn_type,
+        );
         self.trait_method_ufcs_signatures.insert(
             bare_ufcs_fn_name.clone(),
-            fn_type.clone(),
+            bare_entry,
         );
 
         // Register fn_asts entry under UFCS key for named argument resolution.
@@ -288,9 +329,13 @@ impl Compiler {
         if bare_qualified != bare_unqualified {
             let qualified_ufcs_key = format!("{}.{}", bare_qualified, method_name);
             let qualified_ufcs_fn_name = format!("{}{}", qualified_ufcs_key, ufcs_arity_suffix);
+            let qualified_entry = resolve_ufcs_entry(
+                self.trait_method_ufcs_signatures.get(&qualified_ufcs_fn_name),
+                &fn_type,
+            );
             self.trait_method_ufcs_signatures.insert(
                 qualified_ufcs_fn_name.clone(),
-                fn_type,
+                qualified_entry,
             );
 
             // Also register fn_asts under qualified key for cross-module named arg resolution.
@@ -681,6 +726,32 @@ impl Compiler {
             Vec::new()
         };
 
+        // The when-clause names refer to the impl's OWN declared arg names
+        // (`Pack[E]: Desc when E: Desc`), which need not equal the type
+        // definition's param names that impl_type_param_names carries ("t").
+        // Map each type-param POSITION to its when-clause constraints via the
+        // impl head's declared args, with a case-insensitive name match as
+        // fallback for impl heads that do not spell the args.
+        let impl_when_constraints_by_pos: Vec<Vec<nostos_syntax::ast::Ident>> = {
+            let declared_args: Vec<Option<String>> =
+                if let nostos_syntax::TypeExpr::Generic(_, args) = &impl_def.ty {
+                    args.iter().map(|a| match a {
+                        nostos_syntax::TypeExpr::Name(id) => Some(id.node.clone()),
+                        _ => None,
+                    }).collect()
+                } else {
+                    Vec::new()
+                };
+            impl_type_param_names.iter().enumerate().map(|(i, p)| {
+                let declared = declared_args.get(i).and_then(|o| o.as_deref());
+                impl_def.when_clause.iter()
+                    .find(|(n, _)| declared == Some(n.node.as_str())
+                        || n.node.eq_ignore_ascii_case(&p.node))
+                    .map(|(_, cs)| cs.clone())
+                    .unwrap_or_default()
+            }).collect()
+        };
+
         let unqualified_trait_name = impl_def.trait_name.node.clone();
         // Qualify trait name for lookup (trait defined in same module)
         let qualified_trait_name = self.qualify_name(&unqualified_trait_name);
@@ -1067,11 +1138,8 @@ impl Compiler {
             if !self.fn_asts.contains_key(&full_name) {
                 let mut fwd_def = method.clone();
                 if fwd_def.type_params.is_empty() && !impl_type_param_names.is_empty() {
-                    fwd_def.type_params = impl_type_param_names.iter().map(|p| {
-                        let constraints = impl_def.when_clause.iter()
-                            .find(|(n, _)| n.node.eq_ignore_ascii_case(&p.node))
-                            .map(|(_, cs)| cs.clone())
-                            .unwrap_or_default();
+                    fwd_def.type_params = impl_type_param_names.iter().enumerate().map(|(i, p)| {
+                        let constraints = impl_when_constraints_by_pos.get(i).cloned().unwrap_or_default();
                         nostos_syntax::ast::TypeParam {
                             name: nostos_syntax::Spanned::new(p.node.to_lowercase(), p.span),
                             constraints,
@@ -1197,14 +1265,10 @@ impl Compiler {
                 let mut when_var_bounds: Vec<(u32, String)> = Vec::new();
                 if !impl_def.when_clause.is_empty() {
                     if let Some(nostos_types::Type::Named { args, .. }) = hm_param_types.first() {
-                        for (pname, bounds) in &impl_def.when_clause {
-                            if let Some(idx) = impl_type_param_names.iter()
-                                .position(|p| p.node.eq_ignore_ascii_case(&pname.node))
-                            {
-                                if let Some(nostos_types::Type::Var(id)) = args.get(idx) {
-                                    for b in bounds {
-                                        when_var_bounds.push((*id, b.node.clone()));
-                                    }
+                        for (idx, bounds) in impl_when_constraints_by_pos.iter().enumerate() {
+                            if let Some(nostos_types::Type::Var(id)) = args.get(idx) {
+                                for b in bounds {
+                                    when_var_bounds.push((*id, b.node.clone()));
                                 }
                             }
                         }
@@ -1336,11 +1400,8 @@ impl Compiler {
             // compile_fn_def defers unresolved trait methods on bound params
             // to monomorphization instead of erroring, and HM sees the bounds.
             if modified_def.type_params.is_empty() && !impl_type_param_names.is_empty() {
-                modified_def.type_params = impl_type_param_names.iter().map(|p| {
-                    let constraints = impl_def.when_clause.iter()
-                        .find(|(n, _)| n.node.eq_ignore_ascii_case(&p.node))
-                        .map(|(_, cs)| cs.clone())
-                        .unwrap_or_default();
+                modified_def.type_params = impl_type_param_names.iter().enumerate().map(|(i, p)| {
+                    let constraints = impl_when_constraints_by_pos.get(i).cloned().unwrap_or_default();
                     // The injected self annotation writes the params in
                     // lowercase (Duo[a, b]); the type params must match it
                     // for call-site bound checks to map args to params.
@@ -1934,9 +1995,33 @@ impl Compiler {
                 type_name: qualified_type_name.clone(),
                 trait_name: trait_name.clone(),
                 method_names,
-                constraints: source_impl.when_clause.iter()
-                    .map(|(n, cs)| (n.node.clone(), cs.iter().map(|c| c.node.clone()).collect()))
-                    .collect(),
+                constraints: {
+                    // Normalize when-clause names to the TYPE DEFINITION's
+                    // param names: consumers (env.implements) match them
+                    // against the type's own params, while the impl head may
+                    // name its args differently (Pack[E]: Desc when E: Desc).
+                    let declared_args: Vec<Option<String>> =
+                        if let nostos_syntax::TypeExpr::Generic(_, args) = &source_impl.ty {
+                            args.iter().map(|a| match a {
+                                nostos_syntax::TypeExpr::Name(id) => Some(id.node.clone()),
+                                _ => None,
+                            }).collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let type_params: Vec<String> = self.visible_type(&qualified_type_name)
+                        .map(|t| t.type_param_names.clone())
+                        .unwrap_or_default();
+                    source_impl.when_clause.iter()
+                        .map(|(n, cs)| {
+                            let name = declared_args.iter()
+                                .position(|d| d.as_deref() == Some(n.node.as_str()))
+                                .and_then(|i| type_params.get(i).cloned())
+                                .unwrap_or_else(|| n.node.clone());
+                            (name, cs.iter().map(|c| c.node.clone()).collect())
+                        })
+                        .collect()
+                },
             };
             self.trait_impls.insert(key, impl_info);
         }

@@ -1,0 +1,27 @@
+# expect: ("pack(leaf4)", "intpack:9")
+# A conditional blanket impl (when-clause, renamed type param) and a
+# specialized impl coexist: satisfied when-bound dispatches the blanket,
+# the pinned instantiation dispatches the specialized override.
+type Pack[T] = { v: T }
+type Leaf = { n: Int }
+
+trait Desc
+    desc(self) -> String
+
+Leaf: Desc
+    desc(self) = "leaf" ++ show(self.n)
+end
+
+Int: Desc
+    desc(self) = "i" ++ show(self)
+end
+
+Pack[E]: Desc when E: Desc
+    desc(self) = "pack(" ++ self.v.desc() ++ ")"
+end
+
+Pack[Int]: Desc
+    desc(self) = "intpack:" ++ show(self.v)
+end
+
+main() = println((Pack(Leaf(4)).desc(), Pack(9).desc()))

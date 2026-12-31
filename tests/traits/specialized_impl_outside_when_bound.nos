@@ -1,0 +1,25 @@
+# expect: ("bx int", "colour")
+# A specialized impl may cover an instantiation that VIOLATES the blanket
+# when-impl's bound (Color has no Desc impl): the specialized impl serves
+# Bx[Color] and the blanket's `S: Desc` bound must not be enforced on it.
+# Declaration order must not matter (the UFCS signature map was last-write-
+# wins, so blanket-last leaked its bound onto every instantiation).
+type Color = Red | Blue
+type Bx[T] = Bx(T)
+
+trait Desc
+    desc(self) -> String
+
+Int: Desc
+    desc(self) = "int"
+end
+
+Bx[S]: Desc when S: Desc
+    desc(self) = match self { Bx(x) -> "bx " ++ x.desc() }
+end
+
+Bx[Color]: Desc
+    desc(self) = "colour"
+end
+
+main() = println((Bx(1).desc(), Bx(Red).desc()))

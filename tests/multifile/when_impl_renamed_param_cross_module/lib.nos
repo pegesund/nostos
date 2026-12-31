@@ -1,0 +1,5 @@
+pub type Pack[T] = { v: T }
+pub type Leaf = { n: Int }
+
+pub trait Desc
+    desc(self) -> String

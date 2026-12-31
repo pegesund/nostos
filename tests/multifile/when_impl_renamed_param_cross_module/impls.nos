@@ -1,0 +1,17 @@
+use lib.{Pack, Leaf, Desc}
+
+Leaf: Desc
+    desc(self) = "leaf" ++ show(self.n)
+end
+
+Int: Desc
+    desc(self) = "i" ++ show(self)
+end
+
+Pack[E]: Desc when E: Desc
+    desc(self) = "pack(" ++ self.v.desc() ++ ")"
+end
+
+Pack[Int]: Desc
+    desc(self) = "intpack:" ++ show(self.v)
+end
