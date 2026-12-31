@@ -1,0 +1,25 @@
+# expect: ok
+# A trait DEFAULT materialized into a blanket when-impl forced a degraded
+# (bare-base) mono of the blanket's methods; a bound-justified call inside
+# (self.v.tag() under E: Tag) was upgraded to TraitHasNoImpls when the bound
+# trait had ZERO impls, failing the whole program even though the blanket is
+# never instantiated. TraitHasNoImpls from a mono attempt is now deferrable:
+# the call site falls back to runtime dispatch, like when impls exist.
+type Wrap[T] = { v: T }
+
+trait Desc
+    desc(self) -> String
+    bang(self) = self.desc() ++ "!"
+
+trait Tag
+    tag(self) -> String
+
+Int: Desc
+    desc(self) = "i" ++ show(self)
+end
+
+Wrap[E]: Desc when E: Desc + Tag
+    desc(self) = "w(" ++ self.v.desc() ++ self.v.tag() ++ ")"
+end
+
+main() = println("ok")

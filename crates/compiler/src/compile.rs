@@ -7328,6 +7328,14 @@ impl Compiler {
                 | CompileError::TraitBoundNotSatisfied { .. }
                 | CompileError::UnknownFunction { .. }
                 | CompileError::UnknownVariable { .. }
+                // A bound-justified method call on a still-unbound type param
+                // inside a degraded (bare-base) mono attempt: with zero impls
+                // of the trait registered the call can never dispatch TODAY,
+                // but the when-bound makes the body unreachable for any value
+                // that violates it, and a warm recompile may add impls. The
+                // call site falls back to runtime dispatch, exactly like the
+                // UnresolvedTraitMethod it is upgraded from when impls exist.
+                | CompileError::TraitHasNoImpls { .. }
         )
     }
 
@@ -18041,6 +18049,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                                     match self.compile_monomorphized_variant(&key, &mono_args, &param_names_mono) {
                                         Ok(mangled) => mangled,
                                         Err(e) => {
+                                            if std::env::var("NOSTOS_TBDBG").is_ok() {
+                                                eprintln!("TBDBG mono-fail key={} err={} curfn={:?} tps={:?} can_defer={}", key, e, self.current_function_name, self.current_fn_type_params.iter().map(|tp| tp.name.node.clone()).collect::<Vec<_>>(), self.enclosing_can_defer_trait_method());
+                                            }
                                             // Propagate (defer) only when the
                                             // ENCLOSING function can itself be
                                             // monomorphized later; a concrete
@@ -29524,6 +29535,12 @@ scope_depth: self.block_depth,
         if no_impl_fallback && !self.trait_impls.keys().any(|(_, tr)| {
             tr == *trait_name || tr.rsplit('.').next() == Some(short_tr)
         }) {
+            if std::env::var("NOSTOS_TBDBG").is_ok() {
+                eprintln!("TBDBG TraitHasNoImpls method={} trait={} curfn={:?} bindings={:?} tps={:?}",
+                    method, short_tr, self.current_function_name,
+                    self.current_type_bindings.iter().map(|(k, v)| (k.clone(), v.display())).collect::<Vec<_>>(),
+                    self.current_fn_type_params.iter().map(|tp| tp.name.node.clone()).collect::<Vec<_>>());
+            }
             return Some(CompileError::TraitHasNoImpls {
                 trait_name: short_tr.to_string(),
                 method: method.to_string(),

@@ -1,0 +1,9 @@
+use lib.{Wrap, Desc, Tag}
+
+Int: Desc
+    desc(self) = "i" ++ show(self)
+end
+
+Wrap[E]: Desc when E: Desc + Tag
+    desc(self) = "w(" ++ self.v.desc() ++ self.v.tag() ++ ")"
+end

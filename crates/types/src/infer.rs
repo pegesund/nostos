@@ -3604,6 +3604,9 @@ impl<'a> InferCtx<'a> {
                 }
                 Constraint::HasTrait(ty, trait_name, span) => {
                     let resolved = self.env.apply_subst(&ty);
+                    if std::env::var("NOSTOS_HTDBG").is_ok() {
+                        eprintln!("HTDBG solve HasTrait ty={} trait={}", resolved.display(), trait_name);
+                    }
                     // The error type satisfies every requirement.
                     if matches!(&resolved, Type::Var(id) if self.error_vars.contains(id)) {
                         continue;
