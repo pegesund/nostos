@@ -1,0 +1,8 @@
+# expect: ("w(wi:2)", "w(wi:2)!", "wi:4!")
+# Cross-module: the blanket when-impl's materialized default must
+# monomorphize per instantiation, so the inner Wrap[Int] dispatches to the
+# specialized impl both through desc() and through the default bang().
+use lib.{Wrap, Desc}
+use impls.*
+
+main() = println((Wrap(Wrap(2)).desc(), Wrap(Wrap(2)).bang(), Wrap(4).bang()))

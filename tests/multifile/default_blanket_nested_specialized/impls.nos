@@ -1,0 +1,13 @@
+use lib.{Wrap, Desc}
+
+Int: Desc
+    desc(self) = "i" ++ show(self)
+end
+
+Wrap[E]: Desc when E: Desc
+    desc(self) = "w(" ++ self.v.desc() ++ ")"
+end
+
+Wrap[Int]: Desc
+    desc(self) = "wi:" ++ show(self.v)
+end

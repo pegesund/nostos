@@ -1,0 +1,26 @@
+# expect: ("w(wi:2)", "w(wi:2)!")
+# A blanket when-impl's MATERIALIZED DEFAULT (bang) compiled once against the
+# bare base type, so trait calls in its body degraded to runtime base-name
+# dispatch: Wrap(Wrap(2)).bang() ran the blanket desc for the inner Wrap[Int]
+# despite the specialized impl, while the direct desc() call was right. The
+# default's dispatch AST now carries the impl's type params, so calls with a
+# concrete receiver monomorphize it per instantiation like any other method.
+type Wrap[T] = { v: T }
+
+trait Desc
+    desc(self) -> String
+    bang(self) = self.desc() ++ "!"
+
+Int: Desc
+    desc(self) = "i" ++ show(self)
+end
+
+Wrap[E]: Desc when E: Desc
+    desc(self) = "w(" ++ self.v.desc() ++ ")"
+end
+
+Wrap[Int]: Desc
+    desc(self) = "wi:" ++ show(self.v)
+end
+
+main() = println((Wrap(Wrap(2)).desc(), Wrap(Wrap(2)).bang()))

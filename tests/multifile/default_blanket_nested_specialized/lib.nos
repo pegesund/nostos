@@ -1,0 +1,5 @@
+pub type Wrap[T] = { v: T }
+
+pub trait Desc
+    desc(self) -> String
+    bang(self) = self.desc() ++ "!"

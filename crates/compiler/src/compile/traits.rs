@@ -1935,6 +1935,38 @@ impl Compiler {
                         }
                         compile_result?;
 
+                        // A GENERIC impl's materialized default compiles once
+                        // against the bare base type, so its body's trait
+                        // calls degrade to runtime base-name dispatch, which
+                        // cannot see instantiation-specific impls (a blanket
+                        // bang() on Wrap[Wrap[Int]] ran the blanket desc for
+                        // the inner Wrap[Int] despite a specialized impl).
+                        // Store a mono-capable AST — self annotated with the
+                        // generic self type, the impl's type params (with
+                        // when-bounds) stamped — under the dispatch key, so a
+                        // call with a concrete receiver monomorphizes the
+                        // default per instantiation like any sibling method.
+                        // The compiled generic form and its HM signature stay
+                        // exactly as before, as fallback for dynamic callers.
+                        if !impl_type_param_names.is_empty() {
+                            let mut mono_ast = synthetic_def.clone();
+                            mono_ast.type_params = impl_type_param_names.iter().enumerate().map(|(i, p)| {
+                                let constraints = impl_when_constraints_by_pos.get(i).cloned().unwrap_or_default();
+                                nostos_syntax::ast::TypeParam {
+                                    name: nostos_syntax::Spanned::new(p.node.to_lowercase(), p.span),
+                                    constraints,
+                                }
+                            }).collect();
+                            if let Some(first) = mono_ast.clauses[0].params.first_mut() {
+                                if first.ty.is_none()
+                                    && self.pattern_binding_name(&first.pattern).as_deref() == Some("self")
+                                {
+                                    first.ty = self.parse_return_type_expr(&self_type_name);
+                                }
+                            }
+                            self.fn_asts.insert(full_name.clone(), mono_ast);
+                        }
+
                         self.param_types = saved_param_types;
 
                         // Register {Type}.{Method} alias for default methods too
