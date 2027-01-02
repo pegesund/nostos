@@ -1,0 +1,16 @@
+# expect_error: does not implement Concat
+# An override of an unannotated-return trait method has a concrete
+# HM-solved return type (Int here). A call site using the result as a
+# String must be a compile error, not a runtime Concat panic: the UFCS
+# signature's fresh-Var return is tightened to the solved type once the
+# impl body is compiled.
+trait R
+  r(self) -> String
+  d(self) = self.r()
+end
+type X = { a: Int }
+X: R
+  r(self) = show(self.a)
+  d(self) = self.a
+end
+main() = X(1).d() ++ "!"

@@ -1,0 +1,16 @@
+# expect_error: does not implement Concat
+# Same as override_unannotated_return_wrong_use, but the bad use of the
+# Int-returning override is inside a materialized DEFAULT method body
+# (use2 concatenates self.d() with a String). This compiled and
+# panicked at runtime before the solved-return refinement.
+trait R
+  r(self) -> String
+  d(self) = self.r()
+  use2(self) = self.d() ++ "!"
+end
+type X = { a: Int }
+X: R
+  r(self) = show(self.a)
+  d(self) = self.a
+end
+main() = X(1).use2()

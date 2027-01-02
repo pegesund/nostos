@@ -1627,6 +1627,41 @@ impl Compiler {
                 }
             }
 
+            // Refine the registered UFCS return type with the HM-solved one.
+            // An unannotated trait-method return is registered (above) as a
+            // fresh Var, which left calls on a concrete receiver completely
+            // unconstrained: an override returning Int used as a String
+            // (x.d() ++ "!") compiled and panicked at runtime. Once the impl
+            // body is compiled, HM knows the real return type; for a
+            // non-generic impl, tighten the Var to the solved concrete type.
+            if generic_self_type.is_none() && !impl_specifies_type_args {
+                let prefix_q = format!("{}/", qualified_method_name);
+                let prefix_c = format!("{}/", compile_fn_def_name);
+                let solved_ret = self.inferred_fn_types.iter()
+                    .find(|(k, _)| k.starts_with(&prefix_q) || k.starts_with(&prefix_c))
+                    .map(|(_, (_, ft))| (*ft.ret).clone())
+                    .filter(|r| !r.has_any_type_var());
+                if let Some(solved) = solved_ret {
+                    let bare_qualified = base_qualified_type_for_body;
+                    let arity = method.clauses.first().map(|c| c.params.len()).unwrap_or(0);
+                    let suffix = if arity == 0 {
+                        "/".to_string()
+                    } else {
+                        format!("/{}", vec!["_"; arity].join(","))
+                    };
+                    for key in [
+                        format!("{}.{}{}", bare_unqualified_type_name, method_name, suffix),
+                        format!("{}.{}{}", bare_qualified, method_name, suffix),
+                    ] {
+                        if let Some(ft) = self.trait_method_ufcs_signatures.get_mut(&key) {
+                            if matches!(ft.ret.as_ref(), nostos_types::Type::Var(_)) {
+                                ft.ret = Box::new(solved.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
             // Reduced-arity wrappers for runtime trait dispatch. Dynamic
             // dispatch (CallByName "fmt" resolved as "fmt/A" from runtime arg
             // types) matches impls by exact arity, so an impl method with
