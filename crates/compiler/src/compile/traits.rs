@@ -1224,7 +1224,7 @@ impl Compiler {
                 let hm_ret_type = if let Some(trait_info) = self.trait_defs.get(&trait_name) {
                     if let Some(trait_method) = trait_info.methods.iter().find(|m| m.name == method_name) {
                         let ret_type = &trait_method.return_type;
-                        if ret_type != "()" && !ret_type.is_empty()
+                        if ret_type != "()" && ret_type != "_" && !ret_type.is_empty()
                             && !ret_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
                             && !ret_type.contains("->")
                         {
@@ -2137,7 +2137,11 @@ impl Compiler {
                             else if mentions_method_tp(&s) { "_".to_string() }
                             else { s }
                         })
-                        .unwrap_or_else(|| "()".to_string()),
+                        // An UNANNOTATED return is unknown ("_"), not unit:
+                        // recording it as "()" fed a Unit return type into HM
+                        // signatures, so a correct override of such a method
+                        // failed with "expected String, found ()".
+                        .unwrap_or_else(|| "_".to_string()),
                     param_types,
                     required_params: {
                         let req = m.params.iter().filter(|p| p.default.is_none()).count();
@@ -2150,7 +2154,7 @@ impl Compiler {
         for m in raw {
             if let Some(prev) = merged.iter_mut().find(|p| p.name == m.name && p.param_count == m.param_count) {
                 prev.has_default = prev.has_default || m.has_default;
-                if prev.return_type == "()" && m.return_type != "()" {
+                if prev.return_type == "_" && m.return_type != "_" {
                     prev.return_type = m.return_type;
                 }
                 let prev_untyped = prev.param_types.iter().all(|(_, t)| t == "_" || t == "Self");

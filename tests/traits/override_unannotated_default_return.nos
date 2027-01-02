@@ -1,0 +1,26 @@
+# expect: ("[a]$", "{b}$")
+# Overriding a default method whose trait declaration has NO return
+# annotation must not constrain the override to unit: the unannotated
+# return is unknown, not (). (Recording it as "()" made this correct
+# override fail with "expected String, found ()".)
+trait Fmt
+  raw(self) -> String
+  deco2(self) = frame(self)
+  final(self) = self.deco2() ++ "$"
+end
+
+frame[T: Fmt](x: T) -> String = "[" ++ x.raw() ++ "]"
+
+type A = { s: String }
+type B = { s: String }
+
+A: Fmt
+  raw(self) = self.s
+end
+
+B: Fmt
+  raw(self) = self.s
+  deco2(self) = "{" ++ self.raw() ++ "}"
+end
+
+main() = println((A("a").final(), B("b").final()))
