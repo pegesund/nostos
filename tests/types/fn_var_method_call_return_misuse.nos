@@ -1,0 +1,12 @@
+# expect_error: does not implement Concat
+# A method call that dispatches to a local variable holding a function must
+# bind the call to the function's solved types: its Int return cannot be
+# concatenated. (Post-solve unify_at queues dead constraints; the deferred
+# paths must unify immediately.)
+double(x: Int) -> Int = x * 2
+
+main() = {
+  f = double
+  y = 5.f()
+  y ++ "!"
+}

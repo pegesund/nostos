@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# Arguments of a variable-function method call are type-checked too.
+addMul(x: Int, y: Int) -> Int = x * y + x
+
+main() = {
+  h = addMul
+  3.h("no")
+}

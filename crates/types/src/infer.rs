@@ -6538,15 +6538,18 @@ impl<'a> InferCtx<'a> {
                             // is what the call means (same rule as the
                             // UndefinedMethod sites).
                             if let Some(var_ft) = self.in_scope_fn_for_method_call(call.method_span, provided) {
+                                // Post-solve, unify_at only queues dead constraints
+                                // (the solve loop has finished): unify immediately
+                                // so the variable-function's param and return
+                                // types actually bind at this call.
+                                self.mark_error_span(call.span);
                                 for (param_ty, arg_ty) in var_ft.params.iter().zip(call.arg_types.iter()) {
-                                    match call.span {
-                                        Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
-                                        None => self.unify(param_ty.clone(), arg_ty.clone()),
+                                    if let Err(e) = self.unify_types(arg_ty, param_ty) {
+                                        break 'call Err(e);
                                     }
                                 }
-                                match call.span {
-                                    Some(sp) => self.unify_at(call.ret_ty.clone(), *var_ft.ret, sp),
-                                    None => self.unify(call.ret_ty.clone(), *var_ft.ret),
+                                if let Err(e) = self.unify_types(&call.ret_ty, &var_ft.ret) {
+                                    break 'call Err(e);
                                 }
                                 made_progress = true;
                                 break 'call Ok(());
@@ -7332,15 +7335,16 @@ impl<'a> InferCtx<'a> {
                         // A variable in scope at the call holding a function
                         // that accepts the call is what the call means.
                         if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                            // Immediate unification: post-solve unify_at is a no-op
+                            // (dead queued constraints).
+                            self.mark_error_span(call.span);
                             for (param_ty, arg_ty) in ft.params.iter().zip(call.arg_types.iter()) {
-                                match call.span {
-                                    Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
-                                    None => self.unify(param_ty.clone(), arg_ty.clone()),
+                                if let Err(e) = self.unify_types(arg_ty, param_ty) {
+                                    break 'call Err(e);
                                 }
                             }
-                            match call.span {
-                                Some(sp) => self.unify_at(call.ret_ty.clone(), *ft.ret, sp),
-                                None => self.unify(call.ret_ty.clone(), *ft.ret),
+                            if let Err(e) = self.unify_types(&call.ret_ty, &ft.ret) {
+                                break 'call Err(e);
                             }
                             made_progress = true;
                             break 'call Ok(());
@@ -7527,6 +7531,37 @@ impl<'a> InferCtx<'a> {
                         }
                     }
 
+                    // A method name nothing above claimed, where a variable in
+                    // scope at the call holds a function that accepts it, IS a
+                    // call of that variable (that is how codegen dispatches it):
+                    // unify the call with the variable's function type, or its
+                    // argument and return types stay free vars and a misuse
+                    // (f = double; 5.f() ++ "!") slips to a runtime panic.
+                    // Trait methods keep their own dispatch and stay exempt.
+                    {
+                        let is_trait_method = self.env.traits.values().any(|td| {
+                            td.required.iter().chain(td.defaults.iter())
+                                .any(|m| m.name == call.method_name)
+                        });
+                        if !is_trait_method
+                            && self.record_function_field(&resolved_receiver, &call.method_name).is_none()
+                        {
+                            if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                                self.mark_error_span(call.span);
+                                for (param_ty, arg_ty) in ft.params.iter().zip(call.arg_types.iter()) {
+                                    if let Err(e) = self.unify_types(arg_ty, param_ty) {
+                                        break 'call Err(e);
+                                    }
+                                }
+                                if let Err(e) = self.unify_types(&call.ret_ty, &ft.ret) {
+                                    break 'call Err(e);
+                                }
+                                made_progress = true;
+                                break 'call Ok(());
+                            }
+                        }
+                    }
+
                     // For other methods, don't report - might be trait implementations
                 }
             } else {
@@ -7688,15 +7723,16 @@ impl<'a> InferCtx<'a> {
                     // has no List methods, but the name may be a variable in
                     // scope holding a function that accepts the call.
                     if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                        // Immediate unification: post-solve unify_at is a no-op
+                        // (dead queued constraints).
+                        self.mark_error_span(call.span);
                         for (param_ty, arg_ty) in ft.params.iter().zip(call.arg_types.iter()) {
-                            match call.span {
-                                Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
-                                None => self.unify(param_ty.clone(), arg_ty.clone()),
+                            if let Err(e) = self.unify_types(arg_ty, param_ty) {
+                                break 'call Err(e);
                             }
                         }
-                        match call.span {
-                            Some(sp) => self.unify_at(call.ret_ty.clone(), *ft.ret, sp),
-                            None => self.unify(call.ret_ty.clone(), *ft.ret),
+                        if let Err(e) = self.unify_types(&call.ret_ty, &ft.ret) {
+                            break 'call Err(e);
                         }
                         made_progress = true;
                         break 'call Ok(());

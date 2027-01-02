@@ -1,0 +1,11 @@
+# expect: (10, 8, 15)
+# Method-style calls of local variables holding functions still work.
+double(x: Int) -> Int = x * 2
+addMul(x: Int, y: Int) -> Int = x * y + x
+
+main() = {
+  f = double
+  g = (x: Int) => x + 1
+  h = addMul
+  (5.f(), 7.g(), 3.h(4))
+}
