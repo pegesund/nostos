@@ -1,0 +1,25 @@
+# expect: (w(i3)!, w(w(i2))!)
+# A trait default delegating to a bounded generic FREE function that itself
+# constructs a generic value and dispatches through a blanket when-impl. The
+# callee's generic form is a deferred stub (empty bytecode); polymorphic_fns
+# is only populated when the stub's own compile fails, so an impl method
+# compiled BEFORE the callee emitted a direct call to the stub and panicked
+# at runtime instead of monomorphizing.
+type Wrap[T] = { v: T }
+
+trait Desc
+  desc(self) -> String
+  loud(self) = describe(self)
+end
+
+describe[T: Desc](x: T) -> String = Wrap(x).desc() ++ "!"
+
+Int: Desc
+  desc(self) = "i" ++ self.show()
+end
+
+Wrap[E]: Desc when E: Desc
+  desc(self) = "w(" ++ self.v.desc() ++ ")"
+end
+
+main() = println((3.loud(), Wrap(2).loud()))

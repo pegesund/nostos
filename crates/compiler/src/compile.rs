@@ -17310,6 +17310,9 @@ return Err(CompileError::UnresolvedTraitMethod {
                         }
 
                         // Check if this is a polymorphic function that needs monomorphization
+                        if std::env::var("NOSTOS_CALLDBG").is_ok() {
+                            eprintln!("CALLDBG bare call_name={} poly={} curfn={:?} args={:?}", call_name, self.polymorphic_fns.contains(&call_name), self.current_function_name, resolved_arg_exprs.iter().map(|a| self.expr_type_info(a).display_name()).collect::<Vec<_>>());
+                        }
                         let final_call_name = if self.polymorphic_fns.contains(&call_name) {
                             let mod_arg_types: Vec<Option<String>> = resolved_arg_exprs.iter()
                                 .map(|a| self.expr_type_info(a).display_name())
@@ -22557,8 +22560,24 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
 
             // Check if this is a polymorphic function that needs monomorphization
-            // polymorphic_fns stores names like "hashable/_" or "module.func/_,_"
-            let is_polymorphic = self.polymorphic_fns.contains(&call_name);
+            // polymorphic_fns stores names like "hashable/_" or "module.func/_,_".
+            // It is populated lazily when the generic form's own compile
+            // defers, so a FORWARD reference (an impl method calling a bounded
+            // generic function that compiles later) saw poly=false and
+            // emitted a direct call to the empty stub (runtime panic). Like
+            // the UFCS method path, also consult the callee's AST: a callee
+            // with type params whose compiled form is (still) empty bytecode
+            // can only be called through monomorphization.
+            let is_polymorphic = self.polymorphic_fns.contains(&call_name)
+                || (self.fn_asts.get(&call_name).is_some_and(|fd| !fd.type_params.is_empty())
+                    && self.functions.get(&call_name).is_some_and(|f| f.code.code.is_empty()));
+            if std::env::var("NOSTOS_CALLDBG").is_ok() {
+                let base_dbg = call_name.split('/').next().unwrap_or(&call_name);
+                let keys: Vec<&String> = self.fn_asts.keys().filter(|k| k.contains(base_dbg.rsplit('.').next().unwrap_or(base_dbg))).collect();
+                eprintln!("CALLDBG call_name={} poly={} curfn={:?} args={:?} ast={:?} empty={:?} astkeys={:?}", call_name, is_polymorphic, self.current_function_name, arg_types,
+                    self.fn_asts.get(&call_name).map(|fd| fd.type_params.len()),
+                    self.functions.get(&call_name).map(|f| f.code.code.is_empty()), keys);
+            }
 
             // Convert Option<String> types to concrete types, checking if all are known
             let concrete_arg_types: Vec<String> = arg_types.iter()
@@ -24669,17 +24688,14 @@ return Err(CompileError::UnresolvedTraitMethod {
         // IMPORTANT: use the module prefix to strip (not rsplitn('.')) because the type suffix
         // may contain dots (e.g., "stdlib.db.toRecord$types.PgRow" — the last dot is in the type!)
         let name_without_sig = mangled_name.split('/').next().unwrap_or(&mangled_name);
-        let local_name = if !original_module_path.is_empty() {
-            let module_prefix = format!("{}.", original_module_path.join("."));
-            name_without_sig.strip_prefix(&module_prefix)
-                .unwrap_or(name_without_sig)
-                .to_string()
-        } else if name_without_sig.contains('.') {
-            name_without_sig.rsplitn(2, '.').next().unwrap_or(name_without_sig).to_string()
-        } else {
-            name_without_sig.to_string()
-        };
-        specialized_def.name = Spanned::new(local_name, fn_def.name.span);
+        // The def carries the FULL mangled base and compile_fn_def is told it
+        // is already qualified: registration must not depend on module_path,
+        // which is set to the function's recorded module for NAME RESOLUTION.
+        // (A trait method's key, "lib.Wrap.lib.Desc.desc", is no
+        // module.function spelling — re-deriving the name from a module path
+        // stripped from it registered the variant under a key no caller ever
+        // asks for, leaving the placeholder's empty bytecode to panic.)
+        specialized_def.name = Spanned::new(name_without_sig.to_string(), fn_def.name.span);
         let type_param_names: Vec<String> = fn_def.type_params.iter().map(|p| p.name.node.clone()).collect();
         self.add_type_param_letters(&mut specialized_def.outer_type_params, &type_param_names);
         specialized_def.type_params.clear(); // No longer polymorphic
@@ -24733,8 +24749,18 @@ return Err(CompileError::UnresolvedTraitMethod {
         // When monomorphizing, we need the function's OWN module imports (not the caller's)
         // so that cross-module imported functions (e.g., `use Transform.*`) are accessible.
         // Use extend (not replace) to keep caller's context available too.
+        // The RESOLUTION module comes from the function's recorded module when
+        // one exists: a trait method's key ("lib.Wrap.lib.Desc.loud") is no
+        // module.function spelling, and the name-derived path put its body in
+        // a module that does not exist, so a sibling call written in the
+        // trait's module ("describe") failed as an unknown variable. The
+        // name-derived path still serves the mangled-name computation above.
+        let resolution_module_path: Vec<String> = self.functions.get(base_name)
+            .and_then(|f| f.module.clone())
+            .map(|m| m.split('.').map(|s| s.to_string()).collect())
+            .unwrap_or_else(|| original_module_path.clone());
         let saved_param_types = std::mem::take(&mut self.param_types);
-        let saved_module_path = std::mem::replace(&mut self.module_path, original_module_path.clone());
+        let saved_module_path = std::mem::replace(&mut self.module_path, resolution_module_path);
         // Inference finds operators in the source text, which is the generic
         // function's own file, not the caller's.
         let own_source = self.fn_sources.get(base_name).map(|(_, source)| source.clone());
@@ -24890,7 +24916,9 @@ return Err(CompileError::UnresolvedTraitMethod {
         if arg_type_names.iter().any(|t| t == "_") {
             self.force_runtime_trait_dispatch = true;
         }
+        self.fn_name_already_qualified = true;
         let compile_result = self.compile_fn_def(&specialized_def);
+        self.fn_name_already_qualified = false;
         self.force_runtime_trait_dispatch = saved_force_unknown;
         if let Err(e) = compile_result {
             // Remove the placeholder to avoid runtime crash on empty code
@@ -25142,17 +25170,14 @@ return Err(CompileError::UnresolvedTraitMethod {
         // dot is in the type param, not the module separator!)
         let mut specialized_def = fn_def.clone();
         let name_without_sig = mangled_name.split('/').next().unwrap_or(&mangled_name);
-        let local_name = if !original_module_path.is_empty() {
-            let module_prefix = format!("{}.", original_module_path.join("."));
-            name_without_sig.strip_prefix(&module_prefix)
-                .unwrap_or(name_without_sig)
-                .to_string()
-        } else if name_without_sig.contains('.') {
-            name_without_sig.rsplitn(2, '.').next().unwrap_or(name_without_sig).to_string()
-        } else {
-            name_without_sig.to_string()
-        };
-        specialized_def.name = Spanned::new(local_name, fn_def.name.span);
+        // The def carries the FULL mangled base and compile_fn_def is told it
+        // is already qualified: registration must not depend on module_path,
+        // which is set to the function's recorded module for NAME RESOLUTION.
+        // (A trait method's key, "lib.Wrap.lib.Desc.desc", is no
+        // module.function spelling — re-deriving the name from a module path
+        // stripped from it registered the variant under a key no caller ever
+        // asks for, leaving the placeholder's empty bytecode to panic.)
+        specialized_def.name = Spanned::new(name_without_sig.to_string(), fn_def.name.span);
         let type_param_names: Vec<String> = fn_def.type_params.iter().map(|p| p.name.node.clone()).collect();
         self.add_type_param_letters(&mut specialized_def.outer_type_params, &type_param_names);
         specialized_def.type_params.clear(); // No longer polymorphic
@@ -25188,9 +25213,15 @@ return Err(CompileError::UnresolvedTraitMethod {
             }
         }
 
-        // Save current context and merge the original module's imports
+        // Save current context and merge the original module's imports.
+        // Resolution module: the function's recorded module when one exists
+        // (see compile_monomorphized_variant).
+        let resolution_module_path_wta: Vec<String> = self.functions.get(base_name)
+            .and_then(|f| f.module.clone())
+            .map(|m| m.split('.').map(|s| s.to_string()).collect())
+            .unwrap_or_else(|| original_module_path.clone());
         let saved_param_types = std::mem::take(&mut self.param_types);
-        let saved_module_path = std::mem::replace(&mut self.module_path, original_module_path.clone());
+        let saved_module_path = std::mem::replace(&mut self.module_path, resolution_module_path_wta);
         // Inference finds operators in the source text, which is the generic
         // function's own file, not the caller's.
         let own_source = self.fn_sources.get(base_name).map(|(_, source)| source.clone());
@@ -25252,8 +25283,11 @@ return Err(CompileError::UnresolvedTraitMethod {
             self.function_list.push(mangled_name.clone());
         }
 
-        // Compile the specialized function
-        if let Err(e) = self.compile_fn_def(&specialized_def) {
+        // Compile the specialized function (its name is the full mangled base)
+        self.fn_name_already_qualified = true;
+        let compile_result_wta = self.compile_fn_def(&specialized_def);
+        self.fn_name_already_qualified = false;
+        if let Err(e) = compile_result_wta {
             // Removing the list ENTRY would shift every index assigned after
             // this one (helpers and monos compiled nested inside this body),
             // silently corrupting their already-emitted CallDirect sites.

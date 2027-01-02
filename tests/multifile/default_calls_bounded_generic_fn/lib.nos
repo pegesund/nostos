@@ -1,0 +1,8 @@
+pub type Wrap[T] = { v: T }
+
+pub trait Desc
+  desc(self) -> String
+  loud(self) = describe(self)
+end
+
+pub describe[T: Desc](x: T) -> String = Wrap(x).desc() ++ "!"

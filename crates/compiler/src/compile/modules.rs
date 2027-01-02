@@ -3551,21 +3551,50 @@ impl Compiler {
             }
             let mut progress = false;
             for fn_name in violators {
+                if std::env::var("NOSTOS_REPAIRDBG").is_ok() {
+                    eprintln!("REPAIRDBG violator={} ast={} src={}", fn_name, self.fn_asts.contains_key(&fn_name), self.fn_sources.contains_key(&fn_name));
+                }
                 // Monomorphized variants have no AST entry of their own; use the base.
                 let Some(fn_def) = self.fn_asts.get(&fn_name).cloned() else { continue };
                 let Some((source_name, source)) = self.fn_sources.get(&fn_name).cloned() else { continue };
                 let fn_base = fn_name.split('/').next().unwrap_or(&fn_name);
-                let module_path: Vec<String> = fn_base.split('.')
-                    .take(fn_base.matches('.').count())
-                    .map(|s| s.to_string())
-                    .collect();
                 let prev = self.functions.get(&fn_name).cloned();
+                // A trait impl method's stored AST carries the full dispatch
+                // name ("Int.Desc.loud"), not a module-local one. Deriving a
+                // module path from the key and qualifying again re-registered
+                // the repair under a DOUBLED name ("Int.Desc.Int.Desc.loud"),
+                // so the stale original kept serving calls. When the AST's own
+                // name already is the key's base, compile under it as-is.
+                let name_is_full_base = fn_def.name.node == fn_base;
+                // Recompile in the context the function was FIRST compiled in:
+                // its recorded module (a materialized trait default compiles
+                // in the trait's defining module, where the body's bare names
+                // resolve) and its recorded imports. A path derived from the
+                // key put a trait method in a module that does not exist and
+                // its body's sibling calls failed as unknown variables.
+                let module_path: Vec<String> = match prev.as_ref().and_then(|f| f.module.clone()) {
+                    Some(m) => m.split('.').map(|s| s.to_string()).collect(),
+                    None if name_is_full_base => Vec::new(),
+                    None => fn_base.split('.')
+                        .take(fn_base.matches('.').count())
+                        .map(|s| s.to_string())
+                        .collect(),
+                };
                 let was_poly = self.polymorphic_fns.contains(&fn_name);
 
                 let saved_path = std::mem::replace(&mut self.module_path, module_path);
                 let saved_source = std::mem::replace(&mut self.current_source, Some(source));
                 let saved_source_name = std::mem::replace(&mut self.current_source_name, Some(source_name));
+                let saved_imports = self.imports.clone();
+                if let Some(original_imports) = self.fn_ast_imports.get(&fn_name) {
+                    let original_imports = original_imports.clone();
+                    self.imports.extend(original_imports);
+                }
+                let saved_already_qualified = self.fn_name_already_qualified;
+                self.fn_name_already_qualified = name_is_full_base;
                 let compile_result = self.compile_fn_def_guarded(&fn_def);
+                self.fn_name_already_qualified = saved_already_qualified;
+                self.imports = saved_imports;
                 self.module_path = saved_path;
                 self.current_source = saved_source;
                 self.current_source_name = saved_source_name;
@@ -3574,6 +3603,9 @@ impl Compiler {
                 // or abandoned the function to an empty stub.
                 let now = self.functions.get(&fn_name);
                 let now_empty = now.map(|f| f.code.code.is_empty()).unwrap_or(true);
+                if std::env::var("NOSTOS_REPAIRDBG").is_ok() {
+                    eprintln!("REPAIRDBG outcome={} err={:?} now_empty={}", fn_name, compile_result.as_ref().err().map(|e| e.to_string()), now_empty);
+                }
                 if compile_result.is_err() || now_empty {
                     if let Some(prev) = prev {
                         self.functions.insert(fn_name.clone(), prev);
@@ -3583,10 +3615,44 @@ impl Compiler {
                     }
                 } else {
                     progress = true;
+                    // Runtime-dispatch aliases (register_trait_dispatch_aliases)
+                    // share the repaired function's OLD Arc under other keys
+                    // ("loud/Int" for "impls.Int.lib.Desc.loud/Int"). They have
+                    // no AST of their own, so the violator scan can never
+                    // repair them directly: re-point every key still holding
+                    // the stale Arc at the repaired function.
+                    if let (Some(old), Some(new)) = (prev.as_ref(), self.functions.get(&fn_name).cloned()) {
+                        let alias_keys: Vec<String> = self.functions.iter()
+                            .filter(|(k, v)| *k != &fn_name && Arc::ptr_eq(v, old))
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in alias_keys {
+                            self.functions.insert(k, new.clone());
+                        }
+                    }
                 }
             }
             if !progress {
                 break;
+            }
+        }
+        if std::env::var("NOSTOS_REPAIRDBG").is_ok() {
+            for (fn_name, func) in self.functions.iter() {
+                if func.code.code.is_empty() { continue; }
+                for instr in &func.code.code {
+                    let idx = match instr {
+                        Instruction::CallDirect(_, idx, _) => Some(*idx),
+                        Instruction::TailCallDirect(idx, _) => Some(*idx),
+                        _ => None,
+                    };
+                    if let Some(idx) = idx {
+                        if let Some(callee_name) = self.function_list.get(idx as usize) {
+                            if self.functions.get(callee_name).map(|f| f.code.code.is_empty()).unwrap_or(false) {
+                                eprintln!("REPAIRDBG REMAINING {} -> {}", fn_name, callee_name);
+                            }
+                        }
+                    }
+                }
             }
         }
 

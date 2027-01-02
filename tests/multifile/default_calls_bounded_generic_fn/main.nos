@@ -1,0 +1,5 @@
+# expect: (w(i3)!, w(w(i2))!)
+use lib.{Wrap, Desc}
+use impls.*
+
+main() = println((3.loud(), Wrap(2).loud()))

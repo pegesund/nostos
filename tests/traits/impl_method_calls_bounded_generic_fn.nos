@@ -1,0 +1,17 @@
+# expect: i3!
+# A handwritten impl method calling a bounded generic free function whose
+# generic form is a deferred stub: the call site must monomorphize the
+# callee (describe$Int), not call the empty stub directly.
+trait Desc
+  desc(self) -> String
+  loud(self) -> String
+end
+
+Int: Desc
+  desc(self) = "i" ++ self.show()
+  loud(self) = describe(self)
+end
+
+describe[T: Desc](x: T) -> String = x.desc() ++ "!"
+
+main() = println(3.loud())
