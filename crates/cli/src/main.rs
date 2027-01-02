@@ -584,6 +584,20 @@ fn try_load_project_from_cache(
         modules_to_load.push((module_name, file_path.clone()));
     }
 
+    // A module that was cached but whose source file no longer exists means a
+    // file was deleted or renamed: other modules' bytecode may still reference
+    // its functions, so the whole cache is stale. Recompile from source to get
+    // a proper compile error (or a clean build) instead of a runtime panic.
+    {
+        let current: std::collections::HashSet<&str> =
+            modules_to_load.iter().map(|(name, _)| name.as_str()).collect();
+        for cached_name in cache.manifest().modules.keys() {
+            if !current.contains(cached_name.as_str()) {
+                return None;
+            }
+        }
+    }
+
     // All modules have valid cache - load them
     let mut all_cached_functions: Vec<CachedFunction> = Vec::new();
     let mut all_types: Vec<nostos_vm::value::TypeValue> = Vec::new();
