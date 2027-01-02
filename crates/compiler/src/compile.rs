@@ -23393,7 +23393,19 @@ return Err(CompileError::UnresolvedTraitMethod {
                         .is_some_and(|ty| ty.is_concrete() && !matches!(ty, nostos_types::Type::Function(_)));
                     (!holds_no_function).then(|| method.to_string())
                 }
-                None => Some(name),
+                None => match name.strip_prefix('\u{1}') {
+                    // A match/receive pattern variable: capture it only when
+                    // it names an outer immutable binding, which the pattern
+                    // PINS (tests for equality) instead of rebinding.
+                    Some(pat_var) => {
+                        let pins = self.locals.get(pat_var).is_some_and(|info| !info.mutable)
+                            || self.outer_immutable_locals.contains(pat_var)
+                            || (self.capture_indices.contains_key(pat_var)
+                                && !self.capture_cells.contains(pat_var));
+                        pins.then(|| pat_var.to_string())
+                    }
+                    None => Some(name),
+                },
             })
             .collect()
     }
@@ -34215,6 +34227,17 @@ fn free_vars(expr: &Expr, bound: &std::collections::HashSet<String>) -> std::col
             for arm in arms {
                 let mut arm_bound = bound.clone();
                 collect_pattern_vars(&arm.pattern, &mut arm_bound);
+                // A pattern variable naming an outer immutable local is a PIN
+                // (equality test) at runtime, so the lambda must capture that
+                // local. Report each candidate with a marker; captured_names
+                // keeps only the ones that really name an outer immutable.
+                let mut pat_vars = std::collections::HashSet::new();
+                collect_pattern_vars(&arm.pattern, &mut pat_vars);
+                for name in pat_vars {
+                    if !bound.contains(&name) {
+                        free.insert(format!("\u{1}{}", name));
+                    }
+                }
                 if let Some(guard) = &arm.guard {
                     free.extend(free_vars(guard, &arm_bound));
                 }
@@ -34288,6 +34311,13 @@ fn free_vars(expr: &Expr, bound: &std::collections::HashSet<String>) -> std::col
             for arm in arms {
                 let mut arm_bound = bound.clone();
                 collect_pattern_vars(&arm.pattern, &mut arm_bound);
+                let mut pat_vars = std::collections::HashSet::new();
+                collect_pattern_vars(&arm.pattern, &mut pat_vars);
+                for name in pat_vars {
+                    if !bound.contains(&name) {
+                        free.insert(format!("\u{1}{}", name));
+                    }
+                }
                 if let Some(guard) = &arm.guard {
                     free.extend(free_vars(guard, &arm_bound));
                 }

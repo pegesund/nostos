@@ -9421,6 +9421,23 @@ impl<'a> InferCtx<'a> {
                 if let Some(ty) = self.lookup_constructor(name) {
                     return Ok(ty);
                 }
+                // A bare reference to a local function defined at SEVERAL
+                // arities has no single value: the compiler emits one lambda
+                // per arity and resolves calls by argument count, so a
+                // non-call use cannot pick one. Direct calls do not reach
+                // this arm (the Call case resolves a Var callee itself).
+                if let Some(by_arity) = self.block_fn_overload_types.get(name) {
+                    if by_arity.len() > 1 {
+                        let mut arities: Vec<usize> = by_arity.keys().copied().collect();
+                        arities.sort_unstable();
+                        let arities = arities.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" and ");
+                        self.mark_error_span(Some(ident.span));
+                        return Err(TypeError::AmbiguousType(format!(
+                            "`{}`: the local function has clauses of arity {}; call it directly or give each arity its own name",
+                            name, arities
+                        )));
+                    }
+                }
                 // Then check bindings
                 if let Some((ty, _)) = self.env.lookup(name) {
                     let ty = ty.clone();

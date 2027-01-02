@@ -1,0 +1,15 @@
+# expect: hit;miss3;hit;miss4
+# A match pattern variable naming an outer IMMUTABLE local is a pin (an
+# equality test) in the defining frame; inside a lambda it silently became
+# a fresh binding, so the same pattern changed meaning across a closure
+# boundary. The lambda now captures the local and pins against it.
+main() = {
+    target = 5
+    check = (x) => match x {
+        target -> "hit"
+        n -> "miss" ++ show(n)
+    }
+    f = target => "hit"
+    f = n => "miss" ++ show(n)
+    println(check(5) ++ ";" ++ check(3) ++ ";" ++ f(5) ++ ";" ++ f(4))
+}

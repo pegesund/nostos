@@ -1,0 +1,10 @@
+# expect_error: has clauses of arity 1 and 2
+# A bare reference to an arity-overloaded local function is ambiguous:
+# the compiler emits one lambda per arity and resolves calls by argument
+# count, so a non-call use cannot pick one.
+main() = {
+    f = (x) => x * 10
+    f = (x, y) => x + y
+    r = [1, 2, 3].map(f)
+    println(show(r) ++ ";" ++ show(f(1, 2)))
+}

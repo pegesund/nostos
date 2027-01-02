@@ -618,7 +618,7 @@ impl Compiler {
             Pattern::Wildcard(_) => true,
             Pattern::Var(ident) => match self.locals.get(&ident.node) {
                 Some(info) => info.mutable,
-                None => true,
+                None => !self.outer_immutable_locals.contains(&ident.node),
             },
             Pattern::Or(patterns, _) => patterns.iter().any(|p| self.pattern_is_catch_all(p)),
             Pattern::TypeAnnotated(inner, _, _) => self.pattern_is_catch_all(inner),
@@ -636,7 +636,7 @@ impl Compiler {
             Pattern::Wildcard(_) => true,
             Pattern::Var(ident) => match self.locals.get(&ident.node) {
                 Some(info) => info.mutable,
-                None => true,
+                None => !self.outer_immutable_locals.contains(&ident.node),
             },
             _ => false,
         }
@@ -651,7 +651,7 @@ impl Compiler {
             Pattern::Wildcard(_) => true,
             Pattern::Var(ident) => match self.locals.get(&ident.node) {
                 Some(info) => info.mutable,
-                None => true,
+                None => !self.outer_immutable_locals.contains(&ident.node),
             },
             _ => false,
         }
@@ -895,6 +895,17 @@ impl Compiler {
                         self.chunk.emit(Instruction::LoadTrue(success_reg), 0);
                         self.chunk.emit(Instruction::Move(existing_info.reg, scrut_reg), 0);
                     }
+                } else if self.outer_immutable_locals.contains(&ident.node)
+                    && !self.capture_cells.contains(&ident.node)
+                    && self.capture_indices.contains_key(&ident.node)
+                {
+                    // An outer frame's immutable binding, captured by this
+                    // lambda: the same PIN (equality test) it would be in the
+                    // defining frame, not a silent rebinding.
+                    let capture_idx = self.capture_indices[&ident.node];
+                    let cap_reg = self.alloc_reg();
+                    self.chunk.emit(Instruction::GetCapture(cap_reg, capture_idx), 0);
+                    self.chunk.emit(Instruction::Eq(success_reg, scrut_reg, cap_reg), 0);
                 } else {
                     // New variable: create binding
                     self.chunk.emit(Instruction::LoadTrue(success_reg), 0);
