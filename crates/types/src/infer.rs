@@ -6487,22 +6487,45 @@ impl<'a> InferCtx<'a> {
                             // same-name overload accepts it, so dispatch to
                             // that overload instead of reporting a mismatch.
                             if call.named_args.is_empty() {
-                                if let Some(alt) = self.env
+                                // Prefer the receiver-type-qualified overload:
+                                // its alias carries the impl's HM-SOLVED
+                                // signature (concrete return type), while the
+                                // bare trait-method key has a fresh-var return
+                                // for an unannotated default, which lets a
+                                // misused result slip to runtime. The lookup
+                                // falls back to an exact arity-less match, so
+                                // re-check the arity fit before accepting.
+                                let fits = |ft: &FunctionType, provided: usize| {
+                                    let amin = ft.required_params.unwrap_or(ft.params.len());
+                                    provided >= amin && provided <= ft.params.len()
+                                };
+                                let qualified_alt = self.env
+                                    .lookup_function_with_arity(&qualified_name, provided)
+                                    .filter(|ft| fits(ft, provided))
+                                    .cloned();
+                                if let Some(alt) = qualified_alt.or_else(|| self.env
                                     .lookup_function_with_arity(&call.method_name, provided)
-                                    .cloned()
+                                    .cloned())
                                 {
                                     let amin = alt.required_params.unwrap_or(alt.params.len());
                                     if provided >= amin && provided <= alt.params.len() {
                                         if let Type::Function(aft) = self.instantiate_function(&alt) {
+                                            // The constraint solve loop has already
+                                            // finished: unify_at would only queue dead
+                                            // constraints, so the overload's types must
+                                            // be unified IMMEDIATELY, like the normal
+                                            // resolution below does. Done lazily, the
+                                            // call's return type stayed a free var and a
+                                            // misused result (x.fm() ++ "!" on an Int
+                                            // return) slipped through to runtime.
+                                            self.mark_error_span(call.span);
                                             for (param_ty, arg_ty) in aft.params.iter().zip(call.arg_types.iter()) {
-                                                match call.span {
-                                                    Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
-                                                    None => self.unify(param_ty.clone(), arg_ty.clone()),
+                                                if let Err(e) = self.unify_types(arg_ty, param_ty) {
+                                                    break 'call Err(e);
                                                 }
                                             }
-                                            match call.span {
-                                                Some(sp) => self.unify_at(call.ret_ty.clone(), *aft.ret, sp),
-                                                None => self.unify(call.ret_ty.clone(), *aft.ret),
+                                            if let Err(e) = self.unify_types(&call.ret_ty, &aft.ret) {
+                                                break 'call Err(e);
                                             }
                                             made_progress = true;
                                             break 'call Ok(());

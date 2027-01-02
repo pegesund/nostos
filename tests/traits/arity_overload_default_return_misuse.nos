@@ -1,0 +1,13 @@
+# expect_error: does not implement Concat
+# An arity-overloaded trait method's arity-less UFCS alias holds only the
+# last-registered arity; the other arity's solved return type (Int) must
+# still reach the call site so misuse is a compile error, not a runtime panic.
+trait Fmt
+  fm(self) = 100
+  fm(self, n: Int) = 50 + n
+end
+
+type A = { v: Int }
+A: Fmt end
+
+main() = A(v: 1).fm() ++ "!"

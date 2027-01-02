@@ -1,0 +1,14 @@
+# expect_error: does not implement Concat
+# Overriding one arity must not lose the OTHER arity's (materialized
+# default's) solved return type at call sites.
+trait Fmt
+  fm(self) = 100
+  fm(self, n: Int) = self.fm() + n
+end
+
+type A = { v: Int }
+A: Fmt
+  fm(self) = self.v
+end
+
+main() = A(v: 10).fm(3) ++ "!"

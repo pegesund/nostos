@@ -863,6 +863,19 @@ impl Compiler {
                             };
                             // Register full alias: "M.Num.inc"
                             env.insert_function(alias.clone(), ft.clone());
+                            // The arity-less alias is ONE slot, so with
+                            // arity-overloaded trait methods the last
+                            // registered arity wins and the others lose
+                            // their solved signature. Register an
+                            // arity-suffixed alias per arity too, so
+                            // lookup_function_with_arity finds the right
+                            // overload with its HM-solved return type.
+                            let wild = if ft.params.is_empty() {
+                                "/".to_string()
+                            } else {
+                                format!("/{}", vec!["_"; ft.params.len()].join(","))
+                            };
+                            env.insert_function(format!("{}{}", alias, wild), ft.clone());
                             // Also register short alias: "Num.inc" (what get_type_name returns)
                             if let Some(dot_pos) = alias.rfind('.') {
                                 let method_part = &alias[dot_pos + 1..]; // "inc"
@@ -870,6 +883,10 @@ impl Compiler {
                                 if let Some(last_dot) = type_part.rfind('.') {
                                     let short_type = &type_part[last_dot + 1..]; // "Num"
                                     let short_alias = format!("{}.{}", short_type, method_part);
+                                    let short_wild = format!("{}{}", short_alias, wild);
+                                    if !env.functions.contains_key(&short_wild) {
+                                        env.insert_function(short_wild, ft.clone());
+                                    }
                                     if !env.functions.contains_key(&short_alias) {
                                         env.insert_function(short_alias, ft);
                                     }
@@ -2632,6 +2649,15 @@ impl Compiler {
             if let Some(alias) = self.trait_method_type_aliases.get(base_name) {
                 // Register full alias: "M.Num.inc"
                 env.insert_function(alias.clone(), fn_type.clone());
+                // Arity-suffixed alias per arity: the arity-less slot holds
+                // only the last registered arity of an overloaded trait
+                // method (see the sibling registration site above).
+                let wild = if fn_type.params.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", vec!["_"; fn_type.params.len()].join(","))
+                };
+                env.insert_function(format!("{}{}", alias, wild), fn_type.clone());
                 // Also register short alias: "Num.inc" (what get_type_name returns)
                 if let Some(dot_pos) = alias.rfind('.') {
                     let method_part = &alias[dot_pos + 1..]; // "inc"
@@ -2639,6 +2665,10 @@ impl Compiler {
                     if let Some(last_dot) = type_part.rfind('.') {
                         let short_type = &type_part[last_dot + 1..]; // "Num"
                         let short_alias = format!("{}.{}", short_type, method_part);
+                        let short_wild = format!("{}{}", short_alias, wild);
+                        if !env.functions.contains_key(&short_wild) {
+                            env.insert_function(short_wild, fn_type.clone());
+                        }
                         if !env.functions.contains_key(&short_alias) {
                             env.insert_function(short_alias, fn_type);
                         }
