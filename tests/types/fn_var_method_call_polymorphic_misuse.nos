@@ -1,0 +1,9 @@
+# expect_error: does not implement Concat
+# The polymorphic instantiation must still catch real errors at the right
+# place: a (String) ++ b (Int) is the mistake, not the method calls.
+main() = {
+    id = x => x
+    a = "hei".id()
+    b = 5.id()
+    a ++ b
+}

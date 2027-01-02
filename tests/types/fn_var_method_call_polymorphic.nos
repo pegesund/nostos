@@ -1,0 +1,11 @@
+# expect: "hei5"
+# A let-generalized lambda used via method-call syntax must stay polymorphic:
+# each call site gets a fresh instantiation, exactly like direct calls.
+# Regression: the deferred in-scope-variable unification pinned the shared
+# binding to the first use's type and rejected the second use.
+main() = {
+    id = x => x
+    a = "hei".id()
+    b = 5.id()
+    a ++ show(b)
+}

@@ -5716,6 +5716,27 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// `in_scope_fn_for_method_call`, but instantiated like a direct call of
+    /// the variable: a let-generalized function (`id = x => x`) must give each
+    /// call site fresh copies of its polymorphic vars, or the first method
+    /// call pins the shared binding and a later use at another type is
+    /// wrongly rejected. HasTrait constraints the instantiation pushes are
+    /// drained into `deferred_has_trait` at the end of
+    /// `check_pending_method_calls`, so bounds still get checked.
+    fn instantiated_in_scope_fn(
+        &mut self,
+        method_span: Option<Span>,
+        method_name: &str,
+        argc: usize,
+        call_span: Option<Span>,
+    ) -> Option<FunctionType> {
+        let ft = self.in_scope_fn_for_method_call(method_span, argc)?;
+        match self.instantiate_local_binding(&Type::Function(ft.clone()), method_name, call_span) {
+            Type::Function(inst) => Some(inst),
+            _ => Some(ft),
+        }
+    }
+
     /// Whether `receiver.m(..)` may be a call of the variable `m` that was
     /// in scope at the call: the variable's type is still unknown, or it is
     /// a function that accepts the call's arguments (receiver included).
@@ -6537,7 +6558,7 @@ impl<'a> InferCtx<'a> {
                             // variable in scope holding a function that can
                             // is what the call means (same rule as the
                             // UndefinedMethod sites).
-                            if let Some(var_ft) = self.in_scope_fn_for_method_call(call.method_span, provided) {
+                            if let Some(var_ft) = self.instantiated_in_scope_fn(call.method_span, &call.method_name, provided, call.span) {
                                 // Post-solve, unify_at only queues dead constraints
                                 // (the solve loop has finished): unify immediately
                                 // so the variable-function's param and return
@@ -7334,7 +7355,7 @@ impl<'a> InferCtx<'a> {
                     if (is_list_only || is_string_method) && !is_tuple_length && field_fn.is_none() {
                         // A variable in scope at the call holding a function
                         // that accepts the call is what the call means.
-                        if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                        if let Some(ft) = self.instantiated_in_scope_fn(call.method_span, &call.method_name, call.arg_types.len(), call.span) {
                             // Immediate unification: post-solve unify_at is a no-op
                             // (dead queued constraints).
                             self.mark_error_span(call.span);
@@ -7546,7 +7567,7 @@ impl<'a> InferCtx<'a> {
                         if !is_trait_method
                             && self.record_function_field(&resolved_receiver, &call.method_name).is_none()
                         {
-                            if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                            if let Some(ft) = self.instantiated_in_scope_fn(call.method_span, &call.method_name, call.arg_types.len(), call.span) {
                                 self.mark_error_span(call.span);
                                 for (param_ty, arg_ty) in ft.params.iter().zip(call.arg_types.iter()) {
                                     if let Err(e) = self.unify_types(arg_ty, param_ty) {
@@ -7722,7 +7743,7 @@ impl<'a> InferCtx<'a> {
                     // Same variable fallback as above: a primitive receiver
                     // has no List methods, but the name may be a variable in
                     // scope holding a function that accepts the call.
-                    if let Some(ft) = self.in_scope_fn_for_method_call(call.method_span, call.arg_types.len()) {
+                    if let Some(ft) = self.instantiated_in_scope_fn(call.method_span, &call.method_name, call.arg_types.len(), call.span) {
                         // Immediate unification: post-solve unify_at is a no-op
                         // (dead queued constraints).
                         self.mark_error_span(call.span);
