@@ -29266,8 +29266,15 @@ scope_depth: self.block_depth,
             if by_arity.len() > 1 {
                 // Has clauses with different arities - check if CALLED with multiple arities
                 let call_arities = collect_call_arities_in_stmts(stmts, name);
-                // Only a "true arity overload" if called at multiple distinct arities
-                if call_arities.len() > 1 {
+                // A "true arity overload" if called at multiple distinct
+                // arities, or at a single SHORTER clause arity: wildcard
+                // padding makes the merged function max-arity, so a padded
+                // `go = (acc) => ...; go = (acc, n) => ...; go(5)` crashed at
+                // runtime with "expected 2 argument(s) but got 1".
+                let max_arity = by_arity.keys().copied().max().unwrap_or(0);
+                if call_arities.len() > 1
+                    || call_arities.iter().any(|a| *a != max_arity && by_arity.contains_key(a))
+                {
                     let arities: Vec<usize> = by_arity.keys().copied().collect();
                     arity_overload_info.insert(name.clone(), arities);
                 }

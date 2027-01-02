@@ -1,0 +1,8 @@
+# expect: [11, 22]
+# zipWith-style lambda clauses (shorter clause = base case, calls only at
+# max arity) keep the wildcard-padding behavior.
+main() = {
+    zipAdd = ([]) => []
+    zipAdd = ([x|xs], [y|ys]) => [x + y] ++ zipAdd(xs, ys)
+    println(show(zipAdd([1, 2], [10, 20])))
+}

@@ -543,6 +543,11 @@ pub struct InferCtx<'a> {
     /// When a binding has a type annotation (e.g., `b: Box[Int] = expr`), record
     /// both types. After solve(), verify the resolved types match.
     deferred_typed_binding_checks: Vec<(Type, Type, Span)>,
+    /// Block-local function bindings by (name -> arity -> type). Same-named
+    /// lambda bindings at DIFFERENT arities are arity overloads (the
+    /// compiler dispatches per call arity), so a call must type against the
+    /// overload matching its argument count, not the last binding.
+    block_fn_overload_types: std::collections::HashMap<String, std::collections::HashMap<usize, Type>>,
     /// Binding tuple-pattern arity checks deferred to post-solve: a binding
     /// like `(a, b, c) = (1, 2)` can never match, but the batch solver skips
     /// tuple arity mismatches (match arms may legitimately mix arities), so
@@ -716,6 +721,7 @@ impl<'a> InferCtx<'a> {
             deferred_method_existence_checks: Vec::new(),
             deferred_indirect_call_checks: Vec::new(),
             deferred_typed_binding_checks: Vec::new(),
+            block_fn_overload_types: std::collections::HashMap::new(),
             deferred_pattern_arity_checks: Vec::new(),
             deferred_branch_type_checks: Vec::new(),
             deferred_index_checks: Vec::new(),
@@ -9670,7 +9676,15 @@ impl<'a> InferCtx<'a> {
                     let name = &ident.node;
                     // First check if it's a local binding (lambdas, let-bound functions)
                     if let Some((ty, _)) = self.env.lookup(name) {
-                        let ty = ty.clone();
+                        // A block that binds the same name at several arities
+                        // defines arity OVERLOADS (the compiler dispatches on
+                        // the call's argument count): type against the
+                        // overload for this arity, not the last binding.
+                        let overload = self.block_fn_overload_types.get(name)
+                            .filter(|by_arity| by_arity.len() > 1)
+                            .and_then(|by_arity| by_arity.get(&args.len()))
+                            .cloned();
+                        let ty = overload.unwrap_or_else(|| ty.clone());
                         // Let-polymorphism: if the local binding is a function type
                         // with unresolved type variables, create fresh copies on each use.
                         // This prevents polymorphic bindings like `always42 = constFn(42)`
@@ -10940,6 +10954,7 @@ impl<'a> InferCtx<'a> {
             // Block
             Expr::Block(stmts, _) => {
                 let saved_bindings = self.env.bindings.clone();
+                let saved_overload_types = self.block_fn_overload_types.clone();
                 let mut result_ty = Type::Unit;
                 // Same-named function bindings in one block are CLAUSES of a
                 // single merged function (the compiler merges them), not
@@ -10983,6 +10998,14 @@ impl<'a> InferCtx<'a> {
                                     binding.span,
                                 ));
                             } else {
+                                // A binding whose name this block has not
+                                // bound as a function yet shadows any outer
+                                // arity overloads of that name.
+                                if let Pattern::Var(ident) = &binding.pattern {
+                                    if !block_fn_arities.contains_key(&ident.node) {
+                                        self.block_fn_overload_types.remove(&ident.node);
+                                    }
+                                }
                                 let clause_of = if let (Pattern::Var(ident), Expr::Lambda(params, _, _)) = (&binding.pattern, &binding.value) {
                                     if block_fn_arities.get(&ident.node).is_some_and(|a| a.contains(&params.len())) {
                                         self.env.lookup(&ident.node).map(|(t, _)| t.clone())
@@ -11000,7 +11023,13 @@ impl<'a> InferCtx<'a> {
                                     self.unify_at(prev_ty.clone(), value_ty.clone(), binding.span);
                                     self.deferred_typed_binding_checks.push((value_ty, prev_ty, binding.span));
                                 } else {
-                                    self.infer_binding(binding)?;
+                                    let bound_ty = self.infer_binding(binding)?;
+                                    if let (Pattern::Var(ident), Expr::Lambda(params, _, _)) = (&binding.pattern, &binding.value) {
+                                        if !binding.mutable {
+                                            self.block_fn_overload_types.entry(ident.node.clone())
+                                                .or_default().insert(params.len(), bound_ty);
+                                        }
+                                    }
                                 }
                                 if let (Pattern::Var(ident), Expr::Lambda(params, _, _)) = (&binding.pattern, &binding.value) {
                                     if !binding.mutable {
@@ -11070,6 +11099,9 @@ impl<'a> InferCtx<'a> {
                             // first so the function can call itself, with the
                             // number of required parameters, so a call may
                             // leave out the ones with defaults.
+                            if !block_fn_arities.contains_key(&fn_def.name.node) {
+                                self.block_fn_overload_types.remove(&fn_def.name.node);
+                            }
                             if let (Some(clause), Some(lambda)) = (fn_def.clauses.first(), fn_def.local_fn_lambda()) {
                                 let prev_clause_ty = if block_fn_arities.get(&fn_def.name.node).is_some_and(|a| a.contains(&clause.params.len())) {
                                     self.env.lookup(&fn_def.name.node).map(|(t, _)| t.clone())
@@ -11121,6 +11153,16 @@ impl<'a> InferCtx<'a> {
                                 }
                                 self.env.bindings = outer_bindings;
                                 defaults?;
+                                if prev_clause_ty.is_none() {
+                                    self.block_fn_overload_types.entry(fn_def.name.node.clone())
+                                        .or_default().insert(clause.params.len(), Type::Function(FunctionType {
+                                            params: param_tys.clone(),
+                                            ret: Box::new(ret_ty.clone()),
+                                            type_params: vec![],
+                                            required_params: None,
+                                            var_bounds: vec![],
+                                        }));
+                                }
                                 if let Some(prev_ty) = prev_clause_ty {
                                     // A later clause of the merged local
                                     // function: its type is the first
@@ -11143,6 +11185,7 @@ impl<'a> InferCtx<'a> {
                     }
                 }
 
+                self.block_fn_overload_types = saved_overload_types;
                 self.env.bindings = saved_bindings;
                 Ok(result_ty)
             }
