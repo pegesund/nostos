@@ -1,0 +1,12 @@
+# expect: 7/3;1/9;10
+# Forward references to local functions WITH DEFAULT PARAMS (these stay
+# Stmt::LocalFnDef instead of desugaring to a Let-lambda). The mutual
+# recursion cell pre-registration and the default-argument filling must
+# both work for a call compiled before the definition.
+main() = {
+    caller(x) = padder(x)
+    padder(n, w = 3) = show(n) ++ "/" ++ show(w)
+    down(n, acc = 0) = if n == 0 then acc else up(n - 1, acc + n)
+    up(n, acc = 0) = if n == 0 then acc else down(n, acc)
+    println(caller(7) ++ ";" ++ padder(1, 9) ++ ";" ++ show(down(4)))
+}

@@ -1,0 +1,8 @@
+# expect_error: type mismatch
+# A forward call to a default-param local function is typed against its
+# definition: padder returns String, so + 1 is a compile error.
+main() = {
+    caller(x) = padder(x) + 1
+    padder(n, w = 3) = show(n) ++ "/" ++ show(w)
+    println(show(caller(7)))
+}

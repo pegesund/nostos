@@ -28944,6 +28944,21 @@ return Err(CompileError::UnresolvedTraitMethod {
             self.local_arity_overloads.insert(name, arities);
         }
 
+        // Pre-register param names/defaults of every local fn def, so a call
+        // compiled BEFORE the definition (forward reference) still fills in
+        // default arguments instead of passing unit.
+        for stmt in stmts {
+            if let Stmt::LocalFnDef(fn_def) = stmt {
+                if let Some(clause) = fn_def.clauses.first() {
+                    let names = clause.params.iter()
+                        .map(|p| p.pattern.simple_name().map(|n| n.to_string()))
+                        .collect();
+                    let defaults = clause.params.iter().map(|p| p.default.clone()).collect();
+                    self.local_fn_params.insert(fn_def.name.node.clone(), (names, defaults));
+                }
+            }
+        }
+
         // Pre-scan: find `var` bindings that are captured and mutated by lambdas
         // These need to be boxed as mutable cells for shared closure capture
         let block_closure_mutated = find_closure_mutated_vars(stmts);
@@ -28980,49 +28995,66 @@ return Err(CompileError::UnresolvedTraitMethod {
         // We detect this by checking if any lambda in the block references another lambda
         // defined in the same block, and pre-register ALL involved lambdas as cells.
         {
-            // Collect all lambda binding names in this block
+            // Collect all lambda binding names in this block. A local fn with
+            // default params arrives as Stmt::LocalFnDef, which compiles
+            // through the same compile_binding path, so it takes part in
+            // mutual recursion exactly like a Let-lambda.
             let local_lambda_names: Vec<String> = stmts.iter().filter_map(|stmt| {
-                if let Stmt::Let(binding) = stmt {
-                    if !binding.mutable {
+                match stmt {
+                    Stmt::Let(binding) if !binding.mutable => {
                         if let Pattern::Var(ident) = &binding.pattern {
                             if matches!(binding.value, Expr::Lambda(..)) {
                                 return Some(ident.node.clone());
                             }
                         }
+                        None
                     }
+                    Stmt::LocalFnDef(fn_def) => Some(fn_def.name.node.clone()),
+                    _ => None,
                 }
-                None
             }).collect();
 
             if local_lambda_names.len() > 1 {
                 // Find lambdas that reference other local lambdas (mutual recursion candidates)
                 let mut needs_pre_register: std::collections::HashSet<String> = std::collections::HashSet::new();
                 for stmt in stmts.iter() {
-                    if let Stmt::Let(binding) = stmt {
-                        if !binding.mutable {
-                            if let Pattern::Var(ident) = &binding.pattern {
-                                if matches!(binding.value, Expr::Lambda(..)) {
-                                    // Check if this lambda references any OTHER local lambda
-                                    for other_name in &local_lambda_names {
-                                        if other_name != &ident.node
-                                            && self.expr_references_name(&binding.value, other_name)
-                                        {
-                                            // This lambda references another local lambda - both need cells
-                                            needs_pre_register.insert(ident.node.clone());
-                                            needs_pre_register.insert(other_name.clone());
-                                        }
-                                    }
-                                }
+                    let (this_name, references_other): (&str, &dyn Fn(&str) -> bool) = match stmt {
+                        Stmt::Let(binding) if !binding.mutable => {
+                            let Pattern::Var(ident) = &binding.pattern else { continue };
+                            if !matches!(binding.value, Expr::Lambda(..)) {
+                                continue;
                             }
+                            (&ident.node, &|other: &str| self.expr_references_name(&binding.value, other))
+                        }
+                        Stmt::LocalFnDef(fn_def) => (
+                            &fn_def.name.node,
+                            &|other: &str| fn_def.clauses.iter().any(|c| self.expr_references_name(&c.body, other)),
+                        ),
+                        _ => continue,
+                    };
+                    // Check if this lambda references any OTHER local lambda
+                    for other_name in &local_lambda_names {
+                        if other_name != this_name && references_other(other_name) {
+                            // This lambda references another local lambda - both need cells
+                            needs_pre_register.insert(this_name.to_string());
+                            needs_pre_register.insert(other_name.clone());
                         }
                     }
                 }
 
                 // Pre-register all mutually recursive lambdas as mutable cells
                 for stmt in stmts.iter() {
-                    if let Stmt::Let(binding) = stmt {
-                        if !binding.mutable {
-                            if let Pattern::Var(ident) = &binding.pattern {
+                    let ident = match stmt {
+                        Stmt::Let(binding) if !binding.mutable => match &binding.pattern {
+                            Pattern::Var(ident) => ident,
+                            _ => continue,
+                        },
+                        Stmt::LocalFnDef(fn_def) => &fn_def.name,
+                        _ => continue,
+                    };
+                    {
+                        {
+                            {
                                 if needs_pre_register.contains(&ident.node)
                                     && !self.locals.contains_key(&ident.node)
                                 {
