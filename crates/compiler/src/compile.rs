@@ -17600,6 +17600,25 @@ return Err(CompileError::UnresolvedTraitMethod {
                     }
                 }
 
+                // Lexical dispatch decided in phase 1: method_named_like_value
+                // = false means the in-scope variable named like the method
+                // holds a function this call can invoke, so the call is a
+                // call of that variable, and inference has already checked it
+                // against the variable's type. The builtin and UFCS special
+                // cases below must not pre-empt it, or the phases disagree on
+                // what runs (the checker validated the variable while a
+                // dedicated instruction ran the builtin). Trait methods keep
+                // their own dispatch and win over variables in both phases.
+                if self.inferred_method_named_like_value.get(&method.span) == Some(&false)
+                    && self.is_local_name(&method.node)
+                    && !self.is_known_trait_method(&method.node)
+                    && !self.any_type_has_fn_field(&method.node, args.len())
+                {
+                    let mut all_args: Vec<CallArg> = vec![CallArg::Positional(obj.as_ref().clone())];
+                    all_args.extend(args.iter().cloned());
+                    return self.compile_call(&Expr::Var(method.clone()), &[], &all_args, is_tail);
+                }
+
                 // Type-based builtin method dispatch for receiver-style calls
                 // Handles m.get(k) where m is a Map, s.toUpper() where s is a String, etc.
                 let obj_type_info = self.expr_type_info(obj);

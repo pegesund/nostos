@@ -1,0 +1,13 @@
+# expect_error: does not implement
+# The local variable is what the call targets (lexical dispatch), so its
+# type is what the call is checked against: the lambda concatenates, the
+# receiver is an Int, and the result feeds arithmetic. Before, inference
+# bound the call to the same-named GLOBAL double (Int -> Int), accepted the
+# program, and codegen dispatched to the local — a runtime panic.
+double(x: Int) -> Int = x * 2
+
+main() = {
+    double = y => y ++ "!"
+    r = 5.double()
+    r + 1
+}

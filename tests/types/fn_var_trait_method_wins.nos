@@ -1,0 +1,14 @@
+# expect: "hi"
+# Exception to lexical dispatch: a trait method of the receiver's type wins
+# over an in-scope variable with the method's name, in both phases.
+trait Greet
+    hello(self) = "hi"
+end
+
+type P = { v: Int }
+P: Greet end
+
+main() = {
+    hello = x => "local"
+    P(v: 1).hello()
+}

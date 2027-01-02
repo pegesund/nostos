@@ -1,0 +1,29 @@
+# expect: ("a!?", 105, 999, 999)
+# Lexical dispatch: a method call whose name is an in-scope variable holding
+# a function the call can invoke IS a call of that variable — over a
+# same-named global function, a stdlib function, and a dedicated-instruction
+# builtin alike. Inference and codegen must agree on this in both phases.
+double(x: Int) -> Int = x * 2
+
+shadowGlobal() = {
+    double = y => y ++ "!"
+    r = "a".double()
+    r ++ "?"
+}
+
+shadowGlobalFits() = {
+    double = y => y + 100
+    5.double()
+}
+
+shadowBuiltin() = {
+    map = (xs, f) => 999
+    [1, 2].map(z => z * 2)
+}
+
+shadowStdlib() = {
+    sum = xs => 999
+    [1, 2].sum()
+}
+
+main() = (shadowGlobal(), shadowGlobalFits(), shadowBuiltin(), shadowStdlib())

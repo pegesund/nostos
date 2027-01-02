@@ -5935,6 +5935,41 @@ impl<'a> InferCtx<'a> {
                 // Try to get the type name
                 let type_name_opt = self.get_type_name(&resolved_receiver);
 
+                // Lexical dispatch: when the method name is an in-scope
+                // variable holding a function this call can invoke, the call
+                // IS a call of that variable. finalize_expr_types exports
+                // exactly this decision (method_named_like_value = false) and
+                // codegen then compiles the call through the variable, so
+                // checking the call against a same-named global, stdlib or
+                // builtin signature here validates a function that will
+                // never run (and rejects programs the variable accepts).
+                // Trait methods and the receiver's own function-typed
+                // fields stay exempt: the receiver type's own methods and
+                // fields win over ambient variables in both phases.
+                {
+                    let is_trait_method = self.env.traits.values().any(|td| {
+                        td.required.iter().chain(td.defaults.iter())
+                            .any(|m| m.name == call.method_name)
+                    });
+                    if !is_trait_method
+                        && self.record_function_field(&resolved_receiver, &call.method_name).is_none()
+                    {
+                        if let Some(var_ft) = self.instantiated_in_scope_fn(call.method_span, &call.method_name, call.arg_types.len(), call.span) {
+                            self.mark_error_span(call.span);
+                            for (param_ty, arg_ty) in var_ft.params.iter().zip(call.arg_types.iter()) {
+                                if let Err(e) = self.unify_types(arg_ty, param_ty) {
+                                    break 'call Err(e);
+                                }
+                            }
+                            if let Err(e) = self.unify_types(&call.ret_ty, &var_ft.ret) {
+                                break 'call Err(e);
+                            }
+                            made_progress = true;
+                            break 'call Ok(());
+                        }
+                    }
+                }
+
                 // A conditional impl must not dispatch when the receiver's
                 // args break its when-bounds: [1,2,3].total() with
                 // `List[T]: Total when T: Total` (and no Int impl) compiled
@@ -7438,7 +7473,8 @@ impl<'a> InferCtx<'a> {
                                     Some(crate::TypeDef::Record { is_reactive: true, .. })
                                         | Some(crate::TypeDef::Variant { is_reactive: true, .. })
                                 );
-                                if !is_trait_method && !is_reactive_recv && field_fn.is_none() {
+                                if !is_trait_method && !is_reactive_recv && field_fn.is_none()
+                                    && !self.method_call_may_target_variable(call.method_span, call.arg_types.len()) {
                                     let recv_short = recv_name.rsplit('.').next().unwrap_or(recv_name);
                                     let overloads = self.env.lookup_all_functions_with_arity(
                                         &call.method_name, call.arg_types.len());
@@ -7489,7 +7525,8 @@ impl<'a> InferCtx<'a> {
                                     None => true,
                                 }
                             });
-                            if !any_kind_compatible {
+                            if !any_kind_compatible
+                                && !self.method_call_may_target_variable(call.method_span, call.arg_types.len()) {
                                 let param_kind_display = fallback
                                     .params
                                     .first()
@@ -11247,6 +11284,11 @@ impl<'a> InferCtx<'a> {
                     // cause eager unification for multi-param methods like map/fold,
                     // which breaks nested pattern inference in lambdas.
                     // Unregistered methods use deferred checking via pending_method_calls.
+                    // A method named like an in-scope variable is not bound
+                    // eagerly: the variable may be what the call targets
+                    // (lexical dispatch), and only the deferred path sees the
+                    // variable's solved type to decide.
+                    if self.env.lookup(&method.node).is_none() {
                     if let Some(fn_type) = self.env.functions.get(&qualified_name).cloned() {
                         // Found the function - instantiate and unify
                         let func_ty = self.instantiate_function(&fn_type);
@@ -11275,6 +11317,7 @@ impl<'a> InferCtx<'a> {
                             }
                         }
                     }
+                }
                 }
                 } // end named_args.is_empty() guard
 
