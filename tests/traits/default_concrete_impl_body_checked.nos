@@ -1,0 +1,22 @@
+# expect_error: Wrap[Wrap[Int]] does not implement Desc
+# A materialized trait default for a CONCRETE impl is fully checked like a
+# handwritten method: Wrap[Int]'s nest constructs Wrap[Wrap[Int]] and calls
+# desc on it, and with only the specialized Wrap[Int] impl that type has no
+# Desc impl. The compiler used to accept this silently (self was untyped in
+# the materialized default) and panic at runtime if it was ever called.
+type Wrap[T] = { v: T }
+
+trait Desc
+  desc(self) -> String
+  nest(self) = Wrap(self).desc()
+end
+
+Int: Desc
+  desc(self) = "i" ++ self.show()
+end
+
+Wrap[Int]: Desc
+  desc(self) = "w(" ++ self.v.desc() ++ ")"
+end
+
+main() = println(3.nest())

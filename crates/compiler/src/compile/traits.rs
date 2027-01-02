@@ -1802,12 +1802,35 @@ impl Compiler {
                             s.split(|c: char| !c.is_alphanumeric() && c != '_')
                                 .any(|seg| trait_method.type_params.iter().any(|tp| tp.node == seg))
                         };
-                        let subst_params: Vec<FnParam> = trait_method.params.iter().map(|p| {
+                        let subst_params: Vec<FnParam> = trait_method.params.iter().enumerate().map(|(i, p)| {
+                            let mut ty = p.ty.as_ref()
+                                .filter(|t| !mentions_method_tp(&self.type_expr_to_string(t)))
+                                .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span));
+                            // The trait never annotates `self`, so the
+                            // materialized default used to compile with self's
+                            // type unknown: HM inferred the body against a
+                            // fresh var, a constructed value like Wrap(self)
+                            // stayed Wrap[?n], and its method call could not
+                            // monomorphize — it emitted a direct call to a
+                            // when-impl's deferred stub (empty bytecode at
+                            // runtime). Annotate self with the implementing
+                            // type, exactly as the forward declaration of
+                            // regular impl methods does. Only for a CONCRETE
+                            // impl type: a generic impl's self ("Wrap[t]")
+                            // names type variables this synthetic def does not
+                            // declare, so the annotation would make `t` rigid
+                            // and shared across call sites (two instantiations
+                            // calling the default then failed to unify); the
+                            // generic impl's per-instantiation dispatch is
+                            // served by the mono-capable AST stored below.
+                            if ty.is_none() && i == 0 && generic_self_type.is_none()
+                                && self.pattern_binding_name(&p.pattern).as_deref() == Some("self")
+                            {
+                                ty = self.parse_return_type_expr(&self_type_name);
+                            }
                             FnParam {
                                 pattern: p.pattern.clone(),
-                                ty: p.ty.as_ref()
-                                    .filter(|t| !mentions_method_tp(&self.type_expr_to_string(t)))
-                                    .map(|t| subst_self_in_type_expr(t, &self_type_name, trait_method.span)),
+                                ty,
                                 default: p.default.clone(),
                             }
                         }).collect();
@@ -1840,11 +1863,14 @@ impl Compiler {
                             span: trait_method.span,
                         };
 
-                        // Forward declare the function
-                        let param_types: Vec<String> = trait_method.params.iter()
+                        // Forward declare the function. The signature comes
+                        // from the params as compiled (Self substituted, self
+                        // annotated with the implementing type), so the key
+                        // matches what compile_fn_def registers — a regular
+                        // impl method's signature spells self's type too.
+                        let param_types: Vec<String> = synthetic_def.clauses[0].params.iter()
                             .map(|p| p.ty.as_ref()
                                 .map(|t| self.type_expr_to_string(t))
-                                .filter(|t| !mentions_method_tp(t))
                                 .unwrap_or_else(|| "_".to_string()))
                             .collect();
                         let arity = param_types.len();

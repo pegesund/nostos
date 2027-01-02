@@ -17820,6 +17820,9 @@ return Err(CompileError::UnresolvedTraitMethod {
 
                 // Try trait method dispatch if we can determine the type of obj
                 if let Some(type_name) = self.expr_type_info(obj).display_name() {
+                    if std::env::var("NOSTOS_DISPDBG").is_ok() {
+                        eprintln!("DISPDBG ufcs method={} recv_type={} curfn={:?} found={:?}", method.node, type_name, self.current_function_name, self.find_trait_method(&type_name, &method.node));
+                    }
                     if let Some(qualified_method) = self.find_trait_method(&type_name, &method.node) {
                         // If type is not concrete (e.g., type parameter T), trigger
                         // monomorphization instead of emitting call to placeholder.

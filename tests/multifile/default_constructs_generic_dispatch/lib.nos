@@ -1,0 +1,6 @@
+pub type Wrap[T] = { v: T }
+
+pub trait Desc
+  desc(self) -> String
+  nest(self) = Wrap(self).desc()
+end

@@ -1,0 +1,5 @@
+# expect: (w(i3), w(w(i4)))
+use lib.{Wrap, Desc}
+use impls.*
+
+main() = println((3.nest(), Wrap(4).nest()))

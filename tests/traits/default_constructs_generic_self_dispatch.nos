@@ -1,0 +1,23 @@
+# expect: (w(i3), w(w(i4)))
+# A trait default that CONSTRUCTS a generic value from self and dispatches a
+# trait method on it. The materialized default for a concrete impl (Int) must
+# compile with self's type known: with self unannotated, HM typed Wrap(self)
+# as Wrap[?n], the call could not monomorphize, and the compiler emitted a
+# direct call to the blanket when-impl's deferred stub, which panicked at
+# runtime with empty bytecode.
+type Wrap[T] = { v: T }
+
+trait Desc
+  desc(self) -> String
+  nest(self) = Wrap(self).desc()
+end
+
+Int: Desc
+  desc(self) = "i" ++ self.show()
+end
+
+Wrap[E]: Desc when E: Desc
+  desc(self) = "w(" ++ self.v.desc() ++ ")"
+end
+
+main() = println((3.nest(), Wrap(4).nest()))
