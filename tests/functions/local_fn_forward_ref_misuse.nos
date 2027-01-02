@@ -1,0 +1,10 @@
+# expect_error: type mismatch
+# A call BEFORE the callee's definition must still be typed against it:
+# qa returns qb's String, so qa(1) + 1 is a compile error, not a runtime
+# crash.
+main() = {
+    qa(n) = qb(n)
+    qb(n) = show(n)
+    r = qa(1) + 1
+    println(show(r))
+}

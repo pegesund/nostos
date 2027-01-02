@@ -10979,6 +10979,61 @@ impl<'a> InferCtx<'a> {
                 // the last clause while the VM dispatches over all of them.
                 let mut block_fn_arities: std::collections::HashMap<String, std::collections::HashSet<usize>> = std::collections::HashMap::new();
 
+                // Letrec pre-binding: a local function's clause body may call
+                // a local function defined LATER in the block (mutual
+                // recursion). Without a binding, such a call types against
+                // nothing and escapes checking, so a clause-type conflict
+                // crashed at runtime. Pre-bind ONLY names that resolve to
+                // nothing at block entry: a use before the definition refers
+                // to an outer binding or a global when one exists (the
+                // compiler resolves it that way), and only otherwise to the
+                // later local function.
+                let mut prebound_local_fns: std::collections::HashMap<String, (Vec<Type>, Type)> = std::collections::HashMap::new();
+                for stmt in stmts {
+                    let (name, arity, required_params) = match stmt {
+                        Stmt::LocalFnDef(fn_def) => {
+                            let Some(clause) = fn_def.clauses.first() else { continue };
+                            let required_count = clause.params.iter().filter(|p| p.default.is_none()).count();
+                            let required_params = if required_count < clause.params.len() {
+                                Some(required_count)
+                            } else {
+                                None
+                            };
+                            (&fn_def.name.node, clause.params.len(), required_params)
+                        }
+                        // The parser desugars `f(x) = body` inside a block to
+                        // `f = (x) => body`, so local functions usually arrive
+                        // as immutable Let-lambdas.
+                        Stmt::Let(b) if !b.mutable => {
+                            if let (Pattern::Var(ident), Expr::Lambda(params, _, _)) = (&b.pattern, &b.value) {
+                                (&ident.node, params.len(), None)
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => continue,
+                    };
+                    if prebound_local_fns.contains_key(name) {
+                        continue;
+                    }
+                    let resolves_already = self.env.lookup(name).is_some()
+                        || !self.env.lookup_all_functions_with_arity(name, arity).is_empty()
+                        || self.lookup_constructor(name).is_some();
+                    if resolves_already {
+                        continue;
+                    }
+                    let param_tys: Vec<Type> = (0..arity).map(|_| self.fresh()).collect();
+                    let ret_ty = self.fresh();
+                    self.env.bind(name.clone(), Type::Function(FunctionType {
+                        params: param_tys.clone(),
+                        ret: Box::new(ret_ty.clone()),
+                        type_params: vec![],
+                        required_params,
+                        var_bounds: vec![],
+                    }), false);
+                    prebound_local_fns.insert(name.clone(), (param_tys, ret_ty));
+                }
+
                 for (i, stmt) in stmts.iter().enumerate() {
                     let is_last = i == stmts.len() - 1;
                     match stmt {
@@ -11044,7 +11099,23 @@ impl<'a> InferCtx<'a> {
                                     if let (Pattern::Var(ident), Expr::Lambda(params, _, _)) = (&binding.pattern, &binding.value) {
                                         if !binding.mutable {
                                             self.block_fn_overload_types.entry(ident.node.clone())
-                                                .or_default().insert(params.len(), bound_ty);
+                                                .or_default().insert(params.len(), bound_ty.clone());
+                                            // The letrec pre-binding took the
+                                            // forward calls' constraints; tie
+                                            // it to the real definition.
+                                            if let Some((p, r)) = prebound_local_fns.remove(&ident.node) {
+                                                if p.len() == params.len() {
+                                                    let pre = Type::Function(FunctionType {
+                                                        params: p,
+                                                        ret: Box::new(r),
+                                                        type_params: vec![],
+                                                        required_params: None,
+                                                        var_bounds: vec![],
+                                                    });
+                                                    self.unify_at(pre.clone(), bound_ty.clone(), binding.span);
+                                                    self.deferred_typed_binding_checks.push((bound_ty, pre, binding.span));
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -11125,8 +11196,19 @@ impl<'a> InferCtx<'a> {
                                 } else {
                                     None
                                 };
-                                let param_tys: Vec<Type> = clause.params.iter().map(|_| self.fresh()).collect();
-                                let ret_ty = self.fresh();
+                                // Reuse the letrec pre-binding's type vars so
+                                // calls made BEFORE this definition constrain
+                                // the same function type.
+                                let prebound = if prev_clause_ty.is_none() {
+                                    prebound_local_fns.remove(&fn_def.name.node)
+                                        .filter(|(p, _)| p.len() == clause.params.len())
+                                } else {
+                                    None
+                                };
+                                let (param_tys, ret_ty): (Vec<Type>, Type) = match prebound {
+                                    Some((p, r)) => (p, r),
+                                    None => (clause.params.iter().map(|_| self.fresh()).collect(), self.fresh()),
+                                };
                                 let required_count = clause.params.iter()
                                     .filter(|p| p.default.is_none())
                                     .count();

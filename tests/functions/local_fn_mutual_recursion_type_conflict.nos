@@ -1,0 +1,12 @@
+# expect_error: type mismatch
+# Mutually recursive local functions: pb's clauses return Int and String
+# (via pa). A forward call to a local function defined later in the block
+# used to type against nothing, so the conflict crashed at runtime.
+main() = {
+    pa(0) = "stop"
+    pa(n) = pb(n - 1)
+    pb(0) = 99
+    pb(n) = pa(n - 1)
+    r = pa(3)
+    println(r ++ "!")
+}

@@ -1,0 +1,13 @@
+# expect: true;false;1!
+# Forward references between local functions (letrec): valid mutual
+# recursion works, and the forward callee's solved type reaches the
+# caller's uses.
+main() = {
+    isEven(0) = true
+    isEven(n) = isOdd(n - 1)
+    isOdd(0) = false
+    isOdd(n) = isEven(n - 1)
+    qa(n) = qb(n)
+    qb(n) = show(n)
+    println(show(isEven(10)) ++ ";" ++ show(isOdd(4)) ++ ";" ++ qa(1) ++ "!")
+}
