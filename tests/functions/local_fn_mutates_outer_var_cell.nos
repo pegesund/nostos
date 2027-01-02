@@ -1,0 +1,11 @@
+# expect: 42
+# A local fn (kept as LocalFnDef because of the default param) that
+# reads an outer mutable var must share its cell: the mutation scan and
+# the capture scan both skipped LocalFnDef clause bodies, so `get`
+# captured a stale copy of x and printed 2.
+main() = {
+    var x = 1
+    get(n, w = 0) = x + n + w
+    x = 41
+    println(get(1))
+}

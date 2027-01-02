@@ -1,0 +1,9 @@
+# expect: 10;10
+# A default-param local fn whose body reassigns an outer mutable var:
+# the reassignment happens in a closure scope, so the var needs a cell.
+# Previously add(5) returned 10 but total stayed 0 outside.
+main() = {
+    var total = 0
+    add(n, w = 2) = { total = total + n * w; total }
+    println(show(add(5)) ++ ";" ++ show(total))
+}

@@ -34626,7 +34626,25 @@ fn find_closure_mutated_vars(stmts: &[Stmt]) -> std::collections::HashSet<String
                     }
                 }
             }
-            Stmt::LocalFnDef(_) => {}
+            Stmt::LocalFnDef(fn_def) => {
+                // A local fn's clause body runs in a closure: outer mutable
+                // vars it references free are captured like a lambda's.
+                for clause in &fn_def.clauses {
+                    let mut param_names: HashSet<String> = HashSet::new();
+                    for p in &clause.params {
+                        collect_pattern_vars(&p.pattern, &mut param_names);
+                    }
+                    let fv = free_vars(&clause.body, &param_names);
+                    for name in &fv {
+                        let name = name.strip_prefix('.').unwrap_or(name);
+                        if mutable_vars.contains(name) {
+                            captured_by_lambda.insert(name.to_string());
+                        }
+                    }
+                    find_lambda_captures_in_expr(&clause.body, &mutable_vars, &mut captured_by_lambda);
+                    find_reassignments_in_expr(&clause.body, &mutable_vars, &mut reassigned_in_outer);
+                }
+            }
         }
     }
 
@@ -34670,12 +34688,18 @@ fn find_reassignments_in_expr(
         Expr::Match(scrutinee, arms, _) => {
             find_reassignments_in_expr(scrutinee, mutable_vars, reassigned);
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    find_reassignments_in_expr(guard, mutable_vars, reassigned);
+                }
                 find_reassignments_in_expr(&arm.body, mutable_vars, reassigned);
             }
         }
         Expr::Try(body, catch_arms, finally, _) => {
             find_reassignments_in_expr(body, mutable_vars, reassigned);
             for arm in catch_arms {
+                if let Some(guard) = &arm.guard {
+                    find_reassignments_in_expr(guard, mutable_vars, reassigned);
+                }
                 find_reassignments_in_expr(&arm.body, mutable_vars, reassigned);
             }
             if let Some(f) = finally {
@@ -34684,11 +34708,81 @@ fn find_reassignments_in_expr(
         }
         Expr::Receive(arms, after, _) => {
             for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    find_reassignments_in_expr(guard, mutable_vars, reassigned);
+                }
                 find_reassignments_in_expr(&arm.body, mutable_vars, reassigned);
             }
             if let Some((timeout, body)) = after {
                 find_reassignments_in_expr(timeout, mutable_vars, reassigned);
                 find_reassignments_in_expr(body, mutable_vars, reassigned);
+            }
+        }
+        Expr::Call(func, _, args, _) => {
+            find_reassignments_in_expr(func, mutable_vars, reassigned);
+            for arg in args {
+                match arg {
+                    CallArg::Positional(e) | CallArg::Named(_, e) => {
+                        find_reassignments_in_expr(e, mutable_vars, reassigned);
+                    }
+                }
+            }
+        }
+        Expr::MethodCall(recv, _, args, _) => {
+            find_reassignments_in_expr(recv, mutable_vars, reassigned);
+            for arg in args {
+                match arg {
+                    CallArg::Positional(e) | CallArg::Named(_, e) => {
+                        find_reassignments_in_expr(e, mutable_vars, reassigned);
+                    }
+                }
+            }
+        }
+        Expr::BinOp(l, _, r, _) => {
+            find_reassignments_in_expr(l, mutable_vars, reassigned);
+            find_reassignments_in_expr(r, mutable_vars, reassigned);
+        }
+        Expr::UnaryOp(_, e, _) => find_reassignments_in_expr(e, mutable_vars, reassigned),
+        Expr::Tuple(elems, _) => {
+            for e in elems {
+                find_reassignments_in_expr(e, mutable_vars, reassigned);
+            }
+        }
+        Expr::List(elems, tail, _) => {
+            for e in elems {
+                find_reassignments_in_expr(e, mutable_vars, reassigned);
+            }
+            if let Some(t) = tail {
+                find_reassignments_in_expr(t, mutable_vars, reassigned);
+            }
+        }
+        Expr::Record(_, fields, _) | Expr::RecordUpdate(_, _, fields, _) => {
+            if let Expr::RecordUpdate(_, base, _, _) = expr {
+                find_reassignments_in_expr(base, mutable_vars, reassigned);
+            }
+            for field in fields {
+                match field {
+                    RecordField::Positional(e) | RecordField::Named(_, e) => {
+                        find_reassignments_in_expr(e, mutable_vars, reassigned);
+                    }
+                }
+            }
+        }
+        Expr::Send(target, msg, _) => {
+            find_reassignments_in_expr(target, mutable_vars, reassigned);
+            find_reassignments_in_expr(msg, mutable_vars, reassigned);
+        }
+        Expr::Try_(inner, _) => find_reassignments_in_expr(inner, mutable_vars, reassigned),
+        Expr::FieldAccess(obj, _, _) => find_reassignments_in_expr(obj, mutable_vars, reassigned),
+        Expr::Index(coll, idx, _) => {
+            find_reassignments_in_expr(coll, mutable_vars, reassigned);
+            find_reassignments_in_expr(idx, mutable_vars, reassigned);
+        }
+        Expr::String(StringLit::Interpolated(parts), _) => {
+            for part in parts {
+                if let StringPart::Expr(e) = part {
+                    find_reassignments_in_expr(e, mutable_vars, reassigned);
+                }
             }
         }
         // Don't recurse into lambdas - those are a different scope
@@ -34760,7 +34854,22 @@ fn find_lambda_captures_in_expr(
                     Stmt::Expr(e) => find_lambda_captures_in_expr(e, mutable_vars, captured),
                     Stmt::Assign(_, val, _) => find_lambda_captures_in_expr(val, mutable_vars, captured),
                     Stmt::LocalFnDef(fn_def) => {
+                        // A local fn's clause body runs in a closure: outer
+                        // mutable vars it references free are captured like a
+                        // lambda's.
                         for clause in &fn_def.clauses {
+                            let mut param_names: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
+                            for p in &clause.params {
+                                collect_pattern_vars(&p.pattern, &mut param_names);
+                            }
+                            let fv = free_vars(&clause.body, &param_names);
+                            for name in &fv {
+                                let name = name.strip_prefix('.').unwrap_or(name);
+                                if mutable_vars.contains(name) {
+                                    captured.insert(name.to_string());
+                                }
+                            }
                             find_lambda_captures_in_expr(&clause.body, mutable_vars, captured);
                         }
                     }
@@ -34792,14 +34901,35 @@ fn find_lambda_captures_in_expr(
                 }
             }
         }
-        Expr::Tuple(elems, _) | Expr::List(elems, _, _) => {
+        Expr::Tuple(elems, _) => {
             for e in elems {
                 find_lambda_captures_in_expr(e, mutable_vars, captured);
+            }
+        }
+        Expr::List(elems, tail, _) => {
+            for e in elems {
+                find_lambda_captures_in_expr(e, mutable_vars, captured);
+            }
+            if let Some(t) = tail {
+                find_lambda_captures_in_expr(t, mutable_vars, captured);
             }
         }
         Expr::BinOp(l, _, r, _) => {
             find_lambda_captures_in_expr(l, mutable_vars, captured);
             find_lambda_captures_in_expr(r, mutable_vars, captured);
+        }
+        Expr::UnaryOp(_, e, _) => find_lambda_captures_in_expr(e, mutable_vars, captured),
+        Expr::FieldAccess(obj, _, _) => find_lambda_captures_in_expr(obj, mutable_vars, captured),
+        Expr::Index(coll, idx, _) => {
+            find_lambda_captures_in_expr(coll, mutable_vars, captured);
+            find_lambda_captures_in_expr(idx, mutable_vars, captured);
+        }
+        Expr::String(StringLit::Interpolated(parts), _) => {
+            for part in parts {
+                if let StringPart::Expr(e) = part {
+                    find_lambda_captures_in_expr(e, mutable_vars, captured);
+                }
+            }
         }
         Expr::Receive(arms, after, _) => {
             for arm in arms {
@@ -34827,10 +34957,16 @@ fn find_lambda_captures_in_expr(
                 find_lambda_captures_in_expr(&arm.body, mutable_vars, captured);
             }
         }
-        Expr::Try(body, catch_arms, _, _) => {
+        Expr::Try(body, catch_arms, finally, _) => {
             find_lambda_captures_in_expr(body, mutable_vars, captured);
             for arm in catch_arms {
+                if let Some(guard) = &arm.guard {
+                    find_lambda_captures_in_expr(guard, mutable_vars, captured);
+                }
                 find_lambda_captures_in_expr(&arm.body, mutable_vars, captured);
+            }
+            if let Some(f) = finally {
+                find_lambda_captures_in_expr(f, mutable_vars, captured);
             }
         }
         Expr::For(_, start_expr, end_expr, body, _) => {
@@ -34869,8 +35005,11 @@ fn find_lambda_mutations_in_stmt(
         Stmt::Let(binding) => find_lambda_mutations_in_expr(&binding.value, mutable_vars, mutated),
         Stmt::Assign(_, val, _) => find_lambda_mutations_in_expr(val, mutable_vars, mutated),
         Stmt::LocalFnDef(fn_def) => {
+            // A local fn's clause body executes in a closure scope: a direct
+            // reassignment of an outer mutable var there needs a cell, exactly
+            // like a reassignment inside a lambda.
             for clause in &fn_def.clauses {
-                find_lambda_mutations_in_expr(&clause.body, mutable_vars, mutated);
+                find_mutations_inside_lambda(&clause.body, mutable_vars, mutated);
             }
         }
     }
@@ -34995,6 +35134,13 @@ fn find_lambda_mutations_in_expr(
         Expr::Index(coll, idx, _) => {
             find_lambda_mutations_in_expr(coll, mutable_vars, mutated);
             find_lambda_mutations_in_expr(idx, mutable_vars, mutated);
+        }
+        Expr::String(StringLit::Interpolated(parts), _) => {
+            for part in parts {
+                if let StringPart::Expr(e) = part {
+                    find_lambda_mutations_in_expr(e, mutable_vars, mutated);
+                }
+            }
         }
         _ => {}
     }
@@ -35132,6 +35278,31 @@ fn find_mutations_inside_lambda(
             }
             if let Some(t) = tail {
                 find_mutations_inside_lambda(t, mutable_vars, mutated);
+            }
+        }
+        Expr::UnaryOp(_, e, _) => find_mutations_inside_lambda(e, mutable_vars, mutated),
+        Expr::Record(_, fields, _) | Expr::RecordUpdate(_, _, fields, _) => {
+            if let Expr::RecordUpdate(_, base, _, _) = expr {
+                find_mutations_inside_lambda(base, mutable_vars, mutated);
+            }
+            for field in fields {
+                match field {
+                    RecordField::Positional(e) | RecordField::Named(_, e) => {
+                        find_mutations_inside_lambda(e, mutable_vars, mutated);
+                    }
+                }
+            }
+        }
+        Expr::FieldAccess(obj, _, _) => find_mutations_inside_lambda(obj, mutable_vars, mutated),
+        Expr::Index(coll, idx, _) => {
+            find_mutations_inside_lambda(coll, mutable_vars, mutated);
+            find_mutations_inside_lambda(idx, mutable_vars, mutated);
+        }
+        Expr::String(StringLit::Interpolated(parts), _) => {
+            for part in parts {
+                if let StringPart::Expr(e) = part {
+                    find_mutations_inside_lambda(e, mutable_vars, mutated);
+                }
             }
         }
         _ => {}

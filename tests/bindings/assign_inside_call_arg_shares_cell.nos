@@ -1,0 +1,14 @@
+# expect: 42;8
+# A reassignment of a mutable var nested inside a call argument or a
+# list literal: the reassignment scan only walked control-flow shapes,
+# so the captured lambda kept a stale copy and printed 1 and 7.
+identity(v) = v
+main() = {
+    var x = 1
+    g = () => x
+    identity({ x = 42; 0 })
+    var y = 1
+    h = () => y
+    lst = [{ y = 7; 0 }]
+    println(show(g()) ++ ";" ++ show(h() + lst.length()))
+}
