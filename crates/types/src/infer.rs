@@ -10941,6 +10941,11 @@ impl<'a> InferCtx<'a> {
             Expr::Block(stmts, _) => {
                 let saved_bindings = self.env.bindings.clone();
                 let mut result_ty = Type::Unit;
+                // Same-named function bindings in one block are CLAUSES of a
+                // single merged function (the compiler merges them), not
+                // shadowing: their types must unify, or this pass types only
+                // the last clause while the VM dispatches over all of them.
+                let mut block_fn_arities: std::collections::HashMap<String, std::collections::HashSet<usize>> = std::collections::HashMap::new();
 
                 for (i, stmt) in stmts.iter().enumerate() {
                     let is_last = i == stmts.len() - 1;
@@ -10978,7 +10983,30 @@ impl<'a> InferCtx<'a> {
                                     binding.span,
                                 ));
                             } else {
-                                self.infer_binding(binding)?;
+                                let clause_of = if let (Pattern::Var(ident), Expr::Lambda(params, _, _)) = (&binding.pattern, &binding.value) {
+                                    if block_fn_arities.get(&ident.node).is_some_and(|a| a.contains(&params.len())) {
+                                        self.env.lookup(&ident.node).map(|(t, _)| t.clone())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(prev_ty) = clause_of {
+                                    // A later clause of the merged function:
+                                    // unify with the first clause's type
+                                    // instead of shadowing it.
+                                    let value_ty = self.infer_expr(&binding.value)?;
+                                    self.unify_at(prev_ty.clone(), value_ty.clone(), binding.span);
+                                    self.deferred_typed_binding_checks.push((value_ty, prev_ty, binding.span));
+                                } else {
+                                    self.infer_binding(binding)?;
+                                }
+                                if let (Pattern::Var(ident), Expr::Lambda(params, _, _)) = (&binding.pattern, &binding.value) {
+                                    if !binding.mutable {
+                                        block_fn_arities.entry(ident.node.clone()).or_default().insert(params.len());
+                                    }
+                                }
                             }
                         }
                         Stmt::Assign(target, expr, assign_span) => {
@@ -11043,6 +11071,11 @@ impl<'a> InferCtx<'a> {
                             // number of required parameters, so a call may
                             // leave out the ones with defaults.
                             if let (Some(clause), Some(lambda)) = (fn_def.clauses.first(), fn_def.local_fn_lambda()) {
+                                let prev_clause_ty = if block_fn_arities.get(&fn_def.name.node).is_some_and(|a| a.contains(&clause.params.len())) {
+                                    self.env.lookup(&fn_def.name.node).map(|(t, _)| t.clone())
+                                } else {
+                                    None
+                                };
                                 let param_tys: Vec<Type> = clause.params.iter().map(|_| self.fresh()).collect();
                                 let ret_ty = self.fresh();
                                 let required_count = clause.params.iter()
@@ -11063,7 +11096,7 @@ impl<'a> InferCtx<'a> {
                                 let lambda_ty = self.infer_expr(&lambda)?;
                                 self.unify(Type::Function(FunctionType {
                                     params: param_tys.clone(),
-                                    ret: Box::new(ret_ty),
+                                    ret: Box::new(ret_ty.clone()),
                                     type_params: vec![],
                                     required_params: None,
                                     var_bounds: vec![],
@@ -11088,6 +11121,23 @@ impl<'a> InferCtx<'a> {
                                 }
                                 self.env.bindings = outer_bindings;
                                 defaults?;
+                                if let Some(prev_ty) = prev_clause_ty {
+                                    // A later clause of the merged local
+                                    // function: its type is the first
+                                    // clause's type.
+                                    let new_fn_ty = Type::Function(FunctionType {
+                                        params: param_tys.clone(),
+                                        ret: Box::new(ret_ty.clone()),
+                                        type_params: vec![],
+                                        required_params: None,
+                                        var_bounds: vec![],
+                                    });
+                                    self.unify_at(prev_ty.clone(), new_fn_ty.clone(), fn_def.name.span);
+                                    self.deferred_typed_binding_checks.push((new_fn_ty, prev_ty, fn_def.name.span));
+                                }
+                                for c in &fn_def.clauses {
+                                    block_fn_arities.entry(fn_def.name.node.clone()).or_default().insert(c.params.len());
+                                }
                             }
                         }
                     }
