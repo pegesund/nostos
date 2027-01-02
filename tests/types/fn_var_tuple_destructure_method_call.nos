@@ -1,0 +1,16 @@
+# Method call on a tuple receiver dispatches to an in-scope multi-parameter
+# function variable by destructuring the tuple into its parameters, in both
+# phases: also when a global of the same name takes the whole tuple, and when
+# the name is a trait method the receiver's type does not implement.
+# expect: (8, 7)
+
+combine(p: (Int, Int)) = "str"
+
+main() = {
+    combine = (a, b) => a + b
+    add = (a, b) => a + b
+    t = (3, 4)
+    x = t.combine() + 1
+    y = t.add()
+    (x, y)
+}

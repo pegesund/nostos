@@ -1,0 +1,13 @@
+# A multi-parameter function variable in method position needs a tuple
+# receiver to destructure; an Int receiver is a compile error, not a
+# runtime arity panic.
+# expect_error: Cannot unify
+
+add2(x: Int) = x + 1
+
+main() = {
+    add2 = (a, b) => a + b
+    x = 5.add2()
+    println(x)
+    0
+}

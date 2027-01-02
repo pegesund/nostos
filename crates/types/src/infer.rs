@@ -340,6 +340,19 @@ pub struct InferCtx<'a> {
     /// when its type is unknown. Set by `finalize_expr_types`. Codegen uses
     /// this to skip such a variable when it looks for the method.
     pub method_named_like_value: HashMap<Span, bool>,
+    /// Method-call spans where dispatch resolved to the method side (a trait
+    /// method or the receiver's own function-typed field) even though an
+    /// in-scope variable of the same name holds a function. Set by
+    /// `check_pending_method_calls`; `finalize_expr_types` exports these as
+    /// `method_named_like_value = true` so codegen's variable-dispatch
+    /// machinery yields the same way inference did.
+    pub method_dispatch_exempt: std::collections::HashSet<Span>,
+    /// Method-call spans whose same-named in-scope variable is a FUNCTION
+    /// LOCAL (param, let, arm binding) rather than a module-level value.
+    /// Locals win over same-named globals/builtins (lexical dispatch);
+    /// module-level values only catch a call no real method takes, so only
+    /// local spans get the early lexical binding.
+    pub method_local_variables: std::collections::HashSet<Span>,
     /// Span of the expression currently being inferred. Used as the fallback
     /// span for constraints emitted during function-type instantiation (e.g.
     /// HasTrait bounds re-emitted when a generic function is referenced at a
@@ -658,6 +671,8 @@ impl<'a> InferCtx<'a> {
             current_constraint_span: None,
             trimmed_fn_arities: HashMap::new(),
             method_named_like_value: HashMap::new(),
+            method_dispatch_exempt: std::collections::HashSet::new(),
+            method_local_variables: std::collections::HashSet::new(),
             instantiation_span: None,
             source: None,
             expr_types: HashMap::new(),
@@ -5322,6 +5337,13 @@ impl<'a> InferCtx<'a> {
         }
 
         for (span, (ty, argc)) in &self.method_variable_types {
+            if self.method_dispatch_exempt.contains(span) {
+                // Inference resolved this call to a trait method or the
+                // receiver's function-typed field: the variable loses,
+                // whatever it holds.
+                self.method_named_like_value.insert(*span, true);
+                continue;
+            }
             let ty = self.deep_expand_aliases(&self.apply_full_subst(ty));
             let holds_no_function = match &ty {
                 // A function the call cannot invoke (wrong arity, and no
@@ -5737,6 +5759,30 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// The tuple-destructure variant of `instantiated_in_scope_fn`:
+    /// `recv.f()` with no arguments, where `f` is an in-scope variable
+    /// holding a function of several parameters, invokes `f` by
+    /// destructuring the tuple receiver into its parameters — the same
+    /// rule `finalize_expr_types` exports to codegen, so inference must
+    /// type the call the same way.
+    fn instantiated_in_scope_tuple_fn(
+        &mut self,
+        method_span: Option<Span>,
+        method_name: &str,
+        call_span: Option<Span>,
+    ) -> Option<FunctionType> {
+        let (ty, _) = self.method_variable_types.get(&method_span?)?;
+        let ty = self.deep_expand_aliases(&self.env.apply_subst(ty));
+        let ft = match ty {
+            Type::Function(ft) if ft.params.len() > 1 => ft,
+            _ => return None,
+        };
+        match self.instantiate_local_binding(&Type::Function(ft.clone()), method_name, call_span) {
+            Type::Function(inst) => Some(inst),
+            _ => Some(ft),
+        }
+    }
+
     /// Whether `receiver.m(..)` may be a call of the variable `m` that was
     /// in scope at the call: the variable's type is still unknown, or it is
     /// a function that accepts the call's arguments (receiver included).
@@ -5947,13 +5993,32 @@ impl<'a> InferCtx<'a> {
                 // fields stay exempt: the receiver type's own methods and
                 // fields win over ambient variables in both phases.
                 {
-                    let is_trait_method = self.env.traits.values().any(|td| {
-                        td.required.iter().chain(td.defaults.iter())
-                            .any(|m| m.name == call.method_name)
+                    // A trait method only beats the variable when it can take
+                    // this call: the receiver implements the trait and the
+                    // arity fits. A trait that merely shares the name (Int
+                    // implements Num, but x.add() has no second argument)
+                    // leaves the variable as the call's target, which is how
+                    // the VM dispatches it.
+                    let is_trait_method = self.env.traits.iter().any(|(tname, td)| {
+                        td.required.iter().chain(td.defaults.iter()).any(|m| {
+                            m.name == call.method_name
+                                && m.params.len() == call.arg_types.len()
+                        }) && self.env.implements(&resolved_receiver, tname)
                     });
-                    if !is_trait_method
-                        && self.record_function_field(&resolved_receiver, &call.method_name).is_none()
-                    {
+                    let has_fn_field = self
+                        .record_function_field(&resolved_receiver, &call.method_name)
+                        .is_some();
+                    if is_trait_method || has_fn_field {
+                        if let Some(sp) = call.method_span {
+                            if self.method_variable_types.contains_key(&sp) {
+                                self.method_dispatch_exempt.insert(sp);
+                            }
+                        }
+                    }
+                    let var_is_local = call
+                        .method_span
+                        .is_some_and(|sp| self.method_local_variables.contains(&sp));
+                    if !is_trait_method && !has_fn_field && var_is_local {
                         if let Some(var_ft) = self.instantiated_in_scope_fn(call.method_span, &call.method_name, call.arg_types.len(), call.span) {
                             self.mark_error_span(call.span);
                             for (param_ty, arg_ty) in var_ft.params.iter().zip(call.arg_types.iter()) {
@@ -5966,6 +6031,21 @@ impl<'a> InferCtx<'a> {
                             }
                             made_progress = true;
                             break 'call Ok(());
+                        } else if call.arg_types.len() == 1 {
+                            // recv.f(): a multi-parameter function variable is
+                            // invoked by destructuring the tuple receiver.
+                            if let Some(var_ft) = self.instantiated_in_scope_tuple_fn(call.method_span, &call.method_name, call.span) {
+                                self.mark_error_span(call.span);
+                                let tuple_ty = Type::Tuple(var_ft.params.clone());
+                                if let Err(e) = self.unify_types(&call.arg_types[0], &tuple_ty) {
+                                    break 'call Err(e);
+                                }
+                                if let Err(e) = self.unify_types(&call.ret_ty, &var_ft.ret) {
+                                    break 'call Err(e);
+                                }
+                                made_progress = true;
+                                break 'call Ok(());
+                            }
                         }
                     }
                 }
@@ -11000,6 +11080,9 @@ impl<'a> InferCtx<'a> {
                     let differs = self.method_variable_types.get(&method.span).is_some_and(|(ty, _)| *ty != variable_ty);
                     let variable_ty = if differs { self.fresh() } else { variable_ty };
                     self.method_variable_types.insert(method.span, (variable_ty, args.len() + 1));
+                    if self.fn_local_names.contains(&method.node) {
+                        self.method_local_variables.insert(method.span);
+                    }
                 }
                 // Check if this is a qualified function call like "Panel.show(id)"
                 // where receiver is Record("Panel", [], _) and method is "show"

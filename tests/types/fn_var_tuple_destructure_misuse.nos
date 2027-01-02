@@ -1,0 +1,15 @@
+# The tuple-destructure dispatch must be TYPED as a call of the variable:
+# the global combine returns String, but the call runs the local Int lambda,
+# so using the result as a String is a compile error (was a runtime panic).
+# expect_error: Concat
+
+combine(p: (Int, Int)) = "str"
+
+main() = {
+    combine = (a, b) => a + b
+    t = (3, 4)
+    x = t.combine()
+    y = x ++ "!"
+    println(y)
+    0
+}
