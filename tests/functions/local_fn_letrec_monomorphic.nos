@@ -1,0 +1,11 @@
+# expect_error: type mismatch
+# Standard HM letrec semantics: a call BEFORE the callee's definition is
+# typed against the (monomorphic) pre-binding, so using a forward callee
+# at two different types in one body is rejected, like in other HM
+# languages. Define the helper first to get let-polymorphism (see
+# local_fn_letpoly_after_def.nos).
+main() = {
+    usr(n) = show(ident(n)) ++ ident("x")
+    ident(v) = v
+    println(usr(5))
+}

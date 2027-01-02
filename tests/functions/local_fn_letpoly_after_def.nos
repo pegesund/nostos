@@ -1,0 +1,8 @@
+# expect: 5x
+# A local function defined BEFORE its uses is let-polymorphic: ident is
+# used at Int and String in the same body.
+main() = {
+    ident(v) = v
+    usr(n) = show(ident(n)) ++ ident("x")
+    println(usr(5))
+}
