@@ -3592,7 +3592,9 @@ impl Compiler {
                 }
                 let saved_already_qualified = self.fn_name_already_qualified;
                 self.fn_name_already_qualified = name_is_full_base;
+                self.in_stale_repair = true;
                 let compile_result = self.compile_fn_def_guarded(&fn_def);
+                self.in_stale_repair = false;
                 self.fn_name_already_qualified = saved_already_qualified;
                 self.imports = saved_imports;
                 self.module_path = saved_path;

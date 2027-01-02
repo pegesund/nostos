@@ -1,0 +1,16 @@
+# expect_error: type mismatch
+# A materialized default's body in a CONCRETE impl is fully type checked:
+# cnt returns Int, so Int + String must be a compile-time error, not a
+# runtime numeric-type panic.
+trait Count
+  cnt(self) -> Int
+  doubleUp(self) = self.cnt() + "x"
+end
+
+type W = { v: Int }
+
+W: Count
+  cnt(self) = self.v
+end
+
+main() = println(W(3).doubleUp())

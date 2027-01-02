@@ -1,0 +1,15 @@
+# expect_error: type mismatch
+# Concat in a materialized default for a concrete impl is type checked:
+# Int ++ String was a runtime panic ("Concat: expected string or list").
+trait Count
+  cnt(self) -> Int
+  bad(self) -> Int = self.cnt() ++ "x"
+end
+
+type W = { v: Int }
+
+W: Count
+  cnt(self) = self.v
+end
+
+main() = println(W(3).bad())

@@ -21139,10 +21139,10 @@ pub vecData(v: Vec) -> List[Int] = v.data
 pub type Vec = { data: List[Float] }
 
 Vec: Num
-    add(self, other: Vec) -> Vec = Vec(zipWith((a, b) => a + b, self.data, other.data))
-    sub(self, other: Vec) -> Vec = Vec(zipWith((a, b) => a - b, self.data, other.data))
-    mul(self, other: Vec) -> Vec = Vec(zipWith((a, b) => a * b, self.data, other.data))
-    div(self, other: Vec) -> Vec = Vec(zipWith((a, b) => a / b, self.data, other.data))
+    add(self, other: Vec) -> Vec = Vec(zipWith(self.data, other.data, (a, b) => a + b))
+    sub(self, other: Vec) -> Vec = Vec(zipWith(self.data, other.data, (a, b) => a - b))
+    mul(self, other: Vec) -> Vec = Vec(zipWith(self.data, other.data, (a, b) => a * b))
+    div(self, other: Vec) -> Vec = Vec(zipWith(self.data, other.data, (a, b) => a / b))
 end
 
 # Scalar operations as standalone functions - compiler dispatches to these

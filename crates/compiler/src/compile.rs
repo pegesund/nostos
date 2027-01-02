@@ -1224,6 +1224,12 @@ pub struct Compiler {
     /// compiling. trait_impls gets the impl only AFTER its methods compile,
     /// so resolving `Self` inside an override body needs this instead.
     current_impl_self_type: Option<(String, String)>,
+    /// True while the stale-stub repair pass recompiles a function. A repair
+    /// re-resolves calls without changing any definition, so the recompile
+    /// must NOT stale-invalidate the function's monomorphized variants: doing
+    /// so undid repairs of the variants' callers in the same pass, and which
+    /// one won depended on map iteration order.
+    in_stale_repair: bool,
     /// (type_traits key, trait) pairs that exist ONLY as lookup aliases of a
     /// specialized impl ("Box[Int]: Pretty" also registers "Box" so method
     /// dispatch on an unparameterized receiver finds the trait). The HM env
@@ -1853,6 +1859,7 @@ impl Compiler {
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
             current_impl_self_type: None,
+            in_stale_repair: false,
             specialized_impl_alias_keys: HashSet::new(),
             genuine_impl_keys: HashSet::new(),
             force_runtime_trait_dispatch: false,
@@ -2640,6 +2647,7 @@ impl Compiler {
             polymorphic_fns: HashSet::new(),
             allowed_self_type: None,
             current_impl_self_type: None,
+            in_stale_repair: false,
             specialized_impl_alias_keys: HashSet::new(),
             genuine_impl_keys: HashSet::new(),
             force_runtime_trait_dispatch: false,
@@ -12662,6 +12670,34 @@ impl Compiler {
                 // BUT: return type mismatches from trait definitions are real errors that must
                 // be reported (e.g., trait says `-> Int` but impl returns String).
                 let is_trait_method = def.name.node.contains('.');
+                // A CONCRETE impl's method (handwritten or materialized
+                // default) has self annotated with a fully concrete type — no
+                // type variables anywhere — so HM inference of its body is as
+                // sound as for any plain function. Report its errors. The
+                // blanket suppression below remains only for generic impls
+                // ("Box[a]" self, or an unannotated self in a generic impl's
+                // materialized default), whose bodies are checked against the
+                // bare base type and do produce false positives.
+                fn type_expr_concrete(te: &TypeExpr) -> bool {
+                    match te {
+                        TypeExpr::Name(id) => id.node.chars().next().is_some_and(|c| c.is_uppercase()),
+                        TypeExpr::Generic(id, args) => {
+                            id.node.chars().next().is_some_and(|c| c.is_uppercase())
+                                && args.iter().all(type_expr_concrete)
+                        }
+                        TypeExpr::Tuple(elems) => elems.iter().all(type_expr_concrete),
+                        TypeExpr::Function(params, ret) => {
+                            params.iter().all(type_expr_concrete) && type_expr_concrete(ret)
+                        }
+                        _ => false,
+                    }
+                }
+                let self_is_concrete = def.type_params.is_empty()
+                    && def.clauses.first()
+                        .and_then(|c| c.params.first())
+                        .filter(|p| self.pattern_binding_name(&p.pattern).as_deref() == Some("self"))
+                        .and_then(|p| p.ty.as_ref())
+                        .is_some_and(type_expr_concrete);
                 let is_return_type_mismatch = if is_trait_method {
                     if let CompileError::TypeError { message, .. } = &e {
                         // Only surface errors for methods where WE injected the return type
@@ -12683,7 +12719,7 @@ impl Compiler {
                 } else {
                     false
                 };
-                if is_trait_method && !is_return_type_mismatch {
+                if is_trait_method && !is_return_type_mismatch && !self_is_concrete {
                     // Continue to bytecode compilation despite spurious type error
                 } else {
                     // If this function was decorated, enhance the error with decorator context
@@ -12812,7 +12848,7 @@ impl Compiler {
         let base_already_compiled = self.functions.get(&name)
             .map(|f| !f.code.code.is_empty())
             .unwrap_or(false);
-        if base_already_compiled {
+        if base_already_compiled && !self.in_stale_repair {
             let variants_to_invalidate: Vec<String> = self.function_variants
                 .get(fn_base)
                 .map(|set| set.iter().cloned().collect())
