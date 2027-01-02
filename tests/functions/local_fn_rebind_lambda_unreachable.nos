@@ -1,0 +1,11 @@
+# expect_error: unreachable clause for local function
+# Rebinding a local lambda merges it as a second clause of one function,
+# and a clause after an all-catch-all clause can never run: the second
+# body was silently dead while plain values error on reassignment.
+main() = {
+    f = x => x + 1
+    a = f(10)
+    f = x => x * 3
+    b = f(10)
+    println(show(a) ++ ";" ++ show(b))
+}

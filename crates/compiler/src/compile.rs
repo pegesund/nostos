@@ -28842,6 +28842,65 @@ return Err(CompileError::UnresolvedTraitMethod {
 
     /// Compile a block.
     fn compile_block(&mut self, stmts: &[Stmt], is_tail: bool) -> Result<Reg, CompileError> {
+        // Same-named function clauses in a block merge into one multi-clause
+        // function, so a clause written after one that already matches every
+        // argument can never run: `f = x => x + 1` followed by
+        // `f = x => x * 3` silently kept the first body, while the same
+        // rebinding of a plain value is a compile error. Report it the same
+        // way. A clause whose Var param names an earlier immutable binding is
+        // a pin (an equality test), not a catch-all.
+        {
+            let mut block_bound: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut catch_all_at: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+            for stmt in stmts {
+                let mut clauses: Vec<(String, Vec<Pattern>, bool, Span)> = Vec::new();
+                match stmt {
+                    Stmt::Let(b) if !b.mutable => {
+                        if let (Pattern::Var(ident), Expr::Lambda(params, _, span)) = (&b.pattern, &b.value) {
+                            clauses.push((ident.node.clone(), params.clone(), false, *span));
+                        }
+                    }
+                    Stmt::LocalFnDef(f) => {
+                        for c in &f.clauses {
+                            if c.params.iter().any(|p| p.default.is_some()) {
+                                continue;
+                            }
+                            let params: Vec<Pattern> = c.params.iter().map(|p| p.pattern.clone()).collect();
+                            clauses.push((f.name.node.clone(), params, c.guard.is_some(), c.span));
+                        }
+                    }
+                    _ => {}
+                }
+                for (name, params, has_guard, span) in clauses {
+                    let key = (name.clone(), params.len());
+                    if catch_all_at.contains(&key) {
+                        return Err(CompileError::TypeError {
+                            message: format!("unreachable clause for local function '{}': an earlier clause already matches every argument; use a different name to rebind it", name),
+                            span,
+                        });
+                    }
+                    let all_catch_all = !has_guard && params.iter().all(|p| {
+                        let pinned = matches!(p, Pattern::Var(id) if block_bound.contains(&id.node));
+                        !pinned && self.pattern_is_catch_all(p)
+                    });
+                    if all_catch_all {
+                        catch_all_at.insert(key);
+                    }
+                }
+                match stmt {
+                    Stmt::Let(b) if !b.mutable => {
+                        if let Pattern::Var(ident) = &b.pattern {
+                            block_bound.insert(ident.node.clone());
+                        }
+                    }
+                    Stmt::LocalFnDef(f) => {
+                        block_bound.insert(f.name.node.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // --- BEGIN SCOPE ---
         let saved_locals = self.locals.clone();
         let saved_local_types = self.local_types.clone();

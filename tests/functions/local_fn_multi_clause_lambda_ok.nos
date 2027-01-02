@@ -1,0 +1,8 @@
+# expect: 100;6;11
+# Legitimate multi-clause local lambdas: a refutable clause first, the
+# catch-all last, and method-call syntax also reaches the merged function.
+main() = {
+    f = 0 => 100
+    f = n => n + 1
+    println(show(f(0)) ++ ";" ++ show(f(5)) ++ ";" ++ show(10.f()))
+}
