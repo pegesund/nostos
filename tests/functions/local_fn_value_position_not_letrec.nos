@@ -1,0 +1,11 @@
+# expect_error: unknown variable
+# Only syntactic fn bindings join the letrec group. A lambda stored in
+# a LIST literal (a value binding) may not forward-reference a local fn
+# defined later in the block, exactly like other value-position uses;
+# define the fn first instead.
+main() = {
+    pipeline = [(s) => s.toUpper(), (s) => decorate(s)]
+    decorate(s) = "<" ++ s ++ ">"
+    run(input, fns) = fns.fold(input, (accv, f) => f(accv))
+    println(run("hey", pipeline))
+}
