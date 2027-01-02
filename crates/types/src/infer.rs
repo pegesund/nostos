@@ -6479,6 +6479,37 @@ impl<'a> InferCtx<'a> {
                         let max_args = ft.params.len();
                         let provided = call.arg_types.len();
                         if provided < min_args || provided > max_args {
+                            // An overloaded trait method registers one
+                            // signature PER ARITY under its arity-suffixed
+                            // bare key ("f/_", "f/_,_"), while the bare key
+                            // "f" and the UFCS pick hold a single arity: a
+                            // call at another arity is not wrong when a
+                            // same-name overload accepts it, so dispatch to
+                            // that overload instead of reporting a mismatch.
+                            if call.named_args.is_empty() {
+                                if let Some(alt) = self.env
+                                    .lookup_function_with_arity(&call.method_name, provided)
+                                    .cloned()
+                                {
+                                    let amin = alt.required_params.unwrap_or(alt.params.len());
+                                    if provided >= amin && provided <= alt.params.len() {
+                                        if let Type::Function(aft) = self.instantiate_function(&alt) {
+                                            for (param_ty, arg_ty) in aft.params.iter().zip(call.arg_types.iter()) {
+                                                match call.span {
+                                                    Some(sp) => self.unify_at(param_ty.clone(), arg_ty.clone(), sp),
+                                                    None => self.unify(param_ty.clone(), arg_ty.clone()),
+                                                }
+                                            }
+                                            match call.span {
+                                                Some(sp) => self.unify_at(call.ret_ty.clone(), *aft.ret, sp),
+                                                None => self.unify(call.ret_ty.clone(), *aft.ret),
+                                            }
+                                            made_progress = true;
+                                            break 'call Ok(());
+                                        }
+                                    }
+                                }
+                            }
                             // The chosen method cannot take this call. A
                             // variable in scope holding a function that can
                             // is what the call means (same rule as the
@@ -11143,22 +11174,25 @@ impl<'a> InferCtx<'a> {
                             // Check arity (including receiver as first arg, accounting for optional parameters)
                             let min_args = ft.required_params.unwrap_or(ft.params.len());
                             let max_args = ft.params.len();
-                            if arg_types.len() < min_args || arg_types.len() > max_args {
-                                self.mark_error_span(Some(*call_span));
-                                return Err(Self::method_arity_mismatch(
-                                    &method.node,
-                                    if min_args == max_args { max_args } else { min_args },
-                                    arg_types.len(),
-                                ));
+                            // A call this signature cannot take is NOT
+                            // reported eagerly: an overloaded trait method
+                            // has one signature PER ARITY, and this
+                            // arity-less key holds a single one of them
+                            // (z.f() failed with a wrong-arity error even
+                            // though the trait declares f/1 and f/2). Fall
+                            // through to the deferred pending-call path,
+                            // which does full overload resolution and still
+                            // reports a real mismatch.
+                            if arg_types.len() >= min_args && arg_types.len() <= max_args {
+                                // Unify argument types with parameter types (with call span)
+                                // NOTE: param_ty FIRST, arg_ty SECOND so errors say "expected param, found arg"
+                                for (param_ty, arg_ty) in ft.params.iter().zip(arg_types.iter()) {
+                                    self.unify_at(param_ty.clone(), arg_ty.clone(), *call_span);
+                                }
+                                // Unify return type
+                                self.unify_at(ret_ty.clone(), *ft.ret, *call_span);
+                                return Ok(ret_ty);
                             }
-                            // Unify argument types with parameter types (with call span)
-                            // NOTE: param_ty FIRST, arg_ty SECOND so errors say "expected param, found arg"
-                            for (param_ty, arg_ty) in ft.params.iter().zip(arg_types.iter()) {
-                                self.unify_at(param_ty.clone(), arg_ty.clone(), *call_span);
-                            }
-                            // Unify return type
-                            self.unify_at(ret_ty.clone(), *ft.ret, *call_span);
-                            return Ok(ret_ty);
                         }
                     }
                 }

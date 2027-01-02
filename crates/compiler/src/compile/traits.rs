@@ -839,24 +839,35 @@ impl Compiler {
         if let Some(trait_info) = self.resolve_trait_info(&trait_name).cloned() {
             for impl_method in &source_impl.methods {
                 let method_name = impl_method.name.node.as_str();
-                if let Some(trait_method) = trait_info.methods.iter().find(|m| m.name == method_name) {
+                let candidates: Vec<&TraitMethodInfo> = trait_info.methods.iter()
+                    .filter(|m| m.name == method_name)
+                    .collect();
+                if !candidates.is_empty() {
                     if let Some(clause) = impl_method.clauses.first() {
                         let impl_param_count = clause.params.len();
-                        let trait_param_count = trait_method.param_count;
-
-                        // Check parameter count matches
-                        if impl_param_count != trait_param_count {
+                        // An overloaded trait method has one declaration per
+                        // arity: the impl method implements the overload with
+                        // ITS arity. A name-only lookup compared against one
+                        // arbitrary arity and rejected valid overload impls.
+                        let Some(trait_method) = candidates.iter()
+                            .find(|m| m.param_count == impl_param_count)
+                            .copied()
+                        else {
+                            let expected = candidates.iter()
+                                .map(|m| m.param_count.to_string())
+                                .collect::<Vec<_>>()
+                                .join(" or ");
                             return Err(CompileError::TraitMethodSignatureMismatch {
                                 method: method_name.to_string(),
                                 ty: unqualified_type_name.clone(),
                                 trait_name: trait_name.clone(),
                                 detail: format!(
                                     "expected {} parameter(s), found {}",
-                                    trait_param_count, impl_param_count
+                                    expected, impl_param_count
                                 ),
                                 span: impl_method.name.span,
                             });
-                        }
+                        };
 
                         // Check parameter types match (where both are explicitly annotated)
                         for (i, impl_param) in clause.params.iter().enumerate() {
@@ -950,10 +961,13 @@ impl Compiler {
             }
         }
 
-        // Pre-compute trait param types for each method (clone to avoid borrow issues)
-        let trait_method_params: HashMap<String, Vec<(String, String)>> = self.trait_defs.get(&trait_name)
+        // Pre-compute trait param types for each method (clone to avoid borrow issues).
+        // Keyed by (name, param_count): an overloaded trait method has one
+        // entry PER ARITY, and a name-only map let the last arity shadow the
+        // others, enriching an impl method with another overload's types.
+        let trait_method_params: HashMap<(String, usize), Vec<(String, String)>> = self.trait_defs.get(&trait_name)
             .map(|ti| ti.methods.iter()
-                .map(|m| (m.name.clone(), m.param_types.clone()))
+                .map(|m| ((m.name.clone(), m.param_count), m.param_types.clone()))
                 .collect())
             .unwrap_or_default();
 
@@ -992,7 +1006,8 @@ impl Compiler {
             };
 
             // Build signature from parameter types, enriched with trait definition types
-            let trait_pts = trait_method_params.get(&method_name);
+            let impl_arity = method.clauses.first().map(|c| c.params.len()).unwrap_or(0);
+            let trait_pts = trait_method_params.get(&(method_name.clone(), impl_arity));
             let param_types: Vec<String> = method.clauses.first()
                 .map(|clause| clause.params.iter().enumerate()
                     .map(|(i, p)| {
@@ -1057,7 +1072,8 @@ impl Compiler {
             // engine, enabling generic functions to call trait methods on unresolved types.
             let sig_string = {
                 let trait_method_info = self.trait_defs.get(&trait_name)
-                    .and_then(|ti| ti.methods.iter().find(|m| m.name == method_name));
+                    .and_then(|ti| ti.methods.iter()
+                        .find(|m| m.name == method_name && m.param_count == impl_arity));
                 let ret_type = trait_method_info
                     .map(|m| {
                         let self_sub = if let Some(ref gen_ty) = generic_self_type {
@@ -1222,7 +1238,9 @@ impl Compiler {
 
                 // Get return type from trait definition or method body analysis
                 let hm_ret_type = if let Some(trait_info) = self.trait_defs.get(&trait_name) {
-                    if let Some(trait_method) = trait_info.methods.iter().find(|m| m.name == method_name) {
+                    if let Some(trait_method) = trait_info.methods.iter()
+                        .find(|m| m.name == method_name && m.param_count == arity)
+                    {
                         let ret_type = &trait_method.return_type;
                         if ret_type != "()" && ret_type != "_" && !ret_type.is_empty()
                             && !ret_type.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
@@ -1308,7 +1326,9 @@ impl Compiler {
                     let req = clause.params.iter().filter(|p| p.default.is_none()).count();
                     if req < arity {
                         if let Some(trait_info) = self.trait_defs.get_mut(&trait_name) {
-                            if let Some(tm) = trait_info.methods.iter_mut().find(|m| m.name == method_name) {
+                            if let Some(tm) = trait_info.methods.iter_mut()
+                                .find(|m| m.name == method_name && m.param_count == arity)
+                            {
                                 let cur = tm.required_params.unwrap_or(tm.param_count);
                                 if req < cur {
                                     tm.required_params = Some(req);
@@ -1333,16 +1353,24 @@ impl Compiler {
         // they are parsed as separate FnDefs. We need to merge them into a single FnDef
         // with multiple clauses so that compile_fn_def generates proper multi-clause dispatch.
         let merged_methods: Vec<FnDef> = {
-            let mut method_groups: Vec<(String, FnDef)> = Vec::new();
+            // Group by (name, arity): clause merging serves pattern-matching
+            // dispatch (Circle(r) | Square(s)), which always has one arity.
+            // Grouping by name alone fused an overloaded method's arities
+            // into one multi-clause def, which fails the inter-clause arity
+            // check ("expected 1, found 2" pointing at the definition).
+            let mut method_groups: Vec<((String, usize), FnDef)> = Vec::new();
             for method in &impl_def.methods {
                 let name = method.name.node.clone();
-                if let Some(existing) = method_groups.iter_mut().find(|(n, _)| *n == name) {
+                let arity = method.clauses.first().map(|c| c.params.len()).unwrap_or(0);
+                if let Some(existing) = method_groups.iter_mut()
+                    .find(|((n, a), _)| *n == name && *a == arity)
+                {
                     // Merge clauses into existing group
                     existing.1.clauses.extend(method.clauses.clone());
                     // Extend the span to cover all clauses
                     existing.1.span = Span::new(existing.1.span.start, method.span.end);
                 } else {
-                    method_groups.push((name, method.clone()));
+                    method_groups.push(((name, arity), method.clone()));
                 }
             }
             method_groups.into_iter().map(|(_, def)| def).collect()
@@ -1419,7 +1447,10 @@ impl Compiler {
             // Skip unit "()", type variables (lowercase start), and function types (contain "->").
             // Self is resolved to the implementing type name (e.g., Self -> Counter).
             if let Some(trait_info) = self.trait_defs.get(&trait_name) {
-                if let Some(trait_method) = trait_info.methods.iter().find(|m| m.name == method_name) {
+                let ret_inject_arity = method.clauses.first().map(|c| c.params.len()).unwrap_or(0);
+                if let Some(trait_method) = trait_info.methods.iter()
+                    .find(|m| m.name == method_name && m.param_count == ret_inject_arity)
+                {
                     let ret_type = &trait_method.return_type;
                     let is_injectable = ret_type != "()"
                         // "_" = mentions a method-level type parameter:
@@ -1478,7 +1509,8 @@ impl Compiler {
             // Inject parameter types from trait definition into impl methods
             // that lack their own type annotations. This ensures type checking catches
             // mismatches at call sites (e.g., passing String where trait says Int).
-            if let Some(tpts) = trait_method_params.get(&method_name) {
+            let impl_arity = method.clauses.first().map(|c| c.params.len()).unwrap_or(0);
+            if let Some(tpts) = trait_method_params.get(&(method_name.clone(), impl_arity)) {
                 for clause in &mut modified_def.clauses {
                     for (i, param) in clause.params.iter_mut().enumerate() {
                         if param.ty.is_none() {
@@ -1524,7 +1556,7 @@ impl Compiler {
             // method's signature matches its forward declaration (both use the
             // implementing type, not "_") and callers resolve to the compiled
             // body instead of the empty placeholder.
-            if trait_method_params.get(&method_name).is_none() {
+            if trait_method_params.get(&(method_name.clone(), impl_arity)).is_none() {
                 for clause in &mut modified_def.clauses {
                     if let Some(param) = clause.params.first_mut() {
                         if param.ty.is_none() {
@@ -1732,8 +1764,11 @@ impl Compiler {
         }
 
         // Compile default methods from the trait definition that weren't overridden
-        let impl_method_names_set: HashSet<String> = impl_def.methods.iter()
-            .map(|m| m.name.node.clone())
+        // Keyed by (name, arity): overriding ONE arity of an overloaded
+        // method must not suppress the other arities' defaults.
+        let impl_method_names_set: HashSet<(String, usize)> = impl_def.methods.iter()
+            .map(|m| (m.name.node.clone(),
+                      m.clauses.first().map(|c| c.params.len()).unwrap_or(0)))
             .collect();
         // Builtin traits are keyed bare ("Ord") in trait_defs while their ASTs
         // are stored under the defining module ("stdlib.traits.Ord"): fall
@@ -1749,7 +1784,7 @@ impl Compiler {
         if let Some(trait_ast) = trait_ast_opt {
             for trait_method in &trait_ast.methods {
                 if let Some(ref default_body) = trait_method.default_impl {
-                    if !impl_method_names_set.contains(&trait_method.name.node) {
+                    if !impl_method_names_set.contains(&(trait_method.name.node.clone(), trait_method.params.len())) {
                         // This default method was not overridden - compile it
                         let method_name = &trait_method.name.node;
                         let local_method_name = format!("{}.{}.{}", unqualified_type_name, trait_name, method_name);

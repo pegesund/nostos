@@ -1,0 +1,14 @@
+# expect: (7, 9)
+# Overriding ONE arity of an overloaded trait method must not suppress
+# the other arity's default (the suppression set was keyed by name).
+trait Ar
+  one(self) -> Int
+  f(self) = self.one()
+  f(self, b) = self.one() * b
+end
+type Z = { n: Int }
+Z: Ar
+  one(self) = self.n
+  f(self, b) = self.n + b
+end
+main() = (Z(7).f(), Z(7).f(2))

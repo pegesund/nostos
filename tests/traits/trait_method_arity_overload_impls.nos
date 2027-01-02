@@ -1,0 +1,15 @@
+# expect: (7, 14)
+# Handwritten impls of an overloaded trait method: the impl-signature
+# check and clause merging must match by (name, arity), not name alone
+# (name-only merging fused the arities into one multi-clause def and
+# failed the inter-clause arity check).
+trait Ar
+  f(self) -> Int
+  f(self, b) -> Int
+end
+type Z = { n: Int }
+Z: Ar
+  f(self) = self.n
+  f(self, b) = self.n * b
+end
+main() = (Z(7).f(), Z(7).f(2))

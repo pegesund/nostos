@@ -1,0 +1,19 @@
+# expect: (7, 14, 12)
+# An overloaded trait method (same name, several arities, all with
+# defaults) dispatches per call arity. The arity-less lookup keys held
+# ONE arity, so z.f() failed with a wrong-arity error even though the
+# trait declares f/1, f/2 and f/3.
+trait Ar
+  one(self) -> Int
+  f(self) = self.one()
+  f(self, b) = self.one() * b
+  f(self, b, c) = self.one() + b + c
+end
+type Z = { n: Int }
+Z: Ar
+  one(self) = self.n
+end
+main() = {
+    z = Z(7)
+    (z.f(), z.f(2), z.f(2, 3))
+}
