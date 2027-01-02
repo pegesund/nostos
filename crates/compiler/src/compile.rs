@@ -30126,8 +30126,16 @@ scope_depth: self.block_depth,
             Expr::Block(stmts, _) => stmts.iter().any(|s| match s {
                 Stmt::Expr(e) => self.expr_references_name(e, name),
                 Stmt::Let(b) => self.expr_references_name(&b.value, name),
-                _ => false,
+                Stmt::Assign(_, e, _) => self.expr_references_name(e, name),
+                Stmt::LocalFnDef(fn_def) => fn_def.clauses.iter().any(|c| self.expr_references_name(&c.body, name)),
             }),
+            Expr::String(string_lit, _) => match string_lit {
+                StringLit::Interpolated(parts) => parts.iter().any(|p| match p {
+                    StringPart::Expr(e) => self.expr_references_name(e, name),
+                    _ => false,
+                }),
+                StringLit::Plain(_) => false,
+            },
             Expr::BinOp(l, _, r, _) => {
                 self.expr_references_name(l, name) || self.expr_references_name(r, name)
             }
@@ -30139,7 +30147,10 @@ scope_depth: self.block_depth,
             }
             Expr::Match(scrut, arms, _) => {
                 self.expr_references_name(scrut, name)
-                    || arms.iter().any(|arm| self.expr_references_name(&arm.body, name))
+                    || arms.iter().any(|arm| {
+                        arm.guard.as_ref().is_some_and(|g| self.expr_references_name(g, name))
+                            || self.expr_references_name(&arm.body, name)
+                    })
             }
             Expr::FieldAccess(e, _, _) => self.expr_references_name(e, name),
             Expr::Index(e, idx, _) => {
@@ -30155,7 +30166,10 @@ scope_depth: self.block_depth,
             Expr::TypeAscription(e, _, _) => self.expr_references_name(e, name),
             Expr::Try(try_expr, catch_arms, finally_expr, _) => {
                 self.expr_references_name(try_expr, name)
-                    || catch_arms.iter().any(|arm| self.expr_references_name(&arm.body, name))
+                    || catch_arms.iter().any(|arm| {
+                        arm.guard.as_ref().is_some_and(|g| self.expr_references_name(g, name))
+                            || self.expr_references_name(&arm.body, name)
+                    })
                     || finally_expr.as_ref().map_or(false, |e| self.expr_references_name(e, name))
             }
             Expr::Spawn(_, func, args, _) => {
@@ -34169,7 +34183,17 @@ fn free_vars(expr: &Expr, bound: &std::collections::HashSet<String>) -> std::col
             }
         }
         Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Char(_, _)
-        | Expr::String(_, _) | Expr::Unit(_) => {}
+        | Expr::String(StringLit::Plain(_), _) | Expr::Unit(_) => {}
+
+        // An interpolated string's `${expr}` parts reference variables like
+        // any other expression; a lambda must capture them.
+        Expr::String(StringLit::Interpolated(parts), _) => {
+            for part in parts {
+                if let StringPart::Expr(e) = part {
+                    free.extend(free_vars(e, bound));
+                }
+            }
+        }
 
         Expr::BinOp(l, _, r, _) => {
             free.extend(free_vars(l, bound));

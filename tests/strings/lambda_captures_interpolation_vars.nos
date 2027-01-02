@@ -1,0 +1,13 @@
+# expect: hi pos!;hi neg!;hi 8!
+# Variables referenced ONLY inside a string interpolation `${...}` must
+# be captured by an enclosing lambda like any other free variable.
+# free_vars treated every string literal as a leaf, so `k` errored with
+# "cannot find value" and a local-fn call in `${}` produced an empty
+# string.
+main() = {
+    tagOf(n) = if n > 0 then "pos" else "neg"
+    greet(n) = "hi ${tagOf(n)}!"
+    k = 7
+    salute = (n) => "hi ${k + n}!"
+    println(greet(1) ++ ";" ++ greet(-1) ++ ";" ++ salute(1))
+}

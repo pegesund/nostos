@@ -1,0 +1,10 @@
+# expect: high;low
+# A match-arm GUARD referencing a local function defined LATER in the
+# block: the mutual-recursion reference scan must traverse guards (it
+# only saw arm bodies), or the forward name fails with "unknown
+# variable" at compile time.
+main() = {
+    judge(n) = match n { v when score(v) > 10 -> "high", _ -> "low" }
+    score(v) = v * 3
+    println(judge(5) ++ ";" ++ judge(2))
+}
