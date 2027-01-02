@@ -1,4 +1,4 @@
-# expect_error: Wrap[Int] does not implement Desc
+# expect_error: Int does not implement Tag
 # Cross-module: the trait default materialized into the blanket when-impl
 # must not abort compilation with "no implementation of trait `Tag` provides
 # `tag`" from its degraded mono when the bound trait has zero impls; the

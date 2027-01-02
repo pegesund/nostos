@@ -1450,6 +1450,43 @@ impl TypeEnv {
     /// regardless of whether the when-bounds hold. Together with a false
     /// `implements`, this says the receiver was meant for the impl but its
     /// args break the bounds - a definite error, not a missing method.
+    /// For a conditional impl whose head matches `ty` (e.g. `Pack[Elem]:
+    /// Desc when Elem: Desc` with a `Pack[Float]` receiver), the first
+    /// when-bound the type arguments fail: the (argument type, required
+    /// trait) to blame. The receiver-level "Pack[Float] does not implement
+    /// Desc" hides the actual mistake, Float's missing impl.
+    pub fn unsatisfied_when_bound(&self, ty: &Type, trait_name: &str) -> Option<(Type, String)> {
+        let Type::Named { name, args } = ty else { return None; };
+        let head = name.split('[').next().unwrap_or(name);
+        let params: Vec<String> = match self.lookup_type(head)? {
+            TypeDef::Record { params, .. } | TypeDef::Variant { params, .. } => {
+                params.iter().map(|p| p.name.clone()).collect()
+            }
+            TypeDef::Alias { .. } => return None,
+        };
+        for imp in &self.impls {
+            if imp.constraints.is_empty() {
+                continue;
+            }
+            if !(imp.trait_name == trait_name || self.trait_names_match(&imp.trait_name, trait_name)) {
+                continue;
+            }
+            if !(self.types_match(&imp.for_type, ty) || self.types_match_flexible(&imp.for_type, ty)) {
+                continue;
+            }
+            for (pname, bounds) in &imp.constraints {
+                let Some(pos) = params.iter().position(|p| p == pname) else { continue; };
+                let Some(arg) = args.get(pos) else { continue; };
+                for b in bounds {
+                    if !self.implements(arg, b) {
+                        return Some((arg.clone(), b.rsplit('.').next().unwrap_or(b).to_string()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn conditional_impl_head_matches(&self, ty: &Type, trait_name: &str) -> bool {
         self.impls.iter().any(|i| {
             !i.constraints.is_empty()

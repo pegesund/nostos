@@ -1,4 +1,4 @@
-# expect_error: Pack[Float] does not implement Desc
+# expect_error: Float does not implement Desc
 # The impl head may name the type's param differently than the type
 # definition (Pack[E] vs type Pack[T]): the when-clause bound E: Desc must
 # still be enforced. It was silently dropped (the bound was matched against

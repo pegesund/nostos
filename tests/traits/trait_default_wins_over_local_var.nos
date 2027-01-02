@@ -1,0 +1,16 @@
+# A trait method the receiver implements wins over a same-named local
+# function variable in BOTH phases: the call is TYPED as the trait method
+# (String), not as the local (Int), so using the result as a String is legal.
+# expect: "trait!"
+
+trait GreetL
+    helloL(self) = "trait"
+end
+type PL = { n: Int }
+PL: GreetL end
+
+main() = {
+    helloL = x => 42
+    r = PL(n: 1).helloL()
+    r ++ "!"
+}

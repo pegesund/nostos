@@ -1,0 +1,17 @@
+# Same dispatch, inverse use: the trait default returns String, so treating
+# the result as a number is a compile error (was accepted and panicked at
+# runtime when inference bound the local Int lambda instead).
+# expect_error: does not implement Num
+
+trait GreetM
+    helloM(self) = "trait"
+end
+type QM = { n: Int }
+QM: GreetM end
+
+main() = {
+    helloM = x => 42
+    r = QM(n: 1).helloM()
+    println(r + 1)
+    0
+}

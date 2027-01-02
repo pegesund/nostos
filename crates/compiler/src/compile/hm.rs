@@ -10,6 +10,52 @@ impl Compiler {
     /// standard_env, types, traits, impls, builtins, mvars, top_level_bindings,
     /// pending_fn_signatures, trait_method_ufcs_signatures, trait method bare names.
     /// Excludes volatile parts: self.functions, import-based aliases, per-function registrations.
+    /// Register every user-defined trait's definition (methods, arities,
+    /// supertraits) in `env.traits`, under its qualified and short names.
+    /// EVERY inference env needs these: the solver's trait-method checks
+    /// (dispatch exemptions, receiver pinning) scan `env.traits`, and an env
+    /// that has the impl facts (type_traits) but not the defs answers
+    /// "is this a trait method?" with a silent no.
+    pub(super) fn register_user_trait_defs(&self, env: &mut nostos_types::TypeEnv) {
+        for (trait_name, trait_info) in &self.trait_defs {
+            let methods: Vec<nostos_types::TraitMethod> = trait_info.methods.iter()
+                .map(|m| {
+                    let mut params = vec![
+                        ("self".to_string(), nostos_types::Type::TypeParam("Self".to_string()))
+                    ];
+                    for i in 1..m.param_count {
+                        params.push((format!("arg{}", i), nostos_types::Type::TypeParam(format!("T{}", i))));
+                    }
+                    nostos_types::TraitMethod {
+                        name: m.name.clone(),
+                        params,
+                        ret: if m.return_type.is_empty() || m.return_type == "_" {
+                            nostos_types::Type::TypeParam("R".to_string())
+                        } else {
+                            self.type_name_to_type(&m.return_type)
+                        },
+                    }
+                })
+                .collect();
+
+            env.traits.insert(trait_name.clone(), nostos_types::TraitDef {
+                name: trait_name.clone(),
+                supertraits: trait_info.super_traits.clone(),
+                required: methods,
+                defaults: vec![],
+            });
+
+            if let Some(dot_pos) = trait_name.rfind('.') {
+                let short_name = &trait_name[dot_pos + 1..];
+                if !env.traits.contains_key(short_name) {
+                    if let Some(trait_def) = env.traits.get(trait_name).cloned() {
+                        env.traits.insert(short_name.to_string(), trait_def);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn build_hm_base_env(&self) -> nostos_types::TypeEnv {
         let mut env = nostos_types::standard_env();
         self.fill_param_names_by_key(&mut env);
@@ -151,43 +197,7 @@ impl Compiler {
         }
 
         // Register user-defined traits in the type environment
-        for (trait_name, trait_info) in &self.trait_defs {
-            let methods: Vec<nostos_types::TraitMethod> = trait_info.methods.iter()
-                .map(|m| {
-                    let mut params = vec![
-                        ("self".to_string(), nostos_types::Type::TypeParam("Self".to_string()))
-                    ];
-                    for i in 1..m.param_count {
-                        params.push((format!("arg{}", i), nostos_types::Type::TypeParam(format!("T{}", i))));
-                    }
-                    nostos_types::TraitMethod {
-                        name: m.name.clone(),
-                        params,
-                        ret: if m.return_type.is_empty() || m.return_type == "_" {
-                            nostos_types::Type::TypeParam("R".to_string())
-                        } else {
-                            self.type_name_to_type(&m.return_type)
-                        },
-                    }
-                })
-                .collect();
-
-            env.traits.insert(trait_name.clone(), nostos_types::TraitDef {
-                name: trait_name.clone(),
-                supertraits: trait_info.super_traits.clone(),
-                required: methods,
-                defaults: vec![],
-            });
-
-            if let Some(dot_pos) = trait_name.rfind('.') {
-                let short_name = &trait_name[dot_pos + 1..];
-                if !env.traits.contains_key(short_name) {
-                    if let Some(trait_def) = env.traits.get(trait_name).cloned() {
-                        env.traits.insert(short_name.to_string(), trait_def);
-                    }
-                }
-            }
-        }
+        self.register_user_trait_defs(&mut env);
 
         // Mark types with a hand-written Eq or Hash impl: Map/Set keys are
         // compared and hashed structurally by the VM, so such a type must be
@@ -2259,6 +2269,11 @@ impl Compiler {
         // live-check path, or "b".fmt(n: 9) picks the wrong overload here
         // while compiling fine in the batch paths.
         self.fill_param_names_by_key(&mut env);
+        // User trait DEFINITIONS, not only the impl facts registered further
+        // down: the solver's trait-method checks scan env.traits, and without
+        // the defs this pass dispatched a trait method's call to a same-named
+        // local variable (the other pass, with the defs, chose the trait).
+        self.register_user_trait_defs(&mut env);
 
         // Register every compile-time constant by qualified name up front:
         // const reads and const patterns (pins) must resolve in EVERY

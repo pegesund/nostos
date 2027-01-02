@@ -5789,6 +5789,12 @@ impl<'a> InferCtx<'a> {
     /// Such a call must not force a receiver type or a HasMethod bound on
     /// the receiver, since the variable may be what is called.
     fn method_call_may_target_variable(&self, method_span: Option<Span>, argc: usize) -> bool {
+        // A call whose dispatch already resolved to the method side (a trait
+        // method of the receiver, or its function-typed field) does not
+        // target the variable, whatever the variable holds.
+        if method_span.is_some_and(|sp| self.method_dispatch_exempt.contains(&sp)) {
+            return false;
+        }
         let Some((ty, _)) = method_span.and_then(|sp| self.method_variable_types.get(&sp)) else {
             return false;
         };
@@ -6071,6 +6077,17 @@ impl<'a> InferCtx<'a> {
                             .find(|t| self.env.conditional_impl_head_matches(&resolved_receiver, t))
                         {
                             self.mark_error_span(call.span);
+                            // Blame the failing when-bound, not the receiver:
+                            // for `Pack[Elem]: Desc when Elem: Desc` and a
+                            // Pack[Float] receiver, Float's missing Desc is
+                            // the mistake.
+                            if let Some((arg, bound)) = self.env.unsatisfied_when_bound(&resolved_receiver, t) {
+                                break 'call Err(TypeError::MissingTraitImpl {
+                                    ty: arg.display(),
+                                    trait_name: bound,
+                                    resolved_type: Some(arg),
+                                });
+                            }
                             break 'call Err(TypeError::MissingTraitImpl {
                                 ty: resolved_receiver.display(),
                                 trait_name: t.rsplit('.').next().unwrap_or(t).to_string(),
@@ -6437,7 +6454,14 @@ impl<'a> InferCtx<'a> {
                 // number: `t.scale(2.0)` is checked like `scale(t, 2.0)`. A local
                 // variable `scale` may hold the function that is called.
                 let fn_type_opt = fn_type_opt.or_else(|| {
-                    if call.span.is_some_and(|span| self.method_calls_with_local_name.contains(&span)) {
+                    // An exempt call (the trait method or field won over the
+                    // variable) resolves like the variable did not exist.
+                    let exempt = call
+                        .method_span
+                        .is_some_and(|sp| self.method_dispatch_exempt.contains(&sp));
+                    if !exempt
+                        && call.span.is_some_and(|span| self.method_calls_with_local_name.contains(&span))
+                    {
                         return None;
                     }
                     let receiver = self.env.apply_subst(&call.receiver_ty);
